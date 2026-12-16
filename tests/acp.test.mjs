@@ -11,6 +11,7 @@ process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 const {
   AcpManager,
   extractTasksFromToolCall,
+  isHardenedEnsembleSessionImage,
   mapContainerPathToHost,
   parseMarkdownPlanEntries,
 } = await import('../dist/server/acp-manager.js');
@@ -3792,4 +3793,11 @@ test('reapExpiredContainers auto-stops idle chat containers after containerIdleT
     mgr.stopReaper();
     updateSiteSettings(prevSettings);
   }
+});
+
+test('isHardenedEnsembleSessionImage recognizes local and GHCR session image refs', () => {
+  assert.equal(isHardenedEnsembleSessionImage('ensemble-acp-session:latest'), true);
+  assert.equal(isHardenedEnsembleSessionImage('ghcr.io/ensemble-agent/ensemble-acp-session:latest'), true);
+  assert.equal(isHardenedEnsembleSessionImage('ghcr.io/ensemble-agent/ensemble-acp-session:sha-abc1234'), true);
+  assert.equal(isHardenedEnsembleSessionImage('ubuntu:24.04'), false);
 });
