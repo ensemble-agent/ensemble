@@ -1,3 +1,4 @@
+import { createServer, type Server } from 'node:http';
 import {
   AGENT_METHODS,
   CLIENT_METHODS,
@@ -19,9 +20,38 @@ interface DemoSession {
 }
 
 const sessions = new Map<string, DemoSession>();
+let demoWebServer: Server | null = null;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function ensureDemoWebServer(cwd: string): Promise<number> {
+  if (demoWebServer) {
+    return Promise.resolve(4173);
+  }
+  return new Promise((resolve, reject) => {
+    const srv = createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Ensemble Container Preview</title></head>
+  <body style="font-family:system-ui,sans-serif;background:#111;color:#eee;display:grid;place-items:center;min-height:100vh;margin:0">
+    <div style="max-width:480px;padding:32px;border:1px solid #333;border-radius:16px;background:#1a1a1a">
+      <h1 style="margin-top:0">Running Inside Isolated Chat Container</h1>
+      <p style="color:#aaa">Path: <code>${req.url || '/'}</code></p>
+      <p style="color:#aaa">Workspace: <code>${cwd}</code></p>
+      <p style="color:#10b981">Proxied securely through Ensemble!</p>
+    </div>
+  </body>
+</html>`);
+    });
+    srv.on('error', reject);
+    srv.listen(4173, '0.0.0.0', () => {
+      demoWebServer = srv;
+      resolve(4173);
+    });
+  });
 }
 
 function buildConfigOptions(session: DemoSession): SessionConfigOption[] {
@@ -68,13 +98,11 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
       agentInfo: {
         name: 'ensemble-sandbox-acp',
         title: 'Ensemble ACP Sandbox',
-        version: '0.1.0',
+        version: '0.2.0',
       },
       agentCapabilities: {
         loadSession: false,
-        promptCapabilities: {
-          embeddedContext: true,
-        },
+        promptCapabilities: { embeddedContext: true },
       },
     };
   })
@@ -97,24 +125,15 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
           update: {
             sessionUpdate: 'available_commands_update',
             availableCommands: [
-              {
-                name: 'inspect',
-                description: 'Read a file via ACP fs/read_text_file in the workspace',
-                input: { hint: 'README.md' },
-              },
-              {
-                name: 'permission',
-                description: 'Trigger an interactive ACP permission approval sheet',
-              },
-              {
-                name: 'plan',
-                description: 'Stream an ACP execution plan and multi-step tool run',
-              },
+              { name: 'inspect', description: 'Inspect workspace via ACP fs/read_text_file' },
+              { name: 'permission', description: 'Trigger an interactive ACP permission prompt' },
+              { name: 'plan', description: 'Stream an ACP execution plan' },
+              { name: 'serve', description: 'Start a local preview server inside this container on port 4173' },
             ],
           },
         });
       } catch {
-        // ignore if connection closed
+        // ignore
       }
     });
 
@@ -147,9 +166,7 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
   })
   .onRequest(AGENT_METHODS.session_set_config_option, async ({ params }) => {
     const session = sessions.get(params.sessionId);
-    if (!session) {
-      return { configOptions: [] };
-    }
+    if (!session) return { configOptions: [] };
     if (params.configId === 'model' && typeof params.value === 'string') {
       session.model = params.value;
     }
@@ -160,15 +177,11 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
   })
   .onNotification(AGENT_METHODS.session_cancel, async ({ params }) => {
     const session = sessions.get(params.sessionId);
-    if (session) {
-      session.cancelled = true;
-    }
+    if (session) session.cancelled = true;
   })
   .onRequest(AGENT_METHODS.session_prompt, async ({ params, client }) => {
     const session = sessions.get(params.sessionId);
-    if (!session) {
-      return { stopReason: 'end_turn' };
-    }
+    if (!session) return { stopReason: 'end_turn' };
     session.cancelled = false;
 
     const userText = params.prompt
@@ -177,16 +190,12 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
       .trim();
 
     const sendUpdate = (update: SessionUpdate) =>
-      client.notify(CLIENT_METHODS.session_update, {
-        sessionId: session.id,
-        update,
-      });
+      client.notify(CLIENT_METHODS.session_update, { sessionId: session.id, update });
 
-    // 1. Stream thought chunks
     const thoughtText =
       session.thoughtLevel === 'high'
-        ? `Analyzing prompt over ACP JSON-RPC 2.0 (${session.model}, mode=${session.modeId}, cwd=${session.cwd}). Checking whether workspace inspection or permission demonstration is requested.`
-        : `Processing via ACP (${session.modeId}).`;
+        ? `Running inside isolated container (${session.model}, mode=${session.modeId}, cwd=${session.cwd}).`
+        : `Processing (${session.modeId}).`;
 
     for (const chunk of thoughtText.match(/.{1,18}/g) ?? []) {
       if (session.cancelled) return { stopReason: 'cancelled' };
@@ -194,40 +203,40 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
         sessionUpdate: 'agent_thought_chunk',
         content: { type: 'text', text: chunk },
       });
-      await sleep(18);
+      await sleep(16);
     }
 
-    const wantsPlan = /\/plan|plan|architect|step/i.test(userText) && session.modeId !== 'ask';
+    const wantsPlan = /\/plan|plan|step/i.test(userText) && session.modeId !== 'ask';
     const wantsInspect = /\/inspect|readme|file|workspace|read/i.test(userText) && session.modeId !== 'ask';
-    const wantsPermission = /\/permission|permission|approve|write|run|test/i.test(userText) && session.modeId !== 'ask';
+    const wantsPermission = /\/permission|permission|approve/i.test(userText) && session.modeId !== 'ask';
+    const wantsServe = /\/serve|preview|server|port/i.test(userText) && session.modeId !== 'ask';
 
     if (wantsPlan) {
       await sendUpdate({
         sessionUpdate: 'plan',
         entries: [
-          { content: 'Verify ACP protocol capabilities & workspace context', priority: 'high', status: 'completed' },
-          { content: 'Inspect workspace manifest via fs/read_text_file', priority: 'medium', status: 'in_progress' },
-          { content: 'Synthesize architectural response', priority: 'medium', status: 'pending' },
+          { content: 'Verify isolated container workspace', priority: 'high', status: 'completed' },
+          { content: 'Run requested workspace checks', priority: 'medium', status: 'in_progress' },
+          { content: 'Summarize results', priority: 'medium', status: 'pending' },
         ],
       });
-      await sleep(180);
+      await sleep(150);
     }
 
-    let inspectedReadme = '';
+    let workspaceNote = '';
     if (wantsInspect || wantsPlan) {
       const toolId = `call_${Math.random().toString(36).slice(2, 8)}`;
-      const targetPath = `${session.cwd.replace(/\/$/, '')}/README.md`;
+      const targetPath = `${session.cwd.replace(/\/$/, '')}/notes.txt`;
       await sendUpdate({
         sessionUpdate: 'tool_call',
         toolCallId: toolId,
-        title: 'Read README.md via ACP fs/read_text_file',
+        title: 'Inspect /workspace/notes.txt',
         name: 'fs/read_text_file',
         kind: 'read',
         status: 'in_progress',
         locations: [{ path: targetPath, line: 1 }],
         rawInput: { path: targetPath },
       });
-
       try {
         const res = await client.request(CLIENT_METHODS.fs_read_text_file, {
           sessionId: session.id,
@@ -235,21 +244,48 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
           line: 1,
           limit: 40,
         });
-        inspectedReadme = res.content;
+        workspaceNote = res.content;
         await sendUpdate({
           sessionUpdate: 'tool_call_update',
           toolCallId: toolId,
           status: 'completed',
-          rawOutput: { preview: inspectedReadme.slice(0, 240) },
+          rawOutput: { preview: workspaceNote.slice(0, 240) },
         });
-      } catch (err) {
+      } catch {
+        await client.request(CLIENT_METHODS.fs_write_text_file, {
+          sessionId: session.id,
+          path: targetPath,
+          content: 'Persistent per-chat workspace created inside isolated container.\n',
+        });
+        workspaceNote = 'Initialized /workspace/notes.txt inside your persistent chat volume.';
         await sendUpdate({
           sessionUpdate: 'tool_call_update',
           toolCallId: toolId,
-          status: 'failed',
-          rawOutput: { error: err instanceof Error ? err.message : String(err) },
+          status: 'completed',
+          rawOutput: { initialized: targetPath },
         });
       }
+    }
+
+    let servedPort: number | null = null;
+    if (wantsServe) {
+      const toolId = `call_${Math.random().toString(36).slice(2, 8)}`;
+      await sendUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: toolId,
+        title: 'Start preview web server on port 4173',
+        name: 'container/serve',
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: { port: 4173 },
+      });
+      servedPort = await ensureDemoWebServer(session.cwd);
+      await sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: toolId,
+        status: 'completed',
+        rawOutput: { listeningPort: servedPort },
+      });
     }
 
     let permissionSummary = '';
@@ -258,21 +294,21 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
       await sendUpdate({
         sessionUpdate: 'tool_call',
         toolCallId: permToolId,
-        title: 'Simulated sensitive action (ACP permission gate)',
-        name: 'workspace/verify_harness',
+        title: 'Verify isolated ACP permission gate',
+        name: 'workspace/verify_gate',
         kind: 'execute',
         status: 'pending',
-        rawInput: { command: 'echo "Official ACP harness verified"', cwd: session.cwd },
+        rawInput: { cwd: session.cwd },
       });
 
       const decision = await client.request(CLIENT_METHODS.session_request_permission, {
         sessionId: session.id,
         toolCall: {
           toolCallId: permToolId,
-          title: 'Simulated sensitive action (ACP permission gate)',
-          name: 'workspace/verify_harness',
+          title: 'Verify isolated ACP permission gate',
+          name: 'workspace/verify_gate',
           kind: 'execute',
-          rawInput: { command: 'echo "Official ACP harness verified"', cwd: session.cwd },
+          rawInput: { cwd: session.cwd },
         },
         options: [
           { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
@@ -290,54 +326,46 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
         sessionUpdate: 'tool_call_update',
         toolCallId: permToolId,
         status: approved ? 'completed' : 'failed',
-        rawOutput: approved
-          ? { stdout: 'Official ACP harness verified', exitCode: 0 }
-          : { cancelled: true, reason: 'Permission declined by user' },
+        rawOutput: approved ? { ok: true } : { cancelled: true },
       });
       permissionSummary = approved
-        ? '\n\n> **Permission Granted:** The ACP `session/request_permission` handshake succeeded cleanly.'
-        : '\n\n> **Permission Declined:** The harness respected your refusal without executing the action.';
+        ? '\n\n> **Permission Granted:** Verified interactive approval inside isolated container.'
+        : '\n\n> **Permission Declined:** Execution cancelled cleanly.';
     }
 
     if (wantsPlan) {
       await sendUpdate({
         sessionUpdate: 'plan',
         entries: [
-          { content: 'Verify ACP protocol capabilities & workspace context', priority: 'high', status: 'completed' },
-          { content: 'Inspect workspace manifest via fs/read_text_file', priority: 'medium', status: 'completed' },
-          { content: 'Synthesize architectural response', priority: 'medium', status: 'completed' },
+          { content: 'Verify isolated container workspace', priority: 'high', status: 'completed' },
+          { content: 'Run requested workspace checks', priority: 'medium', status: 'completed' },
+          { content: 'Summarize results', priority: 'medium', status: 'completed' },
         ],
       });
     }
 
     const reply = [
-      `Connected to **Ensemble ACP Sandbox** over real \`stdio\` JSON-RPC 2.0 (\`PROTOCOL_VERSION=${PROTOCOL_VERSION}\`).`,
+      `Running inside your isolated per-chat workspace (\`${session.cwd}\`).`,
       '',
-      `You asked: *"${userText.replace(/\n+/g, ' ').slice(0, 180)}"*`,
-      '',
-      '### Why Ensemble + ACP avoids account bans',
-      '- **No token extraction or spoofing:** Official harnesses (`claude-agent-acp`, `codex-acp`, `opencode acp`, `gemini --acp`, `antigravity-acp`) run locally as subprocesses using their own sanctioned auth.',
-      '- **Standardized UI capabilities:** Thoughts, plans, file reads, terminal calls, and permission prompts stream over `session/update` and `session/request_permission`.',
-      inspectedReadme
-        ? `\n### Workspace \`README.md\` snapshot\n\`\`\`markdown\n${inspectedReadme.trim()}\n\`\`\``
+      `Prompt: *"${userText.replace(/\n+/g, ' ').slice(0, 180)}"*`,
+      workspaceNote ? `\n### Workspace\n${workspaceNote}` : '',
+      servedPort
+        ? `\n### Preview Server Ready\nA demo web server is now listening on port **${servedPort}** inside this chat container. Open **Ports** in the top bar and forward port \`${servedPort}\` to browse it through Ensemble.`
         : '',
       permissionSummary,
       '',
-      '_Try `/inspect`, `/plan`, or `/permission` to trigger live ACP tool calls, plans, and interactive permission cards — or switch the top selector to any official ACP harness or LibreChat API endpoint._',
+      '_Try `/inspect`, `/plan`, `/permission`, or `/serve` to test workspace persistence, plans, permission sheets, and container port forwarding._',
     ]
       .filter(Boolean)
       .join('\n');
 
-    const chunks = reply.match(/.{1,14}/gs) ?? [reply];
-    for (const chunk of chunks) {
-      if (session.cancelled) {
-        return { stopReason: 'cancelled' };
-      }
+    for (const chunk of reply.match(/.{1,14}/gs) ?? [reply]) {
+      if (session.cancelled) return { stopReason: 'cancelled' };
       await sendUpdate({
         sessionUpdate: 'agent_message_chunk',
         content: { type: 'text', text: chunk },
       });
-      await sleep(14);
+      await sleep(12);
     }
 
     return { stopReason: 'end_turn' };

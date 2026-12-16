@@ -1,61 +1,137 @@
-import { mkdirSync, existsSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import type { ChatMessage, Conversation, HarnessConfig, PermissionPolicy } from '../shared/types.js';
+import type {
+  AccountStatus,
+  ChatMessage,
+  ContainerLifecycleStatus,
+  Conversation,
+  ModelEntry,
+  ModelIconKey,
+  PermissionPolicy,
+  PortForward,
+  ProviderAccount,
+  ProviderConfig,
+  SiteSettings,
+  UserModelOption,
+  UserPublic,
+  UserRole,
+} from '../shared/types.js';
+import { formatModelDisplayName, inferModelIcon } from './model-utils.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const oneUp = resolve(__dirname, '..');
 const repoRoot = basename(oneUp) === 'dist' ? resolve(__dirname, '../..') : oneUp;
-const PROJECT_ROOT = process.env.ENSEMBLE_PROJECT_ROOT || repoRoot;
-const DATA_DIR = resolve(process.env.ENSEMBLE_DATA_DIR || resolve(PROJECT_ROOT, 'data'));
-const DB_PATH = resolve(DATA_DIR, 'ensemble.db');
+export const defaultProjectRoot = process.env.ENSEMBLE_PROJECT_ROOT || repoRoot;
+export const DATA_DIR = resolve(process.env.ENSEMBLE_DATA_DIR || resolve(defaultProjectRoot, 'data'));
+export const WORKSPACES_DIR = resolve(DATA_DIR, 'workspaces');
+export const ACCOUNTS_DIR = resolve(DATA_DIR, 'accounts');
 export const DEFAULT_SESSION_IMAGE = process.env.ENSEMBLE_SESSION_IMAGE || 'ensemble-acp-session:latest';
 
 mkdirSync(DATA_DIR, { recursive: true });
+mkdirSync(WORKSPACES_DIR, { recursive: true });
+mkdirSync(ACCOUNTS_DIR, { recursive: true });
 
-export const db = new DatabaseSync(DB_PATH);
+export const db = new DatabaseSync(resolve(DATA_DIR, 'ensemble.db'));
 
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
 
-  CREATE TABLE IF NOT EXISTS harnesses (
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS site_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    allow_registration INTEGER NOT NULL DEFAULT 1,
+    default_container_image TEXT NOT NULL DEFAULT 'ensemble-acp-session:latest',
+    default_container_memory TEXT NOT NULL DEFAULT '512m',
+    default_container_cpus TEXT NOT NULL DEFAULT '1',
+    container_retention_hours REAL NOT NULL DEFAULT 6,
+    auto_scan_interval_minutes INTEGER NOT NULL DEFAULT 30,
+    port_forwarding_enabled INTEGER NOT NULL DEFAULT 1,
+    max_port_forwards_per_user INTEGER NOT NULL DEFAULT 5,
+    rate_limit_switch_delay_seconds INTEGER NOT NULL DEFAULT 20,
+    account_reset_check_minutes INTEGER NOT NULL DEFAULT 1
+  );
+
+  CREATE TABLE IF NOT EXISTS providers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     kind TEXT NOT NULL,
     description TEXT NOT NULL,
-    badge TEXT NOT NULL,
-    accent_color TEXT NOT NULL,
-    built_in INTEGER NOT NULL DEFAULT 0,
     command TEXT,
     args_json TEXT,
-    env_json TEXT,
-    default_cwd TEXT,
-    install_hint TEXT,
-    container_mode TEXT DEFAULT 'docker',
-    container_image TEXT DEFAULT 'ensemble-acp-session:latest',
-    container_memory TEXT DEFAULT '512m',
-    container_cpus TEXT DEFAULT '1',
     base_url TEXT,
-    api_key TEXT,
-    models_json TEXT,
-    default_model TEXT,
+    auto_scan_models INTEGER NOT NULL DEFAULT 0,
+    last_scanned_at INTEGER,
+    rate_limit_switch_delay_seconds INTEGER NOT NULL DEFAULT 20,
+    container_image TEXT,
+    container_memory TEXT,
+    container_cpus TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
+    built_in INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS provider_accounts (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 1,
+    api_key TEXT,
+    env_json TEXT,
+    auth_subdir TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    rate_limited_until INTEGER,
+    last_used_at INTEGER,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS models (
+    id TEXT PRIMARY KEY,
+    raw_model_id TEXT NOT NULL,
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    display_name TEXT NOT NULL,
+    icon_key TEXT NOT NULL DEFAULT 'spark',
+    description TEXT,
+    source TEXT NOT NULL DEFAULT 'manual',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(provider_id, raw_model_id)
+  );
+
   CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
     title TEXT NOT NULL,
-    harness_id TEXT NOT NULL,
-    model_id TEXT,
-    cwd TEXT NOT NULL,
+    model_entry_id TEXT NOT NULL,
     permission_policy TEXT NOT NULL DEFAULT 'ask',
     acp_session_id TEXT,
-    system_prompt TEXT,
+    container_name TEXT,
+    container_status TEXT NOT NULL DEFAULT 'none',
+    ended_at INTEGER,
+    remove_after_at INTEGER,
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -64,6 +140,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     thought TEXT,
@@ -71,525 +148,914 @@ db.exec(`
     plan_json TEXT,
     permissions_json TEXT,
     trace_json TEXT,
-    harness_id TEXT,
-    model_id TEXT,
+    model_entry_id TEXT,
+    model_display_name TEXT,
     stop_reason TEXT,
     error TEXT,
     created_at INTEGER NOT NULL
   );
 
-  CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at);
-  CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at DESC);
+  CREATE TABLE IF NOT EXISTS port_forwards (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    container_name TEXT NOT NULL,
+    container_port INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    public_access INTEGER NOT NULL DEFAULT 0,
+    share_token TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at INTEGER NOT NULL
+  );
 `);
 
-// Safe additive schema migration for container columns
-for (const colSql of [
-  "ALTER TABLE harnesses ADD COLUMN container_mode TEXT DEFAULT 'docker'",
-  "ALTER TABLE harnesses ADD COLUMN container_image TEXT DEFAULT 'ensemble-acp-session:latest'",
-  "ALTER TABLE harnesses ADD COLUMN container_memory TEXT DEFAULT '512m'",
-  "ALTER TABLE harnesses ADD COLUMN container_cpus TEXT DEFAULT '1'",
-]) {
-  try {
-    db.exec(colSql);
-  } catch {
-    // column already exists
+function ensureColumn(table: string, col: string, defSql: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === col)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${defSql}`);
   }
 }
 
-function findBinary(bin: string): string | null {
-  if (!bin) return null;
-  if (bin.includes('/')) {
-    return existsSync(bin) ? bin : null;
-  }
-  for (const extraDir of ['/root/.local/bin', '/root/.opencode/bin']) {
-    const candidate = `${extraDir}/${bin}`;
-    if (existsSync(candidate)) return candidate;
-  }
-  try {
-    const result = execFileSync('which', [bin], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    return result ? result.split('\n')[0] : null;
-  } catch {
-    return null;
-  }
+// Migrate any pre-multi-user tables gracefully
+const convCols = db.prepare('PRAGMA table_info(conversations)').all() as Array<{ name: string }>;
+if (convCols.some((c) => c.name === 'harness_id')) {
+  db.exec(`
+    PRAGMA foreign_keys = OFF;
+    DROP TABLE IF EXISTS messages;
+    DROP TABLE IF EXISTS conversations;
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE conversations (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      model_entry_id TEXT NOT NULL,
+      permission_policy TEXT NOT NULL DEFAULT 'ask',
+      acp_session_id TEXT,
+      container_name TEXT,
+      container_status TEXT NOT NULL DEFAULT 'none',
+      ended_at INTEGER,
+      remove_after_at INTEGER,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE messages (
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      thought TEXT,
+      tool_calls_json TEXT,
+      plan_json TEXT,
+      permissions_json TEXT,
+      trace_json TEXT,
+      model_entry_id TEXT,
+      model_display_name TEXT,
+      stop_reason TEXT,
+      error TEXT,
+      created_at INTEGER NOT NULL
+    );
+  `);
 }
 
-function getDemoAgentCommand(): { command: string; args: string[] } {
-  const tsxBin = resolve(PROJECT_ROOT, 'node_modules/.bin/tsx');
-  const demoTs = resolve(PROJECT_ROOT, 'server/demo-acp-agent.ts');
-  const demoJs = resolve(PROJECT_ROOT, 'dist/server/demo-acp-agent.js');
+ensureColumn('conversations', 'user_id', "TEXT NOT NULL DEFAULT 'legacy'");
+ensureColumn('conversations', 'model_entry_id', "TEXT NOT NULL DEFAULT 'model-ensemble-sandbox-pro'");
+ensureColumn('conversations', 'container_name', 'TEXT');
+ensureColumn('conversations', 'container_status', "TEXT NOT NULL DEFAULT 'none'");
+ensureColumn('conversations', 'ended_at', 'INTEGER');
+ensureColumn('conversations', 'remove_after_at', 'INTEGER');
+ensureColumn('messages', 'user_id', "TEXT NOT NULL DEFAULT 'legacy'");
+ensureColumn('messages', 'model_entry_id', 'TEXT');
+ensureColumn('messages', 'model_display_name', 'TEXT');
 
-  if (existsSync(demoJs) && process.env.NODE_ENV === 'production') {
-    return { command: process.execPath, args: [demoJs] };
-  }
-  if (existsSync(tsxBin)) {
-    return { command: tsxBin, args: [demoTs] };
-  }
-  return { command: 'npx', args: ['tsx', demoTs] };
-}
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_forwards_conv ON port_forwards(conversation_id, user_id);
+`);
 
 function seedDefaults(): void {
   const now = Date.now();
-  const demoCmd = getDemoAgentCommand();
+  db.prepare(`INSERT OR IGNORE INTO site_settings (id, default_container_image) VALUES (1, ?)`).run(
+    DEFAULT_SESSION_IMAGE
+  );
 
-  const defaults: Array<Omit<HarnessConfig, 'detected' | 'detectedPath'>> = [
+  const providers: Array<{
+    id: string;
+    name: string;
+    kind: string;
+    description: string;
+    command?: string;
+    args?: string[];
+    baseUrl?: string;
+    autoScan: boolean;
+    enabled: boolean;
+    memory: string;
+    cpus: string;
+  }> = [
     {
       id: 'ensemble-sandbox',
       name: 'Ensemble ACP Sandbox',
       kind: 'acp',
-      description: 'Built-in spec-compliant ACP stdio agent running inside its own isolated lightweight Docker container.',
-      badge: 'ACP Built-in',
-      accentColor: '#ea580c',
-      builtIn: true,
-      command: demoCmd.command,
-      args: demoCmd.args,
-      defaultCwd: PROJECT_ROOT,
-      installHint: 'Bundled locally & in ensemble-acp-session:latest',
-      containerMode: 'docker',
-      containerImage: DEFAULT_SESSION_IMAGE,
-      containerMemory: '256m',
-      containerCpus: '0.5',
+      description: 'Built-in isolated ACP container sandbox for workspace files, plans, permissions, and local server previews.',
+      command: 'node',
+      args: ['/opt/acp-sandbox/demo-acp-agent.js'],
+      autoScan: true,
       enabled: true,
-      createdAt: now,
-      updatedAt: now,
+      memory: '384m',
+      cpus: '0.5',
+    },
+    {
+      id: 'antigravity-acp',
+      name: 'Antigravity (agy ACP)',
+      kind: 'acp',
+      description: 'Official Antigravity ACP provider supporting multi-account rotation and Gemini / Claude models.',
+      command: 'agy',
+      args: ['acp'],
+      autoScan: true,
+      enabled: false,
+      memory: '1024m',
+      cpus: '1',
     },
     {
       id: 'claude-code-acp',
       name: 'Claude Code (Official ACP)',
       kind: 'acp',
-      description: 'Connects via official Claude Agent ACP adapter using your local Claude Code login — zero token scraping.',
-      badge: 'Official ACP',
-      accentColor: '#d97706',
-      builtIn: true,
+      description: 'Official Claude Agent ACP adapter with isolated per-account authentication.',
       command: 'npx',
       args: ['-y', '@agentclientprotocol/claude-agent-acp'],
-      defaultCwd: PROJECT_ROOT,
-      installHint: 'Requires `claude` logged in + npx @agentclientprotocol/claude-agent-acp',
-      enabled: true,
-      createdAt: now,
-      updatedAt: now,
-    },
-    {
-      id: 'antigravity-acp',
-      name: 'Antigravity (Official ACP)',
-      kind: 'acp',
-      description: 'Connects to Antigravity through its official ACP harness without exposing or proxying private credentials.',
-      badge: 'Official ACP',
-      accentColor: '#3b82f6',
-      builtIn: true,
-      command: 'antigravity-acp',
-      args: [],
-      defaultCwd: PROJECT_ROOT,
-      installHint: 'Point command to your local Antigravity ACP binary if not in PATH',
-      enabled: true,
-      createdAt: now,
-      updatedAt: now,
+      autoScan: true,
+      enabled: false,
+      memory: '768m',
+      cpus: '1',
     },
     {
       id: 'opencode-acp',
       name: 'OpenCode (Official ACP)',
       kind: 'acp',
-      description: 'Native `opencode acp` subprocess supporting all configured OpenCode providers over ACP.',
-      badge: 'Official ACP',
-      accentColor: '#10b981',
-      builtIn: true,
+      description: 'OpenCode ACP harness running inside isolated per-chat containers.',
       command: 'opencode',
       args: ['acp'],
-      defaultCwd: PROJECT_ROOT,
-      installHint: 'Uses native `opencode acp` CLI',
-      enabled: true,
-      createdAt: now,
-      updatedAt: now,
+      autoScan: true,
+      enabled: false,
+      memory: '768m',
+      cpus: '1',
     },
     {
       id: 'codex-acp',
       name: 'Codex CLI (Official ACP)',
       kind: 'acp',
-      description: 'Connects to OpenAI Codex CLI via the official ACP adapter using your ChatGPT/Codex auth.',
-      badge: 'Official ACP',
-      accentColor: '#8b5cf6',
-      builtIn: true,
+      description: 'Official OpenAI Codex ACP adapter with isolated session containers.',
       command: 'npx',
       args: ['-y', '@zed-industries/codex-acp'],
-      defaultCwd: PROJECT_ROOT,
-      installHint: 'Requires `codex` authenticated + npx @zed-industries/codex-acp',
-      enabled: true,
-      createdAt: now,
-      updatedAt: now,
+      autoScan: true,
+      enabled: false,
+      memory: '768m',
+      cpus: '1',
     },
     {
       id: 'gemini-acp',
       name: 'Gemini CLI (Official ACP)',
       kind: 'acp',
-      description: 'Connects to Google Gemini CLI native ACP mode (`gemini --acp`).',
-      badge: 'Official ACP',
-      accentColor: '#06b6d4',
-      builtIn: true,
+      description: 'Official Gemini CLI native ACP mode (`gemini --acp`).',
       command: 'gemini',
       args: ['--acp'],
-      defaultCwd: PROJECT_ROOT,
-      installHint: 'npm i -g @google/gemini-cli && gemini --acp',
-      enabled: true,
-      createdAt: now,
-      updatedAt: now,
+      autoScan: true,
+      enabled: false,
+      memory: '768m',
+      cpus: '1',
     },
     {
-      id: 'librechat-openai',
-      name: 'LibreChat / OpenAI-Compatible',
+      id: 'openai-api',
+      name: 'OpenAI-Compatible Endpoint',
       kind: 'openai-compatible',
-      description: 'Bring your existing LibreChat API endpoints (OpenAI, OpenRouter, LiteLLM, Ollama, vLLM).',
-      badge: 'Direct API',
-      accentColor: '#64748b',
-      builtIn: true,
+      description: 'Connect OpenAI, OpenRouter, LiteLLM, or Ollama endpoints with automatic /v1/models scanning.',
       baseUrl: 'http://localhost:11434/v1',
-      apiKey: '',
-      models: ['llama3.2', 'qwen2.5-coder:14b', 'gpt-4o', 'deepseek-chat'],
-      defaultModel: 'llama3.2',
-      installHint: 'Configure Base URL, API key, and model IDs in Harnesses Studio',
-      enabled: true,
-      createdAt: now,
-      updatedAt: now,
+      autoScan: true,
+      enabled: false,
+      memory: '256m',
+      cpus: '0.5',
     },
   ];
 
-  const insert = db.prepare(`
-    INSERT OR IGNORE INTO harnesses (
-      id, name, kind, description, badge, accent_color, built_in,
-      command, args_json, env_json, default_cwd, install_hint,
-      container_mode, container_image, container_memory, container_cpus,
-      base_url, api_key, models_json, default_model, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  const insertProvider = db.prepare(`
+    INSERT OR IGNORE INTO providers (
+      id, name, kind, description, command, args_json, base_url,
+      auto_scan_models, rate_limit_switch_delay_seconds,
+      container_image, container_memory, container_cpus,
+      enabled, built_in, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 20, ?, ?, ?, ?, 1, ?, ?)
   `);
 
-  for (const h of defaults) {
-    insert.run(
-      h.id,
-      h.name,
-      h.kind,
-      h.description,
-      h.badge,
-      h.accentColor,
-      h.builtIn ? 1 : 0,
-      h.command ?? null,
-      h.args ? JSON.stringify(h.args) : null,
-      h.env ? JSON.stringify(h.env) : null,
-      h.defaultCwd ?? null,
-      h.installHint ?? null,
-      h.containerMode ?? (h.kind === 'acp' ? 'docker' : 'local'),
-      h.containerImage ?? (h.kind === 'acp' ? DEFAULT_SESSION_IMAGE : null),
-      h.containerMemory ?? '512m',
-      h.containerCpus ?? '1',
-      h.baseUrl ?? null,
-      h.apiKey ?? null,
-      h.models ? JSON.stringify(h.models) : null,
-      h.defaultModel ?? null,
-      h.enabled ? 1 : 0,
-      h.createdAt,
-      h.updatedAt
+  for (const p of providers) {
+    insertProvider.run(
+      p.id,
+      p.name,
+      p.kind,
+      p.description,
+      p.command ?? null,
+      p.args ? JSON.stringify(p.args) : null,
+      p.baseUrl ?? null,
+      p.autoScan ? 1 : 0,
+      DEFAULT_SESSION_IMAGE,
+      p.memory,
+      p.cpus,
+      p.enabled ? 1 : 0,
+      now,
+      now
+    );
+  }
+
+  const seedModels: Array<{ id: string; rawId: string; providerId: string; desc: string; enabled: boolean }> = [
+    {
+      id: 'model-ensemble-sandbox-pro',
+      rawId: 'ensemble-sandbox-pro',
+      providerId: 'ensemble-sandbox',
+      desc: 'Full ACP reasoning, planning, file inspection, and web preview sandbox.',
+      enabled: true,
+    },
+    {
+      id: 'model-ensemble-sandbox-fast',
+      rawId: 'ensemble-sandbox-fast',
+      providerId: 'ensemble-sandbox',
+      desc: 'Low-latency ACP sandbox profile.',
+      enabled: true,
+    },
+    {
+      id: 'model-gemini-4-hydrogen',
+      rawId: 'gemini-4-hydrogen',
+      providerId: 'antigravity-acp',
+      desc: 'Next-gen Gemini coding and reasoning model.',
+      enabled: true,
+    },
+    {
+      id: 'model-claude-sonnet-4-5',
+      rawId: 'claude-sonnet-4-5',
+      providerId: 'claude-code-acp',
+      desc: 'Claude Sonnet 4.5 via official ACP harness.',
+      enabled: true,
+    },
+  ];
+
+  const insertModel = db.prepare(`
+    INSERT OR IGNORE INTO models (
+      id, raw_model_id, provider_id, display_name, icon_key, description, source, enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?)
+  `);
+
+  for (const m of seedModels) {
+    insertModel.run(
+      m.id,
+      m.rawId,
+      m.providerId,
+      formatModelDisplayName(m.rawId),
+      inferModelIcon(m.rawId, m.providerId),
+      m.desc,
+      m.enabled ? 1 : 0,
+      now,
+      now
     );
   }
 }
 
 seedDefaults();
 
-function detectHarnessAvailability(row: Record<string, unknown>): { detected: boolean; detectedPath: string | null } {
-  const kind = String(row.kind);
-  const id = String(row.id);
-  const command = row.command ? String(row.command) : '';
-
-  if (kind !== 'acp') {
-    const hasEndpoint = Boolean(row.base_url);
-    return { detected: hasEndpoint, detectedPath: row.base_url ? String(row.base_url) : null };
-  }
-
-  if (id === 'ensemble-sandbox') {
-    const path = findBinary(command);
-    return { detected: Boolean(path), detectedPath: path };
-  }
-
-  if (id === 'claude-code-acp') {
-    const claudePath = findBinary('claude');
-    const npxPath = findBinary(command);
-    return {
-      detected: Boolean(claudePath && npxPath),
-      detectedPath: claudePath ?? npxPath,
-    };
-  }
-
-  if (id === 'codex-acp') {
-    const codexPath = findBinary('codex');
-    const npxPath = findBinary(command);
-    return {
-      detected: Boolean(codexPath && npxPath),
-      detectedPath: codexPath ?? npxPath,
-    };
-  }
-
-  const binPath = findBinary(command);
-  return { detected: Boolean(binPath), detectedPath: binPath };
+// ---- Users & Sessions ----
+export function countUsers(): number {
+  const row = db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
+  return row.cnt;
 }
 
-function mapHarnessRow(row: Record<string, unknown>): HarnessConfig {
-  const availability = detectHarnessAvailability(row);
+export function listUsers(): UserPublic[] {
+  const rows = db.prepare('SELECT id, username, email, role, created_at FROM users ORDER BY created_at ASC').all() as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    username: String(r.username),
+    email: String(r.email),
+    role: r.role as UserRole,
+    createdAt: Number(r.created_at),
+  }));
+}
+
+export function getUserByEmailOrUsername(identifier: string): (UserPublic & { passwordHash: string }) | null {
+  const clean = identifier.trim().toLowerCase();
+  const row = db
+    .prepare('SELECT * FROM users WHERE lower(email) = ? OR lower(username) = ?')
+    .get(clean, clean) as Record<string, unknown> | undefined;
+  if (!row) return null;
   return {
     id: String(row.id),
-    name: String(row.name),
-    kind: row.kind as HarnessConfig['kind'],
-    description: String(row.description),
-    badge: String(row.badge),
-    accentColor: String(row.accent_color),
-    builtIn: Boolean(row.built_in),
-    command: row.command ? String(row.command) : undefined,
-    args: row.args_json ? (JSON.parse(String(row.args_json)) as string[]) : undefined,
-    env: row.env_json ? (JSON.parse(String(row.env_json)) as Record<string, string>) : undefined,
-    defaultCwd: row.default_cwd ? String(row.default_cwd) : undefined,
-    installHint: row.install_hint ? String(row.install_hint) : undefined,
-    containerMode: (row.container_mode as HarnessConfig['containerMode']) || (row.kind === 'acp' ? 'docker' : 'local'),
-    containerImage: row.container_image ? String(row.container_image) : DEFAULT_SESSION_IMAGE,
-    containerMemory: row.container_memory ? String(row.container_memory) : '512m',
-    containerCpus: row.container_cpus ? String(row.container_cpus) : '1',
-    baseUrl: row.base_url ? String(row.base_url) : undefined,
-    apiKey: row.api_key ? String(row.api_key) : undefined,
-    models: row.models_json ? (JSON.parse(String(row.models_json)) as string[]) : undefined,
-    defaultModel: row.default_model ? String(row.default_model) : undefined,
-    detected: availability.detected,
-    detectedPath: availability.detectedPath,
-    enabled: Boolean(row.enabled),
+    username: String(row.username),
+    email: String(row.email),
+    role: row.role as UserRole,
+    passwordHash: String(row.password_hash),
     createdAt: Number(row.created_at),
-    updatedAt: Number(row.updated_at),
   };
 }
 
-export function listHarnesses(): HarnessConfig[] {
-  const rows = db.prepare('SELECT * FROM harnesses ORDER BY built_in DESC, created_at ASC').all() as Array<
-    Record<string, unknown>
-  >;
-  return rows.map(mapHarnessRow);
-}
-
-export function getHarness(id: string): HarnessConfig | null {
-  const row = db.prepare('SELECT * FROM harnesses WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-  return row ? mapHarnessRow(row) : null;
-}
-
-export function upsertHarness(input: Partial<HarnessConfig> & { id: string; name: string; kind: HarnessConfig['kind'] }): HarnessConfig {
-  const existing = getHarness(input.id);
+export function createUser(input: {
+  username: string;
+  email: string;
+  passwordHash: string;
+  role: UserRole;
+}): UserPublic {
+  const id = `usr_${randomBytes(6).toString('hex')}`;
   const now = Date.now();
-  const merged: HarnessConfig = {
+  db.prepare('INSERT INTO users (id, username, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+    id,
+    input.username.trim(),
+    input.email.trim().toLowerCase(),
+    input.passwordHash,
+    input.role,
+    now
+  );
+  return { id, username: input.username.trim(), email: input.email.trim().toLowerCase(), role: input.role, createdAt: now };
+}
+
+export function updateUserRole(userId: string, role: UserRole): UserPublic | null {
+  db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, userId);
+  const row = db.prepare('SELECT id, username, email, role, created_at FROM users WHERE id = ?').get(userId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    username: String(row.username),
+    email: String(row.email),
+    role: row.role as UserRole,
+    createdAt: Number(row.created_at),
+  };
+}
+
+export function createSessionToken(userId: string, ttlMs = 14 * 24 * 60 * 60 * 1000): string {
+  const token = randomBytes(32).toString('hex');
+  const now = Date.now();
+  db.prepare('INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)').run(
+    token,
+    userId,
+    now + ttlMs,
+    now
+  );
+  return token;
+}
+
+export function getSessionUser(token: string): UserPublic | null {
+  const row = db
+    .prepare(
+      `SELECT u.id, u.username, u.email, u.role, u.created_at, s.expires_at
+       FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token = ?`
+    )
+    .get(token) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  if (Number(row.expires_at) <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return null;
+  }
+  return {
+    id: String(row.id),
+    username: String(row.username),
+    email: String(row.email),
+    role: row.role as UserRole,
+    createdAt: Number(row.created_at),
+  };
+}
+
+export function deleteSessionToken(token: string): void {
+  db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+}
+
+// ---- Site Settings ----
+export function getSiteSettings(): SiteSettings {
+  const row = db.prepare('SELECT * FROM site_settings WHERE id = 1').get() as Record<string, unknown>;
+  return {
+    allowRegistration: Boolean(row.allow_registration),
+    defaultContainerImage: String(row.default_container_image),
+    defaultContainerMemory: String(row.default_container_memory),
+    defaultContainerCpus: String(row.default_container_cpus),
+    containerRetentionHours: Number(row.container_retention_hours),
+    autoScanIntervalMinutes: Number(row.auto_scan_interval_minutes),
+    portForwardingEnabled: Boolean(row.port_forwarding_enabled),
+    maxPortForwardsPerUser: Number(row.max_port_forwards_per_user),
+    rateLimitSwitchDelaySeconds: Number(row.rate_limit_switch_delay_seconds),
+    accountResetCheckMinutes: Number(row.account_reset_check_minutes),
+  };
+}
+
+export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
+  const cur = getSiteSettings();
+  const next: SiteSettings = { ...cur, ...patch };
+  db.prepare(
+    `UPDATE site_settings SET
+      allow_registration = ?,
+      default_container_image = ?,
+      default_container_memory = ?,
+      default_container_cpus = ?,
+      container_retention_hours = ?,
+      auto_scan_interval_minutes = ?,
+      port_forwarding_enabled = ?,
+      max_port_forwards_per_user = ?,
+      rate_limit_switch_delay_seconds = ?,
+      account_reset_check_minutes = ?
+    WHERE id = 1`
+  ).run(
+    next.allowRegistration ? 1 : 0,
+    next.defaultContainerImage,
+    next.defaultContainerMemory,
+    next.defaultContainerCpus,
+    next.containerRetentionHours,
+    next.autoScanIntervalMinutes,
+    next.portForwardingEnabled ? 1 : 0,
+    next.maxPortForwardsPerUser,
+    next.rateLimitSwitchDelaySeconds,
+    next.accountResetCheckMinutes
+  );
+  return getSiteSettings();
+}
+
+// ---- Providers ----
+function mapProvider(r: Record<string, unknown>): ProviderConfig {
+  return {
+    id: String(r.id),
+    name: String(r.name),
+    kind: r.kind as ProviderConfig['kind'],
+    description: String(r.description),
+    command: r.command ? String(r.command) : undefined,
+    args: r.args_json ? (JSON.parse(String(r.args_json)) as string[]) : undefined,
+    baseUrl: r.base_url ? String(r.base_url) : undefined,
+    autoScanModels: Boolean(r.auto_scan_models),
+    lastScannedAt: r.last_scanned_at ? Number(r.last_scanned_at) : null,
+    rateLimitSwitchDelaySeconds: Number(r.rate_limit_switch_delay_seconds),
+    containerImage: r.container_image ? String(r.container_image) : DEFAULT_SESSION_IMAGE,
+    containerMemory: r.container_memory ? String(r.container_memory) : '512m',
+    containerCpus: r.container_cpus ? String(r.container_cpus) : '1',
+    enabled: Boolean(r.enabled),
+    builtIn: Boolean(r.built_in),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+  };
+}
+
+export function listProviders(): ProviderConfig[] {
+  const rows = db.prepare('SELECT * FROM providers ORDER BY built_in DESC, created_at ASC').all() as Array<Record<string, unknown>>;
+  return rows.map(mapProvider);
+}
+
+export function getProvider(id: string): ProviderConfig | null {
+  const row = db.prepare('SELECT * FROM providers WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  return row ? mapProvider(row) : null;
+}
+
+export function upsertProvider(input: Partial<ProviderConfig> & { id: string; name: string; kind: ProviderConfig['kind'] }): ProviderConfig {
+  const existing = getProvider(input.id);
+  const now = Date.now();
+  const merged: ProviderConfig = {
     id: input.id,
     name: input.name,
     kind: input.kind,
     description: input.description ?? existing?.description ?? '',
-    badge: input.badge ?? existing?.badge ?? (input.kind === 'acp' ? 'Custom ACP' : 'Direct API'),
-    accentColor: input.accentColor ?? existing?.accentColor ?? '#ea580c',
-    builtIn: existing?.builtIn ?? false,
     command: input.command !== undefined ? input.command : existing?.command,
     args: input.args !== undefined ? input.args : existing?.args,
-    env: input.env !== undefined ? input.env : existing?.env,
-    defaultCwd: input.defaultCwd !== undefined ? input.defaultCwd : existing?.defaultCwd,
-    installHint: input.installHint !== undefined ? input.installHint : existing?.installHint,
-    containerMode: input.containerMode ?? existing?.containerMode ?? (input.kind === 'acp' ? 'docker' : 'local'),
+    baseUrl: input.baseUrl !== undefined ? input.baseUrl : existing?.baseUrl,
+    autoScanModels: input.autoScanModels ?? existing?.autoScanModels ?? false,
+    lastScannedAt: input.lastScannedAt !== undefined ? input.lastScannedAt : existing?.lastScannedAt ?? null,
+    rateLimitSwitchDelaySeconds:
+      input.rateLimitSwitchDelaySeconds ?? existing?.rateLimitSwitchDelaySeconds ?? 20,
     containerImage: input.containerImage !== undefined ? input.containerImage : existing?.containerImage ?? DEFAULT_SESSION_IMAGE,
     containerMemory: input.containerMemory !== undefined ? input.containerMemory : existing?.containerMemory ?? '512m',
     containerCpus: input.containerCpus !== undefined ? input.containerCpus : existing?.containerCpus ?? '1',
-    baseUrl: input.baseUrl !== undefined ? input.baseUrl : existing?.baseUrl,
-    apiKey: input.apiKey !== undefined ? input.apiKey : existing?.apiKey,
-    models: input.models !== undefined ? input.models : existing?.models,
-    defaultModel: input.defaultModel !== undefined ? input.defaultModel : existing?.defaultModel,
     enabled: input.enabled ?? existing?.enabled ?? true,
+    builtIn: existing?.builtIn ?? false,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };
 
-  db.prepare(`
-    INSERT INTO harnesses (
-      id, name, kind, description, badge, accent_color, built_in,
-      command, args_json, env_json, default_cwd, install_hint,
-      container_mode, container_image, container_memory, container_cpus,
-      base_url, api_key, models_json, default_model, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  db.prepare(
+    `INSERT INTO providers (
+      id, name, kind, description, command, args_json, base_url,
+      auto_scan_models, last_scanned_at, rate_limit_switch_delay_seconds,
+      container_image, container_memory, container_cpus,
+      enabled, built_in, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       kind = excluded.kind,
       description = excluded.description,
-      badge = excluded.badge,
-      accent_color = excluded.accent_color,
       command = excluded.command,
       args_json = excluded.args_json,
-      env_json = excluded.env_json,
-      default_cwd = excluded.default_cwd,
-      install_hint = excluded.install_hint,
-      container_mode = excluded.container_mode,
+      base_url = excluded.base_url,
+      auto_scan_models = excluded.auto_scan_models,
+      last_scanned_at = excluded.last_scanned_at,
+      rate_limit_switch_delay_seconds = excluded.rate_limit_switch_delay_seconds,
       container_image = excluded.container_image,
       container_memory = excluded.container_memory,
       container_cpus = excluded.container_cpus,
-      base_url = excluded.base_url,
-      api_key = excluded.api_key,
-      models_json = excluded.models_json,
-      default_model = excluded.default_model,
       enabled = excluded.enabled,
-      updated_at = excluded.updated_at
-  `).run(
+      updated_at = excluded.updated_at`
+  ).run(
     merged.id,
     merged.name,
     merged.kind,
     merged.description,
-    merged.badge,
-    merged.accentColor,
-    merged.builtIn ? 1 : 0,
     merged.command ?? null,
     merged.args ? JSON.stringify(merged.args) : null,
-    merged.env ? JSON.stringify(merged.env) : null,
-    merged.defaultCwd ?? null,
-    merged.installHint ?? null,
-    merged.containerMode ?? 'docker',
+    merged.baseUrl ?? null,
+    merged.autoScanModels ? 1 : 0,
+    merged.lastScannedAt ?? null,
+    merged.rateLimitSwitchDelaySeconds,
     merged.containerImage ?? DEFAULT_SESSION_IMAGE,
     merged.containerMemory ?? '512m',
     merged.containerCpus ?? '1',
-    merged.baseUrl ?? null,
-    merged.apiKey ?? null,
-    merged.models ? JSON.stringify(merged.models) : null,
-    merged.defaultModel ?? null,
     merged.enabled ? 1 : 0,
+    merged.builtIn ? 1 : 0,
     merged.createdAt,
     merged.updatedAt
   );
 
-  return getHarness(merged.id)!;
+  return getProvider(merged.id)!;
 }
 
-export function deleteHarness(id: string): boolean {
-  const res = db.prepare('DELETE FROM harnesses WHERE id = ? AND built_in = 0').run(id);
+export function deleteProvider(id: string): boolean {
+  const res = db.prepare('DELETE FROM providers WHERE id = ? AND built_in = 0').run(id);
   return res.changes > 0;
 }
 
-function mapConversationRow(row: Record<string, unknown>): Conversation {
+// ---- Provider Accounts ----
+function maskKey(val: string | null): string | undefined {
+  if (!val) return undefined;
+  if (val.length <= 8) return '••••••••';
+  return `${val.slice(0, 4)}••••${val.slice(-4)}`;
+}
+
+function mapAccount(r: Record<string, unknown>, includeSecrets: boolean): ProviderAccount {
+  const rawKey = r.api_key ? String(r.api_key) : undefined;
   return {
-    id: String(row.id),
-    title: String(row.title),
-    harnessId: String(row.harness_id),
-    modelId: row.model_id ? String(row.model_id) : null,
-    cwd: String(row.cwd),
-    permissionPolicy: (row.permission_policy as PermissionPolicy) || 'ask',
-    acpSessionId: row.acp_session_id ? String(row.acp_session_id) : null,
-    systemPrompt: row.system_prompt ? String(row.system_prompt) : null,
-    pinned: Boolean(row.pinned),
-    createdAt: Number(row.created_at),
-    updatedAt: Number(row.updated_at),
+    id: String(r.id),
+    providerId: String(r.provider_id),
+    label: String(r.label),
+    priority: Number(r.priority),
+    hasApiKey: Boolean(rawKey),
+    apiKeyMasked: maskKey(rawKey ?? null),
+    apiKey: includeSecrets ? rawKey : undefined,
+    env: r.env_json ? (JSON.parse(String(r.env_json)) as Record<string, string>) : undefined,
+    authSubdir: r.auth_subdir ? String(r.auth_subdir) : undefined,
+    status: r.status as AccountStatus,
+    rateLimitedUntil: r.rate_limited_until ? Number(r.rate_limited_until) : null,
+    lastUsedAt: r.last_used_at ? Number(r.last_used_at) : null,
+    lastError: r.last_error ? String(r.last_error) : null,
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
   };
 }
 
-export function listConversations(): Conversation[] {
-  const rows = db.prepare('SELECT * FROM conversations ORDER BY pinned DESC, updated_at DESC').all() as Array<
-    Record<string, unknown>
-  >;
-  return rows.map(mapConversationRow);
+export function listProviderAccounts(providerId?: string, includeSecrets = false): ProviderAccount[] {
+  const rows = (
+    providerId
+      ? db.prepare('SELECT * FROM provider_accounts WHERE provider_id = ? ORDER BY priority ASC, created_at ASC').all(providerId)
+      : db.prepare('SELECT * FROM provider_accounts ORDER BY provider_id ASC, priority ASC, created_at ASC').all()
+  ) as Array<Record<string, unknown>>;
+  return rows.map((r) => mapAccount(r, includeSecrets));
 }
 
-export function getConversation(id: string): Conversation | null {
+export function getProviderAccount(id: string, includeSecrets = false): ProviderAccount | null {
+  const row = db.prepare('SELECT * FROM provider_accounts WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  return row ? mapAccount(row, includeSecrets) : null;
+}
+
+export function upsertProviderAccount(
+  input: Partial<ProviderAccount> & { id: string; providerId: string; label: string }
+): ProviderAccount {
+  const existing = getProviderAccount(input.id, true);
+  const now = Date.now();
+  const authSubdir = input.authSubdir ?? existing?.authSubdir ?? input.id;
+  mkdirSync(resolve(ACCOUNTS_DIR, authSubdir), { recursive: true });
+
+  const merged = {
+    id: input.id,
+    providerId: input.providerId,
+    label: input.label,
+    priority: input.priority ?? existing?.priority ?? 1,
+    apiKey: input.apiKey !== undefined ? (input.apiKey || undefined) : existing?.apiKey,
+    env: input.env !== undefined ? input.env : existing?.env,
+    authSubdir,
+    status: input.status ?? existing?.status ?? ('active' as AccountStatus),
+    rateLimitedUntil: input.rateLimitedUntil !== undefined ? input.rateLimitedUntil : existing?.rateLimitedUntil ?? null,
+    lastUsedAt: input.lastUsedAt !== undefined ? input.lastUsedAt : existing?.lastUsedAt ?? null,
+    lastError: input.lastError !== undefined ? input.lastError : existing?.lastError ?? null,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+
+  db.prepare(
+    `INSERT INTO provider_accounts (
+      id, provider_id, label, priority, api_key, env_json, auth_subdir,
+      status, rate_limited_until, last_used_at, last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      label = excluded.label,
+      priority = excluded.priority,
+      api_key = excluded.api_key,
+      env_json = excluded.env_json,
+      auth_subdir = excluded.auth_subdir,
+      status = excluded.status,
+      rate_limited_until = excluded.rate_limited_until,
+      last_used_at = excluded.last_used_at,
+      last_error = excluded.last_error,
+      updated_at = excluded.updated_at`
+  ).run(
+    merged.id,
+    merged.providerId,
+    merged.label,
+    merged.priority,
+    merged.apiKey ?? null,
+    merged.env ? JSON.stringify(merged.env) : null,
+    merged.authSubdir,
+    merged.status,
+    merged.rateLimitedUntil,
+    merged.lastUsedAt,
+    merged.lastError,
+    merged.createdAt,
+    merged.updatedAt
+  );
+
+  return getProviderAccount(merged.id, false)!;
+}
+
+export function deleteProviderAccount(id: string): boolean {
+  const res = db.prepare('DELETE FROM provider_accounts WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+// ---- Models ----
+function mapModel(r: Record<string, unknown>): ModelEntry {
+  return {
+    id: String(r.id),
+    rawModelId: String(r.raw_model_id),
+    providerId: String(r.provider_id),
+    displayName: String(r.display_name),
+    iconKey: r.icon_key as ModelIconKey,
+    description: r.description ? String(r.description) : undefined,
+    source: r.source as 'manual' | 'scanned',
+    enabled: Boolean(r.enabled),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+  };
+}
+
+export function listAllModels(): ModelEntry[] {
+  const rows = db.prepare('SELECT * FROM models ORDER BY provider_id ASC, created_at ASC').all() as Array<Record<string, unknown>>;
+  return rows.map(mapModel);
+}
+
+/** Public list exposed to standard users (hides provider/harness internals). */
+export function listUserModels(): UserModelOption[] {
+  const rows = db
+    .prepare(
+      `SELECT m.id, m.display_name, m.icon_key, m.description
+       FROM models m
+       JOIN providers p ON p.id = m.provider_id
+       WHERE m.enabled = 1 AND p.enabled = 1
+       ORDER BY p.built_in DESC, m.created_at ASC`
+    )
+    .all() as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    displayName: String(r.display_name),
+    iconKey: r.icon_key as ModelIconKey,
+    description: r.description ? String(r.description) : undefined,
+  }));
+}
+
+export function getModelEntry(id: string): ModelEntry | null {
+  const row = db.prepare('SELECT * FROM models WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  return row ? mapModel(row) : null;
+}
+
+export function upsertModelEntry(input: {
+  id?: string;
+  rawModelId: string;
+  providerId: string;
+  displayName?: string;
+  iconKey?: ModelIconKey;
+  description?: string;
+  source?: 'manual' | 'scanned';
+  enabled?: boolean;
+}): ModelEntry {
+  const existingByRaw = db
+    .prepare('SELECT * FROM models WHERE provider_id = ? AND raw_model_id = ?')
+    .get(input.providerId, input.rawModelId) as Record<string, unknown> | undefined;
+
+  const existing = input.id ? getModelEntry(input.id) : existingByRaw ? mapModel(existingByRaw) : null;
+  const now = Date.now();
+  const provider = getProvider(input.providerId);
+  const id =
+    existing?.id ??
+    input.id ??
+    `model-${input.providerId}-${input.rawModelId.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
+
+  const displayName =
+    input.displayName?.trim() || existing?.displayName || formatModelDisplayName(input.rawModelId);
+  const iconKey =
+    input.iconKey ?? existing?.iconKey ?? inferModelIcon(input.rawModelId, provider?.name ?? input.providerId);
+
+  db.prepare(
+    `INSERT INTO models (
+      id, raw_model_id, provider_id, display_name, icon_key, description, source, enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      raw_model_id = excluded.raw_model_id,
+      provider_id = excluded.provider_id,
+      display_name = excluded.display_name,
+      icon_key = excluded.icon_key,
+      description = excluded.description,
+      enabled = excluded.enabled,
+      updated_at = excluded.updated_at`
+  ).run(
+    id,
+    input.rawModelId.trim(),
+    input.providerId,
+    displayName,
+    iconKey,
+    input.description ?? existing?.description ?? null,
+    input.source ?? existing?.source ?? 'manual',
+    (input.enabled ?? existing?.enabled ?? true) ? 1 : 0,
+    existing?.createdAt ?? now,
+    now
+  );
+
+  return getModelEntry(id)!;
+}
+
+export function deleteModelEntry(id: string): boolean {
+  const res = db.prepare('DELETE FROM models WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+// ---- Conversations (strictly scoped by user_id) ----
+function mapConversation(r: Record<string, unknown>): Conversation {
+  return {
+    id: String(r.id),
+    userId: String(r.user_id),
+    title: String(r.title),
+    modelEntryId: String(r.model_entry_id),
+    permissionPolicy: (r.permission_policy as PermissionPolicy) || 'ask',
+    acpSessionId: r.acp_session_id ? String(r.acp_session_id) : null,
+    containerName: r.container_name ? String(r.container_name) : null,
+    containerStatus: (r.container_status as ContainerLifecycleStatus) || 'none',
+    endedAt: r.ended_at ? Number(r.ended_at) : null,
+    removeAfterAt: r.remove_after_at ? Number(r.remove_after_at) : null,
+    pinned: Boolean(r.pinned),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+  };
+}
+
+export function listUserConversations(userId: string): Conversation[] {
+  const rows = db
+    .prepare('SELECT * FROM conversations WHERE user_id = ? ORDER BY pinned DESC, updated_at DESC')
+    .all(userId) as Array<Record<string, unknown>>;
+  return rows.map(mapConversation);
+}
+
+export function getUserConversation(id: string, userId: string): Conversation | null {
+  const row = db
+    .prepare('SELECT * FROM conversations WHERE id = ? AND user_id = ?')
+    .get(id, userId) as Record<string, unknown> | undefined;
+  return row ? mapConversation(row) : null;
+}
+
+export function getConversationInternal(id: string): Conversation | null {
   const row = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-  return row ? mapConversationRow(row) : null;
+  return row ? mapConversation(row) : null;
+}
+
+export function listStoppedContainersDueForRemoval(now = Date.now()): Conversation[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM conversations
+       WHERE container_name IS NOT NULL
+         AND container_status = 'stopped'
+         AND remove_after_at IS NOT NULL
+         AND remove_after_at <= ?`
+    )
+    .all(now) as Array<Record<string, unknown>>;
+  return rows.map(mapConversation);
 }
 
 export function createConversation(input: {
   id: string;
+  userId: string;
   title?: string;
-  harnessId?: string;
-  modelId?: string | null;
-  cwd?: string;
+  modelEntryId?: string;
   permissionPolicy?: PermissionPolicy;
-  systemPrompt?: string | null;
 }): Conversation {
   const now = Date.now();
-  const harnessId = input.harnessId ?? 'ensemble-sandbox';
-  const cwd = input.cwd ?? PROJECT_ROOT;
-  db.prepare(`
-    INSERT INTO conversations (id, title, harness_id, model_id, cwd, permission_policy, system_prompt, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+  const modelEntryId = input.modelEntryId || 'model-ensemble-sandbox-pro';
+  db.prepare(
+    `INSERT INTO conversations (
+      id, user_id, title, model_entry_id, permission_policy, container_status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, 'none', ?, ?)`
+  ).run(
     input.id,
-    input.title ?? 'New conversation',
-    harnessId,
-    input.modelId ?? null,
-    cwd,
+    input.userId,
+    input.title ?? 'New chat',
+    modelEntryId,
     input.permissionPolicy ?? 'ask',
-    input.systemPrompt ?? null,
     now,
     now
   );
-  return getConversation(input.id)!;
+  return getUserConversation(input.id, input.userId)!;
 }
 
 export function updateConversation(
   id: string,
-  patch: Partial<Pick<Conversation, 'title' | 'harnessId' | 'modelId' | 'cwd' | 'permissionPolicy' | 'acpSessionId' | 'systemPrompt' | 'pinned'>>
+  userId: string,
+  patch: Partial<
+    Pick<
+      Conversation,
+      | 'title'
+      | 'modelEntryId'
+      | 'permissionPolicy'
+      | 'acpSessionId'
+      | 'containerName'
+      | 'containerStatus'
+      | 'endedAt'
+      | 'removeAfterAt'
+      | 'pinned'
+    >
+  >
 ): Conversation | null {
-  const existing = getConversation(id);
+  const existing = getUserConversation(id, userId);
   if (!existing) return null;
   const now = Date.now();
-  db.prepare(`
-    UPDATE conversations SET
+  db.prepare(
+    `UPDATE conversations SET
       title = ?,
-      harness_id = ?,
-      model_id = ?,
-      cwd = ?,
+      model_entry_id = ?,
       permission_policy = ?,
       acp_session_id = ?,
-      system_prompt = ?,
+      container_name = ?,
+      container_status = ?,
+      ended_at = ?,
+      remove_after_at = ?,
       pinned = ?,
       updated_at = ?
-    WHERE id = ?
-  `).run(
+    WHERE id = ? AND user_id = ?`
+  ).run(
     patch.title ?? existing.title,
-    patch.harnessId ?? existing.harnessId,
-    patch.modelId !== undefined ? patch.modelId : existing.modelId ?? null,
-    patch.cwd ?? existing.cwd,
+    patch.modelEntryId ?? existing.modelEntryId,
     patch.permissionPolicy ?? existing.permissionPolicy,
     patch.acpSessionId !== undefined ? patch.acpSessionId : existing.acpSessionId ?? null,
-    patch.systemPrompt !== undefined ? patch.systemPrompt : existing.systemPrompt ?? null,
+    patch.containerName !== undefined ? patch.containerName : existing.containerName ?? null,
+    patch.containerStatus ?? existing.containerStatus,
+    patch.endedAt !== undefined ? patch.endedAt : existing.endedAt ?? null,
+    patch.removeAfterAt !== undefined ? patch.removeAfterAt : existing.removeAfterAt ?? null,
     (patch.pinned ?? existing.pinned) ? 1 : 0,
     now,
-    id
+    id,
+    userId
   );
-  return getConversation(id);
+  return getUserConversation(id, userId);
 }
 
-export function deleteConversation(id: string): boolean {
-  const res = db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
+export function deleteUserConversation(id: string, userId: string): boolean {
+  const res = db.prepare('DELETE FROM conversations WHERE id = ? AND user_id = ?').run(id, userId);
   return res.changes > 0;
 }
 
-function mapMessageRow(row: Record<string, unknown>): ChatMessage {
+// ---- Messages ----
+function mapMessage(r: Record<string, unknown>): ChatMessage {
   return {
-    id: String(row.id),
-    conversationId: String(row.conversation_id),
-    role: row.role as ChatMessage['role'],
-    content: String(row.content),
-    thought: row.thought ? String(row.thought) : undefined,
-    toolCalls: row.tool_calls_json ? JSON.parse(String(row.tool_calls_json)) : undefined,
-    plan: row.plan_json ? JSON.parse(String(row.plan_json)) : undefined,
-    permissions: row.permissions_json ? JSON.parse(String(row.permissions_json)) : undefined,
-    trace: row.trace_json ? JSON.parse(String(row.trace_json)) : undefined,
-    harnessId: row.harness_id ? String(row.harness_id) : undefined,
-    modelId: row.model_id ? String(row.model_id) : undefined,
-    stopReason: row.stop_reason ? String(row.stop_reason) : undefined,
-    error: row.error ? String(row.error) : undefined,
-    createdAt: Number(row.created_at),
+    id: String(r.id),
+    conversationId: String(r.conversation_id),
+    userId: String(r.user_id),
+    role: r.role as ChatMessage['role'],
+    content: String(r.content),
+    thought: r.thought ? String(r.thought) : undefined,
+    toolCalls: r.tool_calls_json ? JSON.parse(String(r.tool_calls_json)) : undefined,
+    plan: r.plan_json ? JSON.parse(String(r.plan_json)) : undefined,
+    permissions: r.permissions_json ? JSON.parse(String(r.permissions_json)) : undefined,
+    trace: r.trace_json ? JSON.parse(String(r.trace_json)) : undefined,
+    modelEntryId: r.model_entry_id ? String(r.model_entry_id) : undefined,
+    modelDisplayName: r.model_display_name ? String(r.model_display_name) : undefined,
+    stopReason: r.stop_reason ? String(r.stop_reason) : undefined,
+    error: r.error ? String(r.error) : undefined,
+    createdAt: Number(r.created_at),
   };
 }
 
-export function listMessages(conversationId: string): ChatMessage[] {
+export function listUserMessages(conversationId: string, userId: string): ChatMessage[] {
   const rows = db
-    .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC')
-    .all(conversationId) as Array<Record<string, unknown>>;
-  return rows.map(mapMessageRow);
+    .prepare('SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC')
+    .all(conversationId, userId) as Array<Record<string, unknown>>;
+  return rows.map(mapMessage);
 }
 
 export function saveMessage(msg: ChatMessage): ChatMessage {
-  db.prepare(`
-    INSERT INTO messages (
-      id, conversation_id, role, content, thought, tool_calls_json, plan_json,
-      permissions_json, trace_json, harness_id, model_id, stop_reason, error, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  db.prepare(
+    `INSERT INTO messages (
+      id, conversation_id, user_id, role, content, thought, tool_calls_json, plan_json,
+      permissions_json, trace_json, model_entry_id, model_display_name, stop_reason, error, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       content = excluded.content,
       thought = excluded.thought,
@@ -597,13 +1063,14 @@ export function saveMessage(msg: ChatMessage): ChatMessage {
       plan_json = excluded.plan_json,
       permissions_json = excluded.permissions_json,
       trace_json = excluded.trace_json,
-      harness_id = excluded.harness_id,
-      model_id = excluded.model_id,
+      model_entry_id = excluded.model_entry_id,
+      model_display_name = excluded.model_display_name,
       stop_reason = excluded.stop_reason,
-      error = excluded.error
-  `).run(
+      error = excluded.error`
+  ).run(
     msg.id,
     msg.conversationId,
+    msg.userId,
     msg.role,
     msg.content,
     msg.thought ?? null,
@@ -611,8 +1078,8 @@ export function saveMessage(msg: ChatMessage): ChatMessage {
     msg.plan ? JSON.stringify(msg.plan) : null,
     msg.permissions ? JSON.stringify(msg.permissions) : null,
     msg.trace ? JSON.stringify(msg.trace) : null,
-    msg.harnessId ?? null,
-    msg.modelId ?? null,
+    msg.modelEntryId ?? null,
+    msg.modelDisplayName ?? null,
     msg.stopReason ?? null,
     msg.error ?? null,
     msg.createdAt
@@ -620,11 +1087,107 @@ export function saveMessage(msg: ChatMessage): ChatMessage {
   return msg;
 }
 
-export function deleteMessagesFrom(conversationId: string, createdAtInclusive: number): void {
-  db.prepare('DELETE FROM messages WHERE conversation_id = ? AND created_at >= ?').run(
+export function deleteUserMessagesFrom(conversationId: string, userId: string, createdAtInclusive: number): void {
+  db.prepare('DELETE FROM messages WHERE conversation_id = ? AND user_id = ? AND created_at >= ?').run(
     conversationId,
+    userId,
     createdAtInclusive
   );
 }
 
-export const defaultProjectRoot = PROJECT_ROOT;
+// ---- Port Forwards ----
+function mapPortForward(r: Record<string, unknown>): PortForward {
+  return {
+    id: String(r.id),
+    userId: String(r.user_id),
+    conversationId: String(r.conversation_id),
+    containerName: String(r.container_name),
+    containerPort: Number(r.container_port),
+    label: String(r.label),
+    publicAccess: Boolean(r.public_access),
+    shareToken: String(r.share_token),
+    status: r.status as 'active' | 'stopped',
+    createdAt: Number(r.created_at),
+  };
+}
+
+export function listUserPortForwards(userId: string, conversationId?: string): PortForward[] {
+  const rows = (
+    conversationId
+      ? db
+          .prepare('SELECT * FROM port_forwards WHERE user_id = ? AND conversation_id = ? ORDER BY created_at DESC')
+          .all(userId, conversationId)
+      : db.prepare('SELECT * FROM port_forwards WHERE user_id = ? ORDER BY created_at DESC').all(userId)
+  ) as Array<Record<string, unknown>>;
+  return rows.map(mapPortForward);
+}
+
+export function listAllPortForwards(): PortForward[] {
+  const rows = db.prepare('SELECT * FROM port_forwards ORDER BY created_at DESC').all() as Array<Record<string, unknown>>;
+  return rows.map(mapPortForward);
+}
+
+export function getPortForwardById(id: string): PortForward | null {
+  const row = db.prepare('SELECT * FROM port_forwards WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  return row ? mapPortForward(row) : null;
+}
+
+export function createPortForward(input: {
+  userId: string;
+  conversationId: string;
+  containerName: string;
+  containerPort: number;
+  label?: string;
+  publicAccess?: boolean;
+}): PortForward {
+  const id = `pf_${randomBytes(4).toString('hex')}`;
+  const shareToken = randomBytes(12).toString('hex');
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO port_forwards (
+      id, user_id, conversation_id, container_name, container_port, label, public_access, share_token, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`
+  ).run(
+    id,
+    input.userId,
+    input.conversationId,
+    input.containerName,
+    input.containerPort,
+    input.label?.trim() || `Port ${input.containerPort}`,
+    input.publicAccess ? 1 : 0,
+    shareToken,
+    now
+  );
+  return getPortForwardById(id)!;
+}
+
+export function updatePortForward(
+  id: string,
+  patch: Partial<Pick<PortForward, 'publicAccess' | 'status' | 'label' | 'containerName'>>
+): PortForward | null {
+  const cur = getPortForwardById(id);
+  if (!cur) return null;
+  db.prepare(
+    `UPDATE port_forwards SET public_access = ?, status = ?, label = ?, container_name = ? WHERE id = ?`
+  ).run(
+    (patch.publicAccess ?? cur.publicAccess) ? 1 : 0,
+    patch.status ?? cur.status,
+    patch.label ?? cur.label,
+    patch.containerName ?? cur.containerName,
+    id
+  );
+  return getPortForwardById(id);
+}
+
+export function deletePortForward(id: string): boolean {
+  const res = db.prepare('DELETE FROM port_forwards WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+export function getUserWorkspaceDir(userId: string, conversationId: string): string {
+  const safeUser = userId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeConv = conversationId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const dir = resolve(WORKSPACES_DIR, safeUser, safeConv);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}

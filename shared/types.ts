@@ -2,38 +2,130 @@ export type ProviderKind = 'acp' | 'openai-compatible' | 'anthropic';
 
 export type PermissionPolicy = 'ask' | 'auto-read' | 'auto-all';
 
-export type ContainerMode = 'docker' | 'local';
+export type UserRole = 'admin' | 'user';
 
-export interface HarnessConfig {
+export type ModelIconKey =
+  | 'gemini'
+  | 'claude'
+  | 'openai'
+  | 'codex'
+  | 'opencode'
+  | 'deepseek'
+  | 'qwen'
+  | 'llama'
+  | 'mistral'
+  | 'sandbox'
+  | 'spark';
+
+export interface UserPublic {
+  id: string;
+  username: string;
+  email: string;
+  role: UserRole;
+  createdAt: number;
+}
+
+export interface SiteSettings {
+  allowRegistration: boolean;
+  defaultContainerImage: string;
+  defaultContainerMemory: string;
+  defaultContainerCpus: string;
+  containerRetentionHours: number;
+  autoScanIntervalMinutes: number;
+  portForwardingEnabled: boolean;
+  maxPortForwardsPerUser: number;
+  rateLimitSwitchDelaySeconds: number;
+  accountResetCheckMinutes: number;
+}
+
+export interface ProviderConfig {
   id: string;
   name: string;
   kind: ProviderKind;
   description: string;
-  badge: string;
-  accentColor: string;
-  builtIn?: boolean;
-  // ACP stdio harness fields
   command?: string;
   args?: string[];
-  env?: Record<string, string>;
-  defaultCwd?: string;
-  installHint?: string;
-  // Per-session lightweight Docker container isolation
-  containerMode?: ContainerMode;
+  baseUrl?: string;
+  autoScanModels: boolean;
+  lastScannedAt?: number | null;
+  rateLimitSwitchDelaySeconds: number;
   containerImage?: string;
   containerMemory?: string;
   containerCpus?: string;
-  // Direct API (LibreChat-style) fields
-  baseUrl?: string;
+  enabled: boolean;
+  builtIn?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type AccountStatus = 'active' | 'rate_limited' | 'cooling_down' | 'disabled';
+
+export interface ProviderAccount {
+  id: string;
+  providerId: string;
+  label: string;
+  priority: number;
+  hasApiKey?: boolean;
+  apiKeyMasked?: string;
   apiKey?: string;
-  models?: string[];
-  defaultModel?: string;
-  // Runtime detection metadata (server-computed)
-  detected?: boolean;
-  detectedPath?: string | null;
+  env?: Record<string, string>;
+  authSubdir?: string;
+  status: AccountStatus;
+  rateLimitedUntil?: number | null;
+  lastUsedAt?: number | null;
+  lastError?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ModelEntry {
+  id: string;
+  rawModelId: string;
+  providerId: string;
+  displayName: string;
+  iconKey: ModelIconKey;
+  description?: string;
+  source: 'manual' | 'scanned';
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+/** Public model item returned to non-admin users (no harness details exposed). */
+export interface UserModelOption {
+  id: string;
+  displayName: string;
+  iconKey: ModelIconKey;
+  description?: string;
+}
+
+export type ContainerLifecycleStatus =
+  | 'none'
+  | 'provisioning'
+  | 'starting'
+  | 'initializing'
+  | 'ready'
+  | 'stopped'
+  | 'removing'
+  | 'error';
+
+export interface ContainerProgress {
+  step: 'workspace' | 'container' | 'harness' | 'ready' | 'stopped' | 'error';
+  progress: number;
+  label: string;
+}
+
+export interface PortForward {
+  id: string;
+  userId: string;
+  conversationId: string;
+  containerName: string;
+  containerPort: number;
+  label: string;
+  publicAccess: boolean;
+  shareToken: string;
+  status: 'active' | 'stopped';
+  createdAt: number;
 }
 
 export interface AcpModeOption {
@@ -45,22 +137,6 @@ export interface AcpModeOption {
 export interface AcpModeState {
   currentModeId: string;
   availableModes: AcpModeOption[];
-}
-
-export interface AcpConfigSelectOption {
-  value: string;
-  name: string;
-  description?: string | null;
-}
-
-export interface AcpConfigOption {
-  id: string;
-  name: string;
-  description?: string | null;
-  category?: string | null;
-  type: 'select' | 'boolean';
-  currentValue: string | boolean;
-  options?: AcpConfigSelectOption[];
 }
 
 export interface AcpCommandInfo {
@@ -118,6 +194,7 @@ export interface AcpTraceEntry {
 export interface ChatMessage {
   id: string;
   conversationId: string;
+  userId: string;
   role: 'user' | 'assistant';
   content: string;
   thought?: string;
@@ -125,8 +202,8 @@ export interface ChatMessage {
   plan?: PlanEntryItem[];
   permissions?: PermissionRequestItem[];
   trace?: AcpTraceEntry[];
-  harnessId?: string;
-  modelId?: string;
+  modelEntryId?: string;
+  modelDisplayName?: string;
   stopReason?: string;
   error?: string;
   isStreaming?: boolean;
@@ -135,13 +212,15 @@ export interface ChatMessage {
 
 export interface Conversation {
   id: string;
+  userId: string;
   title: string;
-  harnessId: string;
-  modelId?: string | null;
-  cwd: string;
+  modelEntryId: string;
   permissionPolicy: PermissionPolicy;
   acpSessionId?: string | null;
-  systemPrompt?: string | null;
+  containerName?: string | null;
+  containerStatus: ContainerLifecycleStatus;
+  endedAt?: number | null;
+  removeAfterAt?: number | null;
   pinned?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -149,38 +228,38 @@ export interface Conversation {
 
 export interface SessionRuntimeState {
   conversationId: string;
-  harnessId: string;
-  status: 'idle' | 'connecting' | 'ready' | 'streaming' | 'error';
-  acpSessionId?: string | null;
+  status: 'idle' | 'connecting' | 'ready' | 'streaming' | 'stopped' | 'error';
+  containerStatus: ContainerLifecycleStatus;
   containerName?: string | null;
-  containerImage?: string | null;
-  containerMode?: ContainerMode;
-  agentInfo?: { name?: string; version?: string; title?: string | null } | null;
+  progress?: ContainerProgress | null;
+  acpSessionId?: string | null;
   modes?: AcpModeState | null;
-  configOptions?: AcpConfigOption[];
   availableCommands?: AcpCommandInfo[];
+  notice?: string | null;
   error?: string | null;
 }
 
+export interface ManagedContainerInfo {
+  name: string;
+  image: string;
+  status: string;
+  conversationId: string;
+  userId: string;
+  providerId: string;
+  removeAfterAt?: number | null;
+  createdAt: string;
+}
+
 export type WsClientMessage =
-  | {
-      type: 'subscribe';
-      conversationId: string;
-    }
+  | { type: 'subscribe'; conversationId: string }
   | {
       type: 'send_prompt';
       conversationId: string;
       content: string;
-      harnessId: string;
-      modelId?: string | null;
-      cwd?: string;
+      modelEntryId: string;
       permissionPolicy?: PermissionPolicy;
-      systemPrompt?: string | null;
     }
-  | {
-      type: 'cancel_turn';
-      conversationId: string;
-    }
+  | { type: 'cancel_turn'; conversationId: string }
   | {
       type: 'resolve_permission';
       conversationId: string;
@@ -188,33 +267,13 @@ export type WsClientMessage =
       optionId?: string;
       cancelled?: boolean;
     }
-  | {
-      type: 'set_mode';
-      conversationId: string;
-      modeId: string;
-    }
-  | {
-      type: 'set_config_option';
-      conversationId: string;
-      configId: string;
-      value: string | boolean;
-    }
-  | {
-      type: 'init_session';
-      conversationId: string;
-      harnessId: string;
-      cwd?: string;
-    };
+  | { type: 'set_mode'; conversationId: string; modeId: string }
+  | { type: 'end_chat'; conversationId: string };
 
 export type WsServerMessage =
-  | {
-      type: 'session_state';
-      state: SessionRuntimeState;
-    }
-  | {
-      type: 'message_created';
-      message: ChatMessage;
-    }
+  | { type: 'session_state'; state: SessionRuntimeState }
+  | { type: 'container_progress'; conversationId: string; progress: ContainerProgress }
+  | { type: 'message_created'; message: ChatMessage }
   | {
       type: 'turn_delta';
       conversationId: string;
@@ -261,7 +320,5 @@ export type WsServerMessage =
       stopReason?: string;
       error?: string;
     }
-  | {
-      type: 'conversation_updated';
-      conversation: Conversation;
-    };
+  | { type: 'conversation_updated'; conversation: Conversation }
+  | { type: 'forwards_updated'; conversationId: string; forwards: PortForward[] };

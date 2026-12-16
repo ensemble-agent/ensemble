@@ -18,12 +18,13 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import type { ChatMessage, HarnessConfig, PermissionRequestItem, ToolCallItem } from '../../shared/types';
+import type { ChatMessage, ModelIconKey, PermissionRequestItem, ToolCallItem } from '../../shared/types';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { ModelIcon } from './ModelIcon';
 
 interface MessageItemProps {
   message: ChatMessage;
-  harness?: HarnessConfig;
+  modelIcon?: ModelIconKey;
   onCopy: (text: string) => void;
   onRegenerate?: () => void;
   onEditUserMessage?: (newText: string) => void;
@@ -189,7 +190,7 @@ function PermissionCard({
 
 export function MessageItem({
   message,
-  harness,
+  modelIcon = 'spark',
   onCopy,
   onRegenerate,
   onEditUserMessage,
@@ -296,12 +297,12 @@ export function MessageItem({
       transition={{ type: 'spring', stiffness: 400, damping: 36 }}
       className="group flex items-start gap-2.5 sm:gap-4"
     >
-      {/* ChatGPT-style crisp monochrome avatar */}
+      {/* ChatGPT-style crisp model avatar */}
       <div
-        title={harness?.name ?? 'Ensemble'}
+        aria-label={message.modelDisplayName ?? 'Ensemble'}
         className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] sm:h-7 sm:w-7"
       >
-        <span className="text-[10px] font-bold tracking-tight text-[var(--cgpt-text)] sm:text-[11px]">E</span>
+        <ModelIcon iconKey={modelIcon} className="h-3.5 w-3.5" />
       </div>
 
       <div className="min-w-0 flex-1 space-y-3">

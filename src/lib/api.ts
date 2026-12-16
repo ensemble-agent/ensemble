@@ -1,169 +1,321 @@
 import type {
   ChatMessage,
   Conversation,
-  HarnessConfig,
+  ManagedContainerInfo,
+  ModelEntry,
+  ModelIconKey,
   PermissionPolicy,
+  PortForward,
+  ProviderAccount,
+  ProviderConfig,
   SessionRuntimeState,
+  SiteSettings,
+  UserModelOption,
+  UserPublic,
+  UserRole,
 } from '../../shared/types';
 
-export async function fetchHarnesses(): Promise<HarnessConfig[]> {
-  const res = await fetch('/api/harnesses');
-  if (!res.ok) throw new Error('Failed to load harnesses');
-  const data = (await res.json()) as { harnesses: HarnessConfig[] };
-  return data.harnesses;
-}
-
-export async function saveHarness(
-  harness: Partial<HarnessConfig> & { name: string; kind: HarnessConfig['kind'] }
-): Promise<HarnessConfig> {
-  const isUpdate = Boolean(harness.id);
-  const res = await fetch(isUpdate ? `/api/harnesses/${harness.id}` : '/api/harnesses', {
-    method: isUpdate ? 'PUT' : 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(harness),
+async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'include',
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
   });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to save harness');
+    throw new Error(err.error || `Request failed (${res.status})`);
   }
-  const data = (await res.json()) as { harness: HarnessConfig };
-  return data.harness;
+  return res.json() as Promise<T>;
 }
 
-export async function removeHarness(id: string): Promise<void> {
-  const res = await fetch(`/api/harnesses/${id}`, { method: 'DELETE' });
-  if (!res.ok) throw new Error('Failed to delete harness');
-}
-
-export async function probeHarness(
-  id: string,
-  cwd?: string
-): Promise<{
-  ok: boolean;
-  protocolVersion?: number;
-  agentInfo?: { name?: string; title?: string; version?: string } | null;
-  agentCapabilities?: unknown;
-  authMethods?: unknown;
-  error?: string;
-  durationMs: number;
+// ---- Auth ----
+export function fetchAuthStatus(): Promise<{
+  user: UserPublic | null;
+  hasUsers: boolean;
+  allowRegistration: boolean;
+  portForwardingEnabled: boolean;
 }> {
-  const res = await fetch(`/api/harnesses/${id}/probe`, {
+  return apiFetch('/api/auth/status');
+}
+
+export function registerAccount(input: {
+  username: string;
+  email: string;
+  password: string;
+}): Promise<{ user: UserPublic }> {
+  return apiFetch('/api/auth/register', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ cwd }),
+    body: JSON.stringify(input),
   });
-  if (!res.ok) throw new Error('Probe request failed');
-  return res.json();
+}
+
+export function loginAccount(input: {
+  identifier: string;
+  password: string;
+}): Promise<{ user: UserPublic }> {
+  return apiFetch('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function logoutAccount(): Promise<{ ok: boolean }> {
+  return apiFetch('/api/auth/logout', { method: 'POST' });
+}
+
+// ---- User Models & Conversations ----
+export async function fetchUserModels(): Promise<UserModelOption[]> {
+  const data = await apiFetch<{ models: UserModelOption[] }>('/api/models');
+  return data.models;
 }
 
 export async function fetchConversations(): Promise<Conversation[]> {
-  const res = await fetch('/api/conversations');
-  if (!res.ok) throw new Error('Failed to load conversations');
-  const data = (await res.json()) as { conversations: Conversation[] };
+  const data = await apiFetch<{ conversations: Conversation[] }>('/api/conversations');
   return data.conversations;
 }
 
 export async function createConversation(input?: {
-  harnessId?: string;
-  modelId?: string | null;
-  cwd?: string;
+  modelEntryId?: string;
   permissionPolicy?: PermissionPolicy;
 }): Promise<Conversation> {
-  const res = await fetch('/api/conversations', {
+  const data = await apiFetch<{ conversation: Conversation }>('/api/conversations', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input ?? {}),
   });
-  if (!res.ok) throw new Error('Failed to create conversation');
-  const data = (await res.json()) as { conversation: Conversation };
   return data.conversation;
 }
 
-export async function fetchConversationDetail(id: string): Promise<{
+export function fetchConversationDetail(id: string): Promise<{
   conversation: Conversation;
   messages: ChatMessage[];
   runtimeState: SessionRuntimeState | null;
+  forwards: PortForward[];
 }> {
-  const res = await fetch(`/api/conversations/${id}`);
-  if (!res.ok) throw new Error('Failed to load conversation');
-  return res.json();
+  return apiFetch(`/api/conversations/${id}`);
 }
 
 export async function patchConversation(
   id: string,
-  patch: Partial<
-    Pick<
-      Conversation,
-      'title' | 'harnessId' | 'modelId' | 'cwd' | 'permissionPolicy' | 'systemPrompt' | 'pinned'
-    >
-  >
+  patch: Partial<Pick<Conversation, 'title' | 'modelEntryId' | 'permissionPolicy' | 'pinned'>>
 ): Promise<Conversation> {
-  const res = await fetch(`/api/conversations/${id}`, {
+  const data = await apiFetch<{ conversation: Conversation }>(`/api/conversations/${id}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
   });
-  if (!res.ok) throw new Error('Failed to update conversation');
-  const data = (await res.json()) as { conversation: Conversation };
   return data.conversation;
 }
 
-export async function removeConversation(id: string): Promise<void> {
-  const res = await fetch(`/api/conversations/${id}`, { method: 'DELETE' });
-  if (!res.ok) throw new Error('Failed to delete conversation');
+export async function endChatSession(id: string): Promise<Conversation> {
+  const data = await apiFetch<{ conversation: Conversation }>(`/api/conversations/${id}/end`, {
+    method: 'POST',
+  });
+  return data.conversation;
+}
+
+export function removeConversation(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/conversations/${id}`, { method: 'DELETE' });
 }
 
 export async function truncateConversationMessages(
   id: string,
   createdAt: number
 ): Promise<ChatMessage[]> {
-  const res = await fetch(`/api/conversations/${id}/truncate`, {
+  const data = await apiFetch<{ messages: ChatMessage[] }>(`/api/conversations/${id}/truncate`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ createdAt }),
   });
-  if (!res.ok) throw new Error('Failed to truncate messages');
-  const data = (await res.json()) as { messages: ChatMessage[] };
   return data.messages;
 }
 
-export async function fetchHealth(): Promise<{
-  ok: boolean;
-  projectRoot: string;
-  dockerAvailable?: boolean;
-}> {
-  const res = await fetch('/api/health');
-  if (!res.ok) throw new Error('API health check failed');
-  return res.json();
+// ---- Port Forwarding ----
+export async function createPortForward(
+  conversationId: string,
+  input: { port: number; label?: string; publicAccess?: boolean }
+): Promise<PortForward> {
+  const data = await apiFetch<{ forward: PortForward }>(
+    `/api/conversations/${conversationId}/forwards`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+  return data.forward;
 }
 
-export interface ManagedContainerInfo {
-  name: string;
-  image: string;
-  status: string;
-  conversationId: string;
-  harnessId: string;
-  createdAt: string;
+export async function updatePortForward(
+  id: string,
+  patch: Partial<Pick<PortForward, 'publicAccess' | 'label' | 'status'>>
+): Promise<PortForward> {
+  const data = await apiFetch<{ forward: PortForward }>(`/api/forwards/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+  return data.forward;
 }
 
-export async function fetchContainers(): Promise<ManagedContainerInfo[]> {
-  const res = await fetch('/api/containers');
-  if (!res.ok) return [];
-  const data = (await res.json()) as { containers: ManagedContainerInfo[] };
+export function deletePortForward(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/forwards/${id}`, { method: 'DELETE' });
+}
+
+// ---- Admin APIs ----
+export async function adminFetchSettings(): Promise<SiteSettings> {
+  const data = await apiFetch<{ settings: SiteSettings }>('/api/admin/settings');
+  return data.settings;
+}
+
+export async function adminUpdateSettings(patch: Partial<SiteSettings>): Promise<SiteSettings> {
+  const data = await apiFetch<{ settings: SiteSettings }>('/api/admin/settings', {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+  return data.settings;
+}
+
+export async function adminFetchProviders(): Promise<ProviderConfig[]> {
+  const data = await apiFetch<{ providers: ProviderConfig[] }>('/api/admin/providers');
+  return data.providers;
+}
+
+export async function adminSaveProvider(
+  provider: Partial<ProviderConfig> & { name: string; kind: ProviderConfig['kind'] }
+): Promise<ProviderConfig> {
+  const isUpdate = Boolean(provider.id);
+  const data = await apiFetch<{ provider: ProviderConfig }>(
+    isUpdate ? `/api/admin/providers/${provider.id}` : '/api/admin/providers',
+    {
+      method: isUpdate ? 'PUT' : 'POST',
+      body: JSON.stringify(provider),
+    }
+  );
+  return data.provider;
+}
+
+export function adminDeleteProvider(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/providers/${id}`, { method: 'DELETE' });
+}
+
+export function adminScanProviderModels(
+  id: string
+): Promise<{ added: ModelEntry[]; error?: string }> {
+  return apiFetch(`/api/admin/providers/${id}/scan`, { method: 'POST' });
+}
+
+export async function adminFetchAccounts(providerId?: string): Promise<ProviderAccount[]> {
+  const url = providerId
+    ? `/api/admin/accounts?providerId=${encodeURIComponent(providerId)}`
+    : '/api/admin/accounts';
+  const data = await apiFetch<{ accounts: ProviderAccount[] }>(url);
+  return data.accounts;
+}
+
+export async function adminSaveAccount(
+  account: Partial<ProviderAccount> & { providerId: string; label: string }
+): Promise<ProviderAccount> {
+  const isUpdate = Boolean(account.id);
+  const data = await apiFetch<{ account: ProviderAccount }>(
+    isUpdate ? `/api/admin/accounts/${account.id}` : '/api/admin/accounts',
+    {
+      method: isUpdate ? 'PUT' : 'POST',
+      body: JSON.stringify(account),
+    }
+  );
+  return data.account;
+}
+
+export async function adminResetAccount(id: string): Promise<ProviderAccount> {
+  const data = await apiFetch<{ account: ProviderAccount }>(`/api/admin/accounts/${id}/reset`, {
+    method: 'POST',
+  });
+  return data.account;
+}
+
+export function adminDeleteAccount(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/accounts/${id}`, { method: 'DELETE' });
+}
+
+export async function adminFetchModels(): Promise<ModelEntry[]> {
+  const data = await apiFetch<{ models: ModelEntry[] }>('/api/admin/models');
+  return data.models;
+}
+
+export async function adminSaveModel(
+  model: Partial<ModelEntry> & { rawModelId: string; providerId: string }
+): Promise<ModelEntry> {
+  const isUpdate = Boolean(model.id);
+  const data = await apiFetch<{ model: ModelEntry }>(
+    isUpdate ? `/api/admin/models/${model.id}` : '/api/admin/models',
+    {
+      method: isUpdate ? 'PUT' : 'POST',
+      body: JSON.stringify(model),
+    }
+  );
+  return data.model;
+}
+
+export function adminDeleteModel(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/models/${id}`, { method: 'DELETE' });
+}
+
+export async function adminFetchContainers(): Promise<ManagedContainerInfo[]> {
+  const data = await apiFetch<{ containers: ManagedContainerInfo[] }>('/api/admin/containers');
   return data.containers;
 }
 
-export async function killContainer(name: string): Promise<void> {
-  await fetch(`/api/containers/${encodeURIComponent(name)}`, { method: 'DELETE' });
+export function adminStopContainer(name: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/containers/${encodeURIComponent(name)}/stop`, { method: 'POST' });
 }
 
-export async function listDirectories(path?: string): Promise<{
-  current: string;
-  parent: string;
-  entries: Array<{ name: string; path: string }>;
-}> {
-  const url = path ? `/api/fs/dirs?path=${encodeURIComponent(path)}` : '/api/fs/dirs';
-  const res = await fetch(url);
-  if (!res.ok) throw new Error('Unable to read directory');
-  return res.json();
+export function adminRemoveContainer(name: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/containers/${encodeURIComponent(name)}`, { method: 'DELETE' });
+}
+
+export async function adminFetchForwards(): Promise<PortForward[]> {
+  const data = await apiFetch<{ forwards: PortForward[] }>('/api/admin/forwards');
+  return data.forwards;
+}
+
+export function adminDeleteForward(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/forwards/${id}`, { method: 'DELETE' });
+}
+
+export async function adminFetchUsers(): Promise<UserPublic[]> {
+  const data = await apiFetch<{ users: UserPublic[] }>('/api/admin/users');
+  return data.users;
+}
+
+export async function adminUpdateUserRole(id: string, role: UserRole): Promise<UserPublic> {
+  const data = await apiFetch<{ user: UserPublic }>(`/api/admin/users/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ role }),
+  });
+  return data.user;
+}
+
+// Client preview helper mirroring server model-utils
+export function previewFormattedModelName(rawModelId: string): string {
+  const cleaned = rawModelId.trim().replace(/^[^/]+\//, '').replace(/:/g, ' ');
+  if (!cleaned) return '';
+  return cleaned
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((t) => t.charAt(0).toUpperCase() + t.slice(1))
+    .join(' ');
+}
+
+export function previewModelIcon(rawModelId: string): ModelIconKey {
+  const s = rawModelId.toLowerCase();
+  if (s.includes('gemini') || s.includes('hydrogen') || s.includes('agy')) return 'gemini';
+  if (s.includes('claude') || s.includes('sonnet') || s.includes('opus') || s.includes('haiku')) return 'claude';
+  if (s.includes('codex')) return 'codex';
+  if (s.includes('gpt') || /\bo[134]\b/.test(s)) return 'openai';
+  if (s.includes('opencode')) return 'opencode';
+  if (s.includes('deepseek')) return 'deepseek';
+  if (s.includes('qwen')) return 'qwen';
+  if (s.includes('llama')) return 'llama';
+  if (s.includes('mistral')) return 'mistral';
+  if (s.includes('sandbox')) return 'sandbox';
+  return 'spark';
 }

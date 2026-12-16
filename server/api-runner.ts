@@ -1,5 +1,11 @@
-import type { ChatMessage, HarnessConfig, WsServerMessage } from '../shared/types.js';
-import { listMessages, saveMessage } from './db.js';
+import type { ChatMessage, ModelEntry, ProviderConfig, WsServerMessage } from '../shared/types.js';
+import { listUserMessages, saveMessage } from './db.js';
+import {
+  handleRateLimitAndRotate,
+  isRateLimitError,
+  markAccountUsed,
+  selectActiveAccount,
+} from './account-rotator.js';
 
 type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
 
@@ -17,19 +23,16 @@ export function cancelApiTurn(conversationId: string): boolean {
 
 export async function runDirectApiTurn(params: {
   conversationId: string;
-  harness: HarnessConfig;
-  modelId: string;
-  systemPrompt?: string | null;
+  userId: string;
+  provider: ProviderConfig;
+  modelEntry: ModelEntry;
   assistantMessage: ChatMessage;
   broadcast: BroadcastFn;
 }): Promise<void> {
-  const { conversationId, harness, modelId, systemPrompt, assistantMessage, broadcast } = params;
-  const controller = new AbortController();
-  activeApiControllers.set(conversationId, controller);
-
-  const baseUrl = (harness.baseUrl ?? '').replace(/\/$/, '');
+  const { conversationId, userId, provider, modelEntry, assistantMessage, broadcast } = params;
+  const baseUrl = (provider.baseUrl ?? '').replace(/\/$/, '');
   if (!baseUrl) {
-    assistantMessage.error = 'No Base URL configured for this endpoint.';
+    assistantMessage.error = 'Provider has no Base URL configured.';
     assistantMessage.isStreaming = false;
     saveMessage(assistantMessage);
     broadcast(conversationId, {
@@ -41,114 +44,141 @@ export async function runDirectApiTurn(params: {
     return;
   }
 
-  const history = listMessages(conversationId).filter((m) => m.id !== assistantMessage.id);
+  const history = listUserMessages(conversationId, userId).filter((m) => m.id !== assistantMessage.id);
+  let account = selectActiveAccount(provider.id);
 
-  try {
-    if (harness.kind === 'anthropic') {
-      const res = await fetch(`${baseUrl}/v1/messages`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': harness.apiKey ?? '',
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model: modelId,
-          max_tokens: 4096,
-          stream: true,
-          system: systemPrompt || undefined,
-          messages: history.map((m) => ({ role: m.role, content: m.content })),
-        }),
-        signal: controller.signal,
-      });
-      if (!res.ok || !res.body) {
-        throw new Error(`Anthropic API HTTP ${res.status}: ${await res.text()}`);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const controller = new AbortController();
+    activeApiControllers.set(conversationId, controller);
+
+    try {
+      const apiKey = account?.apiKey ?? '';
+
+      if (provider.kind === 'anthropic') {
+        const res = await fetch(`${baseUrl}/v1/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model: modelEntry.rawModelId,
+            max_tokens: 4096,
+            stream: true,
+            messages: history.map((m) => ({ role: m.role, content: m.content })),
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+        }
+        if (account) markAccountUsed(account);
+
+        await readSseLines(res.body, (data) => {
+          if (data.type === 'content_block_delta' && data.delta?.type === 'text_delta' && data.delta.text) {
+            assistantMessage.content += data.delta.text;
+            broadcast(conversationId, {
+              type: 'turn_delta',
+              conversationId,
+              messageId: assistantMessage.id,
+              deltaType: 'text',
+              delta: data.delta.text,
+            });
+          }
+        });
+      } else {
+        const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+        const res = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: modelEntry.rawModelId,
+            stream: true,
+            messages: history.map((m) => ({ role: m.role, content: m.content })),
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+        }
+        if (account) markAccountUsed(account);
+
+        await readSseLines(res.body, (data) => {
+          const delta = data.choices?.[0]?.delta;
+          if (delta?.reasoning_content) {
+            assistantMessage.thought = (assistantMessage.thought ?? '') + delta.reasoning_content;
+            broadcast(conversationId, {
+              type: 'turn_delta',
+              conversationId,
+              messageId: assistantMessage.id,
+              deltaType: 'thought',
+              delta: delta.reasoning_content,
+            });
+          }
+          if (delta?.content) {
+            assistantMessage.content += delta.content;
+            broadcast(conversationId, {
+              type: 'turn_delta',
+              conversationId,
+              messageId: assistantMessage.id,
+              deltaType: 'text',
+              delta: delta.content,
+            });
+          }
+        });
       }
-      await readSseLines(res.body, (data) => {
-        if (data.type === 'content_block_delta' && data.delta?.type === 'text_delta' && data.delta.text) {
-          assistantMessage.content += data.delta.text;
+
+      assistantMessage.stopReason = 'end_turn';
+      assistantMessage.isStreaming = false;
+      saveMessage(assistantMessage);
+      broadcast(conversationId, {
+        type: 'turn_complete',
+        conversationId,
+        messageId: assistantMessage.id,
+        stopReason: 'end_turn',
+      });
+      activeApiControllers.delete(conversationId);
+      return;
+    } catch (err) {
+      activeApiControllers.delete(conversationId);
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      const errMsg = err instanceof Error ? err.message : String(err);
+
+      if (!isAbort && account && isRateLimitError(errMsg)) {
+        const nextAcc = await handleRateLimitAndRotate(provider, account, errMsg, (notice) => {
           broadcast(conversationId, {
-            type: 'turn_delta',
-            conversationId,
-            messageId: assistantMessage.id,
-            deltaType: 'text',
-            delta: data.delta.text,
+            type: 'session_state',
+            state: {
+              conversationId,
+              status: 'connecting',
+              containerStatus: 'none',
+              notice,
+            },
           });
+        });
+        if (nextAcc) {
+          account = nextAcc;
+          continue;
         }
-      });
-    } else {
-      const apiMessages = [
-        ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-        ...history.map((m) => ({ role: m.role, content: m.content })),
-      ];
-      const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (harness.apiKey) headers.Authorization = `Bearer ${harness.apiKey}`;
-
-      const res = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model: modelId,
-          stream: true,
-          messages: apiMessages,
-        }),
-        signal: controller.signal,
-      });
-
-      if (!res.ok || !res.body) {
-        throw new Error(`Endpoint HTTP ${res.status}: ${await res.text()}`);
       }
 
-      await readSseLines(res.body, (data) => {
-        const delta = data.choices?.[0]?.delta;
-        if (delta?.reasoning_content) {
-          assistantMessage.thought = (assistantMessage.thought ?? '') + delta.reasoning_content;
-          broadcast(conversationId, {
-            type: 'turn_delta',
-            conversationId,
-            messageId: assistantMessage.id,
-            deltaType: 'thought',
-            delta: delta.reasoning_content,
-          });
-        }
-        if (delta?.content) {
-          assistantMessage.content += delta.content;
-          broadcast(conversationId, {
-            type: 'turn_delta',
-            conversationId: conversationId,
-            messageId: assistantMessage.id,
-            deltaType: 'text',
-            delta: delta.content,
-          });
-        }
+      assistantMessage.stopReason = isAbort ? 'cancelled' : undefined;
+      assistantMessage.error = isAbort ? undefined : errMsg;
+      assistantMessage.isStreaming = false;
+      saveMessage(assistantMessage);
+      broadcast(conversationId, {
+        type: 'turn_complete',
+        conversationId,
+        messageId: assistantMessage.id,
+        stopReason: assistantMessage.stopReason,
+        error: assistantMessage.error,
       });
+      return;
     }
-
-    assistantMessage.stopReason = 'end_turn';
-    assistantMessage.isStreaming = false;
-    saveMessage(assistantMessage);
-    broadcast(conversationId, {
-      type: 'turn_complete',
-      conversationId,
-      messageId: assistantMessage.id,
-      stopReason: 'end_turn',
-    });
-  } catch (err) {
-    const isAbort = err instanceof Error && err.name === 'AbortError';
-    assistantMessage.stopReason = isAbort ? 'cancelled' : undefined;
-    assistantMessage.error = isAbort ? undefined : err instanceof Error ? err.message : String(err);
-    assistantMessage.isStreaming = false;
-    saveMessage(assistantMessage);
-    broadcast(conversationId, {
-      type: 'turn_complete',
-      conversationId,
-      messageId: assistantMessage.id,
-      stopReason: assistantMessage.stopReason,
-      error: assistantMessage.error,
-    });
-  } finally {
-    activeApiControllers.delete(conversationId);
   }
 }
 
@@ -176,7 +206,7 @@ async function readSseLines(
       try {
         onEvent(JSON.parse(payload));
       } catch {
-        // ignore partial/non-JSON SSE lines
+        // ignore partial lines
       }
     }
   }

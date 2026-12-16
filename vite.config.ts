@@ -15,6 +15,11 @@ export default defineConfig({
         target: 'ws://localhost:3001',
         ws: true,
       },
+      '/p': {
+        target: 'http://localhost:3001',
+        changeOrigin: true,
+        ws: true,
+      },
     },
   },
 });

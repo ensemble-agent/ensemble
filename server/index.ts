@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -7,201 +7,597 @@ import cors from 'cors';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { ChatMessage, WsClientMessage, WsServerMessage } from '../shared/types.js';
 import {
+  countUsers,
   createConversation,
+  createPortForward,
+  createSessionToken,
+  createUser,
   defaultProjectRoot,
-  deleteConversation,
-  deleteHarness,
-  deleteMessagesFrom,
-  getConversation,
-  getHarness,
-  listConversations,
-  listHarnesses,
-  listMessages,
+  deleteModelEntry,
+  deletePortForward,
+  deleteProvider,
+  deleteProviderAccount,
+  deleteUserConversation,
+  deleteUserMessagesFrom,
+  getConversationInternal,
+  getModelEntry,
+  getPortForwardById,
+  getProvider,
+  getProviderAccount,
+  getSiteSettings,
+  getUserByEmailOrUsername,
+  getUserConversation,
+  listAllModels,
+  listAllPortForwards,
+  listProviderAccounts,
+  listProviders,
+  listUserConversations,
+  listUserMessages,
+  listUserModels,
+  listUserPortForwards,
+  listUsers,
   saveMessage,
   updateConversation,
-  upsertHarness,
+  updatePortForward,
+  updateSiteSettings,
+  updateUserRole,
+  upsertModelEntry,
+  upsertProvider,
+  upsertProviderAccount,
 } from './db.js';
-import { AcpManager } from './acp-manager.js';
+import {
+  authenticateCookieHeader,
+  authRateLimit,
+  clearSessionCookie,
+  hashPassword,
+  requireAdmin,
+  requireAuth,
+  securityHeaders,
+  setSessionCookie,
+  verifyPassword,
+  type AuthedRequest,
+} from './auth.js';
+import { AcpManager, isDockerAvailable } from './acp-manager.js';
 import { cancelApiTurn, runDirectApiTurn } from './api-runner.js';
+import { refreshExpiredRateLimits } from './account-rotator.js';
+import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3001);
 
 const app = express();
-app.use(cors());
+app.disable('x-powered-by');
+app.use(securityHeaders);
+app.use(
+  cors({
+    origin: true,
+    credentials: true,
+  })
+);
 app.use(express.json({ limit: '4mb' }));
 
 const server = createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ noServer: true });
 
-const subscriptions = new Map<WebSocket, Set<string>>();
+interface WsClientState {
+  userId: string;
+  role: 'admin' | 'user';
+  conversations: Set<string>;
+}
+
+const wsClients = new Map<WebSocket, WsClientState>();
 
 function broadcast(conversationId: string, msg: WsServerMessage): void {
+  const conv = getConversationInternal(conversationId);
   const raw = JSON.stringify(msg);
-  for (const [ws, convIds] of subscriptions.entries()) {
-    if (ws.readyState === ws.OPEN && (convIds.has(conversationId) || convIds.has('*'))) {
+  for (const [ws, clientState] of wsClients.entries()) {
+    if (ws.readyState !== ws.OPEN) continue;
+    // Strict tenant isolation: only deliver events for conversations owned by this user
+    if (conv && conv.userId !== clientState.userId) continue;
+    if (clientState.conversations.has(conversationId)) {
       ws.send(raw);
     }
   }
 }
 
 const acpManager = new AcpManager(broadcast);
+acpManager.startReaper();
 
-// REST endpoints
+// Periodic background rate-limit recovery (switches back to Account 1 when limit resets)
+const resetTimer = setInterval(() => {
+  refreshExpiredRateLimits();
+}, 30_000);
+resetTimer.unref();
+
+// Periodic automatic model scanner for providers with autoScanModels enabled
+let lastAutoScanRun = 0;
+const scanTimer = setInterval(async () => {
+  const settings = getSiteSettings();
+  if (settings.autoScanIntervalMinutes <= 0) return;
+  const intervalMs = settings.autoScanIntervalMinutes * 60_000;
+  if (Date.now() - lastAutoScanRun < intervalMs) return;
+  lastAutoScanRun = Date.now();
+  for (const p of listProviders()) {
+    if (p.enabled && p.autoScanModels) {
+      await acpManager.scanProviderModels(p.id).catch(() => {});
+      upsertProvider({ id: p.id, name: p.name, kind: p.kind, lastScannedAt: Date.now() });
+    }
+  }
+}, 60_000);
+scanTimer.unref();
+
+// ---- Health & Auth ----
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     projectRoot: defaultProjectRoot,
-    dockerAvailable: acpManager.listManagedContainers !== undefined,
+    dockerAvailable: isDockerAvailable(),
   });
 });
 
-app.get('/api/containers', (_req, res) => {
-  res.json({ containers: acpManager.listManagedContainers() });
+app.get('/api/auth/status', (req: AuthedRequest, res) => {
+  const user = authenticateCookieHeader(req.headers.cookie);
+  const settings = getSiteSettings();
+  res.json({
+    user,
+    hasUsers: countUsers() > 0,
+    allowRegistration: settings.allowRegistration,
+    portForwardingEnabled: settings.portForwardingEnabled,
+  });
 });
 
-app.delete('/api/containers/:name', (req, res) => {
-  const ok = acpManager.killManagedContainer(req.params.name);
-  res.json({ ok });
+app.post('/api/auth/register', authRateLimit, (req, res) => {
+  const { username, email, password } = req.body ?? {};
+  if (typeof username !== 'string' || typeof email !== 'string' || typeof password !== 'string') {
+    res.status(400).json({ error: 'username, email, and password are required' });
+    return;
+  }
+  if (username.trim().length < 2 || password.length < 6 || !email.includes('@')) {
+    res.status(400).json({ error: 'Invalid username, email, or password (min 6 chars)' });
+    return;
+  }
+
+  const existingCount = countUsers();
+  const settings = getSiteSettings();
+  if (existingCount > 0 && !settings.allowRegistration) {
+    res.status(403).json({ error: 'New user registration is disabled by the administrator.' });
+    return;
+  }
+
+  if (getUserByEmailOrUsername(email) || getUserByEmailOrUsername(username)) {
+    res.status(409).json({ error: 'An account with that username or email already exists.' });
+    return;
+  }
+
+  const role = existingCount === 0 ? 'admin' : 'user';
+  const user = createUser({
+    username,
+    email,
+    passwordHash: hashPassword(password),
+    role,
+  });
+  const token = createSessionToken(user.id);
+  setSessionCookie(res, token);
+  res.json({ user });
 });
 
-app.get('/api/harnesses', (_req, res) => {
-  res.json({ harnesses: listHarnesses() });
+app.post('/api/auth/login', authRateLimit, (req, res) => {
+  const { identifier, password } = req.body ?? {};
+  if (typeof identifier !== 'string' || typeof password !== 'string') {
+    res.status(400).json({ error: 'identifier and password are required' });
+    return;
+  }
+  const found = getUserByEmailOrUsername(identifier);
+  if (!found || !verifyPassword(password, found.passwordHash)) {
+    res.status(401).json({ error: 'Invalid credentials' });
+    return;
+  }
+  const token = createSessionToken(found.id);
+  setSessionCookie(res, token);
+  const { passwordHash: _ignored, ...user } = found;
+  res.json({ user });
 });
 
-app.post('/api/harnesses', (req, res) => {
-  const body = req.body;
-  if (!body?.name || !body?.kind) {
+app.post('/api/auth/logout', (req, res) => {
+  clearSessionCookie(res, req.headers.cookie);
+  res.json({ ok: true });
+});
+
+// ---- User Routes (authenticated & strictly scoped to req.user.id) ----
+app.get('/api/models', requireAuth, (_req, res) => {
+  res.json({ models: listUserModels() });
+});
+
+app.get('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
+  res.json({ conversations: listUserConversations(req.user!.id) });
+});
+
+app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
+  const models = listUserModels();
+  const defaultModelId = models[0]?.id || 'model-ensemble-sandbox-pro';
+  const id = `conv_${Math.random().toString(36).slice(2, 10)}`;
+  const conv = createConversation({
+    id,
+    userId: req.user!.id,
+    title: typeof req.body?.title === 'string' ? req.body.title : 'New chat',
+    modelEntryId: typeof req.body?.modelEntryId === 'string' ? req.body.modelEntryId : defaultModelId,
+    permissionPolicy: req.body?.permissionPolicy || 'ask',
+  });
+  res.json({ conversation: conv });
+});
+
+app.get('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const messages = listUserMessages(conv.id, req.user!.id);
+  const runtimeState = acpManager.getRuntimeState(conv.id);
+  const forwards = listUserPortForwards(req.user!.id, conv.id);
+  res.json({ conversation: conv, messages, runtimeState, forwards });
+});
+
+app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const updated = updateConversation(convId, req.user!.id, {
+    title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+    modelEntryId: typeof req.body?.modelEntryId === 'string' ? req.body.modelEntryId : undefined,
+    permissionPolicy: req.body?.permissionPolicy,
+    pinned: typeof req.body?.pinned === 'boolean' ? req.body.pinned : undefined,
+  });
+  if (!updated) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  broadcast(updated.id, { type: 'conversation_updated', conversation: updated });
+  res.json({ conversation: updated });
+});
+
+app.post('/api/conversations/:id/end', requireAuth, async (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  await acpManager.endChatSession(conv.id, req.user!.id);
+  const updated = getUserConversation(conv.id, req.user!.id);
+  res.json({ conversation: updated });
+});
+
+app.delete('/api/conversations/:id', requireAuth, async (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  await acpManager.destroyConversationContainer(conv.id);
+  cancelApiTurn(conv.id);
+  deleteUserConversation(conv.id, req.user!.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/conversations/:id/truncate', requireAuth, (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const createdAt = Number(req.body?.createdAt);
+  if (!Number.isFinite(createdAt)) {
+    res.status(400).json({ error: 'createdAt is required' });
+    return;
+  }
+  deleteUserMessagesFrom(conv.id, req.user!.id, createdAt);
+  res.json({ ok: true, messages: listUserMessages(conv.id, req.user!.id) });
+});
+
+// ---- User Port Forwarding ----
+app.get('/api/conversations/:id/forwards', requireAuth, (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  res.json({ forwards: listUserPortForwards(req.user!.id, conv.id) });
+});
+
+app.post('/api/conversations/:id/forwards', requireAuth, async (req: AuthedRequest, res) => {
+  const settings = getSiteSettings();
+  if (!settings.portForwardingEnabled) {
+    res.status(403).json({ error: 'Port forwarding is disabled by administrator' });
+    return;
+  }
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const existing = listUserPortForwards(req.user!.id);
+  if (existing.filter((f) => f.status === 'active').length >= settings.maxPortForwardsPerUser) {
+    res.status(429).json({ error: `Maximum ${settings.maxPortForwardsPerUser} active port forwards reached` });
+    return;
+  }
+
+  const port = Number(req.body?.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    res.status(400).json({ error: 'Valid port (1-65535) is required' });
+    return;
+  }
+
+  let containerName = conv.containerName || '';
+  if (!containerName && isDockerAvailable()) {
+    const modelEntry = getModelEntry(conv.modelEntryId);
+    const provider = modelEntry ? getProvider(modelEntry.providerId) : getProvider('ensemble-sandbox');
+    if (provider) {
+      const ensured = await acpManager.ensureChatContainer({
+        conversationId: conv.id,
+        userId: req.user!.id,
+        provider,
+        account: null,
+      });
+      containerName = ensured.containerName || '';
+    }
+  }
+
+  const created = createPortForward({
+    userId: req.user!.id,
+    conversationId: conv.id,
+    containerName,
+    containerPort: port,
+    label: typeof req.body?.label === 'string' ? req.body.label : undefined,
+    publicAccess: Boolean(req.body?.publicAccess),
+  });
+
+  broadcast(conv.id, {
+    type: 'forwards_updated',
+    conversationId: conv.id,
+    forwards: listUserPortForwards(req.user!.id, conv.id),
+  });
+  res.json({ forward: created });
+});
+
+app.patch('/api/forwards/:id', requireAuth, (req: AuthedRequest, res) => {
+  const pf = getPortForwardById(String(req.params.id));
+  if (!pf || (pf.userId !== req.user!.id && req.user!.role !== 'admin')) {
+    res.status(404).json({ error: 'Port forward not found' });
+    return;
+  }
+  const updated = updatePortForward(pf.id, {
+    publicAccess: typeof req.body?.publicAccess === 'boolean' ? req.body.publicAccess : undefined,
+    status: req.body?.status,
+    label: typeof req.body?.label === 'string' ? req.body.label : undefined,
+  });
+  broadcast(pf.conversationId, {
+    type: 'forwards_updated',
+    conversationId: pf.conversationId,
+    forwards: listUserPortForwards(pf.userId, pf.conversationId),
+  });
+  res.json({ forward: updated });
+});
+
+app.delete('/api/forwards/:id', requireAuth, (req: AuthedRequest, res) => {
+  const pf = getPortForwardById(String(req.params.id));
+  if (!pf || (pf.userId !== req.user!.id && req.user!.role !== 'admin')) {
+    res.status(404).json({ error: 'Port forward not found' });
+    return;
+  }
+  deletePortForward(pf.id);
+  broadcast(pf.conversationId, {
+    type: 'forwards_updated',
+    conversationId: pf.conversationId,
+    forwards: listUserPortForwards(pf.userId, pf.conversationId),
+  });
+  res.json({ ok: true });
+});
+
+// ---- Admin Panel Endpoints ----
+app.get('/api/admin/settings', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ settings: getSiteSettings() });
+});
+
+app.patch('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
+  const updated = updateSiteSettings(req.body ?? {});
+  res.json({ settings: updated });
+});
+
+app.get('/api/admin/providers', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ providers: listProviders() });
+});
+
+app.post('/api/admin/providers', requireAuth, requireAdmin, (req, res) => {
+  const body = req.body ?? {};
+  if (!body.name || !body.kind) {
     res.status(400).json({ error: 'name and kind are required' });
     return;
   }
   const id =
     body.id?.trim() ||
     `${body.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${Math.random().toString(36).slice(2, 6)}`;
-  const saved = upsertHarness({ ...body, id });
-  res.json({ harness: saved });
+  const saved = upsertProvider({ ...body, id });
+  res.json({ provider: saved });
 });
 
-app.put('/api/harnesses/:id', (req, res) => {
-  const existing = getHarness(req.params.id);
+app.put('/api/admin/providers/:id', requireAuth, requireAdmin, (req, res) => {
+  const providerId = String(req.params.id);
+  const existing = getProvider(providerId);
   if (!existing) {
-    res.status(404).json({ error: 'Harness not found' });
+    res.status(404).json({ error: 'Provider not found' });
     return;
   }
-  const saved = upsertHarness({
+  const saved = upsertProvider({
     ...existing,
     ...req.body,
-    id: req.params.id,
+    id: providerId,
     name: req.body.name ?? existing.name,
     kind: req.body.kind ?? existing.kind,
   });
-  res.json({ harness: saved });
+  res.json({ provider: saved });
 });
 
-app.delete('/api/harnesses/:id', (req, res) => {
-  const deleted = deleteHarness(req.params.id);
-  if (!deleted) {
-    res.status(400).json({ error: 'Cannot delete built-in or missing harness' });
+app.delete('/api/admin/providers/:id', requireAuth, requireAdmin, (req, res) => {
+  const ok = deleteProvider(String(req.params.id));
+  if (!ok) {
+    res.status(400).json({ error: 'Cannot delete built-in or missing provider' });
     return;
   }
   res.json({ ok: true });
 });
 
-app.post('/api/harnesses/:id/probe', async (req, res) => {
-  const harness = getHarness(req.params.id);
-  if (!harness) {
-    res.status(404).json({ error: 'Harness not found' });
+app.post('/api/admin/providers/:id/scan', requireAuth, requireAdmin, async (req, res) => {
+  const providerId = String(req.params.id);
+  const provider = getProvider(providerId);
+  if (!provider) {
+    res.status(404).json({ error: 'Provider not found' });
     return;
   }
-  const cwd = req.body?.cwd || harness.defaultCwd || defaultProjectRoot;
-  const result = await acpManager.probeHarness(harness, cwd);
+  const result = await acpManager.scanProviderModels(providerId);
+  upsertProvider({
+    id: provider.id,
+    name: provider.name,
+    kind: provider.kind,
+    lastScannedAt: Date.now(),
+  });
   res.json(result);
 });
 
-app.get('/api/conversations', (_req, res) => {
-  res.json({ conversations: listConversations() });
+app.get('/api/admin/accounts', requireAuth, requireAdmin, (req, res) => {
+  const providerId = typeof req.query.providerId === 'string' ? req.query.providerId : undefined;
+  refreshExpiredRateLimits(providerId);
+  res.json({ accounts: listProviderAccounts(providerId, false) });
 });
 
-app.post('/api/conversations', (req, res) => {
-  const id = req.body?.id || `conv_${Math.random().toString(36).slice(2, 10)}`;
-  const conv = createConversation({
-    id,
-    title: req.body?.title || 'New conversation',
-    harnessId: req.body?.harnessId || 'ensemble-sandbox',
-    modelId: req.body?.modelId ?? null,
-    cwd: req.body?.cwd || defaultProjectRoot,
-    permissionPolicy: req.body?.permissionPolicy || 'ask',
-    systemPrompt: req.body?.systemPrompt ?? null,
-  });
-  res.json({ conversation: conv });
-});
-
-app.get('/api/conversations/:id', (req, res) => {
-  const conv = getConversation(req.params.id);
-  if (!conv) {
-    res.status(404).json({ error: 'Conversation not found' });
+app.post('/api/admin/accounts', requireAuth, requireAdmin, (req, res) => {
+  const body = req.body ?? {};
+  if (!body.providerId || !body.label) {
+    res.status(400).json({ error: 'providerId and label are required' });
     return;
   }
-  const messages = listMessages(conv.id);
-  const runtimeState = acpManager.getRuntimeState(conv.id);
-  res.json({ conversation: conv, messages, runtimeState });
+  const id = body.id?.trim() || `acc_${Math.random().toString(36).slice(2, 10)}`;
+  const saved = upsertProviderAccount({ ...body, id });
+  res.json({ account: saved });
 });
 
-app.patch('/api/conversations/:id', async (req, res) => {
-  const existing = getConversation(req.params.id);
+app.put('/api/admin/accounts/:id', requireAuth, requireAdmin, (req, res) => {
+  const accId = String(req.params.id);
+  const existing = getProviderAccount(accId, true);
   if (!existing) {
-    res.status(404).json({ error: 'Conversation not found' });
+    res.status(404).json({ error: 'Account not found' });
     return;
   }
-  const updated = updateConversation(req.params.id, req.body);
-  if (
-    updated &&
-    (updated.harnessId !== existing.harnessId || updated.cwd !== existing.cwd)
-  ) {
-    await acpManager.closeSession(updated.id);
-  }
-  if (updated) {
-    broadcast(updated.id, { type: 'conversation_updated', conversation: updated });
-  }
-  res.json({ conversation: updated });
+  const saved = upsertProviderAccount({
+    ...existing,
+    ...req.body,
+    id: accId,
+    providerId: existing.providerId,
+    label: req.body.label ?? existing.label,
+    apiKey: req.body.apiKey !== undefined && req.body.apiKey !== '' ? req.body.apiKey : existing.apiKey,
+  });
+  res.json({ account: saved });
 });
 
-app.delete('/api/conversations/:id', async (req, res) => {
-  await acpManager.closeSession(req.params.id);
-  cancelApiTurn(req.params.id);
-  const ok = deleteConversation(req.params.id);
+app.post('/api/admin/accounts/:id/reset', requireAuth, requireAdmin, (req, res) => {
+  const existing = getProviderAccount(String(req.params.id), true);
+  if (!existing) {
+    res.status(404).json({ error: 'Account not found' });
+    return;
+  }
+  const saved = upsertProviderAccount({
+    id: existing.id,
+    providerId: existing.providerId,
+    label: existing.label,
+    status: 'active',
+    rateLimitedUntil: null,
+    lastError: null,
+  });
+  res.json({ account: saved });
+});
+
+app.delete('/api/admin/accounts/:id', requireAuth, requireAdmin, (req, res) => {
+  res.json({ ok: deleteProviderAccount(String(req.params.id)) });
+});
+
+app.get('/api/admin/models', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ models: listAllModels() });
+});
+
+app.post('/api/admin/models', requireAuth, requireAdmin, (req, res) => {
+  const body = req.body ?? {};
+  if (!body.rawModelId || !body.providerId) {
+    res.status(400).json({ error: 'rawModelId and providerId are required' });
+    return;
+  }
+  const saved = upsertModelEntry(body);
+  res.json({ model: saved });
+});
+
+app.put('/api/admin/models/:id', requireAuth, requireAdmin, (req, res) => {
+  const existing = getModelEntry(String(req.params.id));
+  if (!existing) {
+    res.status(404).json({ error: 'Model not found' });
+    return;
+  }
+  const saved = upsertModelEntry({
+    ...existing,
+    ...req.body,
+    id: existing.id,
+    rawModelId: req.body.rawModelId ?? existing.rawModelId,
+    providerId: req.body.providerId ?? existing.providerId,
+  });
+  res.json({ model: saved });
+});
+
+app.delete('/api/admin/models/:id', requireAuth, requireAdmin, (req, res) => {
+  res.json({ ok: deleteModelEntry(String(req.params.id)) });
+});
+
+app.get('/api/admin/containers', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ containers: acpManager.listManagedContainers() });
+});
+
+app.post('/api/admin/containers/:name/stop', requireAuth, requireAdmin, async (req, res) => {
+  const ok = await acpManager.stopContainerByName(String(req.params.name));
   res.json({ ok });
 });
 
-app.post('/api/conversations/:id/truncate', (req, res) => {
-  const createdAt = Number(req.body?.createdAt);
-  if (!Number.isFinite(createdAt)) {
-    res.status(400).json({ error: 'createdAt is required' });
-    return;
-  }
-  deleteMessagesFrom(req.params.id, createdAt);
-  res.json({ ok: true, messages: listMessages(req.params.id) });
+app.delete('/api/admin/containers/:name', requireAuth, requireAdmin, async (req, res) => {
+  const ok = await acpManager.removeContainerByName(String(req.params.name));
+  res.json({ ok });
 });
 
-app.get('/api/fs/dirs', (req, res) => {
-  const target = typeof req.query.path === 'string' && req.query.path ? req.query.path : defaultProjectRoot;
-  const abs = resolve(target);
-  if (!existsSync(abs)) {
-    res.status(404).json({ error: 'Path does not exist' });
-    return;
-  }
-  try {
-    const entries = readdirSync(abs, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
-      .map((d) => ({ name: d.name, path: resolve(abs, d.name) }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-    res.json({ current: abs, parent: dirname(abs), entries });
-  } catch (err) {
-    res.status(403).json({ error: err instanceof Error ? err.message : String(err) });
-  }
+app.get('/api/admin/forwards', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ forwards: listAllPortForwards() });
 });
 
-// Production static files
+app.delete('/api/admin/forwards/:id', requireAuth, requireAdmin, (req, res) => {
+  res.json({ ok: deletePortForward(String(req.params.id)) });
+});
+
+app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ users: listUsers() });
+});
+
+app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
+  const role = req.body?.role === 'admin' ? 'admin' : 'user';
+  const updated = updateUserRole(String(req.params.id), role);
+  if (!updated) {
+    res.status(404).json({ error: 'User not found' });
+    return;
+  }
+  res.json({ user: updated });
+});
+
+// ---- Reverse Proxy for Container Port Forwarding ----
+app.all('/p/:forwardId', handleHttpPortProxy);
+app.all('/p/:forwardId/*splat', handleHttpPortProxy);
+
+// ---- Production Static Assets ----
 if (process.env.NODE_ENV === 'production') {
   const candidates = [
     resolve(__dirname, '..'),
@@ -211,15 +607,41 @@ if (process.env.NODE_ENV === 'production') {
   const staticRoot = candidates.find((dir) => existsSync(resolve(dir, 'index.html')));
   if (staticRoot) {
     app.use(express.static(staticRoot));
-    app.get(/^(?!\/api|\/ws).*/, (_req, res) => {
+    app.get(/^(?!\/api|\/ws|\/p\/).*/, (_req, res) => {
       res.sendFile(resolve(staticRoot, 'index.html'));
     });
   }
 }
 
-// WebSocket handling
-wss.on('connection', (ws) => {
-  subscriptions.set(ws, new Set());
+// ---- HTTP Upgrade Routing (/ws vs /p/:forwardId) ----
+server.on('upgrade', (req, socket, head) => {
+  const url = req.url || '';
+  if (url.startsWith('/p/')) {
+    handleWsPortProxy(req, socket, head);
+    return;
+  }
+  if (url.startsWith('/ws')) {
+    const user = authenticateCookieHeader(req.headers.cookie);
+    if (!user) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, user);
+    });
+    return;
+  }
+  socket.destroy();
+});
+
+wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' }) => {
+  const clientState: WsClientState = {
+    userId: user.id,
+    role: user.role,
+    conversations: new Set(),
+  };
+  wsClients.set(ws, clientState);
 
   ws.on('message', async (raw) => {
     let msg: WsClientMessage;
@@ -230,100 +652,82 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'subscribe') {
-      const set = subscriptions.get(ws);
-      if (set) {
-        set.add(msg.conversationId);
-      }
-      const state = acpManager.getRuntimeState(msg.conversationId);
+      const conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) return;
+      clientState.conversations.add(conv.id);
+      const state = acpManager.getRuntimeState(conv.id);
       if (state) {
         ws.send(JSON.stringify({ type: 'session_state', state } satisfies WsServerMessage));
       }
       return;
     }
 
-    if (msg.type === 'init_session') {
-      const harness = getHarness(msg.harnessId);
-      const conv = getConversation(msg.conversationId);
-      if (!harness || !conv || harness.kind !== 'acp') return;
-      try {
-        await acpManager.ensureSession(
-          conv.id,
-          harness,
-          msg.cwd || conv.cwd || defaultProjectRoot,
-          conv.permissionPolicy
-        );
-      } catch (err) {
-        broadcast(conv.id, {
-          type: 'session_state',
-          state: {
-            conversationId: conv.id,
-            harnessId: harness.id,
-            status: 'error',
-            error: err instanceof Error ? err.message : String(err),
-          },
-        });
-      }
-      return;
-    }
-
     if (msg.type === 'resolve_permission') {
-      acpManager.resolvePermission(msg.conversationId, msg.requestId, msg.optionId, msg.cancelled);
+      const conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) return;
+      acpManager.resolvePermission(conv.id, msg.requestId, msg.optionId, msg.cancelled);
       return;
     }
 
     if (msg.type === 'cancel_turn') {
-      await acpManager.cancelTurn(msg.conversationId);
-      cancelApiTurn(msg.conversationId);
+      const conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) return;
+      await acpManager.cancelTurn(conv.id);
+      cancelApiTurn(conv.id);
       return;
     }
 
     if (msg.type === 'set_mode') {
-      await acpManager.setMode(msg.conversationId, msg.modeId).catch(() => {});
+      const conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) return;
+      await acpManager.setMode(conv.id, msg.modeId).catch(() => {});
       return;
     }
 
-    if (msg.type === 'set_config_option') {
-      await acpManager.setConfigOption(msg.conversationId, msg.configId, msg.value).catch(() => {});
+    if (msg.type === 'end_chat') {
+      const conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) return;
+      await acpManager.endChatSession(conv.id, clientState.userId);
       return;
     }
 
     if (msg.type === 'send_prompt') {
-      const set = subscriptions.get(ws);
-      if (set) set.add(msg.conversationId);
-
-      let conv = getConversation(msg.conversationId);
+      let conv = getUserConversation(msg.conversationId, clientState.userId);
       if (!conv) {
         conv = createConversation({
           id: msg.conversationId,
-          harnessId: msg.harnessId,
-          modelId: msg.modelId ?? null,
-          cwd: msg.cwd || defaultProjectRoot,
+          userId: clientState.userId,
+          modelEntryId: msg.modelEntryId,
           permissionPolicy: msg.permissionPolicy || 'ask',
-          systemPrompt: msg.systemPrompt ?? null,
         });
       }
+      clientState.conversations.add(conv.id);
 
-      const harness = getHarness(msg.harnessId);
-      if (!harness) {
+      const modelEntry = getModelEntry(msg.modelEntryId);
+      const provider = modelEntry ? getProvider(modelEntry.providerId) : null;
+      if (!modelEntry || !provider || !modelEntry.enabled || !provider.enabled) {
+        ws.send(
+          JSON.stringify({
+            type: 'turn_complete',
+            conversationId: conv.id,
+            messageId: '',
+            error: 'Selected model is currently unavailable.',
+          } satisfies WsServerMessage)
+        );
         return;
       }
 
-      const cwd = msg.cwd || conv.cwd || defaultProjectRoot;
       const permissionPolicy = msg.permissionPolicy || conv.permissionPolicy || 'ask';
-
-      const existingMessages = listMessages(conv.id);
-      const shouldUpdateTitle = existingMessages.length === 0 || conv.title === 'New conversation';
+      const existingMessages = listUserMessages(conv.id, clientState.userId);
+      const shouldUpdateTitle = existingMessages.length === 0 || conv.title === 'New chat';
       const autoTitle = shouldUpdateTitle
-        ? msg.content.trim().replace(/\s+/g, ' ').slice(0, 52) || 'New conversation'
+        ? msg.content.trim().replace(/\s+/g, ' ').slice(0, 52) || 'New chat'
         : conv.title;
 
-      const updatedConv = updateConversation(conv.id, {
+      const updatedConv = updateConversation(conv.id, clientState.userId, {
         title: autoTitle,
-        harnessId: harness.id,
-        modelId: msg.modelId !== undefined ? msg.modelId : conv.modelId,
-        cwd,
+        modelEntryId: modelEntry.id,
         permissionPolicy,
-        systemPrompt: msg.systemPrompt !== undefined ? msg.systemPrompt : conv.systemPrompt,
       });
       if (updatedConv) {
         broadcast(conv.id, { type: 'conversation_updated', conversation: updatedConv });
@@ -333,10 +737,11 @@ wss.on('connection', (ws) => {
       const userMsg: ChatMessage = {
         id: `msg_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
         conversationId: conv.id,
+        userId: clientState.userId,
         role: 'user',
         content: msg.content,
-        harnessId: harness.id,
-        modelId: msg.modelId ?? undefined,
+        modelEntryId: modelEntry.id,
+        modelDisplayName: modelEntry.displayName,
         createdAt: now,
       };
       saveMessage(userMsg);
@@ -345,6 +750,7 @@ wss.on('connection', (ws) => {
       const assistantMsg: ChatMessage = {
         id: `msg_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
         conversationId: conv.id,
+        userId: clientState.userId,
         role: 'assistant',
         content: '',
         thought: '',
@@ -352,20 +758,21 @@ wss.on('connection', (ws) => {
         plan: [],
         permissions: [],
         trace: [],
-        harnessId: harness.id,
-        modelId: msg.modelId ?? harness.defaultModel ?? undefined,
+        modelEntryId: modelEntry.id,
+        modelDisplayName: modelEntry.displayName,
         isStreaming: true,
         createdAt: now + 1,
       };
       saveMessage(assistantMsg);
       broadcast(conv.id, { type: 'message_created', message: assistantMsg });
 
-      if (harness.kind === 'acp') {
+      if (provider.kind === 'acp') {
         acpManager
           .runPrompt({
             conversationId: conv.id,
-            harness,
-            cwd,
+            userId: clientState.userId,
+            provider,
+            modelEntry,
             permissionPolicy,
             promptText: msg.content,
             assistantMessage: assistantMsg,
@@ -382,12 +789,11 @@ wss.on('connection', (ws) => {
             });
           });
       } else {
-        const modelId = msg.modelId || harness.defaultModel || harness.models?.[0] || 'gpt-4o';
         runDirectApiTurn({
           conversationId: conv.id,
-          harness,
-          modelId,
-          systemPrompt: updatedConv?.systemPrompt,
+          userId: clientState.userId,
+          provider,
+          modelEntry,
           assistantMessage: assistantMsg,
           broadcast,
         });
@@ -396,19 +802,21 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
-    subscriptions.delete(ws);
+    wsClients.delete(ws);
   });
 });
 
 process.on('SIGINT', async () => {
+  acpManager.stopReaper();
   await acpManager.closeAll();
   process.exit(0);
 });
 process.on('SIGTERM', async () => {
+  acpManager.stopReaper();
   await acpManager.closeAll();
   process.exit(0);
 });
 
 server.listen(PORT, () => {
-  console.log(`Ensemble API & ACP bridge listening on http://localhost:${PORT}`);
+  console.log(`Ensemble multi-user server listening on http://localhost:${PORT}`);
 });
