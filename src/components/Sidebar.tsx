@@ -1,19 +1,21 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
-  Blocks,
+  LogOut,
   Moon,
   PanelLeftClose,
   Pin,
   Search,
+  ShieldCheck,
   SquarePen,
   Sun,
   Trash2,
 } from 'lucide-react';
-import type { Conversation } from '../../shared/types';
+import type { Conversation, UserPublic } from '../../shared/types';
 
 interface SidebarProps {
   open: boolean;
+  user: UserPublic;
   conversations: Conversation[];
   activeConversationId: string;
   darkMode: boolean;
@@ -22,7 +24,8 @@ interface SidebarProps {
   onNewChat: () => void;
   onDeleteConversation: (id: string) => void;
   onTogglePin: (conv: Conversation) => void;
-  onOpenStudio: () => void;
+  onOpenAdmin: () => void;
+  onLogout: () => void;
   onClose: () => void;
 }
 
@@ -57,6 +60,7 @@ function groupConversations(items: Conversation[]) {
 
 export function Sidebar({
   open,
+  user,
   conversations,
   activeConversationId,
   darkMode,
@@ -65,7 +69,8 @@ export function Sidebar({
   onNewChat,
   onDeleteConversation,
   onTogglePin,
-  onOpenStudio,
+  onOpenAdmin,
+  onLogout,
   onClose,
 }: SidebarProps) {
   const [searchOpen, setSearchOpen] = useState(false);
@@ -92,7 +97,6 @@ export function Sidebar({
 
   const sidebarContent = (
     <div className="flex h-full w-full flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
-      {/* Top Icon Row (exact ChatGPT sidebar header) */}
       <div className="flex h-14 items-center justify-between px-3">
         <button
           type="button"
@@ -129,7 +133,6 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Quick Nav Rows */}
       <div className="space-y-0.5 px-2 pb-2">
         <button
           type="button"
@@ -142,17 +145,20 @@ export function Sidebar({
           <SquarePen className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
           <span>New chat</span>
         </button>
-        <button
-          type="button"
-          onClick={() => {
-            onOpenStudio();
-            if (isMobile) onClose();
-          }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-[14px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
-        >
-          <Blocks className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
-          <span>Harnesses & Models</span>
-        </button>
+
+        {user.role === 'admin' && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenAdmin();
+              if (isMobile) onClose();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-[14px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+          >
+            <ShieldCheck className="h-4 w-4 text-emerald-500" />
+            <span>Admin Panel</span>
+          </button>
+        )}
       </div>
 
       <AnimatePresence initial={false}>
@@ -178,7 +184,6 @@ export function Sidebar({
         )}
       </AnimatePresence>
 
-      {/* Chat History Groups */}
       <div className="flex-1 space-y-4 overflow-y-auto px-2 py-1">
         {groups.length === 0 ? (
           <div className="px-3 py-8 text-center text-xs text-[var(--cgpt-text-muted)]">
@@ -196,7 +201,7 @@ export function Sidebar({
                   return (
                     <div
                       key={conv.id}
-                      className={`group relative flex items-center rounded-lg px-2.5 py-2 text-[14px] md:text-[13.5px] transition ${
+                      className={`group relative flex items-center rounded-lg px-2.5 py-2 text-[14px] transition md:text-[13.5px] ${
                         isActive
                           ? 'bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
                           : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/70'
@@ -245,34 +250,38 @@ export function Sidebar({
         )}
       </div>
 
-      {/* Bottom Account / Theme Row */}
+      {/* Bottom User Row */}
       <div className="border-t border-[var(--cgpt-border)] p-2">
-        <div className="flex items-center justify-between rounded-lg px-2 py-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              onOpenStudio();
-              if (isMobile) onClose();
-            }}
-            className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg p-1 text-left transition hover:bg-[var(--cgpt-surface-hover)]"
-          >
-            <img src="/icon.svg" alt="Ensemble" className="h-7 w-7 rounded-full" />
+        <div className="flex items-center justify-between gap-1 rounded-lg px-2 py-1.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-surface)] text-xs font-semibold text-[var(--cgpt-text)]">
+              {user.username.charAt(0).toUpperCase()}
+            </div>
             <div className="min-w-0">
-              <div className="truncate text-[13.5px] font-medium text-[var(--cgpt-text)]">
-                Ensemble
+              <div className="truncate text-[13px] font-medium text-[var(--cgpt-text)]">
+                {user.username}
               </div>
-              <div className="truncate text-[11px] text-[var(--cgpt-text-muted)]">
-                Official ACP Workspace
+              <div className="truncate text-[11px] capitalize text-[var(--cgpt-text-muted)]">
+                {user.role}
               </div>
             </div>
-          </button>
+          </div>
+
           <button
             type="button"
             onClick={onToggleTheme}
             aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-            className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
           >
             {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={onLogout}
+            aria-label="Sign out"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-rose-400"
+          >
+            <LogOut className="h-4 w-4" />
           </button>
         </div>
       </div>

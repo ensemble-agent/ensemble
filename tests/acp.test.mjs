@@ -1,15 +1,39 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { AcpManager } from '../dist/server/acp-manager.js';
-import { createConversation, db, defaultProjectRoot, deleteConversation, getHarness } from '../dist/server/db.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const tempDataDir = mkdtempSync(join(tmpdir(), 'ensemble-acp-test-'));
+process.env.ENSEMBLE_DATA_DIR = tempDataDir;
+
+const { AcpManager } = await import('../dist/server/acp-manager.js');
+const {
+  createConversation,
+  createUser,
+  db,
+  deleteUserConversation,
+  getModelEntry,
+  getProvider,
+} = await import('../dist/server/db.js');
+const { hashPassword } = await import('../dist/server/auth.js');
 
 after(() => {
   db.close();
+  rmSync(tempDataDir, { recursive: true, force: true });
 });
 
-test('AcpManager probes and runs a real ACP turn with plan, fs read, and permission resolution', async () => {
-  const harness = getHarness('ensemble-sandbox');
-  assert.ok(harness, 'ensemble-sandbox harness should be seeded');
+test('AcpManager provisions isolated workspace, runs ACP turn, and stops container with retention', async () => {
+  const user = createUser({
+    username: `acptest_${Date.now()}`,
+    email: `acptest_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const modelEntry = getModelEntry('model-ensemble-sandbox-pro');
+  assert.ok(modelEntry, 'Seeded model-ensemble-sandbox-pro must exist');
+  const provider = getProvider(modelEntry.providerId);
+  assert.ok(provider, 'Provider must exist');
 
   const events = [];
   const manager = new AcpManager((_convId, msg) => {
@@ -19,22 +43,19 @@ test('AcpManager probes and runs a real ACP turn with plan, fs read, and permiss
     }
   });
 
-  const probe = await manager.probeHarness(harness, defaultProjectRoot);
-  assert.equal(probe.ok, true, `Probe failed: ${probe.error}`);
-  assert.equal(probe.agentInfo?.name, 'ensemble-sandbox-acp');
-
   const convId = `conv_test_${Date.now()}`;
   createConversation({
     id: convId,
-    title: 'ACP Test',
-    harnessId: harness.id,
-    cwd: defaultProjectRoot,
+    userId: user.id,
+    title: 'Isolated ACP Test',
+    modelEntryId: modelEntry.id,
     permissionPolicy: 'ask',
   });
 
   const assistantMsg = {
     id: `msg_test_${Date.now()}`,
     conversationId: convId,
+    userId: user.id,
     role: 'assistant',
     content: '',
     thought: '',
@@ -42,7 +63,8 @@ test('AcpManager probes and runs a real ACP turn with plan, fs read, and permiss
     plan: [],
     permissions: [],
     trace: [],
-    harnessId: harness.id,
+    modelEntryId: modelEntry.id,
+    modelDisplayName: modelEntry.displayName,
     isStreaming: true,
     createdAt: Date.now(),
   };
@@ -50,10 +72,11 @@ test('AcpManager probes and runs a real ACP turn with plan, fs read, and permiss
   try {
     await manager.runPrompt({
       conversationId: convId,
-      harness,
-      cwd: defaultProjectRoot,
+      userId: user.id,
+      provider,
+      modelEntry,
       permissionPolicy: 'ask',
-      promptText: '/plan /inspect /permission Verify full ACP lifecycle',
+      promptText: '/plan /inspect /permission Verify isolated ACP lifecycle',
       assistantMessage: assistantMsg,
     });
 
@@ -62,16 +85,20 @@ test('AcpManager probes and runs a real ACP turn with plan, fs read, and permiss
     assert.ok(assistantMsg.plan && assistantMsg.plan.length === 3, 'Expected 3 plan entries');
     assert.ok(
       assistantMsg.toolCalls?.some((t) => t.name === 'fs/read_text_file' && t.status === 'completed'),
-      'Expected completed fs/read_text_file tool call'
+      'Expected completed fs/read_text_file inside isolated workspace'
     );
     assert.ok(
       assistantMsg.permissions?.some((p) => p.status === 'resolved' && p.selectedOptionId === 'allow_once'),
       'Expected resolved permission request'
     );
-    assert.ok(assistantMsg.content.includes('Ensemble ACP Sandbox'), 'Expected streamed markdown response');
-    assert.ok(events.some((e) => e.type === 'turn_complete'), 'Expected turn_complete event');
+    assert.ok(events.some((e) => e.type === 'container_progress' && e.progress.progress === 100));
+    assert.ok(events.some((e) => e.type === 'turn_complete'));
+
+    await manager.endChatSession(convId, user.id);
+    await manager.destroyConversationContainer(convId);
   } finally {
     await manager.closeAll();
-    deleteConversation(convId);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
   }
 });

@@ -2,90 +2,99 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowUp,
-  Box,
   FileSearch,
-  FolderOpen,
+  Globe,
   ListChecks,
   PanelLeft,
-  Settings2,
+  Power,
   Shield,
   ShieldCheck,
-  Sparkles,
   Square,
   SquarePen,
 } from 'lucide-react';
 import type {
   ChatMessage,
+  ContainerProgress as ContainerProgressType,
   Conversation,
-  HarnessConfig,
   PermissionPolicy,
+  PortForward,
   SessionRuntimeState,
+  UserModelOption,
+  UserPublic,
   WsClientMessage,
   WsServerMessage,
 } from '../shared/types';
 import {
   createConversation,
+  endChatSession,
+  fetchAuthStatus,
   fetchConversationDetail,
   fetchConversations,
-  fetchHarnesses,
-  fetchHealth,
+  fetchUserModels,
+  logoutAccount,
   patchConversation,
   removeConversation,
   truncateConversationMessages,
 } from './lib/api';
 import { Sidebar } from './components/Sidebar';
-import { HarnessSelector } from './components/HarnessSelector';
+import { ModelPicker } from './components/ModelPicker';
 import { MessageItem } from './components/MessageItem';
-import { HarnessesModal } from './components/HarnessesModal';
-import { WorkspacePickerModal } from './components/WorkspacePickerModal';
 import { ThemedSelect } from './components/ThemedSelect';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { AuthView } from './components/AuthView';
+import { ContainerProgress } from './components/ContainerProgress';
+import { PortForwardPopover } from './components/PortForwardPopover';
+import { AdminPanel } from './components/AdminPanel';
 
 const STARTER_CHIPS = [
   {
-    label: 'Inspect README.md',
+    label: 'Inspect workspace',
     icon: FileSearch,
-    prompt: '/inspect Read README.md and summarize this project over ACP.',
+    prompt: '/inspect Check persistent workspace files inside my container.',
   },
   {
-    label: 'Create an execution plan',
+    label: 'Create execution plan',
     icon: ListChecks,
-    prompt: '/plan Create a step-by-step plan to audit this workspace.',
+    prompt: '/plan Create a step-by-step plan inside this isolated session.',
+  },
+  {
+    label: 'Start preview server',
+    icon: Globe,
+    prompt: '/serve Start a demo web server inside my container so I can forward its port.',
   },
   {
     label: 'Test permission prompt',
     icon: ShieldCheck,
-    prompt: '/permission Demonstrate the interactive ACP permission approval sheet.',
-  },
-  {
-    label: 'Why ACP prevents bans',
-    icon: Sparkles,
-    prompt:
-      'Explain how running official harnesses over ACP avoids account bans compared to unofficial OAuth proxies.',
+    prompt: '/permission Demonstrate the interactive permission approval sheet.',
   },
 ];
 
 export function App() {
   const [darkMode, setDarkMode] = useState(true);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [user, setUser] = useState<UserPublic | null>(null);
+  const [hasUsers, setHasUsers] = useState(true);
+  const [allowRegistration, setAllowRegistration] = useState(true);
+  const [portForwardingEnabled, setPortForwardingEnabled] = useState(true);
+
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
-  const [harnesses, setHarnesses] = useState<HarnessConfig[]>([]);
+  const [models, setModels] = useState<UserModelOption[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string>('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [forwards, setForwards] = useState<PortForward[]>([]);
   const [runtimeState, setRuntimeState] = useState<SessionRuntimeState | null>(null);
-  const [defaultCwd, setDefaultCwd] = useState<string>('');
+  const [containerProgress, setContainerProgress] = useState<ContainerProgressType | null>(null);
 
-  const [selectedHarnessId, setSelectedHarnessId] = useState<string>('ensemble-sandbox');
-  const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
-  const [cwd, setCwd] = useState<string>('');
+  const [selectedModelId, setSelectedModelId] = useState<string>('model-ensemble-sandbox-pro');
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('ask');
 
   const [input, setInput] = useState('');
-  const [studioOpen, setStudioOpen] = useState(false);
-  const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
+  const [pendingEndChat, setPendingEndChat] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeIdRef = useRef<string>('');
@@ -107,46 +116,56 @@ export function App() {
     return false;
   }, []);
 
-  const loadHarnesses = useCallback(async () => {
-    const list = await fetchHarnesses();
-    setHarnesses(list);
+  const refreshModels = useCallback(async () => {
+    const list = await fetchUserModels();
+    setModels(list);
+    if (list.length > 0 && !list.some((m) => m.id === selectedModelId)) {
+      setSelectedModelId(list[0].id);
+    }
+  }, [selectedModelId]);
+
+  const refreshAuth = useCallback(async () => {
+    const st = await fetchAuthStatus();
+    setUser(st.user);
+    setHasUsers(st.hasUsers);
+    setAllowRegistration(st.allowRegistration);
+    setPortForwardingEnabled(st.portForwardingEnabled);
+    setAuthChecked(true);
   }, []);
 
   const openConversation = useCallback(
     async (convId: string) => {
       setActiveId(convId);
+      setContainerProgress(null);
       sendWs({ type: 'subscribe', conversationId: convId });
       const detail = await fetchConversationDetail(convId);
       setMessages(detail.messages);
+      setForwards(detail.forwards);
       setRuntimeState(detail.runtimeState);
-      setSelectedHarnessId(detail.conversation.harnessId);
-      setSelectedModelId(detail.conversation.modelId ?? null);
-      setCwd(detail.conversation.cwd);
+      setSelectedModelId(detail.conversation.modelEntryId);
       setPermissionPolicy(detail.conversation.permissionPolicy);
     },
     [sendWs]
   );
 
   useEffect(() => {
+    refreshAuth();
+  }, [refreshAuth]);
+
+  useEffect(() => {
+    if (!user) return;
     let mounted = true;
     (async () => {
-      const [health, harnessList, convList] = await Promise.all([
-        fetchHealth(),
-        fetchHarnesses(),
-        fetchConversations(),
-      ]);
+      const [modelList, convList] = await Promise.all([fetchUserModels(), fetchConversations()]);
       if (!mounted) return;
-      setDefaultCwd(health.projectRoot);
-      setHarnesses(harnessList);
+      setModels(modelList);
+      const fallbackModel = modelList[0]?.id || 'model-ensemble-sandbox-pro';
 
       if (convList.length > 0) {
         setConversations(convList);
         await openConversation(convList[0].id);
       } else {
-        const created = await createConversation({
-          harnessId: 'ensemble-sandbox',
-          cwd: health.projectRoot,
-        });
+        const created = await createConversation({ modelEntryId: fallbackModel });
         if (!mounted) return;
         setConversations([created]);
         await openConversation(created.id);
@@ -155,9 +174,11 @@ export function App() {
     return () => {
       mounted = false;
     };
-  }, [openConversation]);
+  }, [user, openConversation]);
 
+  // WebSocket lifecycle (only when logged in)
   useEffect(() => {
+    if (!user) return;
     let closedByCleanup = false;
     let reconnectTimer: number | undefined;
 
@@ -190,6 +211,25 @@ export function App() {
               (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
             );
           });
+          return;
+        }
+
+        if (msg.type === 'container_progress') {
+          if (msg.conversationId === activeIdRef.current) {
+            setContainerProgress(msg.progress);
+            if (msg.progress.step === 'ready') {
+              setTimeout(() => {
+                setContainerProgress((cur) => (cur?.step === 'ready' ? null : cur));
+              }, 1100);
+            }
+          }
+          return;
+        }
+
+        if (msg.type === 'forwards_updated') {
+          if (msg.conversationId === activeIdRef.current) {
+            setForwards(msg.forwards);
+          }
           return;
         }
 
@@ -316,7 +356,7 @@ export function App() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, []);
+  }, [user]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -326,27 +366,27 @@ export function App() {
     messages[messages.length - 1]?.permissions?.length,
   ]);
 
+  const activeConversation = useMemo(
+    () => conversations.find((c) => c.id === activeId) ?? null,
+    [conversations, activeId]
+  );
+
   const isStreaming = useMemo(
     () => messages.some((m) => m.isStreaming) || runtimeState?.status === 'streaming',
     [messages, runtimeState?.status]
   );
 
-  const selectedHarness = useMemo(
-    () => harnesses.find((h) => h.id === selectedHarnessId) ?? harnesses[0],
-    [harnesses, selectedHarnessId]
-  );
+  const modelMap = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
   const handleNewChat = useCallback(async () => {
     const created = await createConversation({
-      harnessId: selectedHarnessId,
-      modelId: selectedModelId,
-      cwd: cwd || defaultCwd,
+      modelEntryId: selectedModelId || models[0]?.id,
       permissionPolicy,
     });
     setConversations((prev) => [created, ...prev]);
     await openConversation(created.id);
     textareaRef.current?.focus();
-  }, [selectedHarnessId, selectedModelId, cwd, defaultCwd, permissionPolicy, openConversation]);
+  }, [selectedModelId, models, permissionPolicy, openConversation]);
 
   const handleDeleteConversation = async (id: string) => {
     await removeConversation(id);
@@ -370,33 +410,10 @@ export function App() {
     );
   };
 
-  const handleSelectHarness = async (harness: HarnessConfig, modelId?: string) => {
-    setSelectedHarnessId(harness.id);
-    const nextModel =
-      modelId ?? (harness.kind !== 'acp' ? harness.defaultModel ?? harness.models?.[0] ?? null : null);
-    setSelectedModelId(nextModel);
+  const handleSelectModel = async (model: UserModelOption) => {
+    setSelectedModelId(model.id);
     if (activeId) {
-      await patchConversation(activeId, {
-        harnessId: harness.id,
-        modelId: nextModel,
-      });
-      setRuntimeState(null);
-      if (harness.kind === 'acp') {
-        sendWs({
-          type: 'init_session',
-          conversationId: activeId,
-          harnessId: harness.id,
-          cwd: cwd || defaultCwd,
-        });
-      }
-    }
-  };
-
-  const handleChangeCwd = async (nextCwd: string) => {
-    setCwd(nextCwd);
-    if (activeId) {
-      await patchConversation(activeId, { cwd: nextCwd });
-      setRuntimeState(null);
+      await patchConversation(activeId, { modelEntryId: model.id });
     }
   };
 
@@ -417,9 +434,7 @@ export function App() {
       type: 'send_prompt',
       conversationId: activeId,
       content: trimmed,
-      harnessId: selectedHarnessId,
-      modelId: selectedModelId,
-      cwd: cwd || defaultCwd,
+      modelEntryId: selectedModelId,
       permissionPolicy,
     });
   };
@@ -441,8 +456,6 @@ export function App() {
     sendPrompt(newText);
   };
 
-  const harnessMap = useMemo(() => new Map(harnesses.map((h) => [h.id, h])), [harnesses]);
-
   const slashSuggestions = useMemo(() => {
     if (!input.startsWith('/')) return [];
     const commands = runtimeState?.availableCommands ?? [];
@@ -450,7 +463,31 @@ export function App() {
     return commands.filter((c) => c.name.toLowerCase().startsWith(term));
   }, [input, runtimeState?.availableCommands]);
 
+  if (!authChecked) {
+    return (
+      <div className="flex h-dvh w-full items-center justify-center bg-[var(--cgpt-bg)] text-sm text-[var(--cgpt-text-muted)]">
+        Loading Ensemble...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <AuthView
+        hasUsers={hasUsers}
+        allowRegistration={allowRegistration}
+        onAuthenticated={(authedUser) => {
+          setUser(authedUser);
+          setHasUsers(true);
+        }}
+      />
+    );
+  }
+
   const isEmpty = messages.length === 0;
+  const containerIsActive =
+    activeConversation?.containerStatus === 'ready' ||
+    runtimeState?.containerStatus === 'ready';
 
   const composerElement = (
     <motion.div
@@ -506,110 +543,80 @@ export function App() {
         />
 
         <div className="mt-1 flex items-center justify-between gap-2">
-          {/* Left Composer Pills (matching ChatGPT Search/Tools pill buttons) */}
           <div className="flex flex-wrap items-center gap-1.5">
-            {selectedHarness?.kind === 'acp' && (
+            <ThemedSelect<PermissionPolicy>
+              variant="pill"
+              placement="top"
+              ariaLabel="Permission Policy"
+              icon={<Shield className="h-3.5 w-3.5" />}
+              value={permissionPolicy}
+              onChange={handleChangePermissionPolicy}
+              menuWidthClass="min-w-[230px]"
+              options={[
+                { value: 'ask', label: 'Ask', description: 'Prompt before running tools or edits' },
+                { value: 'auto-read', label: 'Auto reads', description: 'Allow reads; ask for writes' },
+                { value: 'auto-all', label: 'Auto all', description: 'Auto-approve tool requests' },
+              ]}
+            />
+
+            {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (
               <>
-                <button
-                  type="button"
-                  onClick={() => setWorkspaceModalOpen(true)}
-                  title={`Workspace: ${cwd}`}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-3 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  <span className="max-w-[110px] truncate">
-                    {cwd.split('/').filter(Boolean).pop() || '/'}
-                  </span>
-                </button>
-
-                <ThemedSelect<PermissionPolicy>
-                  variant="pill"
-                  placement="top"
-                  ariaLabel="ACP Permission Policy"
-                  icon={<Shield className="h-3.5 w-3.5" />}
-                  value={permissionPolicy}
-                  onChange={handleChangePermissionPolicy}
-                  menuWidthClass="min-w-[230px]"
-                  options={[
-                    {
-                      value: 'ask',
-                      label: 'Ask',
-                      description: 'Prompt before running tools or edits',
-                    },
-                    {
-                      value: 'auto-read',
-                      label: 'Auto reads',
-                      description: 'Allow file reads; ask for writes & commands',
-                    },
-                    {
-                      value: 'auto-all',
-                      label: 'Auto all',
-                      description: 'Auto-approve all tool permission requests',
-                    },
-                  ]}
-                />
-
-                {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (
-                  <>
-                    <div className="sm:hidden">
-                      <ThemedSelect
-                        variant="pill"
-                        placement="top"
-                        ariaLabel="ACP Session Mode"
-                        value={runtimeState.modes.currentModeId}
-                        onChange={(modeId) =>
-                          activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
+                <div className="sm:hidden">
+                  <ThemedSelect
+                    variant="pill"
+                    placement="top"
+                    ariaLabel="Session Mode"
+                    value={runtimeState.modes.currentModeId}
+                    onChange={(modeId) =>
+                      activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
+                    }
+                    menuWidthClass="min-w-[200px]"
+                    options={runtimeState.modes.availableModes.map((m) => ({
+                      value: m.id,
+                      label: m.name,
+                      description: m.description ?? undefined,
+                    }))}
+                  />
+                </div>
+                <div className="hidden items-center gap-0.5 rounded-full border border-[var(--cgpt-border)] p-0.5 sm:inline-flex">
+                  {runtimeState.modes.availableModes.map((mode) => {
+                    const active = runtimeState.modes?.currentModeId === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() =>
+                          activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId: mode.id })
                         }
-                        menuWidthClass="min-w-[210px]"
-                        options={runtimeState.modes.availableModes.map((m) => ({
-                          value: m.id,
-                          label: m.name,
-                          description: m.description ?? undefined,
-                        }))}
-                      />
-                    </div>
-                    <div className="hidden items-center gap-0.5 rounded-full border border-[var(--cgpt-border)] p-0.5 sm:inline-flex">
-                      {runtimeState.modes.availableModes.map((mode) => {
-                        const active = runtimeState.modes?.currentModeId === mode.id;
-                        return (
-                          <button
-                            key={mode.id}
-                            type="button"
-                            onClick={() =>
-                              activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId: mode.id })
-                            }
-                            className={`relative rounded-full px-2.5 py-1 text-[11.5px] font-medium transition ${
-                              active
-                                ? 'text-[var(--cgpt-bg)]'
-                                : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
-                            }`}
-                          >
-                            {active && (
-                              <motion.span
-                                layoutId="composerModePill"
-                                transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                                className="absolute inset-0 rounded-full bg-[var(--cgpt-text)]"
-                              />
-                            )}
-                            <span className="relative z-10">{mode.name}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </>
-                )}
+                        className={`relative rounded-full px-2.5 py-1 text-[11.5px] font-medium transition ${
+                          active
+                            ? 'text-[var(--cgpt-bg)]'
+                            : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
+                        }`}
+                      >
+                        {active && (
+                          <motion.span
+                            layoutId="composerModePill"
+                            transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                            className="absolute inset-0 rounded-full bg-[var(--cgpt-text)]"
+                          />
+                        )}
+                        <span className="relative z-10">{mode.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </>
             )}
           </div>
 
-          {/* Right Circular Send / Stop Button (exact ChatGPT circle button) */}
           {isStreaming ? (
             <motion.button
               type="button"
               whileTap={{ scale: 0.92 }}
               onClick={() => activeId && sendWs({ type: 'cancel_turn', conversationId: activeId })}
+              aria-label="Stop generating"
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85"
-              title="Stop generating"
             >
               <Square className="h-3.5 w-3.5 fill-current" />
             </motion.button>
@@ -619,8 +626,8 @@ export function App() {
               whileTap={{ scale: 0.92 }}
               disabled={!input.trim()}
               onClick={() => sendPrompt(input)}
+              aria-label="Send message"
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
-              title="Send message"
             >
               <ArrowUp className="h-4.5 w-4.5 stroke-[2.25]" />
             </motion.button>
@@ -634,6 +641,7 @@ export function App() {
     <div className="flex h-dvh w-full overflow-hidden bg-[var(--cgpt-bg)] text-[var(--cgpt-text)]">
       <Sidebar
         open={sidebarOpen}
+        user={user}
         conversations={conversations}
         activeConversationId={activeId}
         darkMode={darkMode}
@@ -648,12 +656,18 @@ export function App() {
           setPendingDeleteConv(target);
         }}
         onTogglePin={handleTogglePin}
-        onOpenStudio={() => setStudioOpen(true)}
+        onOpenAdmin={() => setAdminOpen(true)}
+        onLogout={async () => {
+          await logoutAccount();
+          setUser(null);
+          setConversations([]);
+          setMessages([]);
+        }}
         onClose={() => setSidebarOpen(false)}
       />
 
       <main className="relative flex min-w-0 flex-1 flex-col bg-[var(--cgpt-bg)]">
-        {/* ChatGPT Minimal Header */}
+        {/* Minimal ChatGPT Top Bar */}
         <header className="relative z-20 flex min-h-14 shrink-0 items-center justify-between gap-1 px-2 pt-[env(safe-area-inset-top)] sm:px-3">
           <div className="flex min-w-0 items-center gap-0.5 sm:gap-1">
             {!sidebarOpen && (
@@ -677,52 +691,65 @@ export function App() {
               </div>
             )}
 
-            <HarnessSelector
-              harnesses={harnesses}
-              selectedHarnessId={selectedHarnessId}
+            <ModelPicker
+              models={models}
               selectedModelId={selectedModelId}
-              runtimeState={runtimeState}
-              onSelectHarness={handleSelectHarness}
-              onSelectConfigOption={(configId, value) => {
-                if (activeId) {
-                  sendWs({
-                    type: 'set_config_option',
-                    conversationId: activeId,
-                    configId,
-                    value,
-                  });
-                }
-              }}
-              onOpenStudio={() => setStudioOpen(true)}
+              onSelectModel={handleSelectModel}
             />
           </div>
 
-          <div className="flex items-center gap-1.5 pr-1">
-            {runtimeState?.containerMode === 'docker' && runtimeState.containerName && (
+          <div className="flex items-center gap-1 pr-1">
+            {activeId && (
+              <PortForwardPopover
+                conversationId={activeId}
+                enabled={portForwardingEnabled}
+                forwards={forwards}
+                onForwardsChange={setForwards}
+              />
+            )}
+
+            {containerIsActive && (
               <button
                 type="button"
-                onClick={() => setStudioOpen(true)}
-                title={`Isolated session container: ${runtimeState.containerName}`}
-                className="hidden items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-3 py-1 text-[12px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] md:inline-flex"
+                onClick={() => setPendingEndChat(true)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
               >
-                <Box className="h-3.5 w-3.5" />
-                <span className="max-w-[140px] truncate font-mono">{runtimeState.containerName}</span>
+                <Power className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">End chat</span>
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setStudioOpen(true)}
-              aria-label="Harnesses & API Studio"
-              className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
-            >
-              <Settings2 className="h-[18px] w-[18px]" />
-            </button>
+            {user.role === 'admin' && (
+              <button
+                type="button"
+                onClick={() => setAdminOpen(true)}
+                aria-label="Open Admin Panel"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+              >
+                <ShieldCheck className="h-4 w-4 text-emerald-500" />
+                <span className="hidden md:inline">Admin</span>
+              </button>
+            )}
           </div>
         </header>
 
+        {/* Live Container Provisioning Progress Bar / Ring */}
+        <AnimatePresence>
+          {(containerProgress || runtimeState?.notice) && (
+            <div className="px-3 pt-2 sm:px-4">
+              <ContainerProgress progress={containerProgress} notice={runtimeState?.notice} />
+            </div>
+          )}
+        </AnimatePresence>
+
+        {/* Stopped Container Persistent Data Banner */}
+        {activeConversation?.containerStatus === 'stopped' && !containerProgress && (
+          <div className="mx-auto mb-2 px-4 text-center text-[11.5px] text-[var(--cgpt-text-muted)]">
+            Chat container stopped — workspace files persist across sessions. Send a message to resume.
+          </div>
+        )}
+
         {isEmpty ? (
-          /* ChatGPT Centered Empty State */
           <div className="flex flex-1 flex-col items-center justify-center px-3 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16">
             <motion.div
               initial={{ opacity: 0, y: 10 }}
@@ -755,7 +782,6 @@ export function App() {
             </motion.div>
           </div>
         ) : (
-          /* ChatGPT Conversation Thread + Bottom Composer */
           <>
             <div className="flex-1 overflow-y-auto px-3 pb-4 pt-3 sm:px-4 sm:pb-6 sm:pt-4">
               <div className="mx-auto max-w-[48rem] space-y-5 pb-2 sm:space-y-6 sm:pb-4">
@@ -763,7 +789,7 @@ export function App() {
                   <MessageItem
                     key={msg.id}
                     message={msg}
-                    harness={harnessMap.get(msg.harnessId ?? selectedHarnessId)}
+                    modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
                     onCopy={(text) => navigator.clipboard.writeText(text)}
                     onRegenerate={
                       msg.role === 'assistant' ? () => handleRegenerate(msg) : undefined
@@ -792,34 +818,28 @@ export function App() {
             <div className="shrink-0 bg-[var(--cgpt-bg)] px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:px-4 sm:pb-3">
               {composerElement}
               <p className="mt-2 hidden text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block">
-                Ensemble connects to official harnesses in isolated ACP containers. Verify important actions.
+                Each chat runs in an isolated container with persistent workspace storage.
               </p>
             </div>
           </>
         )}
       </main>
 
-      <HarnessesModal
-        open={studioOpen}
-        harnesses={harnesses}
-        onClose={() => setStudioOpen(false)}
-        onHarnessesChanged={loadHarnesses}
-        onUseHarness={(h) => handleSelectHarness(h)}
-      />
-
-      <WorkspacePickerModal
-        open={workspaceModalOpen}
-        currentPath={cwd || defaultCwd}
-        onSelect={handleChangeCwd}
-        onClose={() => setWorkspaceModalOpen(false)}
-      />
+      {user.role === 'admin' && (
+        <AdminPanel
+          open={adminOpen}
+          onClose={() => setAdminOpen(false)}
+          onModelsUpdated={refreshModels}
+          onSettingsUpdated={refreshAuth}
+        />
+      )}
 
       <ConfirmDialog
         open={Boolean(pendingDeleteConv)}
         title="Delete chat?"
         description={
           pendingDeleteConv
-            ? `This will delete "${pendingDeleteConv.title}" and close its ACP session container.`
+            ? `This will permanently delete "${pendingDeleteConv.title}" and its container.`
             : ''
         }
         confirmLabel="Delete"
@@ -829,6 +849,21 @@ export function App() {
           const target = pendingDeleteConv;
           setPendingDeleteConv(null);
           if (target) await handleDeleteConversation(target.id);
+        }}
+      />
+
+      <ConfirmDialog
+        open={pendingEndChat}
+        title="End active chat container?"
+        description="This stops your chat's Docker container now. Your workspace files and chat history are preserved, and the container will be cleaned up after the configured retention period."
+        confirmLabel="End Chat"
+        onCancel={() => setPendingEndChat(false)}
+        onConfirm={async () => {
+          setPendingEndChat(false);
+          if (activeId) {
+            const updated = await endChatSession(activeId);
+            setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+          }
         }}
       />
     </div>

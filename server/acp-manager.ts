@@ -14,21 +14,43 @@ import {
 } from '@agentclientprotocol/sdk';
 import type {
   AcpCommandInfo,
-  AcpConfigOption,
   AcpModeState,
   AcpTraceEntry,
   ChatMessage,
-  ContainerMode,
-  HarnessConfig,
+  ContainerProgress,
+  ManagedContainerInfo,
+  ModelEntry,
   PermissionPolicy,
   PermissionRequestItem,
   PlanEntryItem,
+  ProviderAccount,
+  ProviderConfig,
   SessionRuntimeState,
   ToolCallItem,
   WsServerMessage,
 } from '../shared/types.js';
 import { nodeReadableToWeb, nodeWritableToWeb } from './stream-utils.js';
-import { DEFAULT_SESSION_IMAGE, getConversation, saveMessage, updateConversation } from './db.js';
+import {
+  ACCOUNTS_DIR,
+  DEFAULT_SESSION_IMAGE,
+  defaultProjectRoot,
+  getConversationInternal,
+  getProvider,
+  getSiteSettings,
+  getUserWorkspaceDir,
+  listAllPortForwards,
+  listStoppedContainersDueForRemoval,
+  saveMessage,
+  updateConversation,
+  updatePortForward,
+  upsertModelEntry,
+} from './db.js';
+import {
+  handleRateLimitAndRotate,
+  isRateLimitError,
+  markAccountUsed,
+  selectActiveAccount,
+} from './account-rotator.js';
 
 type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
 
@@ -58,12 +80,16 @@ interface ActiveTurn {
 
 interface LiveAcpSession {
   conversationId: string;
-  harnessId: string;
-  cwd: string;
-  permissionPolicy: PermissionPolicy;
-  containerMode: ContainerMode;
+  userId: string;
+  providerId: string;
+  modelEntryId: string;
+  rawModelId: string;
+  accountId: string | null;
+  workspaceHostDir: string;
+  containerCwd: string;
   containerName: string | null;
-  containerImage: string | null;
+  dockerMode: boolean;
+  permissionPolicy: PermissionPolicy;
   child: ChildProcessWithoutNullStreams;
   connection: ClientConnection;
   acpSessionId: string;
@@ -72,22 +98,6 @@ interface LiveAcpSession {
   pendingPermissions: Map<string, PendingPermission>;
   terminals: Map<string, ManagedTerminal>;
   stderrBuffer: string;
-}
-
-export interface ManagedContainerInfo {
-  name: string;
-  image: string;
-  status: string;
-  conversationId: string;
-  harnessId: string;
-  createdAt: string;
-}
-
-function isPathInsideCwd(cwd: string, targetPath: string): boolean {
-  const absCwd = resolve(cwd);
-  const absTarget = isAbsolute(targetPath) ? resolve(targetPath) : resolve(absCwd, targetPath);
-  const rel = relative(absCwd, absTarget);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
 export function isDockerAvailable(): boolean {
@@ -104,139 +114,50 @@ export function isDockerAvailable(): boolean {
   }
 }
 
-function toHostMountPath(pathInApp: string): string {
+function toHostWorkspacePath(appWorkspacePath: string): string {
+  const hostDataDir = process.env.ENSEMBLE_HOST_DATA_DIR;
+  const appDataDir = process.env.ENSEMBLE_DATA_DIR;
+  if (hostDataDir && appDataDir && appWorkspacePath.startsWith(appDataDir)) {
+    return `${hostDataDir}${appWorkspacePath.slice(appDataDir.length)}`;
+  }
   const hostHome = process.env.ENSEMBLE_HOST_HOME;
-  if (hostHome && pathInApp.startsWith('/root/')) {
-    return `${hostHome}/${pathInApp.slice('/root/'.length)}`;
+  if (hostHome && appWorkspacePath.startsWith('/root/')) {
+    return `${hostHome}/${appWorkspacePath.slice('/root/'.length)}`;
   }
-  return pathInApp;
+  return appWorkspacePath;
 }
 
-function buildContainerMounts(cwd: string): string[] {
-  const mounts: string[] = [];
-  const hostCwd = toHostMountPath(cwd);
-  mounts.push('-v', `${hostCwd}:${cwd}`);
-
-  const hostHome = process.env.ENSEMBLE_HOST_HOME || '/var/roothome';
-  const optionalPairs: Array<[string, string, boolean]> = [
-    [`${hostHome}/.claude`, '/root/.claude', false],
-    [`${hostHome}/.local/share/claude`, '/root/.local/share/claude', true],
-    [`${hostHome}/.codex`, '/root/.codex', false],
-    [`${hostHome}/.codex`, `${hostHome}/.codex`, true],
-    [`${hostHome}/.opencode`, '/root/.opencode', false],
-    [`${hostHome}/.config/opencode`, '/root/.config/opencode', false],
-    [`${hostHome}/.gemini`, '/root/.gemini', false],
-    [`${hostHome}/.config/anthropic`, '/root/.config/anthropic', true],
-    [`${hostHome}/.config/llmproxy`, '/root/.config/llmproxy', true],
-    [`${hostHome}/.local/bin`, '/root/.local/bin', true],
-  ];
-
-  for (const [hostSrc, containerDest, readOnly] of optionalPairs) {
-    if (existsSync(hostSrc) || existsSync(containerDest)) {
-      const actualSrc = existsSync(hostSrc) ? hostSrc : containerDest;
-      mounts.push('-v', `${actualSrc}:${containerDest}${readOnly ? ':ro' : ''}`);
-    }
-  }
-  return mounts;
+function isPathInsideRoot(rootDir: string, targetPath: string): boolean {
+  const absRoot = resolve(rootDir);
+  const absTarget = isAbsolute(targetPath) ? resolve(targetPath) : resolve(absRoot, targetPath);
+  const rel = relative(absRoot, absTarget);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-function buildHarnessSpawnSpec(
-  harness: HarnessConfig,
-  cwd: string,
-  sessionTag: string,
-  conversationId: string
-): {
-  spawnCommand: string;
-  spawnArgs: string[];
-  spawnCwd: string;
-  containerMode: ContainerMode;
-  containerName: string | null;
-  containerImage: string | null;
-} {
-  const wantsDocker = (harness.containerMode ?? 'docker') === 'docker' && isDockerAvailable();
-
-  if (!wantsDocker) {
-    if (!harness.command) {
-      throw new Error(`Harness "${harness.name}" has no executable command configured.`);
-    }
-    return {
-      spawnCommand: harness.command,
-      spawnArgs: harness.args ?? [],
-      spawnCwd: cwd,
-      containerMode: 'local',
-      containerName: null,
-      containerImage: null,
-    };
+function mapContainerPathToHost(containerCwd: string, hostWorkspaceDir: string, requestedPath: string): string {
+  const normalized = requestedPath.startsWith(containerCwd)
+    ? requestedPath.slice(containerCwd.length).replace(/^\/+/, '')
+    : requestedPath.replace(/^\/+/, '');
+  const resolved = resolve(hostWorkspaceDir, normalized);
+  if (!isPathInsideRoot(hostWorkspaceDir, resolved)) {
+    throw new Error(`Path escapes isolated workspace: ${requestedPath}`);
   }
-
-  const image = harness.containerImage || DEFAULT_SESSION_IMAGE;
-  const safeTag = sessionTag.replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 32);
-  const containerName = `ensemble-acp-${safeTag}-${Math.random().toString(36).slice(2, 6)}`;
-  const memory = harness.containerMemory || '512m';
-  const cpus = harness.containerCpus || '1';
-
-  const isSandbox = harness.id === 'ensemble-sandbox';
-  const targetCommand = isSandbox ? 'node' : harness.command;
-  const targetArgs = isSandbox ? ['/opt/acp-sandbox/demo-acp-agent.js'] : harness.args ?? [];
-
-  if (!targetCommand) {
-    throw new Error(`Harness "${harness.name}" has no executable command configured.`);
-  }
-
-  const dockerArgs: string[] = [
-    'run',
-    '--rm',
-    '-i',
-    '--init',
-    '--security-opt',
-    'label=disable',
-    '--name',
-    containerName,
-    '--label',
-    'ensemble.managed=true',
-    '--label',
-    `ensemble.conversation=${conversationId}`,
-    '--label',
-    `ensemble.harness=${harness.id}`,
-    '--memory',
-    memory,
-    '--cpus',
-    cpus,
-    '-w',
-    cwd,
-    '-e',
-    'HOME=/root',
-    '-e',
-    'PATH=/root/.local/bin:/root/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-    ...buildContainerMounts(cwd),
-  ];
-
-  if (harness.env) {
-    for (const [k, v] of Object.entries(harness.env)) {
-      dockerArgs.push('-e', `${k}=${v}`);
-    }
-  }
-
-  dockerArgs.push(image, targetCommand, ...targetArgs);
-
-  return {
-    spawnCommand: 'docker',
-    spawnArgs: dockerArgs,
-    spawnCwd: cwd,
-    containerMode: 'docker',
-    containerName,
-    containerImage: image,
-  };
+  return resolved;
 }
 
-function forceRemoveContainer(containerName: string | null): void {
-  if (!containerName) return;
-  execFile('docker', ['rm', '-f', containerName], { timeout: 5000 }, () => {
-    // ignore errors if --rm already removed it
+function execDocker(args: string[], timeout = 15_000): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    execFile('docker', args, { encoding: 'utf8', timeout }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error(stderr?.trim() || err.message));
+        return;
+      }
+      resolvePromise(stdout.trim());
+    });
   });
 }
 
-function destroyChildProcess(child: ChildProcessWithoutNullStreams): void {
+function destroyChild(child: ChildProcessWithoutNullStreams): void {
   try {
     child.stdin.destroy();
     child.stdout.destroy();
@@ -260,99 +181,40 @@ function destroyChildProcess(child: ChildProcessWithoutNullStreams): void {
   }
 }
 
-function mapConfigOptions(options?: SessionConfigOption[] | null): AcpConfigOption[] {
-  if (!options) return [];
-  return options.map((opt) => {
-    if (opt.type === 'boolean') {
-      return {
-        id: opt.id,
-        name: opt.name,
-        description: opt.description,
-        category: opt.category,
-        type: 'boolean',
-        currentValue: opt.currentValue,
-      };
-    }
-    const flatOptions: Array<{ value: string; name: string; description?: string | null }> = [];
-    for (const item of opt.options) {
-      if ('options' in item) {
-        for (const grouped of item.options) {
-          flatOptions.push({
-            value: grouped.value,
-            name: `${item.name} / ${grouped.name}`,
-            description: grouped.description,
-          });
-        }
-      } else {
-        flatOptions.push({
-          value: item.value,
-          name: item.name,
-          description: item.description,
-        });
-      }
-    }
-    return {
-      id: opt.id,
-      name: opt.name,
-      description: opt.description,
-      category: opt.category,
-      type: 'select',
-      currentValue: opt.currentValue,
-      options: flatOptions,
-    };
-  });
-}
-
 export class AcpManager {
   private sessions = new Map<string, LiveAcpSession>();
   private broadcast: BroadcastFn;
+  private reaperTimer: NodeJS.Timeout | null = null;
 
   constructor(broadcast: BroadcastFn) {
     this.broadcast = broadcast;
+  }
+
+  startReaper(): void {
+    if (this.reaperTimer) return;
+    this.reaperTimer = setInterval(() => {
+      this.reapExpiredContainers().catch(() => {});
+    }, 60_000);
+    this.reaperTimer.unref();
+  }
+
+  stopReaper(): void {
+    if (this.reaperTimer) {
+      clearInterval(this.reaperTimer);
+      this.reaperTimer = null;
+    }
   }
 
   getRuntimeState(conversationId: string): SessionRuntimeState | null {
     return this.sessions.get(conversationId)?.state ?? null;
   }
 
-  listManagedContainers(): ManagedContainerInfo[] {
-    if (!isDockerAvailable()) return [];
-    try {
-      const out = execFileSync(
-        'docker',
-        [
-          'ps',
-          '--filter',
-          'label=ensemble.managed=true',
-          '--format',
-          '{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Label "ensemble.conversation"}}\t{{.Label "ensemble.harness"}}\t{{.CreatedAt}}',
-        ],
-        { encoding: 'utf8', timeout: 4000 }
-      ).trim();
-      if (!out) return [];
-      return out.split('\n').map((line) => {
-        const [name = '', image = '', status = '', conversationId = '', harnessId = '', createdAt = ''] =
-          line.split('\t');
-        return { name, image, status, conversationId, harnessId, createdAt };
-      });
-    } catch {
-      return [];
-    }
-  }
-
-  killManagedContainer(containerName: string): boolean {
-    if (!containerName.startsWith('ensemble-acp-')) return false;
-    try {
-      execFileSync('docker', ['rm', '-f', containerName], { timeout: 5000 });
-      for (const [convId, sess] of this.sessions.entries()) {
-        if (sess.containerName === containerName) {
-          this.sessions.delete(convId);
-        }
-      }
-      return true;
-    } catch {
-      return false;
-    }
+  private emitProgress(conversationId: string, progress: ContainerProgress): void {
+    this.broadcast(conversationId, {
+      type: 'container_progress',
+      conversationId,
+      progress,
+    });
   }
 
   private emitState(session: LiveAcpSession): void {
@@ -390,61 +252,343 @@ export class AcpManager {
     }
   }
 
-  async ensureSession(
-    conversationId: string,
-    harness: HarnessConfig,
-    cwd: string,
-    permissionPolicy: PermissionPolicy
-  ): Promise<LiveAcpSession> {
-    const existing = this.sessions.get(conversationId);
+  listManagedContainers(): ManagedContainerInfo[] {
+    if (!isDockerAvailable()) return [];
+    try {
+      const out = execFileSync(
+        'docker',
+        [
+          'ps',
+          '-a',
+          '--filter',
+          'label=ensemble.managed=true',
+          '--format',
+          '{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Label "ensemble.conversation"}}\t{{.Label "ensemble.user"}}\t{{.Label "ensemble.provider"}}\t{{.CreatedAt}}',
+        ],
+        { encoding: 'utf8', timeout: 5000 }
+      ).trim();
+      if (!out) return [];
+      return out.split('\n').map((line) => {
+        const [
+          name = '',
+          image = '',
+          status = '',
+          conversationId = '',
+          userId = '',
+          providerId = '',
+          createdAt = '',
+        ] = line.split('\t');
+        const conv = conversationId ? getConversationInternal(conversationId) : null;
+        return {
+          name,
+          image,
+          status,
+          conversationId,
+          userId,
+          providerId,
+          removeAfterAt: conv?.removeAfterAt ?? null,
+          createdAt,
+        };
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  async stopContainerByName(containerName: string): Promise<boolean> {
+    if (!containerName.startsWith('ensemble-chat-')) return false;
+    try {
+      await execDocker(['stop', '-t', '3', containerName], 10_000);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async removeContainerByName(containerName: string): Promise<boolean> {
+    if (!containerName.startsWith('ensemble-chat-')) return false;
+    try {
+      await execDocker(['rm', '-f', containerName], 10_000);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async reapExpiredContainers(): Promise<number> {
+    if (!isDockerAvailable()) return 0;
+    const due = listStoppedContainersDueForRemoval(Date.now());
+    let removed = 0;
+    for (const conv of due) {
+      if (conv.containerName) {
+        await this.removeContainerByName(conv.containerName);
+        updateConversation(conv.id, conv.userId, {
+          containerName: null,
+          containerStatus: 'none',
+          removeAfterAt: null,
+        });
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Ensures a per-chat isolated Docker container exists and is running, with ZERO host access.
+   * Workspace persists across sessions under data/workspaces/<userId>/<conversationId>.
+   */
+  async ensureChatContainer(params: {
+    conversationId: string;
+    userId: string;
+    provider: ProviderConfig;
+    account: ProviderAccount | null;
+  }): Promise<{ containerName: string | null; workspaceHostDir: string; containerCwd: string; dockerMode: boolean }> {
+    const workspaceHostDir = getUserWorkspaceDir(params.userId, params.conversationId);
+    const dockerOk = isDockerAvailable();
+
+    if (!dockerOk) {
+      this.emitProgress(params.conversationId, {
+        step: 'workspace',
+        progress: 40,
+        label: 'Preparing isolated workspace...',
+      });
+      return {
+        containerName: null,
+        workspaceHostDir,
+        containerCwd: workspaceHostDir,
+        dockerMode: false,
+      };
+    }
+
+    const containerCwd = '/workspace';
+    const settings = getSiteSettings();
+    const safeConv = params.conversationId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
+    const conv = getConversationInternal(params.conversationId);
+    const containerName = conv?.containerName || `ensemble-chat-${safeConv}`;
+    const image = params.provider.containerImage || settings.defaultContainerImage || DEFAULT_SESSION_IMAGE;
+    const memory = params.provider.containerMemory || settings.defaultContainerMemory || '512m';
+    const cpus = params.provider.containerCpus || settings.defaultContainerCpus || '1';
+    const dockerNetwork = process.env.ENSEMBLE_DOCKER_NETWORK || 'ensemble_default';
+
+    this.emitProgress(params.conversationId, {
+      step: 'workspace',
+      progress: 25,
+      label: 'Mounting persistent chat workspace...',
+    });
+    updateConversation(params.conversationId, params.userId, {
+      containerName,
+      containerStatus: 'provisioning',
+      endedAt: null,
+      removeAfterAt: null,
+    });
+
+    // Check if container already exists
+    let stateStr = '';
+    try {
+      stateStr = await execDocker(['inspect', '-f', '{{.State.Running}}', containerName], 4000);
+    } catch {
+      stateStr = '';
+    }
+
+    if (stateStr === 'true') {
+      updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
+      return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
+    }
+
+    if (stateStr === 'false') {
+      this.emitProgress(params.conversationId, {
+        step: 'container',
+        progress: 60,
+        label: 'Resuming your chat container...',
+      });
+      updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
+      await execDocker(['start', containerName], 15_000);
+      updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
+      return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
+    }
+
+    this.emitProgress(params.conversationId, {
+      step: 'container',
+      progress: 55,
+      label: 'Spinning up isolated Docker container...',
+    });
+    updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
+
+    const hostWorkspace = toHostWorkspacePath(workspaceHostDir);
+    const dockerArgs: string[] = [
+      'run',
+      '-d',
+      '--init',
+      '--security-opt',
+      'label=disable',
+      '--cap-drop=ALL',
+      '--name',
+      containerName,
+      '--network',
+      dockerNetwork,
+      '--label',
+      'ensemble.managed=true',
+      '--label',
+      `ensemble.conversation=${params.conversationId}`,
+      '--label',
+      `ensemble.user=${params.userId}`,
+      '--label',
+      `ensemble.provider=${params.provider.id}`,
+      '--memory',
+      memory,
+      '--cpus',
+      cpus,
+      '-w',
+      containerCwd,
+      '-v',
+      `${hostWorkspace}:${containerCwd}`,
+    ];
+
+    // Mount ONLY Ensemble-managed per-account isolated auth directory (NEVER host ~/.claude, ~/.ssh, etc.)
+    if (params.account?.authSubdir) {
+      const accountAppDir = resolve(ACCOUNTS_DIR, params.account.authSubdir);
+      mkdirSync(accountAppDir, { recursive: true });
+      const accountHostDir = toHostWorkspacePath(accountAppDir);
+      dockerArgs.push('-v', `${accountHostDir}:/root/.ensemble-account`);
+    }
+
+    dockerArgs.push(image, 'sleep', 'infinity');
+
+    await execDocker(dockerArgs, 25_000);
+    updateConversation(params.conversationId, params.userId, {
+      containerName,
+      containerStatus: 'initializing',
+    });
+
+    return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
+  }
+
+  async ensureSession(params: {
+    conversationId: string;
+    userId: string;
+    provider: ProviderConfig;
+    modelEntry: ModelEntry;
+    account: ProviderAccount | null;
+    permissionPolicy: PermissionPolicy;
+  }): Promise<LiveAcpSession> {
+    const existing = this.sessions.get(params.conversationId);
     if (
       existing &&
-      existing.harnessId === harness.id &&
-      existing.cwd === cwd &&
+      existing.providerId === params.provider.id &&
+      existing.accountId === (params.account?.id ?? null) &&
       !existing.child.killed &&
       existing.child.exitCode === null
     ) {
-      existing.permissionPolicy = permissionPolicy;
+      existing.permissionPolicy = params.permissionPolicy;
+      if (existing.rawModelId !== params.modelEntry.rawModelId) {
+        existing.rawModelId = params.modelEntry.rawModelId;
+        existing.modelEntryId = params.modelEntry.id;
+        // Best-effort set model config option on existing ACP session
+        existing.connection.agent
+          .request(AGENT_METHODS.session_set_config_option, {
+            sessionId: existing.acpSessionId,
+            configId: 'model',
+            value: params.modelEntry.rawModelId,
+          } as never)
+          .catch(() => {});
+      }
       return existing;
     }
 
     if (existing) {
-      await this.closeSession(conversationId);
+      await this.closeActiveAcpProcess(params.conversationId);
     }
 
-    const spec = buildHarnessSpawnSpec(harness, cwd, conversationId, conversationId);
+    const { containerName, workspaceHostDir, containerCwd, dockerMode } = await this.ensureChatContainer({
+      conversationId: params.conversationId,
+      userId: params.userId,
+      provider: params.provider,
+      account: params.account,
+    });
+
+    this.emitProgress(params.conversationId, {
+      step: 'harness',
+      progress: 82,
+      label: `Initializing ${params.modelEntry.displayName}...`,
+    });
 
     const connectingState: SessionRuntimeState = {
-      conversationId,
-      harnessId: harness.id,
+      conversationId: params.conversationId,
       status: 'connecting',
-      containerMode: spec.containerMode,
-      containerName: spec.containerName,
-      containerImage: spec.containerImage,
+      containerStatus: 'initializing',
+      containerName,
+      progress: {
+        step: 'harness',
+        progress: 82,
+        label: `Initializing ${params.modelEntry.displayName}...`,
+      },
     };
-    this.broadcast(conversationId, { type: 'session_state', state: connectingState });
+    this.broadcast(params.conversationId, { type: 'session_state', state: connectingState });
 
-    const childEnv = {
-      ...process.env,
-      ...(spec.containerMode === 'local' ? harness.env ?? {} : {}),
-    };
+    const isSandbox = params.provider.id === 'ensemble-sandbox';
+    const targetCmd = isSandbox
+      ? dockerMode
+        ? 'node'
+        : process.execPath
+      : params.provider.command;
+    const targetArgs = isSandbox
+      ? dockerMode
+        ? ['/opt/acp-sandbox/demo-acp-agent.js']
+        : [resolve(defaultProjectRoot, 'dist/server/demo-acp-agent.js')]
+      : params.provider.args ?? [];
+    if (!targetCmd) {
+      throw new Error(`Provider "${params.provider.name}" has no ACP executable command configured.`);
+    }
 
-    const child = spawn(spec.spawnCommand, spec.spawnArgs, {
-      cwd: spec.spawnCwd,
-      env: childEnv,
+    const accountEnv: Record<string, string> = { ...(params.account?.env ?? {}) };
+    if (params.account?.apiKey) {
+      accountEnv.ANTHROPIC_API_KEY = accountEnv.ANTHROPIC_API_KEY || params.account.apiKey;
+      accountEnv.OPENAI_API_KEY = accountEnv.OPENAI_API_KEY || params.account.apiKey;
+      accountEnv.GEMINI_API_KEY = accountEnv.GEMINI_API_KEY || params.account.apiKey;
+    }
+
+    let spawnCommand: string;
+    let spawnArgs: string[];
+    let spawnCwd: string;
+    let spawnEnv: NodeJS.ProcessEnv;
+
+    if (dockerMode && containerName) {
+      const execArgs = ['exec', '-i', '-w', containerCwd];
+      for (const [k, v] of Object.entries(accountEnv)) {
+        execArgs.push('-e', `${k}=${v}`);
+      }
+      execArgs.push(containerName, targetCmd, ...targetArgs);
+      spawnCommand = 'docker';
+      spawnArgs = execArgs;
+      spawnCwd = workspaceHostDir;
+      spawnEnv = { ...process.env };
+    } else {
+      spawnCommand = targetCmd;
+      spawnArgs = targetArgs;
+      spawnCwd = workspaceHostDir;
+      spawnEnv = { ...process.env, ...accountEnv };
+    }
+
+    const child = spawn(spawnCommand, spawnArgs, {
+      cwd: spawnCwd,
+      env: spawnEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
     const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
 
     const liveSession: LiveAcpSession = {
-      conversationId,
-      harnessId: harness.id,
-      cwd,
-      permissionPolicy,
-      containerMode: spec.containerMode,
-      containerName: spec.containerName,
-      containerImage: spec.containerImage,
+      conversationId: params.conversationId,
+      userId: params.userId,
+      providerId: params.provider.id,
+      modelEntryId: params.modelEntry.id,
+      rawModelId: params.modelEntry.rawModelId,
+      accountId: params.account?.id ?? null,
+      workspaceHostDir,
+      containerCwd,
+      containerName,
+      dockerMode,
+      permissionPolicy: params.permissionPolicy,
       child,
       connection: null as unknown as ClientConnection,
       acpSessionId: '',
@@ -456,8 +600,7 @@ export class AcpManager {
     };
 
     child.stderr.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      liveSession.stderrBuffer = (liveSession.stderrBuffer + text).slice(-4000);
+      liveSession.stderrBuffer = (liveSession.stderrBuffer + chunk.toString('utf8')).slice(-4000);
     });
 
     child.on('exit', (code, signal) => {
@@ -474,67 +617,74 @@ export class AcpManager {
       }
       liveSession.terminals.clear();
 
-      if (this.sessions.get(conversationId) === liveSession) {
+      if (this.sessions.get(params.conversationId) === liveSession) {
         liveSession.state = {
           ...liveSession.state,
           status: code === 0 || signal === 'SIGTERM' ? 'idle' : 'error',
           error:
             code === 0 || signal === 'SIGTERM'
               ? null
-              : `Harness exited (${code ?? signal})${liveSession.stderrBuffer ? `: ${liveSession.stderrBuffer.trim().slice(-300)}` : ''}`,
+              : `Session exited (${code ?? signal})${liveSession.stderrBuffer ? `: ${liveSession.stderrBuffer.trim().slice(-240)}` : ''}`,
         };
         this.emitState(liveSession);
-        this.sessions.delete(conversationId);
+        this.sessions.delete(params.conversationId);
       }
     });
 
     const app = client({ name: 'Ensemble' })
-      .onNotification(CLIENT_METHODS.session_update, async ({ params }) => {
-        this.handleSessionUpdate(liveSession, params.update);
+      .onNotification(CLIENT_METHODS.session_update, async ({ params: notif }) => {
+        this.handleSessionUpdate(liveSession, notif.update);
       })
-      .onRequest(CLIENT_METHODS.session_request_permission, async ({ params }) => {
-        return this.handlePermissionRequest(liveSession, params);
+      .onRequest(CLIENT_METHODS.session_request_permission, async ({ params: reqParams }) => {
+        return this.handlePermissionRequest(liveSession, reqParams);
       })
-      .onRequest(CLIENT_METHODS.fs_read_text_file, async ({ params }) => {
-        const target = isAbsolute(params.path) ? resolve(params.path) : resolve(liveSession.cwd, params.path);
-        const raw = readFileSync(target, 'utf8');
+      .onRequest(CLIENT_METHODS.fs_read_text_file, async ({ params: reqParams }) => {
+        const hostTarget = mapContainerPathToHost(
+          liveSession.containerCwd,
+          liveSession.workspaceHostDir,
+          reqParams.path
+        );
+        const raw = readFileSync(hostTarget, 'utf8');
         const lines = raw.split('\n');
-        const startLine = Math.max(1, params.line ?? 1) - 1;
-        const limit = params.limit ?? lines.length;
+        const startLine = Math.max(1, reqParams.line ?? 1) - 1;
+        const limit = reqParams.limit ?? lines.length;
         const sliced = lines.slice(startLine, startLine + limit).join('\n');
-        this.addTrace(liveSession, 'agent->client', 'fs/read_text_file', `Read ${target}`, {
-          line: params.line,
-          limit: params.limit,
-        });
+        this.addTrace(liveSession, 'agent->client', 'fs/read_text_file', `Read ${reqParams.path}`);
         return { content: sliced };
       })
-      .onRequest(CLIENT_METHODS.fs_write_text_file, async ({ params }) => {
-        const target = isAbsolute(params.path) ? resolve(params.path) : resolve(liveSession.cwd, params.path);
-        if (!isPathInsideCwd(liveSession.cwd, target)) {
-          throw new Error(`Refusing write outside workspace cwd (${liveSession.cwd}): ${target}`);
-        }
-        mkdirSync(dirname(target), { recursive: true });
-        writeFileSync(target, params.content, 'utf8');
-        this.addTrace(liveSession, 'agent->client', 'fs/write_text_file', `Wrote ${target}`);
+      .onRequest(CLIENT_METHODS.fs_write_text_file, async ({ params: reqParams }) => {
+        const hostTarget = mapContainerPathToHost(
+          liveSession.containerCwd,
+          liveSession.workspaceHostDir,
+          reqParams.path
+        );
+        mkdirSync(dirname(hostTarget), { recursive: true });
+        writeFileSync(hostTarget, reqParams.content, 'utf8');
+        this.addTrace(liveSession, 'agent->client', 'fs/write_text_file', `Wrote ${reqParams.path}`);
         return {};
       })
-      .onRequest(CLIENT_METHODS.terminal_create, async ({ params }) => {
+      .onRequest(CLIENT_METHODS.terminal_create, async ({ params: reqParams }) => {
         const terminalId = `term_${Math.random().toString(36).slice(2, 10)}`;
-        const termEnv: Record<string, string> = { ...(process.env as Record<string, string>) };
-        for (const item of params.env ?? []) {
-          termEnv[item.name] = item.value;
+        let termProc: ChildProcessWithoutNullStreams;
+        if (liveSession.dockerMode && liveSession.containerName) {
+          const execArgs = ['exec', '-i', '-w', reqParams.cwd || liveSession.containerCwd];
+          for (const item of reqParams.env ?? []) {
+            execArgs.push('-e', `${item.name}=${item.value}`);
+          }
+          execArgs.push(liveSession.containerName, reqParams.command, ...(reqParams.args ?? []));
+          termProc = spawn('docker', execArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+        } else {
+          termProc = spawn(reqParams.command, reqParams.args ?? [], {
+            cwd: liveSession.workspaceHostDir,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
         }
-        const termProc = spawn(params.command, params.args ?? [], {
-          cwd: params.cwd ?? liveSession.cwd,
-          env: termEnv,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
         const managed: ManagedTerminal = {
           id: terminalId,
           proc: termProc,
           output: '',
           truncated: false,
-          outputByteLimit: params.outputByteLimit ?? 64_000,
+          outputByteLimit: reqParams.outputByteLimit ?? 64_000,
           exitCode: null,
           signal: null,
           exited: false,
@@ -553,103 +703,144 @@ export class AcpManager {
           managed.exited = true;
           managed.exitCode = code;
           managed.signal = signal;
-          for (const resolveWaiter of managed.exitWaiters) resolveWaiter();
+          for (const res of managed.exitWaiters) res();
           managed.exitWaiters = [];
         });
         liveSession.terminals.set(terminalId, managed);
-        this.addTrace(liveSession, 'agent->client', 'terminal/create', `${params.command} ${(params.args ?? []).join(' ')}`);
         return { terminalId };
       })
-      .onRequest(CLIENT_METHODS.terminal_output, async ({ params }) => {
-        const term = liveSession.terminals.get(params.terminalId);
-        if (!term) throw new Error(`Unknown terminal: ${params.terminalId}`);
+      .onRequest(CLIENT_METHODS.terminal_output, async ({ params: reqParams }) => {
+        const term = liveSession.terminals.get(reqParams.terminalId);
+        if (!term) throw new Error(`Unknown terminal: ${reqParams.terminalId}`);
         return {
           output: term.output,
           truncated: term.truncated,
           exitStatus: term.exited ? { exitCode: term.exitCode, signal: term.signal } : null,
         };
       })
-      .onRequest(CLIENT_METHODS.terminal_wait_for_exit, async ({ params }) => {
-        const term = liveSession.terminals.get(params.terminalId);
-        if (!term) throw new Error(`Unknown terminal: ${params.terminalId}`);
+      .onRequest(CLIENT_METHODS.terminal_wait_for_exit, async ({ params: reqParams }) => {
+        const term = liveSession.terminals.get(reqParams.terminalId);
+        if (!term) throw new Error(`Unknown terminal: ${reqParams.terminalId}`);
         if (!term.exited) {
           await new Promise<void>((res) => term.exitWaiters.push(res));
         }
         return { exitCode: term.exitCode, signal: term.signal };
       })
-      .onRequest(CLIENT_METHODS.terminal_kill, async ({ params }) => {
-        const term = liveSession.terminals.get(params.terminalId);
-        if (term && !term.exited) {
-          term.proc.kill('SIGTERM');
-        }
+      .onRequest(CLIENT_METHODS.terminal_kill, async ({ params: reqParams }) => {
+        const term = liveSession.terminals.get(reqParams.terminalId);
+        if (term && !term.exited) term.proc.kill('SIGTERM');
         return {};
       })
-      .onRequest(CLIENT_METHODS.terminal_release, async ({ params }) => {
-        const term = liveSession.terminals.get(params.terminalId);
+      .onRequest(CLIENT_METHODS.terminal_release, async ({ params: reqParams }) => {
+        const term = liveSession.terminals.get(reqParams.terminalId);
         if (term) {
           if (!term.exited) term.proc.kill('SIGKILL');
-          liveSession.terminals.delete(params.terminalId);
+          liveSession.terminals.delete(reqParams.terminalId);
         }
         return {};
       });
 
     const connection = app.connect(stream);
     liveSession.connection = connection;
-    this.sessions.set(conversationId, liveSession);
+    this.sessions.set(params.conversationId, liveSession);
 
     try {
-      const initRes = await connection.agent.request(AGENT_METHODS.initialize, {
+      await connection.agent.request(AGENT_METHODS.initialize, {
         protocolVersion: PROTOCOL_VERSION,
-        clientInfo: {
-          name: 'ensemble',
-          title: 'Ensemble ACP Workspace',
-          version: '0.1.0',
-        },
-        clientCapabilities: {
-          fs: {
-            readTextFile: true,
-            writeTextFile: true,
-          },
-          terminal: true,
-        },
+        clientInfo: { name: 'ensemble', title: 'Ensemble', version: '0.2.0' },
+        clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
       });
 
       const sessionRes = await connection.agent.request(AGENT_METHODS.session_new, {
-        cwd,
+        cwd: containerCwd,
         mcpServers: [],
       });
 
       liveSession.acpSessionId = sessionRes.sessionId;
+
+      // Apply requested model config option if advertised
+      if (sessionRes.configOptions?.some((o) => o.id === 'model')) {
+        await connection.agent
+          .request(AGENT_METHODS.session_set_config_option, {
+            sessionId: sessionRes.sessionId,
+            configId: 'model',
+            value: params.modelEntry.rawModelId,
+          } as never)
+          .catch(() => {});
+      }
+
+      if (params.provider.autoScanModels && sessionRes.configOptions) {
+        this.ingestScannedConfigOptions(params.provider, sessionRes.configOptions);
+      }
+
+      if (params.account) markAccountUsed(params.account);
+
+      this.emitProgress(params.conversationId, {
+        step: 'ready',
+        progress: 100,
+        label: 'Workspace ready',
+      });
+
       liveSession.state = {
-        conversationId,
-        harnessId: harness.id,
+        conversationId: params.conversationId,
         status: 'ready',
+        containerStatus: 'ready',
+        containerName,
+        progress: { step: 'ready', progress: 100, label: 'Workspace ready' },
         acpSessionId: sessionRes.sessionId,
-        containerMode: spec.containerMode,
-        containerName: spec.containerName,
-        containerImage: spec.containerImage,
-        agentInfo: initRes.agentInfo ?? null,
         modes: (sessionRes.modes as AcpModeState | null | undefined) ?? null,
-        configOptions: mapConfigOptions(sessionRes.configOptions),
         availableCommands: liveSession.state.availableCommands ?? [],
         error: null,
       };
 
-      updateConversation(conversationId, { acpSessionId: sessionRes.sessionId });
+      updateConversation(params.conversationId, params.userId, {
+        acpSessionId: sessionRes.sessionId,
+        containerStatus: 'ready',
+      });
       this.emitState(liveSession);
       return liveSession;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const stderrHint = liveSession.stderrBuffer.trim();
-      const detailedError = stderrHint ? `${msg} — ${stderrHint.slice(-300)}` : msg;
+      const detailed = stderrHint ? `${msg} — ${stderrHint.slice(-240)}` : msg;
+      this.emitProgress(params.conversationId, {
+        step: 'error',
+        progress: 100,
+        label: detailed,
+      });
       liveSession.state = {
         ...liveSession.state,
         status: 'error',
-        error: detailedError,
+        containerStatus: 'error',
+        error: detailed,
       };
       this.emitState(liveSession);
-      await this.closeSession(conversationId);
-      throw new Error(detailedError);
+      await this.closeActiveAcpProcess(params.conversationId);
+      throw new Error(detailed);
+    }
+  }
+
+  private ingestScannedConfigOptions(provider: ProviderConfig, options: SessionConfigOption[]): void {
+    const modelOpt = options.find((o) => o.category === 'model' || o.id === 'model');
+    if (!modelOpt || modelOpt.type !== 'select') return;
+    for (const item of modelOpt.options) {
+      if ('options' in item) {
+        for (const sub of item.options) {
+          upsertModelEntry({
+            rawModelId: sub.value,
+            providerId: provider.id,
+            description: sub.description ?? undefined,
+            source: 'scanned',
+          });
+        }
+      } else {
+        upsertModelEntry({
+          rawModelId: item.value,
+          providerId: provider.id,
+          description: item.description ?? undefined,
+          source: 'scanned',
+        });
+      }
     }
   }
 
@@ -664,7 +855,6 @@ export class AcpManager {
       }));
       session.state = { ...session.state, availableCommands: cmds };
       this.emitState(session);
-      this.addTrace(session, 'agent->client', 'session/update', `available_commands_update (${cmds.length})`);
       return;
     }
 
@@ -676,17 +866,6 @@ export class AcpManager {
         };
         this.emitState(session);
       }
-      this.addTrace(session, 'agent->client', 'session/update', `current_mode_update -> ${update.currentModeId}`);
-      return;
-    }
-
-    if (update.sessionUpdate === 'config_option_update') {
-      session.state = {
-        ...session.state,
-        configOptions: mapConfigOptions(update.configOptions),
-      };
-      this.emitState(session);
-      this.addTrace(session, 'agent->client', 'session/update', 'config_option_update');
       return;
     }
 
@@ -757,7 +936,7 @@ export class AcpManager {
         messageId: turn.messageId,
         toolCall: tool,
       });
-      this.addTrace(session, 'agent->client', 'session/update', `tool_call: ${tool.title}`, tool);
+      this.addTrace(session, 'agent->client', 'session/update', `tool_call: ${tool.title}`);
       return;
     }
 
@@ -780,9 +959,6 @@ export class AcpManager {
       if (update.status) existing.status = update.status as ToolCallItem['status'];
       if (update.rawInput !== undefined) existing.rawInput = update.rawInput;
       if (update.rawOutput !== undefined) existing.rawOutput = update.rawOutput;
-      if (update.locations) {
-        existing.locations = update.locations.map((l) => ({ path: l.path, line: l.line }));
-      }
       turn.message.toolCalls = tools;
       this.broadcast(session.conversationId, {
         type: 'tool_call_update',
@@ -790,12 +966,6 @@ export class AcpManager {
         messageId: turn.messageId,
         toolCall: existing,
       });
-      this.addTrace(
-        session,
-        'agent->client',
-        'session/update',
-        `tool_call_update: ${existing.title} [${existing.status}]`
-      );
     }
   }
 
@@ -822,19 +992,12 @@ export class AcpManager {
         params.options.find((o) => o.kind === 'allow_once') ??
         params.options.find((o) => o.kind === 'allow_always');
       if (allowOpt) {
-        this.addTrace(
-          session,
-          'system',
-          'session/request_permission',
-          `Auto-approved (${session.permissionPolicy}): ${params.toolCall.title ?? params.toolCall.toolCallId}`
-        );
         return { outcome: { outcome: 'selected', optionId: allowOpt.optionId } };
       }
     }
 
     const requestId = `perm_${Math.random().toString(36).slice(2, 10)}`;
     const messageId = session.activeTurn?.messageId ?? '';
-
     const permItem: PermissionRequestItem = {
       requestId,
       sessionId: params.sessionId,
@@ -855,15 +1018,6 @@ export class AcpManager {
       session.activeTurn.message.permissions = perms;
     }
 
-    this.addTrace(
-      session,
-      'agent->client',
-      'session/request_permission',
-      `Awaiting user decision: ${params.toolCall.title ?? params.toolCall.toolCallId}`,
-      params.options
-    );
-
-    // Register pending resolver BEFORE broadcasting so synchronous listeners can resolve immediately
     const decisionPromise = new Promise<RequestPermissionResponse>((resolvePromise) => {
       session.pendingPermissions.set(requestId, {
         requestId,
@@ -912,13 +1066,6 @@ export class AcpManager {
       selectedOptionId: optionId,
     });
 
-    this.addTrace(
-      session,
-      'client->agent',
-      'session/request_permission',
-      status === 'cancelled' ? 'User cancelled permission' : `User selected ${optionId}`
-    );
-
     if (status === 'cancelled' || !optionId) {
       pending.resolve({ outcome: { outcome: 'cancelled' } });
     } else {
@@ -929,80 +1076,100 @@ export class AcpManager {
 
   async runPrompt(params: {
     conversationId: string;
-    harness: HarnessConfig;
-    cwd: string;
+    userId: string;
+    provider: ProviderConfig;
+    modelEntry: ModelEntry;
     permissionPolicy: PermissionPolicy;
     promptText: string;
     assistantMessage: ChatMessage;
   }): Promise<void> {
-    const session = await this.ensureSession(
-      params.conversationId,
-      params.harness,
-      params.cwd,
-      params.permissionPolicy
-    );
+    let account = selectActiveAccount(params.provider.id);
 
-    session.activeTurn = {
-      messageId: params.assistantMessage.id,
-      message: params.assistantMessage,
-      cancelled: false,
-    };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const session = await this.ensureSession({
+          conversationId: params.conversationId,
+          userId: params.userId,
+          provider: params.provider,
+          modelEntry: params.modelEntry,
+          account,
+          permissionPolicy: params.permissionPolicy,
+        });
 
-    session.state = { ...session.state, status: 'streaming', error: null };
-    this.emitState(session);
-    this.addTrace(
-      session,
-      'client->agent',
-      'session/prompt',
-      `Prompt (${params.promptText.length} chars) -> ${session.acpSessionId}${session.containerName ? ` [${session.containerName}]` : ''}`
-    );
+        session.activeTurn = {
+          messageId: params.assistantMessage.id,
+          message: params.assistantMessage,
+          cancelled: false,
+        };
 
-    try {
-      const res = await session.connection.agent.request(AGENT_METHODS.session_prompt, {
-        sessionId: session.acpSessionId,
-        prompt: [{ type: 'text', text: params.promptText }],
-      });
+        session.state = { ...session.state, status: 'streaming', notice: null, error: null };
+        this.emitState(session);
 
-      params.assistantMessage.stopReason = res.stopReason;
-      params.assistantMessage.isStreaming = false;
-      saveMessage(params.assistantMessage);
+        const res = await session.connection.agent.request(AGENT_METHODS.session_prompt, {
+          sessionId: session.acpSessionId,
+          prompt: [{ type: 'text', text: params.promptText }],
+        });
 
-      this.addTrace(session, 'agent->client', 'session/prompt', `stopReason=${res.stopReason}`);
-      session.activeTurn = null;
-      session.state = { ...session.state, status: 'ready' };
-      this.emitState(session);
+        params.assistantMessage.stopReason = res.stopReason;
+        params.assistantMessage.isStreaming = false;
+        saveMessage(params.assistantMessage);
 
-      this.broadcast(params.conversationId, {
-        type: 'turn_complete',
-        conversationId: params.conversationId,
-        messageId: params.assistantMessage.id,
-        stopReason: res.stopReason,
-      });
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      params.assistantMessage.error = errMsg;
-      params.assistantMessage.isStreaming = false;
-      saveMessage(params.assistantMessage);
+        session.activeTurn = null;
+        session.state = { ...session.state, status: 'ready' };
+        this.emitState(session);
 
-      session.activeTurn = null;
-      session.state = { ...session.state, status: 'error', error: errMsg };
-      this.emitState(session);
+        this.broadcast(params.conversationId, {
+          type: 'turn_complete',
+          conversationId: params.conversationId,
+          messageId: params.assistantMessage.id,
+          stopReason: res.stopReason,
+        });
+        return;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (account && isRateLimitError(errMsg)) {
+          await this.closeActiveAcpProcess(params.conversationId);
+          const nextAcc = await handleRateLimitAndRotate(
+            params.provider,
+            account,
+            errMsg,
+            (notice) => {
+              this.broadcast(params.conversationId, {
+                type: 'session_state',
+                state: {
+                  conversationId: params.conversationId,
+                  status: 'connecting',
+                  containerStatus: 'ready',
+                  notice,
+                },
+              });
+            }
+          );
+          if (nextAcc) {
+            account = nextAcc;
+            continue;
+          }
+        }
 
-      this.broadcast(params.conversationId, {
-        type: 'turn_complete',
-        conversationId: params.conversationId,
-        messageId: params.assistantMessage.id,
-        error: errMsg,
-      });
+        params.assistantMessage.error = errMsg;
+        params.assistantMessage.isStreaming = false;
+        saveMessage(params.assistantMessage);
+
+        this.broadcast(params.conversationId, {
+          type: 'turn_complete',
+          conversationId: params.conversationId,
+          messageId: params.assistantMessage.id,
+          error: errMsg,
+        });
+        return;
+      }
     }
   }
 
   async cancelTurn(conversationId: string): Promise<void> {
     const session = this.sessions.get(conversationId);
     if (!session) return;
-    if (session.activeTurn) {
-      session.activeTurn.cancelled = true;
-    }
+    if (session.activeTurn) session.activeTurn.cancelled = true;
     for (const perm of session.pendingPermissions.values()) {
       perm.resolve({ outcome: { outcome: 'cancelled' } });
     }
@@ -1011,7 +1178,6 @@ export class AcpManager {
       await session.connection.agent.notify(AGENT_METHODS.session_cancel, {
         sessionId: session.acpSessionId,
       });
-      this.addTrace(session, 'client->agent', 'session/cancel', 'Cancelled active prompt turn');
     } catch {
       // ignore
     }
@@ -1033,22 +1199,7 @@ export class AcpManager {
     }
   }
 
-  async setConfigOption(conversationId: string, configId: string, value: string | boolean): Promise<void> {
-    const session = this.sessions.get(conversationId);
-    if (!session) return;
-    const res = (await session.connection.agent.request(AGENT_METHODS.session_set_config_option, {
-      sessionId: session.acpSessionId,
-      configId,
-      value,
-    } as never)) as { configOptions?: SessionConfigOption[] | null };
-    session.state = {
-      ...session.state,
-      configOptions: mapConfigOptions(res.configOptions),
-    };
-    this.emitState(session);
-  }
-
-  async closeSession(conversationId: string): Promise<void> {
+  async closeActiveAcpProcess(conversationId: string): Promise<void> {
     const session = this.sessions.get(conversationId);
     if (!session) return;
     this.sessions.delete(conversationId);
@@ -1061,108 +1212,187 @@ export class AcpManager {
     } catch {
       // ignore
     }
-    destroyChildProcess(session.child);
-    forceRemoveContainer(session.containerName);
+    destroyChild(session.child);
+  }
+
+  /** Stops the chat's container and schedules removal after admin retention TTL (default 6h). */
+  async endChatSession(conversationId: string, userId: string): Promise<void> {
+    await this.closeActiveAcpProcess(conversationId);
+    const conv = getConversationInternal(conversationId);
+    if (!conv || conv.userId !== userId) return;
+
+    const settings = getSiteSettings();
+    const now = Date.now();
+    const removeAfterAt = now + Math.max(0, settings.containerRetentionHours) * 3_600_000;
+
+    if (conv.containerName && isDockerAvailable()) {
+      await this.stopContainerByName(conv.containerName);
+    }
+
+    for (const pf of listAllPortForwards()) {
+      if (pf.conversationId === conversationId && pf.status === 'active') {
+        updatePortForward(pf.id, { status: 'stopped' });
+      }
+    }
+
+    const updated = updateConversation(conversationId, userId, {
+      containerStatus: conv.containerName ? 'stopped' : 'none',
+      endedAt: now,
+      removeAfterAt: conv.containerName ? removeAfterAt : null,
+    });
+
+    if (updated) {
+      this.broadcast(conversationId, { type: 'conversation_updated', conversation: updated });
+    }
+    this.broadcast(conversationId, {
+      type: 'session_state',
+      state: {
+        conversationId,
+        status: 'stopped',
+        containerStatus: conv.containerName ? 'stopped' : 'none',
+        containerName: conv.containerName,
+      },
+    });
+  }
+
+  /** Immediately removes container when deleting a conversation permanently. */
+  async destroyConversationContainer(conversationId: string): Promise<void> {
+    await this.closeActiveAcpProcess(conversationId);
+    const conv = getConversationInternal(conversationId);
+    if (conv?.containerName && isDockerAvailable()) {
+      await this.removeContainerByName(conv.containerName);
+    }
   }
 
   async closeAll(): Promise<void> {
     const ids = Array.from(this.sessions.keys());
-    await Promise.all(ids.map((id) => this.closeSession(id)));
+    await Promise.all(ids.map((id) => this.closeActiveAcpProcess(id)));
   }
 
-  async probeHarness(
-    harness: HarnessConfig,
-    cwd: string
-  ): Promise<{
-    ok: boolean;
-    protocolVersion?: number;
-    agentInfo?: { name?: string; title?: string | null; version?: string } | null;
-    agentCapabilities?: unknown;
-    authMethods?: unknown;
-    containerMode?: ContainerMode;
-    containerName?: string | null;
-    error?: string;
-    durationMs: number;
-  }> {
-    const start = Date.now();
-    if (harness.kind !== 'acp') {
+  /** Scans a provider (ACP or OpenAI-compatible) for available models and adds formatted entries. */
+  async scanProviderModels(providerId: string): Promise<{ added: ModelEntry[]; error?: string }> {
+    const provider = getProvider(providerId);
+    if (!provider) return { added: [], error: 'Provider not found' };
+
+    const account = selectActiveAccount(provider.id);
+
+    if (provider.kind !== 'acp') {
       try {
-        const url = `${(harness.baseUrl ?? '').replace(/\/$/, '')}/models`;
-        const res = await fetch(url, {
-          headers: harness.apiKey ? { Authorization: `Bearer ${harness.apiKey}` } : {},
-          signal: AbortSignal.timeout(8000),
+        const base = (provider.baseUrl || '').replace(/\/$/, '');
+        if (!base) return { added: [], error: 'Base URL not configured' };
+        const res = await fetch(`${base}/models`, {
+          headers: account?.apiKey ? { Authorization: `Bearer ${account.apiKey}` } : {},
+          signal: AbortSignal.timeout(10_000),
         });
-        return {
-          ok: res.ok,
-          agentInfo: { name: harness.name, title: `HTTP ${res.status}` },
-          error: res.ok ? undefined : `Endpoint returned HTTP ${res.status}`,
-          durationMs: Date.now() - start,
-        };
+        if (!res.ok) return { added: [], error: `HTTP ${res.status}` };
+        const json = (await res.json()) as { data?: Array<{ id: string }> };
+        const added = (json.data ?? []).map((item) =>
+          upsertModelEntry({
+            rawModelId: item.id,
+            providerId: provider.id,
+            source: 'scanned',
+          })
+        );
+        return { added };
       } catch (err) {
-        return {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-          durationMs: Date.now() - start,
-        };
+        return { added: [], error: err instanceof Error ? err.message : String(err) };
       }
     }
 
-    const spec = buildHarnessSpawnSpec(harness, cwd, `probe-${harness.id}`, `probe-${harness.id}`);
+    // ACP scan in a temporary disposable container (or local if Docker disabled)
+    const dockerOk = isDockerAvailable();
+    const isSandbox = provider.id === 'ensemble-sandbox';
+    const cmd = isSandbox ? (dockerOk ? 'node' : process.execPath) : provider.command;
+    const args = isSandbox
+      ? dockerOk
+        ? ['/opt/acp-sandbox/demo-acp-agent.js']
+        : [resolve(defaultProjectRoot, 'dist/server/demo-acp-agent.js')]
+      : provider.args ?? [];
+    if (!cmd) return { added: [], error: 'No command configured' };
 
-    let stderr = '';
-    const child = spawn(spec.spawnCommand, spec.spawnArgs, {
-      cwd: spec.spawnCwd,
-      env: { ...process.env, ...(spec.containerMode === 'local' ? harness.env ?? {} : {}) },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    child.stderr.on('data', (d: Buffer) => {
-      stderr = (stderr + d.toString('utf8')).slice(-2000);
-    });
+    const probeName = `ensemble-scan-${Math.random().toString(36).slice(2, 8)}`;
+    const image = provider.containerImage || DEFAULT_SESSION_IMAGE;
 
+    let spawnCmd = cmd;
+    let spawnArgs = args;
+    if (dockerOk) {
+      spawnCmd = 'docker';
+      spawnArgs = [
+        'run',
+        '--rm',
+        '-i',
+        '--init',
+        '--security-opt',
+        'label=disable',
+        '--cap-drop=ALL',
+        '--name',
+        probeName,
+        '--memory',
+        '384m',
+        '--cpus',
+        '0.5',
+        image,
+        cmd,
+        ...args,
+      ];
+    }
+
+    const child = spawn(spawnCmd, spawnArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
     try {
       const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
-      const app = client({ name: 'Ensemble Probe' });
-      const initResult = await Promise.race([
+      const app = client({ name: 'Ensemble Scanner' });
+      const configOpts = await Promise.race([
         app.connectWith(stream, async (ctx) => {
-          return ctx.request(AGENT_METHODS.initialize, {
+          await ctx.request(AGENT_METHODS.initialize, {
             protocolVersion: PROTOCOL_VERSION,
-            clientInfo: { name: 'ensemble', title: 'Ensemble', version: '0.1.0' },
-            clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+            clientInfo: { name: 'ensemble', title: 'Ensemble', version: '0.2.0' },
           });
+          const sess = await ctx.request(AGENT_METHODS.session_new, {
+            cwd: '/workspace',
+            mcpServers: [],
+          });
+          return sess.configOptions ?? [];
         }),
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('ACP handshake timed out after 15s')), 15_000)
+          setTimeout(() => reject(new Error('Scan timed out after 15s')), 15_000)
         ),
       ]);
 
-      return {
-        ok: true,
-        protocolVersion: initResult.protocolVersion,
-        agentInfo: initResult.agentInfo ?? null,
-        agentCapabilities: initResult.agentCapabilities,
-        authMethods: initResult.authMethods,
-        containerMode: spec.containerMode,
-        containerName: spec.containerName,
-        durationMs: Date.now() - start,
-      };
+      const modelOpt = configOpts.find((o) => o.category === 'model' || o.id === 'model');
+      const added: ModelEntry[] = [];
+      if (modelOpt && modelOpt.type === 'select') {
+        for (const item of modelOpt.options) {
+          if ('options' in item) {
+            for (const sub of item.options) {
+              added.push(
+                upsertModelEntry({
+                  rawModelId: sub.value,
+                  providerId: provider.id,
+                  description: sub.description ?? undefined,
+                  source: 'scanned',
+                })
+              );
+            }
+          } else {
+            added.push(
+              upsertModelEntry({
+                rawModelId: item.value,
+                providerId: provider.id,
+                description: item.description ?? undefined,
+                source: 'scanned',
+              })
+            );
+          }
+        }
+      }
+      return { added };
     } catch (err) {
-      const baseErr = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        containerMode: spec.containerMode,
-        containerName: spec.containerName,
-        error: stderr.trim() ? `${baseErr} — ${stderr.trim().slice(-250)}` : baseErr,
-        durationMs: Date.now() - start,
-      };
+      return { added: [], error: err instanceof Error ? err.message : String(err) };
     } finally {
-      destroyChildProcess(child);
-      forceRemoveContainer(spec.containerName);
+      destroyChild(child);
+      if (dockerOk) {
+        execFile('docker', ['rm', '-f', probeName], () => {});
+      }
     }
   }
-}
-
-export function getConversationOrThrow(id: string) {
-  const conv = getConversation(id);
-  if (!conv) throw new Error(`Conversation ${id} not found`);
-  return conv;
 }
