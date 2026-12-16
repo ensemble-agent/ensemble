@@ -297,11 +297,14 @@ db.exec(`
 
 // Normalize any scanned models whose icon_key predates raw-model-first inference
 for (const row of db
-  .prepare("SELECT id, raw_model_id, icon_key FROM models WHERE source = 'scanned'")
-  .all() as Array<{ id: string; raw_model_id: string; icon_key: string }>) {
+  .prepare("SELECT id, raw_model_id, icon_key, provider_group FROM models WHERE source = 'scanned'")
+  .all() as Array<{ id: string; raw_model_id: string; icon_key: string; provider_group: string | null }>) {
   const inferred = inferModelIcon(row.raw_model_id);
   if (inferred !== 'spark' && inferred !== row.icon_key) {
     db.prepare('UPDATE models SET icon_key = ? WHERE id = ?').run(inferred, row.id);
+  }
+  if (row.raw_model_id.startsWith('opencode-go/') && !row.provider_group) {
+    db.prepare('UPDATE models SET provider_group = ? WHERE id = ?').run('OpenCode Go', row.id);
   }
 }
 
@@ -1075,7 +1078,7 @@ export function upsertModelEntry(input: {
   const providerGroup =
     input.providerGroup !== undefined
       ? input.providerGroup?.trim() || null
-      : existing?.providerGroup ?? null;
+      : existing?.providerGroup ?? (input.rawModelId.trim().startsWith('opencode-go/') ? 'OpenCode Go' : null);
 
   db.prepare(
     `INSERT INTO models (

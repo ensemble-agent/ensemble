@@ -925,6 +925,8 @@ export class AcpManager {
       HOME: CONTAINER_ACP_HOME,
       XDG_CONFIG_HOME: `${CONTAINER_ACP_HOME}/.config`,
       XDG_DATA_HOME: `${CONTAINER_ACP_HOME}/.local/share`,
+      XDG_STATE_HOME: `${CONTAINER_ACP_HOME}/.local/state`,
+      XDG_CACHE_HOME: `${CONTAINER_ACP_HOME}/.cache`,
       CLAUDE_CONFIG_DIR: `${CONTAINER_ACP_HOME}/.claude`,
       CODEX_HOME: `${CONTAINER_ACP_HOME}/.codex`,
       GEMINI_HOME: `${CONTAINER_ACP_HOME}/.gemini`,
@@ -1183,7 +1185,7 @@ export class AcpManager {
       .onRequest(CLIENT_METHODS.terminal_create, async ({ params: reqParams }) => {
         const terminalId = `term_${Math.random().toString(36).slice(2, 10)}`;
         let termProc: ChildProcessWithoutNullStreams;
-        const blockedEnv = /^(LD_PRELOAD|LD_LIBRARY_PATH|ENSEMBLE_|ANTHROPIC_|OPENAI_|GEMINI_|CLAUDE_CONFIG_DIR|CODEX_HOME|GEMINI_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME)/i;
+        const blockedEnv = /^(LD_PRELOAD|LD_LIBRARY_PATH|ENSEMBLE_|ANTHROPIC_|OPENAI_|GEMINI_|OPENCODE_|CLAUDE_CONFIG_DIR|CODEX_HOME|GEMINI_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_STATE_HOME|XDG_CACHE_HOME)/i;
         if (liveSession.dockerMode && liveSession.containerName) {
           const safeCwd = validateContainerSubpath(liveSession.containerCwd, reqParams.cwd);
           const execArgs = [
@@ -1426,7 +1428,11 @@ export class AcpManager {
       }
 
       const thoughtOpt = sessionRes.configOptions?.find(
-        (o) => o.category === 'thought_level' || o.id === 'thought_level' || o.id === 'reasoning_effort'
+        (o) =>
+          o.category === 'thought_level' ||
+          o.id === 'thought_level' ||
+          o.id === 'reasoning_effort' ||
+          o.id === 'effort'
       );
       if (thoughtOpt && thoughtOpt.type === 'select') {
         liveSession.thoughtConfigOptionId = thoughtOpt.id;
@@ -1525,20 +1531,46 @@ export class AcpManager {
     return null;
   }
 
+  private extractThinkingLevelsFromConfig(options: SessionConfigOption[]): ThinkingLevel[] | undefined {
+    const thoughtOpt = options.find(
+      (o) =>
+        o.category === 'thought_level' ||
+        o.id === 'thought_level' ||
+        o.id === 'reasoning_effort' ||
+        o.id === 'effort'
+    );
+    if (!thoughtOpt) return undefined;
+    const knownLevels: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'max'];
+    const mapped = this.flattenOptionValues(thoughtOpt)
+      .map((v) => {
+        const lower = v.toLowerCase();
+        if (lower === 'none') return 'off';
+        return lower;
+      })
+      .filter((v): v is ThinkingLevel => knownLevels.includes(v as ThinkingLevel));
+    const deduped = Array.from(new Set(mapped));
+    return deduped.length > 0 ? deduped : undefined;
+  }
+
+  private normalizeReasoningEffort(efforts: unknown): ThinkingLevel[] | undefined {
+    if (!Array.isArray(efforts)) return undefined;
+    const knownLevels: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'max'];
+    const mapped = efforts
+      .filter((x): x is string => typeof x === 'string')
+      .map((x) => {
+        const lower = x.toLowerCase();
+        return lower === 'none' ? 'off' : lower;
+      })
+      .filter((v): v is ThinkingLevel => knownLevels.includes(v as ThinkingLevel));
+    const deduped = Array.from(new Set(mapped));
+    return deduped.length > 0 ? deduped : undefined;
+  }
+
   private ingestScannedConfigOptions(provider: ProviderConfig, options: SessionConfigOption[]): void {
     const modelOpt = options.find((o) => o.category === 'model' || o.id === 'model');
     if (!modelOpt || modelOpt.type !== 'select') return;
 
-    const thoughtOpt = options.find(
-      (o) => o.category === 'thought_level' || o.id === 'thought_level' || o.id === 'reasoning_effort'
-    );
-    const knownLevels: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'max'];
-    const discoveredLevels = thoughtOpt
-      ? this.flattenOptionValues(thoughtOpt)
-          .map((v) => v.toLowerCase() as ThinkingLevel)
-          .filter((v) => knownLevels.includes(v))
-      : [];
-    const scannedThinking = discoveredLevels.length > 0 ? discoveredLevels : undefined;
+    const scannedThinking = this.extractThinkingLevelsFromConfig(options);
 
     for (const item of modelOpt.options) {
       if ('options' in item) {
@@ -2169,6 +2201,12 @@ export class AcpManager {
           : 'https://api.openai.com/v1';
     const base = rawBase || defaultBase;
 
+    const openCodeGroup = /opencode\.ai\/(zen|inference)\/go\b/i.test(base)
+      ? 'OpenCode Go'
+      : /opencode\.ai\/zen\b/i.test(base)
+        ? 'OpenCode Zen'
+        : undefined;
+
     try {
       if (fmt === 'anthropic') {
         const url = base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`;
@@ -2176,18 +2214,38 @@ export class AcpManager {
         if (account.apiKey) headers['x-api-key'] = account.apiKey;
         const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
         if (!res.ok) return { added: [], error: `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}` };
-        const json = (await res.json()) as { data?: Array<{ id: string; display_name?: string }> };
-        const added = (json.data ?? []).map((item) =>
-          upsertModelEntry({
-            rawModelId: item.id,
-            providerId: provider.id,
-            accountId: account.id,
-            displayName: item.display_name || undefined,
-            thinkingLevels: ['off', 'low', 'medium', 'high'],
-            defaultThinkingLevel: 'medium',
-            source: 'scanned',
+        const json = (await res.json()) as {
+          data?: Array<{
+            id: string;
+            name?: string;
+            display_name?: string;
+            description?: string;
+            type?: string;
+            capabilities?: { reasoning?: { effort?: unknown } };
+            api?: Record<string, unknown>;
+          }>;
+        };
+        const added = (json.data ?? [])
+          .filter((item) => {
+            if (item.type === 'embedding') return false;
+            if (item.api && !item.api.messages) return false;
+            return true;
           })
-        );
+          .map((item) =>
+            upsertModelEntry({
+              rawModelId: item.id,
+              providerId: provider.id,
+              accountId: account.id,
+              displayName: item.display_name || item.name || undefined,
+              description: item.description ? item.description.slice(0, 180) : undefined,
+              providerGroup: openCodeGroup,
+              thinkingLevels:
+                this.normalizeReasoningEffort(item.capabilities?.reasoning?.effort) ??
+                ['off', 'low', 'medium', 'high'],
+              defaultThinkingLevel: 'medium',
+              source: 'scanned',
+            })
+          );
         return { added };
       }
 
@@ -2210,6 +2268,7 @@ export class AcpManager {
               accountId: account.id,
               displayName: item.displayName || undefined,
               description: item.description ? item.description.slice(0, 180) : undefined,
+              providerGroup: openCodeGroup,
               thinkingLevels: ['low', 'medium', 'high'],
               defaultThinkingLevel: 'medium',
               source: 'scanned',
@@ -2224,15 +2283,38 @@ export class AcpManager {
       if (account.apiKey) headers.Authorization = `Bearer ${account.apiKey}`;
       const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
       if (!res.ok) return { added: [], error: `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}` };
-      const json = (await res.json()) as { data?: Array<{ id: string }> };
-      const added = (json.data ?? []).map((item) =>
-        upsertModelEntry({
-          rawModelId: item.id,
-          providerId: provider.id,
-          accountId: account.id,
-          source: 'scanned',
+      const json = (await res.json()) as {
+        data?: Array<{
+          id: string;
+          name?: string;
+          description?: string;
+          type?: string;
+          capabilities?: { reasoning?: { effort?: unknown } };
+          api?: Record<string, unknown>;
+        }>;
+      };
+      const added = (json.data ?? [])
+        .filter((item) => {
+          if (item.type === 'embedding') return false;
+          if (item.api && !item.api['chat-completions']) return false;
+          return true;
         })
-      );
+        .map((item) => {
+          const thinkingLevels = this.normalizeReasoningEffort(item.capabilities?.reasoning?.effort);
+          return upsertModelEntry({
+            rawModelId: item.id,
+            providerId: provider.id,
+            accountId: account.id,
+            displayName: item.name || undefined,
+            description: item.description ? item.description.slice(0, 180) : undefined,
+            providerGroup: openCodeGroup,
+            thinkingLevels,
+            defaultThinkingLevel: thinkingLevels?.includes('medium')
+              ? 'medium'
+              : thinkingLevels?.[0],
+            source: 'scanned',
+          });
+        });
       return { added };
     } catch (err) {
       return { added: [], error: err instanceof Error ? err.message : String(err) };
@@ -2370,6 +2452,10 @@ export class AcpManager {
           `${CONTAINER_ACP_HOME}:rw,nosuid,nodev,size=512m,uid=${ACP_UID},gid=${ACP_UID},mode=0700`
         );
         dArgs.push('-e', `HOME=${CONTAINER_ACP_HOME}`);
+        dArgs.push('-e', `XDG_CONFIG_HOME=${CONTAINER_ACP_HOME}/.config`);
+        dArgs.push('-e', `XDG_DATA_HOME=${CONTAINER_ACP_HOME}/.local/share`);
+        dArgs.push('-e', `XDG_STATE_HOME=${CONTAINER_ACP_HOME}/.local/state`);
+        dArgs.push('-e', `XDG_CACHE_HOME=${CONTAINER_ACP_HOME}/.cache`);
         dArgs.push('-e', `CODEX_HOME=${CONTAINER_ACP_HOME}/.codex`);
         dArgs.push('-e', `CLAUDE_CONFIG_DIR=${CONTAINER_ACP_HOME}/.claude`);
         dArgs.push('-e', `GEMINI_HOME=${CONTAINER_ACP_HOME}/.gemini`);
@@ -2421,10 +2507,11 @@ export class AcpManager {
           return sess.configOptions ?? [];
         }),
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Scan timed out after 15s')), 15_000)
+          setTimeout(() => reject(new Error('Scan timed out after 25s')), 25_000)
         ),
       ]);
 
+      const scannedThinking = this.extractThinkingLevelsFromConfig(configOpts);
       const modelOpt = configOpts.find((o) => o.category === 'model' || o.id === 'model');
       const added: ModelEntry[] = [];
       if (modelOpt && modelOpt.type === 'select') {
@@ -2436,6 +2523,7 @@ export class AcpManager {
                   rawModelId: sub.value,
                   providerId: provider.id,
                   description: sub.description ?? undefined,
+                  thinkingLevels: scannedThinking,
                   source: 'scanned',
                 })
               );
@@ -2446,6 +2534,7 @@ export class AcpManager {
                 rawModelId: item.value,
                 providerId: provider.id,
                 description: item.description ?? undefined,
+                thinkingLevels: scannedThinking,
                 source: 'scanned',
               })
             );

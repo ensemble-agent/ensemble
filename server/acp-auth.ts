@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -39,7 +39,7 @@ interface InternalFlow {
     values?: Record<string, unknown>;
     input?: string;
     callbackUrl?: string;
-  }) => void;
+  }) => void | Promise<void>;
   cleanup?: () => void;
 }
 
@@ -129,6 +129,12 @@ export function syncAccountHomePermissions(account: ProviderAccount): string {
   return dir;
 }
 
+export function isOpenCodeProvider(provider: ProviderConfig): boolean {
+  const regId = (provider.registryAgentId || mapProviderToRegistryAgentId(provider) || provider.id || '').toLowerCase();
+  const cmd = (provider.command || '').trim().toLowerCase();
+  return regId.includes('opencode') || cmd === 'opencode' || cmd.endsWith('/opencode');
+}
+
 export function resolveProviderCommandForHost(provider: ProviderConfig): {
   command: string;
   args: string[];
@@ -200,7 +206,11 @@ function formatSpawnError(err: unknown, command: string): Error {
 }
 
 async function ensureProviderInstalledForAuth(provider: ProviderConfig): Promise<ProviderConfig> {
-  if (provider.id === 'ensemble-sandbox' || provider.installedToolDir) {
+  if (
+    provider.id === 'ensemble-sandbox' ||
+    provider.installedToolDir ||
+    process.env.ENSEMBLE_DISABLE_DOCKER === '1'
+  ) {
     return provider;
   }
   const cmd = provider.command || '';
@@ -255,10 +265,16 @@ export function buildIsolatedAccountEnv(
 ): NodeJS.ProcessEnv {
   const accountHome = resolveAccountHomeDir(account);
   const configHome = resolve(accountHome, '.config');
+  const dataHome = resolve(accountHome, '.local/share');
+  const stateHome = resolve(accountHome, '.local/state');
+  const cacheHome = resolve(accountHome, '.cache');
   const claudeDir = resolve(accountHome, '.claude');
   const codexDir = resolve(accountHome, '.codex');
   const geminiDir = resolve(accountHome, '.gemini');
   mkdirSync(configHome, { recursive: true });
+  mkdirSync(dataHome, { recursive: true });
+  mkdirSync(stateHome, { recursive: true });
+  mkdirSync(cacheHome, { recursive: true });
   mkdirSync(claudeDir, { recursive: true });
   mkdirSync(codexDir, { recursive: true });
   mkdirSync(geminiDir, { recursive: true });
@@ -271,7 +287,9 @@ export function buildIsolatedAccountEnv(
     ...buildSafeBaseProcessEnv(),
     HOME: accountHome,
     XDG_CONFIG_HOME: configHome,
-    XDG_DATA_HOME: resolve(accountHome, '.local/share'),
+    XDG_DATA_HOME: dataHome,
+    XDG_STATE_HOME: stateHome,
+    XDG_CACHE_HOME: cacheHome,
     CLAUDE_CONFIG_DIR: claudeDir,
     CODEX_HOME: codexDir,
     GEMINI_HOME: geminiDir,
@@ -300,6 +318,7 @@ function inferEnvVarNamesFromAuthMethod(
       ? (meta['api-key'] as Record<string, unknown>)
       : undefined;
   const providerHint = String(apiKeyMeta?.provider || `${id} ${name}`).toLowerCase();
+  if (providerHint.includes('opencode')) return ['OPENCODE_API_KEY'];
   if (providerHint.includes('openai') || providerHint.includes('codex')) return ['OPENAI_API_KEY'];
   if (providerHint.includes('anthropic') || providerHint.includes('claude')) return ['ANTHROPIC_API_KEY'];
   if (providerHint.includes('gemini') || providerHint.includes('google')) return ['GEMINI_API_KEY'];
@@ -327,9 +346,13 @@ export function normalizeAuthMethods(raw: unknown): AcpAuthMethodInfo[] {
         ? (meta['api-key'] as Record<string, unknown>)
         : undefined;
     const isApiKeyMethod = Boolean(apiKeyMeta) || /(^|[-_])api[-_]?key$/i.test(obj.id);
+    const descText = typeof obj.description === 'string' ? obj.description : '';
+    const isTerminalHint =
+      obj.id === 'opencode-login' ||
+      /run\s+`?opencode auth login`?/i.test(descText);
 
     const type: AcpAuthMethodInfo['type'] =
-      obj.type === 'terminal' || (!obj.type && terminalMeta)
+      obj.type === 'terminal' || (!obj.type && (terminalMeta || isTerminalHint))
         ? 'terminal'
         : obj.type === 'env_var' || isApiKeyMethod
           ? 'env_var'
@@ -368,7 +391,9 @@ export function normalizeAuthMethods(raw: unknown): AcpAuthMethodInfo[] {
     const termArgs = rawArgs.filter((x): x is string => typeof x === 'string');
     const shellCommand = termCmd
       ? [termCmd, ...termArgs].join(' ').trim()
-      : null;
+      : isTerminalHint
+        ? 'opencode auth login'
+        : null;
 
     out.push({
       id: obj.id,
@@ -380,6 +405,7 @@ export function normalizeAuthMethods(raw: unknown): AcpAuthMethodInfo[] {
       envVarNames: envVarNames && envVarNames.length > 0 ? envVarNames : undefined,
       link: typeof obj.link === 'string' ? obj.link : null,
       shellCommand,
+      isShellFallback: isTerminalHint ? true : undefined,
     });
   }
   return out;
@@ -510,19 +536,29 @@ export function getServerAuthPresetMethods(provider: ProviderConfig): AcpAuthMet
   } else if (key.includes('opencode')) {
     presets.push(
       {
+        id: 'opencode-api-key',
+        name: 'OpenCode Go / Zen API Key',
+        description:
+          'Connect OpenCode Go ($10/mo subscription) or OpenCode Zen using your OPENCODE_API_KEY.',
+        type: 'env_var',
+        envVarNames: ['OPENCODE_API_KEY'],
+        link: 'https://opencode.ai/auth',
+      },
+      {
         id: 'opencode-cli-login',
         name: 'OpenCode Auth Login (CLI)',
-        description: 'Configure provider OAuth or credentials interactively using `opencode auth login`.',
+        description:
+          'Run `opencode auth login` interactively to connect OpenCode Go, OpenCode Zen, or other providers.',
         type: 'terminal',
         isShellFallback: true,
         shellCommand: deriveDefaultShellCommand(provider),
       },
       {
         id: 'opencode-api-keys',
-        name: 'Provider API Keys',
-        description: 'Set OpenAI, Anthropic, or OpenRouter API keys for OpenCode.',
+        name: 'External Provider API Keys',
+        description: 'Set OpenAI, Anthropic, OpenRouter, or Gemini API keys for OpenCode.',
         type: 'env_var',
-        envVarNames: ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY'],
+        envVarNames: ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY'],
       }
     );
   } else if (key.includes('gemini')) {
@@ -690,11 +726,98 @@ export function mergeAuthMethods(
     if (seen.has(preset.id)) continue;
     // Do not duplicate generic OAuth/agent preset if discovered methods already include an agent flow
     if (preset.type === 'agent' && out.some((m) => m.type === 'agent')) continue;
+    // Do not duplicate OpenCode CLI login if ACP discovery already returned opencode-login
+    if (preset.id === 'opencode-cli-login' && seen.has('opencode-login')) continue;
     seen.add(preset.id);
     out.push(preset);
   }
 
+  // Surface OpenCode Go / Zen API key option first for OpenCode
+  if (isOpenCodeProvider(provider)) {
+    out.sort((a, b) => {
+      const rank = (id: string) =>
+        id === 'opencode-api-key' ? 0 : id === 'opencode-login' || id === 'opencode-cli-login' ? 1 : id === 'custom-cli-shell' ? 9 : 5;
+      return rank(a.id) - rank(b.id);
+    });
+  }
+
   return out;
+}
+
+async function inspectOpenCodeAuth(
+  provider: ProviderConfig,
+  account: ProviderAccount
+): Promise<{ authState: AcpAuthState; authAccounts: AcpAuthAccountInfo[] }> {
+  const accounts: AcpAuthAccountInfo[] = [];
+  const seen = new Set<string>();
+  const addAcc = (label: string, description: string) => {
+    const key = label.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    accounts.push({ label, description, active: true });
+  };
+
+  const env = account.env ?? {};
+  if (env.OPENCODE_API_KEY) {
+    addAcc('OpenCode Go / Zen', 'Connected via OPENCODE_API_KEY');
+  }
+  for (const key of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY'] as const) {
+    if (env[key]) {
+      addAcc(key.replace(/_API_KEY$/, ''), `Connected via ${key}`);
+    }
+  }
+
+  const accountHome = resolveAccountHomeDir(account);
+  const authJsonPath = resolve(accountHome, '.local/share/opencode/auth.json');
+  if (existsSync(authJsonPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(authJsonPath, 'utf8')) as Record<string, unknown>;
+      for (const provId of Object.keys(parsed)) {
+        const pretty =
+          provId === 'opencode-go'
+            ? 'OpenCode Go'
+            : provId === 'opencode'
+              ? 'OpenCode Zen'
+              : provId;
+        addAcc(pretty, 'Saved in opencode auth.json');
+      }
+    } catch {
+      // ignore malformed auth.json
+    }
+  }
+
+  try {
+    const { command } = resolveProviderCommandForHost(provider);
+    const isoEnv = buildIsolatedAccountEnv(account);
+    const stdout = await new Promise<string>((resolveOut) => {
+      execFile(command, ['auth', 'list'], { env: isoEnv, cwd: accountHome, timeout: 4000 }, (err, out) => {
+        resolveOut(err ? '' : out || '');
+      });
+    });
+    const clean = stripVTControlCharacters(stdout);
+    if (clean && !/no authenticated integrations/i.test(clean)) {
+      for (const line of clean.split('\n').map((l) => l.trim()).filter(Boolean)) {
+        if (/^(provider|integrations?|─+|=+)$/i.test(line)) continue;
+        const firstToken = line.split(/\s{2,}|\t|\|/)[0]?.trim();
+        if (firstToken && firstToken.length <= 48) {
+          const pretty =
+            firstToken.toLowerCase() === 'opencode-go'
+              ? 'OpenCode Go'
+              : firstToken.toLowerCase() === 'opencode'
+                ? 'OpenCode Zen'
+                : firstToken;
+          addAcc(pretty, 'Connected via opencode auth');
+        }
+      }
+    }
+  } catch {
+    // ignore CLI check failures
+  }
+
+  return {
+    authState: accounts.length > 0 ? 'authenticated' : 'unauthenticated',
+    authAccounts: accounts,
+  };
 }
 
 function destroyProc(child: ChildProcessWithoutNullStreams): void {
@@ -789,8 +912,14 @@ export async function discoverAccountAuth(accountId: string): Promise<{
             }));
           }
         } catch {
-          // Some ACP v1 servers do not implement auth/status; fall back to unknown/not_required
-          authState = initRes.authMethods?.length ? 'unknown' : 'not_required';
+          // Some ACP v1 servers do not implement auth/status; fall back to provider-specific check or unknown
+          if (isOpenCodeProvider(readyProvider)) {
+            const oc = await inspectOpenCodeAuth(readyProvider, account);
+            authState = oc.authState;
+            authAccounts = oc.authAccounts;
+          } else {
+            authState = initRes.authMethods?.length ? 'unknown' : 'not_required';
+          }
         }
 
         return {
@@ -945,12 +1074,15 @@ function runEnvVarLogin(
       return;
     }
     const nextEnv: Record<string, string> = { ...(account.env ?? {}) };
+    const genericApiKeyVars = new Set(['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'API_KEY']);
     let primaryApiKey: string | undefined;
     for (const key of vars) {
       const val = payload.values?.[key];
       if (typeof val === 'string' && val.trim()) {
         nextEnv[key] = val.trim();
-        if (!primaryApiKey) primaryApiKey = val.trim();
+        if (!primaryApiKey && genericApiKeyVars.has(key)) {
+          primaryApiKey = val.trim();
+        }
       }
     }
     entry.state.elicitationForm = null;
@@ -1391,7 +1523,7 @@ export async function respondToAuthFlow(
     }
   }
 
-  entry.respond?.(payload);
+  await entry.respond?.(payload);
   return entry.state;
 }
 
@@ -1463,6 +1595,27 @@ export async function logoutAccountAuth(accountId: string): Promise<ProviderAcco
     }
   }
 
+  if (provider && isOpenCodeProvider(provider)) {
+    const accountHome = resolveAccountHomeDir(account);
+    const authJsonPath = resolve(accountHome, '.local/share/opencode/auth.json');
+    if (existsSync(authJsonPath)) {
+      rmSync(authJsonPath, { force: true });
+    }
+    const cleanedEnv = { ...(account.env ?? {}) };
+    for (const key of ['OPENCODE_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY']) {
+      delete cleanedEnv[key];
+    }
+    return upsertProviderAccount({
+      id: account.id,
+      providerId: account.providerId,
+      label: account.label,
+      authState: 'unauthenticated',
+      authAccounts: [],
+      apiKey: '',
+      env: cleanedEnv,
+    });
+  }
+
   return upsertProviderAccount({
     id: account.id,
     providerId: account.providerId,
@@ -1505,23 +1658,33 @@ export function getAccountCredentialEnvForContainer(account: ProviderAccount): C
   const fmt = account.apiFormat;
   const cleanBase = account.baseUrl?.trim() || undefined;
 
+  const hasHarnessOnlyEnvKey = Boolean(
+    customEnv.OPENCODE_API_KEY ||
+      customEnv.OPENROUTER_API_KEY ||
+      customEnv.DASHSCOPE_API_KEY ||
+      customEnv.MISTRAL_API_KEY ||
+      customEnv.GH_TOKEN
+  );
+
   const anthropicApiKey =
     customEnv.ANTHROPIC_API_KEY ||
-    (fmt === 'anthropic' || !fmt ? account.apiKey : undefined) ||
+    (fmt === 'anthropic' || (!fmt && !hasHarnessOnlyEnvKey) ? account.apiKey : undefined) ||
     undefined;
   const openaiApiKey =
     customEnv.OPENAI_API_KEY ||
-    (fmt === 'openai-compatible' || !fmt ? account.apiKey : undefined) ||
+    (fmt === 'openai-compatible' || (!fmt && !hasHarnessOnlyEnvKey) ? account.apiKey : undefined) ||
     undefined;
   const geminiApiKey =
     customEnv.GEMINI_API_KEY ||
-    (fmt === 'gemini' || !fmt ? account.apiKey : undefined) ||
+    (fmt === 'gemini' || (!fmt && !hasHarnessOnlyEnvKey) ? account.apiKey : undefined) ||
     undefined;
 
   const env: Record<string, string> = {
     HOME: CONTAINER_ACP_HOME,
     XDG_CONFIG_HOME: `${CONTAINER_ACP_HOME}/.config`,
     XDG_DATA_HOME: `${CONTAINER_ACP_HOME}/.local/share`,
+    XDG_STATE_HOME: `${CONTAINER_ACP_HOME}/.local/state`,
+    XDG_CACHE_HOME: `${CONTAINER_ACP_HOME}/.cache`,
     CLAUDE_CONFIG_DIR: `${CONTAINER_ACP_HOME}/.claude`,
     CODEX_HOME: `${CONTAINER_ACP_HOME}/.codex`,
     GEMINI_HOME: `${CONTAINER_ACP_HOME}/.gemini`,

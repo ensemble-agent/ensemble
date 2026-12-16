@@ -176,6 +176,11 @@ export async function handleGatewayHttp(req: IncomingMessage, res: ServerRespons
   const queryStr = targetSearch.toString();
   const targetUrl = `${baseUrl}${subPath}${queryStr ? `?${queryStr}` : ''}`;
 
+  // OpenCode Go / Zen gateways require a stable per-conversation session header
+  if (/^https:\/\/([^/]+\.)?opencode\.ai(\/|$)/i.test(baseUrl) && !outHeaders.has('x-opencode-session')) {
+    outHeaders.set('x-opencode-session', entry.conversationId);
+  }
+
   try {
     const body = await readRawBody(req);
     const upstreamRes = await fetch(targetUrl, {

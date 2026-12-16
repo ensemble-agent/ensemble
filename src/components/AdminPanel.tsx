@@ -346,6 +346,14 @@ export function AdminPanel({
     if (isShellMode) return;
     if (activeAuthFlow.phase === 'completed' || activeAuthFlow.phase === 'failed') {
       void loadAll();
+      if (activeAuthFlow.phase === 'completed') {
+        const prov = providers.find((p) => p.id === activeAuthFlow.providerId);
+        if (prov?.autoScanModels) {
+          void adminScanProviderModels(prov.id)
+            .then(() => Promise.all([loadAll(), onModelsUpdated()]))
+            .catch(() => {});
+        }
+      }
       return;
     }
     const timer = window.setInterval(async () => {
@@ -357,7 +365,7 @@ export function AdminPanel({
       }
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [activeAuthFlow, loadAll]);
+  }, [activeAuthFlow, loadAll, providers, onModelsUpdated]);
 
   const handleInstallRegistryAgent = async (agentId: string) => {
     setInstallingAgentId(agentId);
@@ -1359,6 +1367,44 @@ export function AdminPanel({
 
                     {currentProvider.id === 'ensemble-sandbox' ? (
                       <div className="mb-4 space-y-2.5 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="text-[var(--cgpt-text-muted)]">Quick presets:</span>
+                          {[
+                            {
+                              label: 'OpenCode Go',
+                              apiFormat: 'openai-compatible' as ApiFormat,
+                              baseUrl: 'https://opencode.ai/zen/go/v1',
+                            },
+                            {
+                              label: 'OpenAI',
+                              apiFormat: 'openai-compatible' as ApiFormat,
+                              baseUrl: 'https://api.openai.com/v1',
+                            },
+                            {
+                              label: 'Anthropic',
+                              apiFormat: 'anthropic' as ApiFormat,
+                              baseUrl: 'https://api.anthropic.com',
+                            },
+                            {
+                              label: 'Gemini',
+                              apiFormat: 'gemini' as ApiFormat,
+                              baseUrl: 'https://generativelanguage.googleapis.com',
+                            },
+                          ].map((preset) => (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              onClick={() => {
+                                setAccLabel(preset.label);
+                                setAccApiFormat(preset.apiFormat);
+                                setAccBaseUrl(preset.baseUrl);
+                              }}
+                              className="rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/70 px-2.5 py-0.5 text-[11px] font-medium text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
                         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                           <input
                             value={accLabel}
@@ -2293,6 +2339,11 @@ export function AdminPanel({
                           'bash'
                         }
                         onSaved={async () => {
+                          const prov = providers.find((p) => p.id === activeAuthFlow.providerId);
+                          if (prov?.autoScanModels) {
+                            await adminScanProviderModels(prov.id).catch(() => {});
+                            await onModelsUpdated();
+                          }
                           await loadAll();
                           setActiveAuthFlow((prev) =>
                             prev

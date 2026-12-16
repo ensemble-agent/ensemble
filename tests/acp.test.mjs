@@ -1528,3 +1528,128 @@ test('AcpManager exposes mid-turn snapshots, running status events, and non-stuc
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
   }
 });
+
+test('OpenCode auth normalization, OPENCODE_API_KEY isolation, and OpenCode Go gateway x-opencode-session header work end-to-end', async () => {
+  const ocProvider = getProvider('opencode-acp');
+  assert.ok(ocProvider);
+
+  // opencode-login advertised by OpenCode ACP without type must resolve to terminal shell, not no-op agent RPC
+  const normalized = normalizeAuthMethods([
+    {
+      id: 'opencode-login',
+      name: 'Login with opencode',
+      description: 'Run `opencode auth login` in the terminal',
+    },
+  ]);
+  assert.equal(normalized.length, 1);
+  assert.equal(normalized[0].type, 'terminal');
+  assert.equal(normalized[0].isShellFallback, true);
+  assert.equal(normalized[0].shellCommand, 'opencode auth login');
+
+  // Merged methods expose OpenCode Go / Zen API Key first without duplicating terminal login
+  const merged = mergeAuthMethods(normalized, ocProvider);
+  assert.equal(merged[0].id, 'opencode-api-key');
+  assert.deepEqual(merged[0].envVarNames, ['OPENCODE_API_KEY']);
+  assert.equal(merged.filter((m) => m.id === 'opencode-cli-login').length, 0);
+  assert.ok(merged.some((m) => m.id === 'opencode-login' && m.type === 'terminal'));
+
+  const acc = upsertProviderAccount({
+    id: `acc_oc_go_${Date.now()}`,
+    providerId: ocProvider.id,
+    label: 'OpenCode Go Test Account',
+    priority: 1,
+  });
+
+  try {
+    const flow = await startAccountLoginFlow(acc.id, 'opencode-api-key');
+    assert.equal(flow.phase, 'waiting_user');
+    assert.equal(flow.elicitationForm?.fields[0]?.name, 'OPENCODE_API_KEY');
+
+    const completed = await respondToAuthFlow(flow.flowId, {
+      action: 'accept',
+      values: { OPENCODE_API_KEY: 'oc-go-secret-key-123' },
+    });
+    assert.equal(completed?.phase, 'completed');
+
+    const saved = getProviderAccount(acc.id, true);
+    assert.equal(saved?.env?.OPENCODE_API_KEY, 'oc-go-secret-key-123');
+    assert.ok(!saved?.apiKey, 'OPENCODE_API_KEY must not be copied into generic OpenAI/Anthropic apiKey');
+
+    const creds = getAccountCredentialEnvForContainer(saved);
+    assert.ok(creds.env.XDG_STATE_HOME?.endsWith('/.local/state'));
+    assert.ok(creds.env.XDG_CACHE_HOME?.endsWith('/.cache'));
+    assert.equal(creds.env.OPENCODE_API_KEY, 'oc-go-secret-key-123');
+    assert.ok(creds.secretKeys.includes('OPENCODE_API_KEY'));
+    assert.equal(creds.gatewayCreds.openaiApiKey, undefined);
+    assert.equal(creds.gatewayCreds.anthropicApiKey, undefined);
+    assert.equal(creds.gatewayCreds.geminiApiKey, undefined);
+
+    const isoEnv = buildIsolatedAccountEnv(saved);
+    assert.ok(isoEnv.XDG_STATE_HOME);
+    assert.ok(isoEnv.XDG_CACHE_HOME);
+
+    // Logout clears OPENCODE_API_KEY cleanly
+    const loggedOut = await logoutAccountAuth(acc.id);
+    assert.equal(loggedOut.authState, 'unauthenticated');
+    const afterLogout = getProviderAccount(acc.id, true);
+    assert.equal(afterLogout?.env?.OPENCODE_API_KEY, undefined);
+
+    // Gateway injects x-opencode-session header for opencode.ai endpoints
+    const { createServer } = await import('node:http');
+    let seenSessionHeader = null;
+    let seenAuthHeader = null;
+    const mockOpenCode = createServer((req, res) => {
+      seenSessionHeader = req.headers['x-opencode-session'] ?? null;
+      seenAuthHeader = req.headers.authorization ?? null;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((r) => mockOpenCode.listen(0, '127.0.0.1', r));
+    const mockPort = mockOpenCode.address().port;
+
+    const gwMod = await import('../dist/server/secret-gateway.js');
+    const convId = `conv_oc_go_${Date.now()}`;
+    const tok = gwMod.registerSessionGateway({
+      conversationId: convId,
+      userId: 'u_test',
+      openaiApiKey: 'oc-go-direct-key',
+      openaiBaseUrl: 'https://opencode.ai/zen/go/v1',
+    });
+    const origFetch = globalThis.fetch;
+    let capturedUrl = '';
+    globalThis.fetch = async (url, init) => {
+      capturedUrl = String(url);
+      return origFetch(`http://127.0.0.1:${mockPort}/chat/completions`, {
+        method: init?.method,
+        headers: init?.headers,
+        body: init?.body,
+      });
+    };
+    try {
+      const gwServer = createServer((req, res) => {
+        void gwMod.handleGatewayHttp(req, res);
+      });
+      await new Promise((r) => gwServer.listen(0, '127.0.0.1', r));
+      const gwPort = gwServer.address().port;
+      try {
+        const res = await origFetch(`http://127.0.0.1:${gwPort}/api/gateway/${tok}/openai/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [] }),
+        });
+        assert.equal(res.status, 200);
+        assert.equal(capturedUrl, 'https://opencode.ai/zen/go/v1/chat/completions');
+        assert.equal(seenSessionHeader, convId);
+        assert.equal(seenAuthHeader, 'Bearer oc-go-direct-key');
+      } finally {
+        gwServer.close();
+        gwMod.revokeConversationGateways(convId);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      mockOpenCode.close();
+    }
+  } finally {
+    deleteProviderAccount(acc.id);
+  }
+});

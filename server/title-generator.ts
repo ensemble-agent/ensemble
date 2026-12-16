@@ -68,17 +68,20 @@ async function callHttpTitle(
   const fmt = account?.apiFormat || (provider.kind === 'anthropic' ? 'anthropic' : 'openai-compatible');
   const rawBase = (account?.baseUrl || provider.baseUrl || '').trim().replace(/\/$/, '');
   const apiKey = account?.apiKey || '';
+  const isOpenCodeEndpoint = /^https:\/\/([^/]+\.)?opencode\.ai(\/|$)/i.test(rawBase);
 
   if (fmt === 'anthropic') {
     const base = rawBase || 'https://api.anthropic.com';
     const url = base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    };
+    if (isOpenCodeEndpoint) headers['x-opencode-session'] = `title-${Date.now()}`;
     const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
+      headers,
       body: JSON.stringify({
         model: rawModelId,
         max_tokens: 40,
@@ -118,6 +121,7 @@ async function callHttpTitle(
   const endpoint = base.endsWith('/v1') ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  if (isOpenCodeEndpoint) headers['x-opencode-session'] = `title-${Date.now()}`;
   const res = await fetch(endpoint, {
     method: 'POST',
     headers,

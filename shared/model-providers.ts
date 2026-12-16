@@ -32,6 +32,11 @@ const BRAND_CASING: Record<string, string> = {
   grok: 'Grok',
   glm: 'GLM',
   kimi: 'Kimi',
+  minimax: 'MiniMax',
+  mimo: 'MiMo',
+  nemotron: 'Nemotron',
+  longcat: 'LongCat',
+  hy4: 'HY4',
 };
 
 export interface ModelProviderGroup {
@@ -163,11 +168,12 @@ export function resolveModelProviderGroup(model: {
   if (custom) {
     const slug = custom.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'custom';
     const matchedIcon = matchModelIconText(custom) ?? model.iconKey;
+    const order = slug === 'opencode-go' ? 85 : slug === 'opencode-zen' ? 88 : 500;
     return {
       key: `custom:${slug}`,
       label: custom,
       iconKey: matchedIcon,
-      order: 500,
+      order,
     };
   }
 

@@ -123,6 +123,7 @@ export async function runDirectApiTurn(params: {
 
     try {
       const apiKey = account?.apiKey ?? '';
+      const isOpenCodeEndpoint = /^https:\/\/([^/]+\.)?opencode\.ai(\/|$)/i.test(baseUrl);
 
       if (provider.kind === 'anthropic') {
         const budgetByLevel: Record<string, number> = {
@@ -133,13 +134,17 @@ export async function runDirectApiTurn(params: {
           max: 32768,
         };
         const thinkingBudget = effectiveThinking ? budgetByLevel[effectiveThinking] : undefined;
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        };
+        if (isOpenCodeEndpoint) {
+          headers['x-opencode-session'] = conversationId;
+        }
         const res = await fetch(`${baseUrl}/v1/messages`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': apiKey,
-            'anthropic-version': '2023-06-01',
-          },
+          headers,
           body: JSON.stringify({
             model: modelEntry.rawModelId,
             max_tokens: thinkingBudget ? Math.max(4096, thinkingBudget + 4096) : 4096,
@@ -186,6 +191,7 @@ export async function runDirectApiTurn(params: {
         const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+        if (isOpenCodeEndpoint) headers['x-opencode-session'] = conversationId;
 
         const apiMessages = [
           ...(modelEntry.systemPrompt ? [{ role: 'system', content: modelEntry.systemPrompt }] : []),

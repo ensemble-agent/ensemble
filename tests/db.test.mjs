@@ -232,6 +232,18 @@ test('Encrypted credentials and model specs persist safely in SQLite', () => {
   assert.ok(userModels.some((m) => m.id === 'model-ensemble-sandbox-pro' && Array.isArray(m.thinkingLevels)));
   assert.ok(userModels.some((m) => m.id === model.id && m.providerGroup === 'OpenAI Custom'));
 
+  const ocGoModel = upsertModelEntry({
+    rawModelId: 'opencode-go/deepseek-v4-pro',
+    providerId: 'opencode-acp',
+    enabled: true,
+  });
+  assert.equal(ocGoModel.iconKey, 'deepseek');
+  assert.equal(ocGoModel.providerGroup, 'OpenCode Go');
+  const ocGoGroup = resolveModelProviderGroup(ocGoModel);
+  assert.equal(ocGoGroup.label, 'OpenCode Go');
+  assert.equal(ocGoGroup.iconKey, 'opencode');
+  db.prepare('DELETE FROM models WHERE id = ?').run(ocGoModel.id);
+
   assert.equal(getSiteSettings().ensembleMcpEnabled, true);
   assert.equal(getSiteSettings().modelPickerSplitByProvider, true);
   const updatedSettings = updateSiteSettings({ modelPickerSplitByProvider: false });
