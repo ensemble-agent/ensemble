@@ -16,6 +16,7 @@ import type {
   ProviderAccount,
   ProviderConfig,
 } from '../shared/types.js';
+import { installRegistryAgent, mapProviderToRegistryAgentId } from './acp-registry.js';
 import { nodeReadableToWeb, nodeWritableToWeb } from './stream-utils.js';
 import {
   ACCOUNTS_DIR,
@@ -88,6 +89,37 @@ export function resolveProviderCommandForHost(provider: ProviderConfig): {
     throw new Error(`Provider "${provider.name}" has no command configured.`);
   }
   return { command, args: provider.args ?? [] };
+}
+
+function formatSpawnError(err: unknown, command: string): Error {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'ENOENT') {
+    return new Error(
+      `ACP binary "${command}" is not installed. Install it from the ACP Registry tab or configure the command path.`
+    );
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+async function ensureProviderInstalledForAuth(provider: ProviderConfig): Promise<ProviderConfig> {
+  if (provider.id === 'ensemble-sandbox' || provider.installedToolDir) {
+    return provider;
+  }
+  const cmd = provider.command || '';
+  const looksUninstalledBuiltin =
+    (cmd === 'agy' || cmd === 'gemini' || cmd === 'opencode' || cmd === 'npx') &&
+    mapProviderToRegistryAgentId(provider) !== null;
+  if (looksUninstalledBuiltin) {
+    const regId = mapProviderToRegistryAgentId(provider);
+    if (regId && regId !== 'npx' && (cmd === 'agy' || cmd === 'opencode')) {
+      try {
+        return await installRegistryAgent(regId);
+      } catch {
+        // Fall through to spawn attempt with clean error handling
+      }
+    }
+  }
+  return provider;
 }
 
 export function buildIsolatedAccountEnv(
@@ -226,16 +258,26 @@ export async function discoverAccountAuth(accountId: string): Promise<{
     };
   }
 
-  const { command, args } = resolveProviderCommandForHost(provider);
+  const readyProvider = await ensureProviderInstalledForAuth(provider);
+  const { command, args } = resolveProviderCommandForHost(readyProvider);
   const env = buildIsolatedAccountEnv(account);
   const cwd = resolveAccountHomeDir(account);
 
   const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let rejectSpawn!: (err: Error) => void;
+  const spawnErrorPromise = new Promise<never>((_res, rej) => {
+    rejectSpawn = rej;
+  });
+  child.on('error', (err) => rejectSpawn(formatSpawnError(err, command)));
+  child.stdin.on('error', () => {
+    // Ignore EPIPE when child fails to spawn
+  });
   try {
     const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
     const app = client({ name: 'Ensemble Auth Probe' });
 
     const probeResult = await Promise.race([
+      spawnErrorPromise,
       app.connectWith(stream, async (ctx) => {
         const initRes = await ctx.request(AGENT_METHODS.initialize, {
           protocolVersion: PROTOCOL_VERSION,
@@ -358,12 +400,13 @@ export async function startAccountLoginFlow(
     }
   }, AUTH_FLOW_TTL_MS).unref();
 
+  const readyProvider = await ensureProviderInstalledForAuth(provider);
   if (chosenMethod.type === 'env_var') {
     runEnvVarLogin(entry, account, chosenMethod);
   } else if (chosenMethod.type === 'terminal') {
-    runTerminalLogin(entry, provider, account, chosenMethod);
+    runTerminalLogin(entry, readyProvider, account, chosenMethod);
   } else {
-    runAcpAuthenticateLogin(entry, provider, account, chosenMethod);
+    runAcpAuthenticateLogin(entry, readyProvider, account, chosenMethod);
   }
 
   // Give the flow 250ms to surface initial elicitation/URL before returning
@@ -465,6 +508,13 @@ function runTerminalLogin(
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
+  child.on('error', (err) => {
+    entry.state.phase = 'failed';
+    entry.state.error = formatSpawnError(err, command).message;
+  });
+  child.stdin.on('error', () => {
+    // ignore broken pipe on failed spawn
+  });
 
   entry.state.phase = 'waiting_user';
   entry.state.needsCodeInput = true;
@@ -531,6 +581,20 @@ function runAcpAuthenticateLogin(
 
   const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
   entry.cleanup = () => destroyProc(child);
+
+  let rejectSpawn: ((err: Error) => void) | null = null;
+  const spawnFailed = new Promise<never>((_res, rej) => {
+    rejectSpawn = rej;
+  });
+  child.on('error', (err) => {
+    const formatted = formatSpawnError(err, command);
+    entry.state.phase = 'failed';
+    entry.state.error = formatted.message;
+    rejectSpawn?.(formatted);
+  });
+  child.stdin.on('error', () => {
+    // ignore broken pipe on failed spawn
+  });
 
   child.stderr.on('data', (buf: Buffer) => {
     const text = buf.toString('utf8');
@@ -608,7 +672,9 @@ function runAcpAuthenticateLogin(
           });
         });
 
-      await app.connectWith(stream, async (ctx) => {
+      await Promise.race([
+        spawnFailed,
+        app.connectWith(stream, async (ctx) => {
         await ctx.request(AGENT_METHODS.initialize, {
           protocolVersion: PROTOCOL_VERSION,
           clientInfo: { name: 'ensemble', title: 'Ensemble Auth', version: '0.3.0' },
@@ -649,7 +715,8 @@ function runAcpAuthenticateLogin(
             lastError: null,
           });
         }
-      });
+      }),
+      ]);
 
       entry.state.phase = 'completed';
       entry.state.message = 'Authenticated successfully.';
@@ -735,6 +802,12 @@ export async function logoutAccountAuth(accountId: string): Promise<ProviderAcco
       const env = buildIsolatedAccountEnv(account);
       const cwd = resolveAccountHomeDir(account);
       const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+      child.on('error', () => {
+        // ignore missing binary on logout
+      });
+      child.stdin.on('error', () => {
+        // ignore broken pipe
+      });
       try {
         const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
         const app = client({ name: 'Ensemble Logout' });

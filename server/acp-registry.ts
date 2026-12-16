@@ -155,6 +155,18 @@ async function downloadAndVerify(url: string, destFile: string, expectedSha256?:
   }
 }
 
+const PROVIDER_TO_REGISTRY_ID: Record<string, string> = {
+  'antigravity-acp': 'antigravity-acp',
+  'claude-code-acp': 'claude-acp',
+  'opencode-acp': 'opencode',
+  'codex-acp': 'codex-acp',
+};
+
+export function mapProviderToRegistryAgentId(provider: ProviderConfig): string | null {
+  if (provider.registryAgentId) return provider.registryAgentId;
+  return PROVIDER_TO_REGISTRY_ID[provider.id] ?? null;
+}
+
 export async function installRegistryAgent(agentId: string): Promise<ProviderConfig> {
   const agents = await fetchRawRegistryAgents(true);
   const agent = agents.find((a) => a.id === agentId);
@@ -226,9 +238,16 @@ export async function installRegistryAgent(agentId: string): Promise<ProviderCon
     throw new Error(`No supported distribution for platform ${process.platform}/${process.arch}`);
   }
 
-  // Upsert provider record cleanly (match built-in IDs if applicable, otherwise registry-<id>)
+  // Upsert provider record cleanly (match built-in IDs/aliases if applicable, otherwise registry-<id>)
+  const builtinAlias: Record<string, string> = {
+    'claude-acp': 'claude-code-acp',
+    opencode: 'opencode-acp',
+  };
   const existing = listProviders().find(
-    (p) => p.registryAgentId === agent.id || p.id === agent.id
+    (p) =>
+      p.registryAgentId === agent.id ||
+      p.id === agent.id ||
+      (builtinAlias[agent.id] ? p.id === builtinAlias[agent.id] : false)
   );
   const providerId = existing?.id ?? `reg-${safeId}`;
 

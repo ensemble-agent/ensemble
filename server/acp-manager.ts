@@ -587,6 +587,9 @@ export class AcpManager {
       env: spawnEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    child.stdin.on('error', () => {
+      // Ignore broken pipe if child exits early
+    });
 
     const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
 
@@ -614,6 +617,19 @@ export class AcpManager {
 
     child.stderr.on('data', (chunk: Buffer) => {
       liveSession.stderrBuffer = (liveSession.stderrBuffer + chunk.toString('utf8')).slice(-4000);
+    });
+
+    child.on('error', (err) => {
+      const msg = (err as NodeJS.ErrnoException).code === 'ENOENT'
+        ? `ACP binary "${spawnCommand}" not found. Install this agent from the Admin -> ACP Registry tab.`
+        : err.message;
+      liveSession.stderrBuffer = (liveSession.stderrBuffer + `\n${msg}`).slice(-4000);
+      liveSession.state = {
+        ...liveSession.state,
+        status: 'error',
+        error: msg,
+      };
+      this.emitState(liveSession);
     });
 
     child.on('exit', (code, signal) => {
@@ -712,6 +728,16 @@ export class AcpManager {
         };
         termProc.stdout.on('data', appendOutput);
         termProc.stderr.on('data', appendOutput);
+        termProc.stdin.on('error', () => {
+          // ignore broken pipe
+        });
+        termProc.on('error', (err) => {
+          appendOutput(Buffer.from(`\nProcess error: ${err.message}\n`, 'utf8'));
+          managed.exited = true;
+          managed.exitCode = 1;
+          for (const res of managed.exitWaiters) res();
+          managed.exitWaiters = [];
+        });
         termProc.on('exit', (code, signal) => {
           managed.exited = true;
           managed.exitCode = code;
@@ -1377,10 +1403,27 @@ export class AcpManager {
     }
 
     const child = spawn(spawnCmd, spawnArgs, { env: spawnEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    let rejectScanSpawn!: (err: Error) => void;
+    const scanSpawnErr = new Promise<never>((_res, rej) => {
+      rejectScanSpawn = rej;
+    });
+    child.on('error', (err) => {
+      rejectScanSpawn(
+        new Error(
+          (err as NodeJS.ErrnoException).code === 'ENOENT'
+            ? `ACP binary "${spawnCmd}" is not installed yet.`
+            : err.message
+        )
+      );
+    });
+    child.stdin.on('error', () => {
+      // ignore broken pipe
+    });
     try {
       const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
       const app = client({ name: 'Ensemble Scanner' });
       const configOpts = await Promise.race([
+        scanSpawnErr,
         app.connectWith(stream, async (ctx) => {
           await ctx.request(AGENT_METHODS.initialize, {
             protocolVersion: PROTOCOL_VERSION,

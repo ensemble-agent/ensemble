@@ -12,10 +12,14 @@ const {
   createConversation,
   createUser,
   db,
+  deleteProvider,
+  deleteProviderAccount,
   deleteUserConversation,
   getModelEntry,
   getProvider,
   getProviderAccount,
+  upsertProvider,
+  upsertProviderAccount,
 } = await import('../dist/server/db.js');
 const {
   buildIsolatedAccountEnv,
@@ -197,5 +201,38 @@ test('listRegistryCatalog filters official ACP agents and detects supported plat
     assert.equal(filtered[0].supportedOnCurrentPlatform, true);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('discoverAccountAuth and startAccountLoginFlow handle missing ACP binary (ENOENT) without crashing', async () => {
+  const pid = `prov_missing_${Date.now()}`;
+  upsertProvider({
+    id: pid,
+    name: 'Missing Binary ACP',
+    kind: 'acp',
+    command: 'nonexistent-acp-binary-xyz',
+    args: ['acp'],
+  });
+  const acc = upsertProviderAccount({
+    id: `acc_missing_${Date.now()}`,
+    providerId: pid,
+    label: 'Missing Account',
+    priority: 1,
+  });
+
+  try {
+    await assert.rejects(
+      () => discoverAccountAuth(acc.id),
+      /not installed/i
+    );
+
+    const flow = await startAccountLoginFlow(acc.id);
+    await new Promise((r) => setTimeout(r, 100));
+    const latest = getAuthFlow(flow.flowId) || flow;
+    assert.equal(latest.phase, 'failed');
+    assert.match(latest.error || '', /not installed/i);
+  } finally {
+    deleteProviderAccount(acc.id);
+    deleteProvider(pid);
   }
 });

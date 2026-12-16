@@ -372,6 +372,7 @@ export function AdminPanel({
 
   const handleAddAccount = async (startOAuth = false) => {
     if (!currentProvider) return;
+    setAuthFeedback(null);
     const label =
       accLabel.trim() || `${currentProvider.kind === 'acp' ? 'OAuth Account' : 'Account'} ${providerAccounts.length + 1}`;
     const env: Record<string, string> = {};
@@ -381,21 +382,25 @@ export function AdminPanel({
         env[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
       }
     }
-    const created = await adminSaveAccount({
-      providerId: currentProvider.id,
-      label,
-      priority: Number(accPriority) || 1,
-      apiKey: accApiKey.trim() || undefined,
-      env: Object.keys(env).length > 0 ? env : undefined,
-    });
-    setAccLabel('');
-    setAccPriority((p) => p + 1);
-    setAccApiKey('');
-    setAccEnvText('');
-    setShowManualCreds(false);
-    await loadAll();
-    if (startOAuth && currentProvider.kind === 'acp') {
-      await handleStartLogin(created);
+    try {
+      const created = await adminSaveAccount({
+        providerId: currentProvider.id,
+        label,
+        priority: Number(accPriority) || 1,
+        apiKey: accApiKey.trim() || undefined,
+        env: Object.keys(env).length > 0 ? env : undefined,
+      });
+      setAccLabel('');
+      setAccPriority((p) => p + 1);
+      setAccApiKey('');
+      setAccEnvText('');
+      setShowManualCreds(false);
+      await loadAll();
+      if (startOAuth && currentProvider.kind === 'acp') {
+        await handleStartLogin(created);
+      }
+    } catch (err) {
+      setAuthFeedback(err instanceof Error ? err.message : 'Failed to create or authenticate account.');
     }
   };
 
