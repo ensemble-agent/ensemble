@@ -17,6 +17,8 @@ const {
   deleteProviderAccount,
   deleteUserConversation,
   deleteUserMessagesFrom,
+  getModelEntry,
+  getProviderAccount,
   getSiteSettings,
   getUserConversation,
   listUserConversations,
@@ -27,7 +29,7 @@ const {
   upsertProvider,
   upsertProviderAccount,
 } = await import('../dist/server/db.js');
-const { hashPassword, verifyPassword } = await import('../dist/server/auth.js');
+const { decryptSecret, encryptSecret, hashPassword, verifyPassword } = await import('../dist/server/auth.js');
 const { formatModelDisplayName, inferModelIcon } = await import('../dist/server/model-utils.js');
 const { handleRateLimitAndRotate, refreshExpiredRateLimits, selectActiveAccount } = await import('../dist/server/account-rotator.js');
 
@@ -159,5 +161,45 @@ test('Provider account rotation switches with delay on rate limit and switches b
 
   deleteProviderAccount(acc1.id);
   deleteProviderAccount(acc2.id);
+  deleteProvider(pid);
+});
+
+test('Encrypted credentials and model specs persist safely in SQLite', () => {
+  const secret = 'sk-test-secret-123456';
+  const encrypted = encryptSecret(secret);
+  assert.ok(encrypted.startsWith('enc:v1:'));
+  assert.notEqual(encrypted, secret);
+  assert.equal(decryptSecret(encrypted), secret);
+
+  const pid = `prov_sec_${Date.now()}`;
+  upsertProvider({ id: pid, name: 'Encrypted Provider', kind: 'openai' });
+
+  const acc = upsertProviderAccount({
+    id: `acc_sec_${Date.now()}`,
+    providerId: pid,
+    label: 'Encrypted Account',
+    apiKey: secret,
+    env: { CUSTOM_TOKEN: 'tok-xyz' },
+  });
+
+  const rawRow = db.prepare('SELECT api_key, env_json FROM provider_accounts WHERE id = ?').get(acc.id);
+  assert.ok(rawRow.api_key.startsWith('enc:v1:'), 'API key must be encrypted at rest');
+  assert.ok(rawRow.env_json.startsWith('enc:v1:'), 'Account env JSON must be encrypted at rest');
+
+  const unmasked = getProviderAccount(acc.id, true);
+  assert.equal(unmasked?.apiKey, secret);
+  assert.equal(unmasked?.env?.CUSTOM_TOKEN, 'tok-xyz');
+
+  const model = upsertModelEntry({
+    rawModelId: 'gpt-4o-mini',
+    providerId: pid,
+    systemPrompt: 'Always respond concisely.',
+    temperature: 0.4,
+  });
+  const loadedModel = getModelEntry(model.id);
+  assert.equal(loadedModel?.systemPrompt, 'Always respond concisely.');
+  assert.equal(loadedModel?.temperature, 0.4);
+
+  deleteProviderAccount(acc.id);
   deleteProvider(pid);
 });

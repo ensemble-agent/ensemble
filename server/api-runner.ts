@@ -66,6 +66,8 @@ export async function runDirectApiTurn(params: {
             model: modelEntry.rawModelId,
             max_tokens: 4096,
             stream: true,
+            system: modelEntry.systemPrompt || undefined,
+            temperature: modelEntry.temperature ?? undefined,
             messages: history.map((m) => ({ role: m.role, content: m.content })),
           }),
           signal: controller.signal,
@@ -92,13 +94,19 @@ export async function runDirectApiTurn(params: {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
+        const apiMessages = [
+          ...(modelEntry.systemPrompt ? [{ role: 'system', content: modelEntry.systemPrompt }] : []),
+          ...history.map((m) => ({ role: m.role, content: m.content })),
+        ];
+
         const res = await fetch(url, {
           method: 'POST',
           headers,
           body: JSON.stringify({
             model: modelEntry.rawModelId,
             stream: true,
-            messages: history.map((m) => ({ role: m.role, content: m.content })),
+            temperature: modelEntry.temperature ?? undefined,
+            messages: apiMessages,
           }),
           signal: controller.signal,
         });

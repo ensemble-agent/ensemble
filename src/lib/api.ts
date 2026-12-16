@@ -1,4 +1,9 @@
 import type {
+  AcpAuthAccountInfo,
+  AcpAuthFlowState,
+  AcpAuthMethodInfo,
+  AcpAuthState,
+  AcpRegistryAgent,
   ChatMessage,
   Conversation,
   ManagedContainerInfo,
@@ -292,6 +297,83 @@ export async function adminUpdateUserRole(id: string, role: UserRole): Promise<U
     body: JSON.stringify({ role }),
   });
   return data.user;
+}
+
+// ---- Admin ACP Registry & Account Auth ----
+export async function adminFetchRegistry(query = ''): Promise<AcpRegistryAgent[]> {
+  const url = query
+    ? `/api/admin/registry?q=${encodeURIComponent(query)}`
+    : '/api/admin/registry';
+  const data = await apiFetch<{ agents: AcpRegistryAgent[] }>(url);
+  return data.agents;
+}
+
+export function adminInstallRegistryAgent(
+  agentId: string
+): Promise<{ provider: ProviderConfig; scannedModels: number }> {
+  return apiFetch(`/api/admin/registry/${encodeURIComponent(agentId)}/install`, {
+    method: 'POST',
+  });
+}
+
+export function adminUninstallRegistryAgent(providerId: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/registry/${encodeURIComponent(providerId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function adminDiscoverAccountAuth(accountId: string): Promise<{
+  account: ProviderAccount;
+  authState: AcpAuthState;
+  authMethods: AcpAuthMethodInfo[];
+  authAccounts: AcpAuthAccountInfo[];
+}> {
+  return apiFetch(`/api/admin/accounts/${encodeURIComponent(accountId)}/auth/discover`, {
+    method: 'POST',
+  });
+}
+
+export async function adminStartAccountLogin(
+  accountId: string,
+  methodId?: string
+): Promise<AcpAuthFlowState> {
+  const data = await apiFetch<{ flow: AcpAuthFlowState }>(
+    `/api/admin/accounts/${encodeURIComponent(accountId)}/auth/login`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ methodId }),
+    }
+  );
+  return data.flow;
+}
+
+export async function adminPollAuthFlow(flowId: string): Promise<AcpAuthFlowState> {
+  const data = await apiFetch<{ flow: AcpAuthFlowState }>(
+    `/api/admin/auth/flows/${encodeURIComponent(flowId)}`
+  );
+  return data.flow;
+}
+
+export async function adminRespondAuthFlow(
+  flowId: string,
+  payload: { action: 'accept' | 'decline'; values?: Record<string, unknown>; input?: string }
+): Promise<AcpAuthFlowState> {
+  const data = await apiFetch<{ flow: AcpAuthFlowState }>(
+    `/api/admin/auth/flows/${encodeURIComponent(flowId)}/respond`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.flow;
+}
+
+export async function adminLogoutAccount(accountId: string): Promise<ProviderAccount> {
+  const data = await apiFetch<{ account: ProviderAccount }>(
+    `/api/admin/accounts/${encodeURIComponent(accountId)}/auth/logout`,
+    { method: 'POST' }
+  );
+  return data.account;
 }
 
 // Client preview helper mirroring server model-utils

@@ -61,6 +61,18 @@ import { AcpManager, isDockerAvailable } from './acp-manager.js';
 import { cancelApiTurn, runDirectApiTurn } from './api-runner.js';
 import { refreshExpiredRateLimits } from './account-rotator.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
+import {
+  installRegistryAgent,
+  listRegistryCatalog,
+  uninstallRegistryAgent,
+} from './acp-registry.js';
+import {
+  discoverAccountAuth,
+  getAuthFlow,
+  logoutAccountAuth,
+  respondToAuthFlow,
+  startAccountLoginFlow,
+} from './acp-auth.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3001);
@@ -521,6 +533,82 @@ app.post('/api/admin/accounts/:id/reset', requireAuth, requireAdmin, (req, res) 
 
 app.delete('/api/admin/accounts/:id', requireAuth, requireAdmin, (req, res) => {
   res.json({ ok: deleteProviderAccount(String(req.params.id)) });
+});
+
+// ---- Admin ACP Registry & Account Auth Flows ----
+app.get('/api/admin/registry', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const agents = await listRegistryCatalog(q);
+    res.json({ agents });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to fetch ACP Registry' });
+  }
+});
+
+app.post('/api/admin/registry/:agentId/install', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const provider = await installRegistryAgent(String(req.params.agentId));
+    const scan = await acpManager.scanProviderModels(provider.id).catch(() => ({ added: [] }));
+    res.json({ provider, scannedModels: scan.added.length });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Install failed' });
+  }
+});
+
+app.delete('/api/admin/registry/:providerId', requireAuth, requireAdmin, (req, res) => {
+  uninstallRegistryAgent(String(req.params.providerId));
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/accounts/:id/auth/discover', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const result = await discoverAccountAuth(String(req.params.id));
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Auth probe failed' });
+  }
+});
+
+app.post('/api/admin/accounts/:id/auth/login', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const methodId = typeof req.body?.methodId === 'string' ? req.body.methodId : undefined;
+    const flow = await startAccountLoginFlow(String(req.params.id), methodId);
+    res.json({ flow });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to start sign-in' });
+  }
+});
+
+app.get('/api/admin/auth/flows/:flowId', requireAuth, requireAdmin, (req, res) => {
+  const flow = getAuthFlow(String(req.params.flowId));
+  if (!flow) {
+    res.status(404).json({ error: 'Sign-in flow expired or not found' });
+    return;
+  }
+  res.json({ flow });
+});
+
+app.post('/api/admin/auth/flows/:flowId/respond', requireAuth, requireAdmin, (req, res) => {
+  const flow = respondToAuthFlow(String(req.params.flowId), {
+    action: req.body?.action === 'decline' ? 'decline' : 'accept',
+    values: req.body?.values,
+    input: typeof req.body?.input === 'string' ? req.body.input : undefined,
+  });
+  if (!flow) {
+    res.status(404).json({ error: 'Sign-in flow expired or not found' });
+    return;
+  }
+  res.json({ flow });
+});
+
+app.post('/api/admin/accounts/:id/auth/logout', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const account = await logoutAccountAuth(String(req.params.id));
+    res.json({ account });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Logout failed' });
+  }
 });
 
 app.get('/api/admin/models', requireAuth, requireAdmin, (_req, res) => {

@@ -5,6 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AccountStatus,
+  AcpAuthAccountInfo,
+  AcpAuthMethodInfo,
+  AcpAuthState,
   ChatMessage,
   ContainerLifecycleStatus,
   Conversation,
@@ -20,6 +23,7 @@ import type {
   UserRole,
 } from '../shared/types.js';
 import { formatModelDisplayName, inferModelIcon } from './model-utils.js';
+import { decryptSecret, encryptSecret } from './auth.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const oneUp = resolve(__dirname, '..');
@@ -28,11 +32,13 @@ export const defaultProjectRoot = process.env.ENSEMBLE_PROJECT_ROOT || repoRoot;
 export const DATA_DIR = resolve(process.env.ENSEMBLE_DATA_DIR || resolve(defaultProjectRoot, 'data'));
 export const WORKSPACES_DIR = resolve(DATA_DIR, 'workspaces');
 export const ACCOUNTS_DIR = resolve(DATA_DIR, 'accounts');
+export const TOOLS_DIR = resolve(DATA_DIR, 'tools');
 export const DEFAULT_SESSION_IMAGE = process.env.ENSEMBLE_SESSION_IMAGE || 'ensemble-acp-session:latest';
 
 mkdirSync(DATA_DIR, { recursive: true });
 mkdirSync(WORKSPACES_DIR, { recursive: true });
 mkdirSync(ACCOUNTS_DIR, { recursive: true });
+mkdirSync(TOOLS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(resolve(DATA_DIR, 'ensemble.db'));
 
@@ -228,6 +234,14 @@ ensureColumn('conversations', 'remove_after_at', 'INTEGER');
 ensureColumn('messages', 'user_id', "TEXT NOT NULL DEFAULT 'legacy'");
 ensureColumn('messages', 'model_entry_id', 'TEXT');
 ensureColumn('messages', 'model_display_name', 'TEXT');
+ensureColumn('providers', 'registry_agent_id', 'TEXT');
+ensureColumn('providers', 'registry_version', 'TEXT');
+ensureColumn('providers', 'installed_tool_dir', 'TEXT');
+ensureColumn('provider_accounts', 'auth_state', "TEXT DEFAULT 'unknown'");
+ensureColumn('provider_accounts', 'auth_methods_json', 'TEXT');
+ensureColumn('provider_accounts', 'auth_accounts_json', 'TEXT');
+ensureColumn('models', 'system_prompt', 'TEXT');
+ensureColumn('models', 'temperature', 'REAL');
 
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
@@ -417,6 +431,14 @@ function seedDefaults(): void {
       now
     );
   }
+
+  // Seed default sandbox account so admins can test ACP auth/status/login right away
+  mkdirSync(resolve(ACCOUNTS_DIR, 'acc-sandbox-primary'), { recursive: true });
+  db.prepare(
+    `INSERT OR IGNORE INTO provider_accounts (
+      id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
+    ) VALUES ('acc-sandbox-primary', 'ensemble-sandbox', 'Sandbox Account 1', 1, 'acc-sandbox-primary', 'active', 'authenticated', ?, ?)`
+  ).run(now, now);
 }
 
 seedDefaults();
@@ -582,6 +604,9 @@ function mapProvider(r: Record<string, unknown>): ProviderConfig {
     command: r.command ? String(r.command) : undefined,
     args: r.args_json ? (JSON.parse(String(r.args_json)) as string[]) : undefined,
     baseUrl: r.base_url ? String(r.base_url) : undefined,
+    registryAgentId: r.registry_agent_id ? String(r.registry_agent_id) : null,
+    registryVersion: r.registry_version ? String(r.registry_version) : null,
+    installedToolDir: r.installed_tool_dir ? String(r.installed_tool_dir) : null,
     autoScanModels: Boolean(r.auto_scan_models),
     lastScannedAt: r.last_scanned_at ? Number(r.last_scanned_at) : null,
     rateLimitSwitchDelaySeconds: Number(r.rate_limit_switch_delay_seconds),
@@ -616,6 +641,9 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
     command: input.command !== undefined ? input.command : existing?.command,
     args: input.args !== undefined ? input.args : existing?.args,
     baseUrl: input.baseUrl !== undefined ? input.baseUrl : existing?.baseUrl,
+    registryAgentId: input.registryAgentId !== undefined ? input.registryAgentId : existing?.registryAgentId ?? null,
+    registryVersion: input.registryVersion !== undefined ? input.registryVersion : existing?.registryVersion ?? null,
+    installedToolDir: input.installedToolDir !== undefined ? input.installedToolDir : existing?.installedToolDir ?? null,
     autoScanModels: input.autoScanModels ?? existing?.autoScanModels ?? false,
     lastScannedAt: input.lastScannedAt !== undefined ? input.lastScannedAt : existing?.lastScannedAt ?? null,
     rateLimitSwitchDelaySeconds:
@@ -632,10 +660,11 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
   db.prepare(
     `INSERT INTO providers (
       id, name, kind, description, command, args_json, base_url,
+      registry_agent_id, registry_version, installed_tool_dir,
       auto_scan_models, last_scanned_at, rate_limit_switch_delay_seconds,
       container_image, container_memory, container_cpus,
       enabled, built_in, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       kind = excluded.kind,
@@ -643,6 +672,9 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
       command = excluded.command,
       args_json = excluded.args_json,
       base_url = excluded.base_url,
+      registry_agent_id = excluded.registry_agent_id,
+      registry_version = excluded.registry_version,
+      installed_tool_dir = excluded.installed_tool_dir,
       auto_scan_models = excluded.auto_scan_models,
       last_scanned_at = excluded.last_scanned_at,
       rate_limit_switch_delay_seconds = excluded.rate_limit_switch_delay_seconds,
@@ -659,6 +691,9 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
     merged.command ?? null,
     merged.args ? JSON.stringify(merged.args) : null,
     merged.baseUrl ?? null,
+    merged.registryAgentId ?? null,
+    merged.registryVersion ?? null,
+    merged.installedToolDir ?? null,
     merged.autoScanModels ? 1 : 0,
     merged.lastScannedAt ?? null,
     merged.rateLimitSwitchDelaySeconds,
@@ -687,7 +722,8 @@ function maskKey(val: string | null): string | undefined {
 }
 
 function mapAccount(r: Record<string, unknown>, includeSecrets: boolean): ProviderAccount {
-  const rawKey = r.api_key ? String(r.api_key) : undefined;
+  const rawKey = decryptSecret(r.api_key ? String(r.api_key) : null);
+  const rawEnvStr = decryptSecret(r.env_json ? String(r.env_json) : null);
   return {
     id: String(r.id),
     providerId: String(r.provider_id),
@@ -696,9 +732,16 @@ function mapAccount(r: Record<string, unknown>, includeSecrets: boolean): Provid
     hasApiKey: Boolean(rawKey),
     apiKeyMasked: maskKey(rawKey ?? null),
     apiKey: includeSecrets ? rawKey : undefined,
-    env: r.env_json ? (JSON.parse(String(r.env_json)) as Record<string, string>) : undefined,
+    env: includeSecrets && rawEnvStr ? (JSON.parse(rawEnvStr) as Record<string, string>) : undefined,
     authSubdir: r.auth_subdir ? String(r.auth_subdir) : undefined,
     status: r.status as AccountStatus,
+    authState: (r.auth_state as AcpAuthState) || 'unknown',
+    authMethods: r.auth_methods_json
+      ? (JSON.parse(String(r.auth_methods_json)) as AcpAuthMethodInfo[])
+      : undefined,
+    authAccounts: r.auth_accounts_json
+      ? (JSON.parse(String(r.auth_accounts_json)) as AcpAuthAccountInfo[])
+      : undefined,
     rateLimitedUntil: r.rate_limited_until ? Number(r.rate_limited_until) : null,
     lastUsedAt: r.last_used_at ? Number(r.last_used_at) : null,
     lastError: r.last_error ? String(r.last_error) : null,
@@ -738,6 +781,9 @@ export function upsertProviderAccount(
     env: input.env !== undefined ? input.env : existing?.env,
     authSubdir,
     status: input.status ?? existing?.status ?? ('active' as AccountStatus),
+    authState: input.authState ?? existing?.authState ?? ('unknown' as AcpAuthState),
+    authMethods: input.authMethods !== undefined ? input.authMethods : existing?.authMethods,
+    authAccounts: input.authAccounts !== undefined ? input.authAccounts : existing?.authAccounts,
     rateLimitedUntil: input.rateLimitedUntil !== undefined ? input.rateLimitedUntil : existing?.rateLimitedUntil ?? null,
     lastUsedAt: input.lastUsedAt !== undefined ? input.lastUsedAt : existing?.lastUsedAt ?? null,
     lastError: input.lastError !== undefined ? input.lastError : existing?.lastError ?? null,
@@ -748,8 +794,9 @@ export function upsertProviderAccount(
   db.prepare(
     `INSERT INTO provider_accounts (
       id, provider_id, label, priority, api_key, env_json, auth_subdir,
-      status, rate_limited_until, last_used_at, last_error, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      status, auth_state, auth_methods_json, auth_accounts_json,
+      rate_limited_until, last_used_at, last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       label = excluded.label,
       priority = excluded.priority,
@@ -757,6 +804,9 @@ export function upsertProviderAccount(
       env_json = excluded.env_json,
       auth_subdir = excluded.auth_subdir,
       status = excluded.status,
+      auth_state = excluded.auth_state,
+      auth_methods_json = excluded.auth_methods_json,
+      auth_accounts_json = excluded.auth_accounts_json,
       rate_limited_until = excluded.rate_limited_until,
       last_used_at = excluded.last_used_at,
       last_error = excluded.last_error,
@@ -766,10 +816,13 @@ export function upsertProviderAccount(
     merged.providerId,
     merged.label,
     merged.priority,
-    merged.apiKey ?? null,
-    merged.env ? JSON.stringify(merged.env) : null,
+    merged.apiKey ? encryptSecret(merged.apiKey) : null,
+    merged.env ? encryptSecret(JSON.stringify(merged.env)) : null,
     merged.authSubdir,
     merged.status,
+    merged.authState,
+    merged.authMethods ? JSON.stringify(merged.authMethods) : null,
+    merged.authAccounts ? JSON.stringify(merged.authAccounts) : null,
     merged.rateLimitedUntil,
     merged.lastUsedAt,
     merged.lastError,
@@ -794,6 +847,8 @@ function mapModel(r: Record<string, unknown>): ModelEntry {
     displayName: String(r.display_name),
     iconKey: r.icon_key as ModelIconKey,
     description: r.description ? String(r.description) : undefined,
+    systemPrompt: r.system_prompt ? String(r.system_prompt) : null,
+    temperature: r.temperature !== null && r.temperature !== undefined ? Number(r.temperature) : null,
     source: r.source as 'manual' | 'scanned',
     enabled: Boolean(r.enabled),
     createdAt: Number(r.created_at),
@@ -837,6 +892,8 @@ export function upsertModelEntry(input: {
   displayName?: string;
   iconKey?: ModelIconKey;
   description?: string;
+  systemPrompt?: string | null;
+  temperature?: number | null;
   source?: 'manual' | 'scanned';
   enabled?: boolean;
 }): ModelEntry {
@@ -859,14 +916,16 @@ export function upsertModelEntry(input: {
 
   db.prepare(
     `INSERT INTO models (
-      id, raw_model_id, provider_id, display_name, icon_key, description, source, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, raw_model_id, provider_id, display_name, icon_key, description, system_prompt, temperature, source, enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       raw_model_id = excluded.raw_model_id,
       provider_id = excluded.provider_id,
       display_name = excluded.display_name,
       icon_key = excluded.icon_key,
       description = excluded.description,
+      system_prompt = excluded.system_prompt,
+      temperature = excluded.temperature,
       enabled = excluded.enabled,
       updated_at = excluded.updated_at`
   ).run(
@@ -876,6 +935,8 @@ export function upsertModelEntry(input: {
     displayName,
     iconKey,
     input.description ?? existing?.description ?? null,
+    input.systemPrompt !== undefined ? input.systemPrompt : existing?.systemPrompt ?? null,
+    input.temperature !== undefined ? input.temperature : existing?.temperature ?? null,
     input.source ?? existing?.source ?? 'manual',
     (input.enabled ?? existing?.enabled ?? true) ? 1 : 0,
     existing?.createdAt ?? now,

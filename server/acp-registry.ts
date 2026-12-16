@@ -1,0 +1,268 @@
+import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { chmodSync, createWriteStream, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
+import { Readable } from 'node:stream';
+import { resolve } from 'node:path';
+import type { AcpRegistryAgent, ProviderConfig } from '../shared/types.js';
+import { TOOLS_DIR, listProviders, upsertProvider } from './db.js';
+
+const ACP_REGISTRY_URL = 'https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json';
+const CACHE_TTL_MS = 5 * 60_000;
+
+interface RawBinaryPlatform {
+  archive: string;
+  cmd: string;
+  args?: string[];
+  sha256?: string;
+}
+
+interface RawRegistryAgent {
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  icon?: string;
+  website?: string;
+  repository?: string;
+  authors?: string[];
+  license?: string;
+  distribution?: {
+    binary?: Record<string, RawBinaryPlatform>;
+    npx?: { package: string; args?: string[] };
+    uvx?: { package: string; args?: string[] };
+  };
+}
+
+let cachedCatalog: { fetchedAt: number; agents: RawRegistryAgent[] } | null = null;
+
+function currentPlatformKeys(): string[] {
+  const arch = process.arch === 'arm64' ? 'aarch64' : process.arch === 'x64' ? 'x86_64' : process.arch;
+  if (process.platform === 'linux') {
+    return [`linux-${arch}`, `linux-${arch}-musl`];
+  }
+  if (process.platform === 'darwin') {
+    return [`darwin-${arch}`];
+  }
+  if (process.platform === 'win32') {
+    return [`windows-${arch}`];
+  }
+  return [`${process.platform}-${arch}`];
+}
+
+function pickBinarySpec(agent: RawRegistryAgent): RawBinaryPlatform | null {
+  const binMap = agent.distribution?.binary;
+  if (!binMap) return null;
+  for (const key of currentPlatformKeys()) {
+    if (binMap[key]) return binMap[key];
+  }
+  return null;
+}
+
+export async function fetchRawRegistryAgents(forceRefresh = false): Promise<RawRegistryAgent[]> {
+  if (!forceRefresh && cachedCatalog && Date.now() - cachedCatalog.fetchedAt < CACHE_TTL_MS) {
+    return cachedCatalog.agents;
+  }
+  const res = await fetch(ACP_REGISTRY_URL, { signal: AbortSignal.timeout(15_000) });
+  if (!res.ok) {
+    throw new Error(`ACP Registry returned HTTP ${res.status}`);
+  }
+  const json = (await res.json()) as { agents?: RawRegistryAgent[] };
+  const agents = Array.isArray(json.agents) ? json.agents : [];
+  cachedCatalog = { fetchedAt: Date.now(), agents };
+  return agents;
+}
+
+export async function listRegistryCatalog(query = ''): Promise<AcpRegistryAgent[]> {
+  const raw = await fetchRawRegistryAgents();
+  const providers = listProviders();
+  const installedByAgent = new Map<string, ProviderConfig>();
+  for (const p of providers) {
+    if (p.registryAgentId) installedByAgent.set(p.registryAgentId, p);
+  }
+
+  const q = query.trim().toLowerCase();
+  return raw
+    .filter((a) => {
+      if (!q) return true;
+      return (
+        a.id.toLowerCase().includes(q) ||
+        a.name.toLowerCase().includes(q) ||
+        (a.description ?? '').toLowerCase().includes(q)
+      );
+    })
+    .map((a) => {
+      const distKinds: Array<'binary' | 'npx' | 'uvx'> = [];
+      if (a.distribution?.binary) distKinds.push('binary');
+      if (a.distribution?.npx) distKinds.push('npx');
+      if (a.distribution?.uvx) distKinds.push('uvx');
+
+      const hasSupported =
+        Boolean(pickBinarySpec(a)) ||
+        Boolean(a.distribution?.npx) ||
+        Boolean(a.distribution?.uvx);
+
+      const installed = installedByAgent.get(a.id);
+
+      return {
+        id: a.id,
+        name: a.name,
+        version: a.version,
+        description: a.description ?? '',
+        icon: a.icon,
+        website: a.website,
+        repository: a.repository,
+        authors: a.authors,
+        license: a.license,
+        distributionKinds: distKinds,
+        supportedOnCurrentPlatform: hasSupported,
+        installedVersion: installed?.registryVersion ?? null,
+      };
+    });
+}
+
+function execCmd(cmd: string, args: string[], cwd: string): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    execFile(cmd, args, { cwd, timeout: 180_000 }, (err, _stdout, stderr) => {
+      if (err) {
+        reject(new Error(stderr?.trim() || err.message));
+        return;
+      }
+      resolvePromise();
+    });
+  });
+}
+
+async function downloadAndVerify(url: string, destFile: string, expectedSha256?: string): Promise<void> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(120_000) });
+  if (!res.ok || !res.body) {
+    throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
+  }
+  const hasher = createHash('sha256');
+  const outStream = createWriteStream(destFile);
+
+  const webStream = res.body;
+  const nodeReadable = Readable.fromWeb(webStream as never);
+  nodeReadable.on('data', (chunk: Buffer) => hasher.update(chunk));
+  await pipeline(nodeReadable, outStream);
+
+  if (expectedSha256) {
+    const actual = hasher.digest('hex');
+    if (actual.toLowerCase() !== expectedSha256.toLowerCase()) {
+      rmSync(destFile, { force: true });
+      throw new Error(`SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${actual}`);
+    }
+  }
+}
+
+export async function installRegistryAgent(agentId: string): Promise<ProviderConfig> {
+  const agents = await fetchRawRegistryAgents(true);
+  const agent = agents.find((a) => a.id === agentId);
+  if (!agent) {
+    throw new Error(`ACP Registry agent "${agentId}" not found.`);
+  }
+
+  const safeId = agent.id.replace(/[^a-zA-Z0-9._-]/g, '');
+  const safeVer = agent.version.replace(/[^a-zA-Z0-9._+-]/g, '');
+  const toolDir = resolve(TOOLS_DIR, safeId, safeVer);
+  mkdirSync(toolDir, { recursive: true });
+
+  const binSpec = pickBinarySpec(agent);
+  let command = '';
+  let args: string[] = [];
+  let installedToolDir: string | null = null;
+
+  if (binSpec) {
+    const archiveName = binSpec.archive.endsWith('.zip')
+      ? 'archive.zip'
+      : binSpec.archive.endsWith('.tar.gz') || binSpec.archive.endsWith('.tgz')
+        ? 'archive.tar.gz'
+        : 'binary';
+    const archivePath = resolve(toolDir, archiveName);
+
+    await downloadAndVerify(binSpec.archive, archivePath, binSpec.sha256);
+
+    if (archiveName === 'archive.tar.gz') {
+      await execCmd('tar', ['-xzf', archivePath, '-C', toolDir], toolDir);
+      rmSync(archivePath, { force: true });
+    } else if (archiveName === 'archive.zip') {
+      await execCmd('unzip', ['-o', archivePath, '-d', toolDir], toolDir);
+      rmSync(archivePath, { force: true });
+    }
+
+    const cleanCmd = binSpec.cmd.replace(/^\.\//, '');
+    const directBin = resolve(toolDir, cleanCmd);
+    if (existsSync(directBin)) {
+      try {
+        chmodSync(directBin, 0o755);
+      } catch {
+        // ignore
+      }
+    } else {
+      // Search one level deep in case archive extracted into a subdirectory
+      for (const entry of readdirSync(toolDir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          const nested = resolve(toolDir, entry.name, cleanCmd);
+          if (existsSync(nested)) {
+            chmodSync(nested, 0o755);
+          }
+        }
+      }
+    }
+
+    installedToolDir = toolDir;
+    // Mounted at /opt/acp-tools/<agentId> inside containers, or toolDir locally
+    command = `/opt/acp-tools/${safeId}/${cleanCmd}`;
+    args = binSpec.args ?? [];
+  } else if (agent.distribution?.npx) {
+    const pkg = agent.distribution.npx.package;
+    command = 'npx';
+    args = ['-y', pkg, ...(agent.distribution.npx.args ?? [])];
+  } else if (agent.distribution?.uvx) {
+    const pkg = agent.distribution.uvx.package;
+    command = 'uvx';
+    args = [pkg, ...(agent.distribution.uvx.args ?? [])];
+  } else {
+    throw new Error(`No supported distribution for platform ${process.platform}/${process.arch}`);
+  }
+
+  // Upsert provider record cleanly (match built-in IDs if applicable, otherwise registry-<id>)
+  const existing = listProviders().find(
+    (p) => p.registryAgentId === agent.id || p.id === agent.id
+  );
+  const providerId = existing?.id ?? `reg-${safeId}`;
+
+  return upsertProvider({
+    id: providerId,
+    name: agent.name,
+    kind: 'acp',
+    description: agent.description || `${agent.name} from ACP Registry v${agent.version}`,
+    command,
+    args,
+    registryAgentId: agent.id,
+    registryVersion: agent.version,
+    installedToolDir,
+    autoScanModels: true,
+    enabled: true,
+  });
+}
+
+export function uninstallRegistryAgent(providerId: string): void {
+  const providers = listProviders();
+  const target = providers.find((p) => p.id === providerId);
+  if (!target) return;
+
+  if (target.registryAgentId) {
+    const agentToolsRoot = resolve(TOOLS_DIR, target.registryAgentId.replace(/[^a-zA-Z0-9._-]/g, ''));
+    if (existsSync(agentToolsRoot)) {
+      rmSync(agentToolsRoot, { recursive: true, force: true });
+    }
+  }
+  upsertProvider({
+    id: target.id,
+    name: target.name,
+    kind: target.kind,
+    registryVersion: null,
+    installedToolDir: null,
+  });
+}

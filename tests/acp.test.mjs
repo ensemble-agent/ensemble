@@ -15,7 +15,17 @@ const {
   deleteUserConversation,
   getModelEntry,
   getProvider,
+  getProviderAccount,
 } = await import('../dist/server/db.js');
+const {
+  buildIsolatedAccountEnv,
+  discoverAccountAuth,
+  getAuthFlow,
+  logoutAccountAuth,
+  respondToAuthFlow,
+  startAccountLoginFlow,
+} = await import('../dist/server/acp-auth.js');
+const { listRegistryCatalog } = await import('../dist/server/acp-registry.js');
 const { hashPassword } = await import('../dist/server/auth.js');
 
 after(() => {
@@ -100,5 +110,87 @@ test('AcpManager provisions isolated workspace, runs ACP turn, and stops contain
     await manager.closeAll();
     deleteUserConversation(convId, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('ACP account discovery, elicitation login flow, and logout work end-to-end', async () => {
+  const account = getProviderAccount('acc-sandbox-primary', true);
+  assert.ok(account, 'Seeded acc-sandbox-primary must exist');
+
+  const env = buildIsolatedAccountEnv(account);
+  assert.ok(env.HOME && env.HOME.includes(account.authSubdir || account.id));
+  assert.ok(env.BROWSER && env.BROWSER.includes('auth-browser-helper.sh'));
+
+  const discovered = await discoverAccountAuth(account.id);
+  assert.equal(discovered.authState, 'authenticated');
+  assert.ok(discovered.authMethods.some((m) => m.id === 'sandbox-oauth'));
+  assert.ok(discovered.authMethods.some((m) => m.id === 'sandbox-terminal'));
+
+  const loggedOut = await logoutAccountAuth(account.id);
+  assert.equal(loggedOut.authState, 'unauthenticated');
+
+  let flow = await startAccountLoginFlow(account.id, 'sandbox-oauth');
+  for (let i = 0; i < 20; i += 1) {
+    flow = getAuthFlow(flow.flowId) || flow;
+    if (flow.phase === 'waiting_user' || flow.phase === 'failed') break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(flow.phase, 'waiting_user');
+  assert.ok(flow.elicitationForm, 'Expected sandbox-oauth to trigger elicitation/create form');
+
+  flow = respondToAuthFlow(flow.flowId, {
+    action: 'accept',
+    values: { displayName: 'Unit Test Engineer' },
+  });
+
+  for (let i = 0; i < 20; i += 1) {
+    flow = getAuthFlow(flow.flowId) || flow;
+    if (flow.phase === 'completed' || flow.phase === 'failed') break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(flow.phase, 'completed');
+  const refreshed = getProviderAccount(account.id);
+  assert.equal(refreshed?.authState, 'authenticated');
+  assert.equal(refreshed?.authAccounts?.[0]?.label, 'Unit Test Engineer');
+});
+
+test('listRegistryCatalog filters official ACP agents and detects supported platform binaries', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        agents: [
+          {
+            id: 'claude-acp',
+            name: 'Claude Code ACP',
+            version: '1.2.0',
+            description: 'Official Claude Code ACP bridge',
+            license: 'Apache-2.0',
+            distribution: {
+              binary: {
+                'linux-x86_64': { archive: 'https://example.com/claude.tar.gz', cmd: 'claude-acp' },
+                'linux-aarch64': { archive: 'https://example.com/claude-arm.tar.gz', cmd: 'claude-acp' },
+              },
+            },
+          },
+          {
+            id: 'other-agent',
+            name: 'Other Agent',
+            version: '0.1.0',
+            description: 'Another agent',
+            distribution: { npx: { package: 'other-acp' } },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  try {
+    const filtered = await listRegistryCatalog('claude');
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0].id, 'claude-acp');
+    assert.deepEqual(filtered[0].distributionKinds, ['binary']);
+    assert.equal(filtered[0].supportedOnCurrentPlatform, true);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

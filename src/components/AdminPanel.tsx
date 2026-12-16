@@ -2,21 +2,30 @@ import { useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Box,
+  CheckCircle2,
   Cpu,
+  ExternalLink,
   KeyRound,
   Loader2,
+  LogIn,
+  LogOut,
   Network,
+  Package,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   ScanSearch,
+  Search,
   ShieldCheck,
+  Terminal,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
 import type {
+  AcpAuthFlowState,
+  AcpRegistryAgent,
   ManagedContainerInfo,
   ModelEntry,
   ModelIconKey,
@@ -33,20 +42,28 @@ import {
   adminDeleteForward,
   adminDeleteModel,
   adminDeleteProvider,
+  adminDiscoverAccountAuth,
   adminFetchAccounts,
   adminFetchContainers,
   adminFetchForwards,
   adminFetchModels,
   adminFetchProviders,
+  adminFetchRegistry,
   adminFetchSettings,
   adminFetchUsers,
+  adminInstallRegistryAgent,
+  adminLogoutAccount,
+  adminPollAuthFlow,
   adminRemoveContainer,
   adminResetAccount,
+  adminRespondAuthFlow,
   adminSaveAccount,
   adminSaveModel,
   adminSaveProvider,
   adminScanProviderModels,
+  adminStartAccountLogin,
   adminStopContainer,
+  adminUninstallRegistryAgent,
   adminUpdateSettings,
   adminUpdateUserRole,
   previewFormattedModelName,
@@ -56,7 +73,7 @@ import { ModelIcon } from './ModelIcon';
 import { ThemedSelect } from './ThemedSelect';
 import { ConfirmDialog } from './ConfirmDialog';
 
-type AdminTab = 'providers' | 'accounts' | 'containers' | 'forwards' | 'users';
+type AdminTab = 'providers' | 'registry' | 'accounts' | 'containers' | 'forwards' | 'users';
 
 interface AdminPanelProps {
   open: boolean;
@@ -98,6 +115,8 @@ export function AdminPanel({
   const [rawModelId, setRawModelId] = useState('');
   const [customDisplayName, setCustomDisplayName] = useState('');
   const [customIconKey, setCustomIconKey] = useState<ModelIconKey | 'auto'>('auto');
+  const [modelSystemPrompt, setModelSystemPrompt] = useState('');
+  const [modelTemperature, setModelTemperature] = useState('');
   const [scanning, setScanning] = useState(false);
   const [scanFeedback, setScanFeedback] = useState<string | null>(null);
 
@@ -106,6 +125,22 @@ export function AdminPanel({
   const [accPriority, setAccPriority] = useState(1);
   const [accApiKey, setAccApiKey] = useState('');
   const [accEnvText, setAccEnvText] = useState('');
+
+  // ACP Registry state
+  const [registryAgents, setRegistryAgents] = useState<AcpRegistryAgent[]>([]);
+  const [registryQuery, setRegistryQuery] = useState('');
+  const [registryLoading, setRegistryLoading] = useState(false);
+  const [installingAgentId, setInstallingAgentId] = useState<string | null>(null);
+  const [registryFeedback, setRegistryFeedback] = useState<string | null>(null);
+
+  // Interactive ACP Login Flow state
+  const [selectedAuthMethods, setSelectedAuthMethods] = useState<Record<string, string>>({});
+  const [discoveringAccountId, setDiscoveringAccountId] = useState<string | null>(null);
+  const [authFeedback, setAuthFeedback] = useState<string | null>(null);
+  const [activeAuthFlow, setActiveAuthFlow] = useState<AcpAuthFlowState | null>(null);
+  const [elicitationValues, setElicitationValues] = useState<Record<string, string>>({});
+  const [authCodeInput, setAuthCodeInput] = useState('');
+  const [submittingAuthInput, setSubmittingAuthInput] = useState(false);
 
   // Confirmations
   const [confirmAction, setConfirmAction] = useState<{
@@ -208,19 +243,124 @@ export function AdminPanel({
 
   const handleAddModel = async () => {
     if (!currentProvider || !rawModelId.trim()) return;
+    const parsedTemp = modelTemperature.trim() === '' ? undefined : Number(modelTemperature);
     await adminSaveModel({
       rawModelId: rawModelId.trim(),
       providerId: currentProvider.id,
       displayName: customDisplayName.trim() || undefined,
       iconKey: customIconKey === 'auto' ? undefined : customIconKey,
+      systemPrompt: modelSystemPrompt.trim() || undefined,
+      temperature: Number.isFinite(parsedTemp) ? parsedTemp : undefined,
       source: 'manual',
       enabled: true,
     });
     setRawModelId('');
     setCustomDisplayName('');
     setCustomIconKey('auto');
+    setModelSystemPrompt('');
+    setModelTemperature('');
     await loadAll();
     await onModelsUpdated();
+  };
+
+  const loadRegistry = useCallback(async (q = registryQuery) => {
+    setRegistryLoading(true);
+    setRegistryFeedback(null);
+    try {
+      const items = await adminFetchRegistry(q);
+      setRegistryAgents(items);
+    } catch (err) {
+      setRegistryFeedback(err instanceof Error ? err.message : 'Failed to fetch ACP Registry.');
+    } finally {
+      setRegistryLoading(false);
+    }
+  }, [registryQuery]);
+
+  useEffect(() => {
+    if (open && tab === 'registry' && registryAgents.length === 0) {
+      void loadRegistry('');
+    }
+  }, [open, tab, registryAgents.length, loadRegistry]);
+
+  // Poll active ACP login flow until terminal state
+  useEffect(() => {
+    if (!activeAuthFlow) return;
+    if (activeAuthFlow.phase === 'completed' || activeAuthFlow.phase === 'failed') {
+      void loadAll();
+      return;
+    }
+    const timer = window.setInterval(async () => {
+      try {
+        const updated = await adminPollAuthFlow(activeAuthFlow.flowId);
+        setActiveAuthFlow(updated);
+      } catch {
+        window.clearInterval(timer);
+      }
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [activeAuthFlow, loadAll]);
+
+  const handleInstallRegistryAgent = async (agentId: string) => {
+    setInstallingAgentId(agentId);
+    setRegistryFeedback(null);
+    try {
+      const res = await adminInstallRegistryAgent(agentId);
+      setRegistryFeedback(
+        `Installed "${res.provider.name}" (${res.scannedModels} model${res.scannedModels === 1 ? '' : 's'} discovered).`
+      );
+      await loadAll();
+      await loadRegistry(registryQuery);
+      await onModelsUpdated();
+    } catch (err) {
+      setRegistryFeedback(err instanceof Error ? err.message : 'Installation failed.');
+    } finally {
+      setInstallingAgentId(null);
+    }
+  };
+
+  const handleDiscoverAuth = async (accountId: string) => {
+    setDiscoveringAccountId(accountId);
+    setAuthFeedback(null);
+    try {
+      const res = await adminDiscoverAccountAuth(accountId);
+      setAuthFeedback(
+        `Checked auth: ${res.authState} (${res.authMethods.length} method${res.authMethods.length === 1 ? '' : 's'} discovered).`
+      );
+      await loadAll();
+    } catch (err) {
+      setAuthFeedback(err instanceof Error ? err.message : 'Failed to probe ACP auth status.');
+    } finally {
+      setDiscoveringAccountId(null);
+    }
+  };
+
+  const handleStartLogin = async (acc: ProviderAccount) => {
+    setAuthFeedback(null);
+    setElicitationValues({});
+    setAuthCodeInput('');
+    try {
+      const methodId = selectedAuthMethods[acc.id] || acc.authMethods?.[0]?.id;
+      const flow = await adminStartAccountLogin(acc.id, methodId);
+      setActiveAuthFlow(flow);
+    } catch (err) {
+      setAuthFeedback(err instanceof Error ? err.message : 'Failed to start ACP login.');
+    }
+  };
+
+  const handleSubmitAuthResponse = async (action: 'accept' | 'decline') => {
+    if (!activeAuthFlow) return;
+    setSubmittingAuthInput(true);
+    try {
+      const updated = await adminRespondAuthFlow(activeAuthFlow.flowId, {
+        action,
+        values: activeAuthFlow.elicitationForm ? elicitationValues : undefined,
+        input: activeAuthFlow.needsCodeInput ? authCodeInput : undefined,
+      });
+      setActiveAuthFlow(updated);
+      setAuthCodeInput('');
+    } finally {
+      setSubmittingAuthInput(false);
+    }
   };
 
   const handleAddAccount = async () => {
@@ -254,6 +394,7 @@ export function AdminPanel({
 
   const tabs: Array<{ id: AdminTab; label: string; icon: typeof Cpu }> = [
     { id: 'providers', label: 'Providers & Models', icon: Cpu },
+    { id: 'registry', label: 'ACP Registry', icon: Package },
     { id: 'accounts', label: 'Accounts & Limits', icon: KeyRound },
     { id: 'containers', label: 'Containers & Retention', icon: Box },
     { id: 'forwards', label: 'Port Forwarding', icon: Network },
@@ -566,6 +707,24 @@ export function AdminPanel({
                             </button>
                           </div>
                         </div>
+                        <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                          <input
+                            value={modelSystemPrompt}
+                            onChange={(e) => setModelSystemPrompt(e.target.value)}
+                            placeholder="Optional system prompt (LibreChat modelSpec)"
+                            className="sm:col-span-2 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
+                          />
+                          <input
+                            type="number"
+                            min={0}
+                            max={2}
+                            step={0.1}
+                            value={modelTemperature}
+                            onChange={(e) => setModelTemperature(e.target.value)}
+                            placeholder="Temperature (0.0 - 2.0)"
+                            className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
+                          />
+                        </div>
                         {rawModelId.trim() && (
                           <div className="mt-2 flex items-center gap-2 text-xs text-[var(--cgpt-text-secondary)]">
                             <span>User Preview:</span>
@@ -584,7 +743,19 @@ export function AdminPanel({
                             <div className="flex min-w-0 items-center gap-2.5">
                               <ModelIcon iconKey={m.iconKey} className="h-4 w-4 shrink-0" />
                               <div className="min-w-0">
-                                <div className="font-medium text-[var(--cgpt-text)]">{m.displayName}</div>
+                                <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--cgpt-text)]">
+                                  <span>{m.displayName}</span>
+                                  {typeof m.temperature === 'number' && (
+                                    <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--cgpt-text-muted)]">
+                                      temp {m.temperature}
+                                    </span>
+                                  )}
+                                  {m.systemPrompt && (
+                                    <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
+                                      systemPrompt
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="font-mono text-[11px] text-[var(--cgpt-text-muted)]">
                                   {m.rawModelId} • {m.source}
                                 </div>
@@ -633,7 +804,171 @@ export function AdminPanel({
                 </div>
               )}
 
-              {/* TAB 2: ACCOUNTS & RATE-LIMIT ROTATION */}
+              {/* TAB 2: ACP REGISTRY */}
+              {tab === 'registry' && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--cgpt-border)] p-4">
+                    <div>
+                      <h3 className="text-sm font-semibold">Official ACP Agent Registry</h3>
+                      <p className="mt-0.5 text-xs text-[var(--cgpt-text-muted)]">
+                        One-click install verified ACP harnesses (binary SHA-256 archives, npx, or uvx) and mount them read-only into isolated chat containers.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--cgpt-text-muted)]" />
+                        <input
+                          value={registryQuery}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setRegistryQuery(val);
+                            void loadRegistry(val);
+                          }}
+                          placeholder="Search ACP agents..."
+                          className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] py-1.5 pl-8 pr-3 text-xs outline-none"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => loadRegistry(registryQuery)}
+                        disabled={registryLoading}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--cgpt-surface)] disabled:opacity-50"
+                      >
+                        {registryLoading ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        )}
+                        Refresh
+                      </button>
+                    </div>
+                  </div>
+
+                  {registryFeedback && (
+                    <div className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/60 px-3.5 py-2.5 text-xs text-[var(--cgpt-text-secondary)]">
+                      {registryFeedback}
+                    </div>
+                  )}
+
+                  {registryLoading && registryAgents.length === 0 ? (
+                    <div className="flex items-center justify-center py-12 text-xs text-[var(--cgpt-text-muted)]">
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      Fetching official ACP registry...
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      {registryAgents.map((agent) => {
+                        const installedProvider = providers.find((p) => p.registryAgentId === agent.id);
+                        const isInstalling = installingAgentId === agent.id;
+                        return (
+                          <div
+                            key={agent.id}
+                            className="flex flex-col justify-between rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/30 p-4 text-xs"
+                          >
+                            <div>
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-center gap-2.5">
+                                  {agent.icon ? (
+                                    <img
+                                      src={agent.icon}
+                                      alt=""
+                                      className="h-7 w-7 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] object-contain p-1"
+                                    />
+                                  ) : (
+                                    <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]">
+                                      <Package className="h-4 w-4 text-[var(--cgpt-text-muted)]" />
+                                    </div>
+                                  )}
+                                  <div>
+                                    <div className="flex items-center gap-1.5 font-semibold text-[var(--cgpt-text)]">
+                                      <span>{agent.name}</span>
+                                      <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--cgpt-text-muted)]">
+                                        v{agent.version}
+                                      </span>
+                                    </div>
+                                    <div className="font-mono text-[10.5px] text-[var(--cgpt-text-muted)]">
+                                      {agent.id} • {agent.distributionKinds.join(' / ')}
+                                      {agent.license ? ` • ${agent.license}` : ''}
+                                    </div>
+                                  </div>
+                                </div>
+                                {agent.installedVersion && (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
+                                    <CheckCircle2 className="h-3 w-3" />
+                                    Installed
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-2.5 line-clamp-2 text-[11.5px] leading-relaxed text-[var(--cgpt-text-secondary)]">
+                                {agent.description}
+                              </p>
+                            </div>
+
+                            <div className="mt-3 flex items-center justify-between border-t border-[var(--cgpt-border)] pt-3">
+                              <div className="flex items-center gap-2 text-[11px] text-[var(--cgpt-text-muted)]">
+                                {!agent.supportedOnCurrentPlatform && (
+                                  <span className="text-amber-400">Unsupported arch</span>
+                                )}
+                                {agent.repository && (
+                                  <a
+                                    href={agent.repository}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 hover:text-[var(--cgpt-text)]"
+                                  >
+                                    <ExternalLink className="h-3 w-3" />
+                                    Repo
+                                  </a>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2">
+                                {installedProvider ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmAction({
+                                        title: `Uninstall ${agent.name}?`,
+                                        description: `Remove installed binary/config for "${agent.name}" and its provider entry?`,
+                                        label: 'Uninstall',
+                                        run: async () => {
+                                          await adminUninstallRegistryAgent(installedProvider.id);
+                                          await loadAll();
+                                          await loadRegistry(registryQuery);
+                                          await onModelsUpdated();
+                                        },
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 px-3 py-1 text-[11px] font-medium text-rose-400 hover:bg-rose-500/10"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    Uninstall
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={isInstalling || !agent.supportedOnCurrentPlatform}
+                                    onClick={() => handleInstallRegistryAgent(agent.id)}
+                                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--cgpt-bg)] disabled:opacity-50"
+                                  >
+                                    {isInstalling ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Plus className="h-3 w-3" />
+                                    )}
+                                    {isInstalling ? 'Installing...' : 'Install'}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB 3: ACCOUNTS & RATE-LIMIT ROTATION */}
               {tab === 'accounts' && currentProvider && (
                 <div className="space-y-5">
                   <div className="rounded-2xl border border-[var(--cgpt-border)] p-4">
@@ -713,74 +1048,157 @@ export function AdminPanel({
                     </div>
 
                     <div className="space-y-2">
+                      {authFeedback && (
+                        <div className="mb-3 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/60 px-3 py-2 text-xs text-[var(--cgpt-text-secondary)]">
+                          {authFeedback}
+                        </div>
+                      )}
                       {providerAccounts.length === 0 ? (
                         <p className="text-xs text-[var(--cgpt-text-muted)]">
                           No accounts added yet. Add 1 or more accounts to enable multi-account failover.
                         </p>
                       ) : (
-                        providerAccounts.map((acc) => (
-                          <div
-                            key={acc.id}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--cgpt-border)] p-3 text-xs"
-                          >
-                            <div>
-                              <div className="flex items-center gap-2 font-medium">
-                                <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 font-mono text-[10px]">
-                                  #{acc.priority}
-                                </span>
-                                <span>{acc.label}</span>
-                                <span
-                                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                                    acc.status === 'active'
-                                      ? 'bg-emerald-500/15 text-emerald-400'
-                                      : 'bg-amber-500/15 text-amber-400'
-                                  }`}
-                                >
-                                  {acc.status}
-                                </span>
+                        providerAccounts.map((acc) => {
+                          const authBadgeClass =
+                            acc.authState === 'authenticated'
+                              ? 'bg-emerald-500/15 text-emerald-400'
+                              : acc.authState === 'not_required'
+                                ? 'bg-sky-500/15 text-sky-400'
+                                : acc.authState === 'unauthenticated'
+                                  ? 'bg-rose-500/15 text-rose-400'
+                                  : 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text-muted)]';
+                          return (
+                            <div
+                              key={acc.id}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--cgpt-border)] p-3 text-xs"
+                            >
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2 font-medium">
+                                  <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 font-mono text-[10px]">
+                                    #{acc.priority}
+                                  </span>
+                                  <span>{acc.label}</span>
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                      acc.status === 'active'
+                                        ? 'bg-emerald-500/15 text-emerald-400'
+                                        : 'bg-amber-500/15 text-amber-400'
+                                    }`}
+                                  >
+                                    {acc.status}
+                                  </span>
+                                  {currentProvider.kind === 'acp' && (
+                                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${authBadgeClass}`}>
+                                      auth: {acc.authState || 'unknown'}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 font-mono text-[11px] text-[var(--cgpt-text-muted)]">
+                                  {acc.apiKeyMasked ? `Key: ${acc.apiKeyMasked}` : `Isolated home: ${acc.authSubdir || acc.id}`}
+                                  {acc.authAccounts?.find((a) => a.active)?.label
+                                    ? ` • Signed in as ${acc.authAccounts.find((a) => a.active)?.label}`
+                                    : ''}
+                                  {acc.rateLimitedUntil
+                                    ? ` • Resets ${new Date(acc.rateLimitedUntil).toLocaleTimeString()}`
+                                    : ''}
+                                </div>
                               </div>
-                              <div className="mt-0.5 font-mono text-[11px] text-[var(--cgpt-text-muted)]">
-                                {acc.apiKeyMasked ? `Key: ${acc.apiKeyMasked}` : 'Isolated auth volume'}
-                                {acc.rateLimitedUntil
-                                  ? ` • Resets ${new Date(acc.rateLimitedUntil).toLocaleTimeString()}`
-                                  : ''}
-                              </div>
-                            </div>
 
-                            <div className="flex items-center gap-1.5">
-                              {acc.status !== 'active' && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {currentProvider.kind === 'acp' && (
+                                  <>
+                                    {acc.authMethods && acc.authMethods.length > 1 && (
+                                      <div className="w-40">
+                                        <ThemedSelect
+                                          value={selectedAuthMethods[acc.id] || acc.authMethods[0].id}
+                                          onChange={(val) =>
+                                            setSelectedAuthMethods((prev) => ({ ...prev, [acc.id]: val }))
+                                          }
+                                          options={acc.authMethods.map((m) => ({
+                                            value: m.id,
+                                            label: m.name,
+                                            description: m.type,
+                                          }))}
+                                        />
+                                      </div>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={discoveringAccountId === acc.id}
+                                      onClick={() => handleDiscoverAuth(acc.id)}
+                                      className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[11px] hover:bg-[var(--cgpt-surface)] disabled:opacity-50"
+                                    >
+                                      {discoveringAccountId === acc.id ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      ) : (
+                                        <ScanSearch className="h-3 w-3" />
+                                      )}
+                                      Check Auth
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStartLogin(acc)}
+                                      className="inline-flex items-center gap-1 rounded-full bg-[var(--cgpt-text)] px-2.5 py-1 text-[11px] font-semibold text-[var(--cgpt-bg)]"
+                                    >
+                                      <LogIn className="h-3 w-3" />
+                                      Sign In
+                                    </button>
+                                    {acc.authState === 'authenticated' && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setConfirmAction({
+                                            title: 'Sign out ACP account?',
+                                            description: `Sign out "${acc.label}" from ${currentProvider.name}?`,
+                                            label: 'Sign Out',
+                                            run: async () => {
+                                              await adminLogoutAccount(acc.id);
+                                              await loadAll();
+                                            },
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[11px] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)]"
+                                      >
+                                        <LogOut className="h-3 w-3" />
+                                        Sign Out
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                                {acc.status !== 'active' && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await adminResetAccount(acc.id);
+                                      await loadAll();
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[11px]"
+                                  >
+                                    <RotateCcw className="h-3 w-3" />
+                                    Reset
+                                  </button>
+                                )}
                                 <button
                                   type="button"
-                                  onClick={async () => {
-                                    await adminResetAccount(acc.id);
-                                    await loadAll();
-                                  }}
-                                  className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[11px]"
+                                  onClick={() =>
+                                    setConfirmAction({
+                                      title: 'Delete account?',
+                                      description: `Remove account "${acc.label}" from ${currentProvider.name}?`,
+                                      label: 'Delete',
+                                      run: async () => {
+                                        await adminDeleteAccount(acc.id);
+                                        await loadAll();
+                                      },
+                                    })
+                                  }
+                                  className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] hover:text-rose-400"
                                 >
-                                  <RotateCcw className="h-3 w-3" />
-                                  Reset
+                                  <Trash2 className="h-3.5 w-3.5" />
                                 </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setConfirmAction({
-                                    title: 'Delete account?',
-                                    description: `Remove account "${acc.label}" from ${currentProvider.name}?`,
-                                    label: 'Delete',
-                                    run: async () => {
-                                      await adminDeleteAccount(acc.id);
-                                      await loadAll();
-                                    },
-                                  })
-                                }
-                                className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] hover:text-rose-400"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
+                              </div>
                             </div>
-                          </div>
-                        ))
+                          );
+                        })
                       )}
                     </div>
                   </div>
@@ -1101,6 +1519,176 @@ export function AdminPanel({
               if (fn) await fn();
             }}
           />
+
+          {/* Interactive ACP Login Flow Dialog */}
+          <AnimatePresence>
+            {activeAuthFlow && (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+                onClick={() => setActiveAuthFlow(null)}
+              >
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.96, y: 10 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.96, y: 8 }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-lg rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-5 text-xs text-[var(--cgpt-text)] shadow-2xl"
+                >
+                  <div className="flex items-center justify-between border-b border-[var(--cgpt-border)] pb-3">
+                    <div className="flex items-center gap-2">
+                      <Terminal className="h-4 w-4 text-emerald-400" />
+                      <div>
+                        <h4 className="text-sm font-semibold">ACP Account Authentication</h4>
+                        <p className="font-mono text-[11px] text-[var(--cgpt-text-muted)]">
+                          Method: {activeAuthFlow.methodId} • Phase: {activeAuthFlow.phase}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveAuthFlow(null)}
+                      className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)]"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="mt-4 space-y-3">
+                    {activeAuthFlow.message && (
+                      <p className="text-xs text-[var(--cgpt-text-secondary)]">
+                        {activeAuthFlow.message}
+                      </p>
+                    )}
+
+                    {activeAuthFlow.authorizationUrl && (
+                      <div className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
+                        <div className="mb-1 text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                          Open Sign-In URL:
+                        </div>
+                        <a
+                          href={activeAuthFlow.authorizationUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 break-all font-mono text-[11px] text-emerald-400 underline"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                          {activeAuthFlow.authorizationUrl}
+                        </a>
+                      </div>
+                    )}
+
+                    {activeAuthFlow.terminalOutput && (
+                      <pre className="max-h-40 overflow-auto rounded-xl border border-[var(--cgpt-border)] bg-black/50 p-3 font-mono text-[11px] text-emerald-300">
+                        {activeAuthFlow.terminalOutput}
+                      </pre>
+                    )}
+
+                    {activeAuthFlow.elicitationForm && (
+                      <div className="space-y-2.5 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/30 p-3">
+                        <div className="font-medium text-[var(--cgpt-text)]">
+                          {activeAuthFlow.elicitationForm.message}
+                        </div>
+                        {activeAuthFlow.elicitationForm.fields.map((field) => (
+                          <div key={field.name}>
+                            <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                              {field.title}
+                              {field.required ? ' *' : ''}
+                            </label>
+                            <input
+                              type={field.secret ? 'password' : 'text'}
+                              value={elicitationValues[field.name] ?? ''}
+                              onChange={(e) =>
+                                setElicitationValues((prev) => ({
+                                  ...prev,
+                                  [field.name]: e.target.value,
+                                }))
+                              }
+                              className="w-full rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1.5 font-mono text-xs outline-none"
+                            />
+                          </div>
+                        ))}
+                        <div className="flex justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={submittingAuthInput}
+                            onClick={() => handleSubmitAuthResponse('decline')}
+                            className="rounded-full border border-[var(--cgpt-border)] px-3 py-1.5 text-[11px] font-medium hover:bg-[var(--cgpt-surface)]"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={submittingAuthInput}
+                            onClick={() => handleSubmitAuthResponse('accept')}
+                            className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--cgpt-bg)] disabled:opacity-50"
+                          >
+                            Submit Credentials
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {activeAuthFlow.needsCodeInput && !activeAuthFlow.elicitationForm && (
+                      <div className="space-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/30 p-3">
+                        <label className="block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                          Paste OAuth callback URL, authorization code, or terminal input:
+                        </label>
+                        <div className="flex gap-2">
+                          <input
+                            value={authCodeInput}
+                            onChange={(e) => setAuthCodeInput(e.target.value)}
+                            placeholder="Paste code or callback URL..."
+                            className="flex-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1.5 font-mono text-xs outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={submittingAuthInput || !authCodeInput.trim()}
+                            onClick={() => handleSubmitAuthResponse('accept')}
+                            className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--cgpt-bg)] disabled:opacity-50"
+                          >
+                            Send
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {activeAuthFlow.error && (
+                      <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                        {activeAuthFlow.error}
+                      </div>
+                    )}
+
+                    {(activeAuthFlow.phase === 'starting' || activeAuthFlow.phase === 'verifying') && (
+                      <div className="flex items-center gap-2 text-xs text-[var(--cgpt-text-muted)]">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Communicating with ACP harness...</span>
+                      </div>
+                    )}
+
+                    {activeAuthFlow.phase === 'completed' && (
+                      <div className="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+                        <CheckCircle2 className="h-4 w-4 shrink-0" />
+                        <span>Authenticated and persisted in the isolated account volume.</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="mt-4 flex justify-end border-t border-[var(--cgpt-border)] pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setActiveAuthFlow(null)}
+                      className="rounded-full border border-[var(--cgpt-border)] px-4 py-1.5 text-xs font-medium hover:bg-[var(--cgpt-surface)]"
+                    >
+                      {activeAuthFlow.phase === 'completed' ? 'Done' : 'Close'}
+                    </button>
+                  </div>
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </motion.div>
       )}
     </AnimatePresence>

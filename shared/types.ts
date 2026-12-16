@@ -46,6 +46,9 @@ export interface ProviderConfig {
   command?: string;
   args?: string[];
   baseUrl?: string;
+  registryAgentId?: string | null;
+  registryVersion?: string | null;
+  installedToolDir?: string | null;
   autoScanModels: boolean;
   lastScannedAt?: number | null;
   rateLimitSwitchDelaySeconds: number;
@@ -56,6 +59,57 @@ export interface ProviderConfig {
   builtIn?: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+export type AcpAuthState = 'authenticated' | 'unauthenticated' | 'not_required' | 'unknown';
+
+export interface AcpAuthMethodInfo {
+  id: string;
+  name: string;
+  description?: string | null;
+  type: 'agent' | 'terminal' | 'env_var';
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+export interface AcpAuthAccountInfo {
+  label: string;
+  description?: string | null;
+  active?: boolean;
+}
+
+export interface AcpAuthFlowState {
+  flowId: string;
+  accountId: string;
+  providerId: string;
+  methodId: string;
+  phase: 'starting' | 'waiting_user' | 'verifying' | 'completed' | 'failed';
+  message?: string;
+  authorizationUrl?: string | null;
+  needsCodeInput?: boolean;
+  terminalOutput?: string;
+  elicitationForm?: {
+    elicitationId: string;
+    message: string;
+    fields: Array<{ name: string; title: string; type: string; required?: boolean; secret?: boolean }>;
+  } | null;
+  error?: string | null;
+  expiresAt: number;
+}
+
+export interface AcpRegistryAgent {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  icon?: string;
+  website?: string;
+  repository?: string;
+  authors?: string[];
+  license?: string;
+  distributionKinds: Array<'binary' | 'npx' | 'uvx'>;
+  supportedOnCurrentPlatform: boolean;
+  installedVersion?: string | null;
 }
 
 export type AccountStatus = 'active' | 'rate_limited' | 'cooling_down' | 'disabled';
@@ -71,6 +125,9 @@ export interface ProviderAccount {
   env?: Record<string, string>;
   authSubdir?: string;
   status: AccountStatus;
+  authState?: AcpAuthState;
+  authMethods?: AcpAuthMethodInfo[];
+  authAccounts?: AcpAuthAccountInfo[];
   rateLimitedUntil?: number | null;
   lastUsedAt?: number | null;
   lastError?: string | null;
@@ -85,6 +142,8 @@ export interface ModelEntry {
   displayName: string;
   iconKey: ModelIconKey;
   description?: string;
+  systemPrompt?: string | null;
+  temperature?: number | null;
   source: 'manual' | 'scanned';
   enabled: boolean;
   createdAt: number;

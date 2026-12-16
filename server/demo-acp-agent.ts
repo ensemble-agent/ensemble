@@ -21,6 +21,8 @@ interface DemoSession {
 
 const sessions = new Map<string, DemoSession>();
 let demoWebServer: Server | null = null;
+let demoAuthState: 'authenticated' | 'unauthenticated' = 'authenticated';
+let demoAccountLabel = 'Sandbox Demo User';
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -104,7 +106,70 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
         loadSession: false,
         promptCapabilities: { embeddedContext: true },
       },
+      authMethods: [
+        {
+          id: 'sandbox-oauth',
+          name: 'Sandbox Interactive Sign-In',
+          description: 'Tests ACP authenticate + elicitation/create form flow',
+        },
+        {
+          id: 'sandbox-terminal',
+          name: 'Sandbox Token Prompt',
+          description: 'Tests ACP form elicitation credential entry',
+        },
+      ],
     };
+  })
+  .onRequest(AGENT_METHODS.auth_status, async () => {
+    return {
+      state: demoAuthState,
+      accounts:
+        demoAuthState === 'authenticated'
+          ? [{ label: demoAccountLabel, description: 'Isolated ACP sandbox auth', active: true }]
+          : [],
+    };
+  })
+  .onRequest(AGENT_METHODS.authenticate, async ({ params, client }) => {
+    if (params.methodId === 'sandbox-terminal' || params.methodId === 'sandbox-oauth') {
+      const elicitation = await client.request(CLIENT_METHODS.elicitation_create, {
+        sessionId: 'auth',
+        mode: 'form',
+        message: 'Sign in to Ensemble ACP Sandbox',
+        requestedSchema: {
+          type: 'object',
+          properties: {
+            displayName: {
+              type: 'string',
+              title: 'Account Display Name',
+              default: 'Demo Engineer',
+            },
+          },
+          required: ['displayName'],
+        },
+      } as never);
+      if (elicitation && typeof elicitation === 'object' && 'action' in elicitation && elicitation.action !== 'accept') {
+        throw new Error('Authentication declined by user');
+      }
+      const content =
+        elicitation && typeof elicitation === 'object' && 'content' in elicitation
+          ? (elicitation.content as Record<string, unknown>)
+          : {};
+      demoAccountLabel = String(content.displayName || 'Sandbox Demo User');
+    }
+    demoAuthState = 'authenticated';
+    await client.notify(CLIENT_METHODS.auth_status_update, {
+      state: 'authenticated',
+      accounts: [{ label: demoAccountLabel, description: 'Isolated ACP sandbox auth', active: true }],
+    });
+    return {};
+  })
+  .onRequest(AGENT_METHODS.logout, async ({ client }) => {
+    demoAuthState = 'unauthenticated';
+    await client.notify(CLIENT_METHODS.auth_status_update, {
+      state: 'unauthenticated',
+      accounts: [],
+    });
+    return {};
   })
   .onRequest(AGENT_METHODS.session_new, async ({ params, client }) => {
     const id = `sess_${Math.random().toString(36).slice(2, 10)}`;

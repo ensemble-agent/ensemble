@@ -51,6 +51,11 @@ import {
   markAccountUsed,
   selectActiveAccount,
 } from './account-rotator.js';
+import {
+  buildIsolatedAccountEnv,
+  getAccountCredentialEnvForContainer,
+  resolveProviderCommandForHost,
+} from './acp-auth.js';
 
 type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
 
@@ -452,6 +457,13 @@ export class AcpManager {
       dockerArgs.push('-v', `${accountHostDir}:/root/.ensemble-account`);
     }
 
+    // Mount read-only installed ACP Registry tool binary directory if present
+    if (params.provider.registryAgentId && params.provider.installedToolDir && existsSync(params.provider.installedToolDir)) {
+      const safeId = params.provider.registryAgentId.replace(/[^a-zA-Z0-9._-]/g, '');
+      const toolHostDir = toHostWorkspacePath(params.provider.installedToolDir);
+      dockerArgs.push('-v', `${toolHostDir}:/opt/acp-tools/${safeId}:ro`);
+    }
+
     dockerArgs.push(image, 'sleep', 'infinity');
 
     await execDocker(dockerArgs, 25_000);
@@ -526,26 +538,27 @@ export class AcpManager {
     this.broadcast(params.conversationId, { type: 'session_state', state: connectingState });
 
     const isSandbox = params.provider.id === 'ensemble-sandbox';
+    const hostResolved = !dockerMode ? resolveProviderCommandForHost(params.provider) : null;
     const targetCmd = isSandbox
       ? dockerMode
         ? 'node'
         : process.execPath
-      : params.provider.command;
+      : dockerMode
+        ? params.provider.command
+        : hostResolved!.command;
     const targetArgs = isSandbox
       ? dockerMode
         ? ['/opt/acp-sandbox/demo-acp-agent.js']
         : [resolve(defaultProjectRoot, 'dist/server/demo-acp-agent.js')]
-      : params.provider.args ?? [];
+      : dockerMode
+        ? params.provider.args ?? []
+        : hostResolved!.args;
     if (!targetCmd) {
       throw new Error(`Provider "${params.provider.name}" has no ACP executable command configured.`);
     }
 
-    const accountEnv: Record<string, string> = { ...(params.account?.env ?? {}) };
-    if (params.account?.apiKey) {
-      accountEnv.ANTHROPIC_API_KEY = accountEnv.ANTHROPIC_API_KEY || params.account.apiKey;
-      accountEnv.OPENAI_API_KEY = accountEnv.OPENAI_API_KEY || params.account.apiKey;
-      accountEnv.GEMINI_API_KEY = accountEnv.GEMINI_API_KEY || params.account.apiKey;
-    }
+    const accountCreds = params.account ? getAccountCredentialEnvForContainer(params.account) : null;
+    const accountEnv: Record<string, string> = accountCreds?.env ?? {};
 
     let spawnCommand: string;
     let spawnArgs: string[];
@@ -566,7 +579,7 @@ export class AcpManager {
       spawnCommand = targetCmd;
       spawnArgs = targetArgs;
       spawnCwd = workspaceHostDir;
-      spawnEnv = { ...process.env, ...accountEnv };
+      spawnEnv = params.account ? buildIsolatedAccountEnv(params.account) : { ...process.env };
     }
 
     const child = spawn(spawnCommand, spawnArgs, {
@@ -1105,9 +1118,14 @@ export class AcpManager {
         session.state = { ...session.state, status: 'streaming', notice: null, error: null };
         this.emitState(session);
 
+        const finalPrompt =
+          params.modelEntry.systemPrompt?.trim()
+            ? `[System instructions]\n${params.modelEntry.systemPrompt.trim()}\n\n[User message]\n${params.promptText}`
+            : params.promptText;
+
         const res = await session.connection.agent.request(AGENT_METHODS.session_prompt, {
           sessionId: session.acpSessionId,
-          prompt: [{ type: 'text', text: params.promptText }],
+          prompt: [{ type: 'text', text: finalPrompt }],
         });
 
         params.assistantMessage.stopReason = res.stopReason;
@@ -1302,12 +1320,21 @@ export class AcpManager {
     // ACP scan in a temporary disposable container (or local if Docker disabled)
     const dockerOk = isDockerAvailable();
     const isSandbox = provider.id === 'ensemble-sandbox';
-    const cmd = isSandbox ? (dockerOk ? 'node' : process.execPath) : provider.command;
+    const hostResolved = !dockerOk ? resolveProviderCommandForHost(provider) : null;
+    const cmd = isSandbox
+      ? dockerOk
+        ? 'node'
+        : process.execPath
+      : dockerOk
+        ? provider.command
+        : hostResolved!.command;
     const args = isSandbox
       ? dockerOk
         ? ['/opt/acp-sandbox/demo-acp-agent.js']
         : [resolve(defaultProjectRoot, 'dist/server/demo-acp-agent.js')]
-      : provider.args ?? [];
+      : dockerOk
+        ? provider.args ?? []
+        : hostResolved!.args;
     if (!cmd) return { added: [], error: 'No command configured' };
 
     const probeName = `ensemble-scan-${Math.random().toString(36).slice(2, 8)}`;
@@ -1315,9 +1342,10 @@ export class AcpManager {
 
     let spawnCmd = cmd;
     let spawnArgs = args;
+    let spawnEnv: NodeJS.ProcessEnv = account ? buildIsolatedAccountEnv(account) : { ...process.env };
     if (dockerOk) {
       spawnCmd = 'docker';
-      spawnArgs = [
+      const dArgs = [
         'run',
         '--rm',
         '-i',
@@ -1331,13 +1359,24 @@ export class AcpManager {
         '384m',
         '--cpus',
         '0.5',
-        image,
-        cmd,
-        ...args,
       ];
+      if (account?.authSubdir) {
+        const creds = getAccountCredentialEnvForContainer(account);
+        dArgs.push('-v', `${toHostWorkspacePath(creds.hostDir)}:/root/.ensemble-account`);
+        for (const [k, v] of Object.entries(creds.env)) {
+          dArgs.push('-e', `${k}=${v}`);
+        }
+      }
+      if (provider.registryAgentId && provider.installedToolDir && existsSync(provider.installedToolDir)) {
+        const safeId = provider.registryAgentId.replace(/[^a-zA-Z0-9._-]/g, '');
+        dArgs.push('-v', `${toHostWorkspacePath(provider.installedToolDir)}:/opt/acp-tools/${safeId}:ro`);
+      }
+      dArgs.push(image, cmd, ...args);
+      spawnArgs = dArgs;
+      spawnEnv = { ...process.env };
     }
 
-    const child = spawn(spawnCmd, spawnArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(spawnCmd, spawnArgs, { env: spawnEnv, stdio: ['pipe', 'pipe', 'pipe'] });
     try {
       const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
       const app = client({ name: 'Ensemble Scanner' });
