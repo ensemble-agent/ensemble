@@ -132,7 +132,7 @@ export async function handleRateLimitAndRotate(
   provider: ProviderConfig,
   failedAccount: ProviderAccount,
   errorText: string,
-  onDelayNotice?: (msg: string) => void,
+  onDelayNotice?: (msg: string, progressPct: number, remainingSec: number) => void,
   modelEntry?: ModelEntry | null
 ): Promise<ProviderAccount | null> {
   const resetAt = parseResetTimeMs(errorText, 60);
@@ -157,10 +157,31 @@ export async function handleRateLimitAndRotate(
   );
 
   if (delaySec > 0) {
-    onDelayNotice?.(
-      `Account "${failedAccount.label}" hit a rate limit. Waiting ${delaySec}s before switching to "${nextAccount.label}" to avoid account suspension...`
-    );
-    await new Promise((resolve) => setTimeout(resolve, delaySec * 1000));
+    const startMs = Date.now();
+    const totalMs = delaySec * 1000;
+    const emitTick = () => {
+      const elapsedMs = Math.min(totalMs, Date.now() - startMs);
+      const remainingSec = Math.max(0, Math.ceil((totalMs - elapsedMs) / 1000));
+      const progressPct = Math.max(0, Math.min(100, Math.round((elapsedMs / totalMs) * 100)));
+      const msg =
+        remainingSec > 0
+          ? `Switching to ${nextAccount.label} in ${remainingSec}s`
+          : `Switching to ${nextAccount.label}...`;
+      onDelayNotice?.(msg, progressPct, remainingSec);
+      return elapsedMs >= totalMs;
+    };
+
+    if (!emitTick()) {
+      await new Promise<void>((resolve) => {
+        const tickInterval = Math.min(1000, Math.max(100, Math.floor(totalMs / 20)));
+        const timer = setInterval(() => {
+          if (emitTick()) {
+            clearInterval(timer);
+            resolve();
+          }
+        }, tickInterval);
+      });
+    }
   }
 
   return nextAccount;

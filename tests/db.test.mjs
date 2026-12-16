@@ -180,6 +180,22 @@ test('Provider account rotation switches with delay on rate limit and switches b
   refreshExpiredRateLimits(pid);
   assert.equal(selectActiveAccount(pid)?.id, acc1.id);
 
+  // Verify switch delay emits concise notice and 0% -> 100% progress ticks
+  const delayedProvider = { ...provider, rateLimitSwitchDelaySeconds: 1 };
+  const ticks = [];
+  const rotatedDelayed = await handleRateLimitAndRotate(
+    delayedProvider,
+    acc1,
+    '429 rate limit exceeded',
+    (msg, pct) => ticks.push({ msg, pct })
+  );
+  assert.equal(rotatedDelayed?.id, acc2.id);
+  assert.ok(ticks.length >= 2);
+  assert.equal(ticks[0].pct, 0);
+  assert.match(ticks[0].msg, /^Switching to Account 2 in \d+s$/);
+  assert.equal(ticks[ticks.length - 1].pct, 100);
+  assert.equal(ticks[ticks.length - 1].msg, 'Switching to Account 2...');
+
   deleteProviderAccount(acc1.id);
   deleteProviderAccount(acc2.id);
   deleteProvider(pid);

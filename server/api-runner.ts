@@ -511,17 +511,28 @@ export async function runDirectApiTurn(params: {
       const errMsg = err instanceof Error ? err.message : String(err);
 
       if (!isAbort && account && isRateLimitError(errMsg)) {
-        const nextAcc = await handleRateLimitAndRotate(provider, account, errMsg, (notice) => {
-          broadcast(conversationId, {
-            type: 'session_state',
-            state: {
-              conversationId,
-              status: 'connecting',
-              containerStatus: 'none',
-              notice,
-            },
-          });
-        });
+        const nextAcc = await handleRateLimitAndRotate(
+          provider,
+          account,
+          errMsg,
+          (notice, progressPct) => {
+            broadcast(conversationId, {
+              type: 'session_state',
+              state: {
+                conversationId,
+                status: 'connecting',
+                containerStatus: 'none',
+                progress: {
+                  step: 'harness',
+                  progress: progressPct,
+                  label: notice,
+                },
+                notice,
+              },
+            });
+          },
+          modelEntry
+        );
         if (nextAcc) {
           account = nextAcc;
           continue;

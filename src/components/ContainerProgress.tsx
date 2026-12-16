@@ -57,7 +57,9 @@ export function ContainerProgress({
 
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2 text-[13px] font-medium text-[var(--cgpt-text)]">
-            <span className="truncate">{notice || progress?.label || 'Preparing workspace...'}</span>
+            <span className="line-clamp-2 sm:truncate">
+              {notice || progress?.label || 'Preparing workspace...'}
+            </span>
           </div>
           {/* Linear progress bar */}
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--cgpt-bg)]">

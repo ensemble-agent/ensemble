@@ -2064,13 +2064,18 @@ export class AcpManager {
       params.provider,
       params.failedAccount,
       params.errorText,
-      (notice) => {
+      (notice, progressPct) => {
         this.broadcast(params.conversationId, {
           type: 'session_state',
           state: {
             conversationId: params.conversationId,
             status: 'connecting',
             containerStatus: 'ready',
+            progress: {
+              step: 'harness',
+              progress: progressPct,
+              label: notice,
+            },
             notice,
           },
         });
