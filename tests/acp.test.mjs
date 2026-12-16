@@ -10,6 +10,9 @@ process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 
 const { AcpManager, mapContainerPathToHost } = await import('../dist/server/acp-manager.js');
 const {
+  bulkDeleteModels,
+  bulkUpdateModels,
+  canUserAccessModel,
   createConversation,
   createPortForward,
   createUser,
@@ -25,13 +28,19 @@ const {
   getProvider,
   getProviderAccount,
   getSiteSettings,
+  getUserByEmailOrUsername,
   getUserConversation,
   getUserWorkspaceDir,
+  listAdminUsers,
   listConversationArtifacts,
   listUserMessages,
+  listUserModels,
   pruneExpiredPortForwards,
   saveMessage,
+  updateConversation,
   updateSiteSettings,
+  updateUserEmail,
+  updateUserPassword,
   upsertModelEntry,
   upsertProvider,
   upsertProviderAccount,
@@ -63,7 +72,8 @@ const {
   isProviderInstalledOrCustom,
   listRegistryCatalog,
 } = await import('../dist/server/acp-registry.js');
-const { createMcpSessionToken, hashPassword, verifyMcpSessionToken } = await import('../dist/server/auth.js');
+const { createMcpSessionToken, hashPassword, verifyMcpSessionToken, verifyPassword } = await import('../dist/server/auth.js');
+const { inferModelIcon, resolveModelProviderGroup } = await import('../dist/shared/model-providers.js');
 const { handleEnsembleMcpHttp } = await import('../dist/server/ensemble-mcp.js');
 const {
   isSystemOrHarnessPort,
@@ -1965,5 +1975,182 @@ rl.on('line', (line) => {
     deleteUserConversation(convId, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
     rmSync(scriptDir, { recursive: true, force: true });
+  }
+});
+
+test('inferModelIcon and resolveModelProviderGroup detect popular AI lab logos and groups', () => {
+  const cases = [
+    ['claude-sonnet-4-5', 'claude', 'claude'],
+    ['gpt-5.2-pro', 'openai', 'openai'],
+    ['gemini-2.5-flash', 'gemini', 'gemini'],
+    ['deepseek-r1', 'deepseek', 'deepseek'],
+    ['qwen3-coder-plus', 'qwen', 'qwen'],
+    ['glm-4.7-plus', 'glm', 'glm'],
+    ['grok-3-mini', 'grok', 'grok'],
+    ['kimi-k2-thinking', 'kimi', 'kimi'],
+    ['minimax-m2', 'minimax', 'minimax'],
+    ['command-r-plus', 'cohere', 'cohere'],
+    ['sonar-reasoning-pro', 'perplexity', 'perplexity'],
+    ['llama-3.3-70b', 'llama', 'llama'],
+    ['mistral-large-latest', 'mistral', 'mistral'],
+    ['nemotron-70b', 'nvidia', 'nvidia'],
+    ['phi-4', 'phi', 'phi'],
+    ['amazon-nova-pro', 'nova', 'nova'],
+  ];
+
+  for (const [modelId, expectedIcon, expectedGroupKey] of cases) {
+    const icon = inferModelIcon(modelId);
+    assert.equal(icon, expectedIcon, `expected icon ${expectedIcon} for ${modelId}`);
+    const group = resolveModelProviderGroup({ rawModelId: modelId, iconKey: icon });
+    assert.equal(group.key, expectedGroupKey, `expected group ${expectedGroupKey} for ${modelId}`);
+  }
+});
+
+test('model accessScope enforces user vs admin_only vs hidden visibility and bulk edits', () => {
+  const provId = `prov_perm_${Date.now()}`;
+  upsertProvider({ id: provId, name: 'Perm Test Provider', kind: 'openai-compatible', enabled: true });
+
+  const idAll = `mdl_all_${Date.now()}`;
+  const idAdmin = `mdl_admin_${Date.now()}`;
+  const idHidden = `mdl_hidden_${Date.now()}`;
+
+  try {
+    upsertModelEntry({
+      id: idAll,
+      providerId: provId,
+      rawModelId: 'gpt-4o',
+      accessScope: 'all',
+      enabled: true,
+    });
+    upsertModelEntry({
+      id: idAdmin,
+      providerId: provId,
+      rawModelId: 'claude-opus-4-1',
+      accessScope: 'admin_only',
+      enabled: true,
+    });
+    upsertModelEntry({
+      id: idHidden,
+      providerId: provId,
+      rawModelId: 'glm-4.7',
+      accessScope: 'hidden',
+      enabled: false,
+    });
+
+    const userVisibleIds = new Set(listUserModels('user').map((m) => m.id));
+    assert.equal(userVisibleIds.has(idAll), true);
+    assert.equal(userVisibleIds.has(idAdmin), false);
+    assert.equal(userVisibleIds.has(idHidden), false);
+
+    const adminVisibleIds = new Set(listUserModels('admin').map((m) => m.id));
+    assert.equal(adminVisibleIds.has(idAll), true);
+    assert.equal(adminVisibleIds.has(idAdmin), true);
+    assert.equal(adminVisibleIds.has(idHidden), false);
+
+    const prov = getProvider(provId);
+    const mAdmin = getModelEntry(idAdmin);
+    const mHidden = getModelEntry(idHidden);
+    assert.equal(canUserAccessModel('user', mAdmin, prov), false);
+    assert.equal(canUserAccessModel('admin', mAdmin, prov), true);
+    assert.equal(canUserAccessModel('admin', mHidden, prov), false);
+
+    // Bulk update icon, permission, group, and temperature together
+    const updated = bulkUpdateModels([idAll, idHidden], {
+      iconKey: 'glm',
+      providerGroup: 'Zhipu AI',
+      accessScope: 'admin_only',
+      temperature: 0.4,
+      systemPrompt: 'Bulk prompt active',
+    });
+    assert.equal(updated.length, 2);
+    for (const m of updated) {
+      assert.equal(m.iconKey, 'glm');
+      assert.equal(m.providerGroup, 'Zhipu AI');
+      assert.equal(m.accessScope, 'admin_only');
+      assert.equal(m.enabled, true);
+      assert.equal(m.temperature, 0.4);
+      assert.equal(m.systemPrompt, 'Bulk prompt active');
+    }
+
+    const adminAfterBulk = new Set(listUserModels('admin').map((m) => m.id));
+    assert.equal(adminAfterBulk.has(idAll), true);
+    assert.equal(adminAfterBulk.has(idHidden), true);
+
+    const deletedCount = bulkDeleteModels([idAll, idAdmin, idHidden]);
+    assert.equal(deletedCount, 3);
+    assert.equal(getModelEntry(idAll), null);
+  } finally {
+    deleteModelEntry(idAll);
+    deleteModelEntry(idAdmin);
+    deleteModelEntry(idHidden);
+    deleteProvider(provId);
+  }
+});
+
+test('admin user management summarizes disk/container stats and supports email & password reset without exposing hashes', () => {
+  const uname = `adm_user_${Date.now()}`;
+  const created = createUser({
+    username: uname,
+    email: `${uname}@example.com`,
+    passwordHash: hashPassword('InitialPass123!'),
+    role: 'user',
+  });
+  const convRunningId = `conv_run_${Date.now()}`;
+  const convStoppedId = `conv_stop_${Date.now()}`;
+
+  try {
+    createConversation({
+      id: convRunningId,
+      userId: created.id,
+      title: 'Running Chat',
+      modelEntryId: 'gpt-4o',
+    });
+    updateConversation(convRunningId, created.id, { containerStatus: 'ready' });
+
+    createConversation({
+      id: convStoppedId,
+      userId: created.id,
+      title: 'Stopped Chat',
+      modelEntryId: 'gpt-4o',
+    });
+    updateConversation(convStoppedId, created.id, { containerStatus: 'stopped' });
+
+    saveMessage({
+      id: `msg_stat_${Date.now()}`,
+      conversationId: convRunningId,
+      userId: created.id,
+      role: 'user',
+      content: 'hello stats',
+      createdAt: Date.now(),
+    });
+
+    const wsDir = getUserWorkspaceDir(created.id, convRunningId);
+    writeFileSync(join(wsDir, 'artifact.txt'), '0123456789abcdef', 'utf8');
+
+    const summaries = listAdminUsers();
+    const summary = summaries.find((u) => u.id === created.id);
+    assert.ok(summary);
+    assert.equal(summary.conversationCount, 2);
+    assert.equal(summary.messageCount, 1);
+    assert.equal(summary.containersRunning, 1);
+    assert.equal(summary.containersStopped, 1);
+    assert.ok(summary.diskUsageBytes >= 16);
+    assert.equal('passwordHash' in summary, false);
+    assert.equal('password_hash' in summary, false);
+
+    const updatedEmailUser = updateUserEmail(created.id, `updated_${uname}@example.com`);
+    assert.equal(updatedEmailUser?.email, `updated_${uname}@example.com`);
+
+    const resetOk = updateUserPassword(created.id, hashPassword('BrandNewSecret99!'));
+    assert.equal(resetOk, true);
+
+    const authRow = getUserByEmailOrUsername(`updated_${uname}@example.com`);
+    assert.ok(authRow);
+    assert.equal(verifyPassword('BrandNewSecret99!', authRow.passwordHash), true);
+    assert.equal(verifyPassword('InitialPass123!', authRow.passwordHash), false);
+  } finally {
+    deleteUserConversation(convRunningId, created.id);
+    deleteUserConversation(convStoppedId, created.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(created.id);
   }
 });

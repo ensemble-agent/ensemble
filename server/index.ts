@@ -7,6 +7,11 @@ import cors from 'cors';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { ChatMessage, Conversation, WsClientMessage, WsServerMessage } from '../shared/types.js';
 import {
+  bulkDeleteModels,
+  bulkUpdateModels,
+  calculateDirBytesSafe,
+  canUserAccessModel,
+  countAdmins,
   countUsers,
   createConversation,
   createPortForward,
@@ -29,7 +34,10 @@ import {
   getProviderAccount,
   getSiteSettings,
   getUserByEmailOrUsername,
+  getUserById,
   getUserConversation,
+  getUserWorkspaceDir,
+  listAdminUsers,
   listAllModels,
   listAllPortForwards,
   listConversationArtifacts,
@@ -39,11 +47,12 @@ import {
   listUserMessages,
   listUserModels,
   listUserPortForwards,
-  listUsers,
   saveMessage,
   updateConversation,
   updatePortForward,
   updateSiteSettings,
+  updateUserEmail,
+  updateUserPassword,
   updateUserRole,
   upsertConversationArtifact,
   upsertModelEntry,
@@ -324,8 +333,8 @@ app.post('/api/auth/logout', (req, res) => {
 });
 
 // ---- User Routes (authenticated & strictly scoped to req.user.id) ----
-app.get('/api/models', requireAuth, (_req, res) => {
-  res.json({ models: listUserModels() });
+app.get('/api/models', requireAuth, (req: AuthedRequest, res) => {
+  res.json({ models: listUserModels(req.user!.role) });
 });
 
 app.get('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
@@ -337,10 +346,18 @@ app.get('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
 });
 
 app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
-  const models = listUserModels();
+  const models = listUserModels(req.user!.role);
   const defaultModelId = models[0]?.id || 'model-ensemble-sandbox-pro';
-  const requestedModel =
-    typeof req.body?.modelEntryId === 'string' ? req.body.modelEntryId : defaultModelId;
+  let requestedModel = defaultModelId;
+  if (typeof req.body?.modelEntryId === 'string' && req.body.modelEntryId.trim()) {
+    const candidate = getModelEntry(req.body.modelEntryId);
+    const provider = candidate ? getProvider(candidate.providerId) : null;
+    if (!canUserAccessModel(req.user!.role, candidate, provider)) {
+      res.status(403).json({ error: 'Selected model is not accessible to your account.' });
+      return;
+    }
+    requestedModel = candidate!.id;
+  }
   const requestedPolicy = req.body?.permissionPolicy || 'ask';
 
   if (req.body?.reuseEmpty === true) {
@@ -406,9 +423,19 @@ app.get('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
 
 app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
   const convId = String(req.params.id);
+  let nextModelId: string | undefined;
+  if (typeof req.body?.modelEntryId === 'string') {
+    const candidate = getModelEntry(req.body.modelEntryId);
+    const provider = candidate ? getProvider(candidate.providerId) : null;
+    if (!canUserAccessModel(req.user!.role, candidate, provider)) {
+      res.status(403).json({ error: 'Selected model is not accessible to your account.' });
+      return;
+    }
+    nextModelId = candidate!.id;
+  }
   const updated = updateConversation(convId, req.user!.id, {
     title: typeof req.body?.title === 'string' ? req.body.title : undefined,
-    modelEntryId: typeof req.body?.modelEntryId === 'string' ? req.body.modelEntryId : undefined,
+    modelEntryId: nextModelId,
     permissionPolicy: req.body?.permissionPolicy,
     thinkingLevel:
       req.body?.thinkingLevel !== undefined ? req.body.thinkingLevel : undefined,
@@ -1126,6 +1153,33 @@ app.post('/api/admin/models', requireAuth, requireAdmin, (req, res) => {
   res.json({ model: saved });
 });
 
+app.patch('/api/admin/models/bulk', requireAuth, requireAdmin, (req, res) => {
+  const modelIds = Array.isArray(req.body?.modelIds)
+    ? req.body.modelIds.filter((id: unknown): id is string => typeof id === 'string')
+    : [];
+  if (modelIds.length === 0) {
+    res.status(400).json({ error: 'modelIds array is required' });
+    return;
+  }
+  if (req.body?.delete === true) {
+    const deleted = bulkDeleteModels(modelIds);
+    res.json({ deleted, models: [] });
+    return;
+  }
+  const patch = req.body?.patch && typeof req.body.patch === 'object' ? req.body.patch : {};
+  const updated = bulkUpdateModels(modelIds, {
+    iconKey: patch.iconKey,
+    providerGroup: patch.providerGroup,
+    accessScope: patch.accessScope,
+    systemPrompt: patch.systemPrompt,
+    temperature: patch.temperature,
+    accountId: patch.accountId,
+    thinkingLevels: patch.thinkingLevels,
+    defaultThinkingLevel: patch.defaultThinkingLevel,
+  });
+  res.json({ models: updated });
+});
+
 app.put('/api/admin/models/:id', requireAuth, requireAdmin, (req, res) => {
   const existing = getModelEntry(String(req.params.id));
   if (!existing) {
@@ -1169,17 +1223,159 @@ app.delete('/api/admin/forwards/:id', requireAuth, requireAdmin, (req, res) => {
 });
 
 app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
-  res.json({ users: listUsers() });
+  res.json({ users: listAdminUsers() });
 });
 
-app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
-  const role = req.body?.role === 'admin' ? 'admin' : 'user';
-  const updated = updateUserRole(String(req.params.id), role);
-  if (!updated) {
+app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const userId = String(req.params.id);
+  const existing = getUserById(userId);
+  if (!existing) {
     res.status(404).json({ error: 'User not found' });
     return;
   }
-  res.json({ user: updated });
+
+  let nextUser = existing;
+
+  if (req.body?.role === 'admin' || req.body?.role === 'user') {
+    if (existing.role === 'admin' && req.body.role === 'user' && countAdmins() <= 1) {
+      res.status(400).json({ error: 'Cannot demote the last remaining administrator.' });
+      return;
+    }
+    nextUser = updateUserRole(userId, req.body.role) || nextUser;
+  }
+
+  if (typeof req.body?.email === 'string') {
+    const email = req.body.email.trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    const conflict = getUserByEmailOrUsername(email);
+    if (conflict && conflict.id !== userId) {
+      res.status(409).json({ error: 'Another account is already using that email address.' });
+      return;
+    }
+    nextUser = updateUserEmail(userId, email) || nextUser;
+  }
+
+  let passwordReset = false;
+  if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length > 0) {
+    if (req.body.newPassword.length < 6) {
+      res.status(400).json({ error: 'New password must be at least 6 characters.' });
+      return;
+    }
+    updateUserPassword(userId, hashPassword(req.body.newPassword));
+    passwordReset = true;
+  }
+
+  const summary = listAdminUsers().find((u) => u.id === userId) || nextUser;
+  res.json({ user: summary, passwordReset });
+});
+
+app.get('/api/admin/users/:id/chats', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const targetUser = getUserById(userId);
+  if (!targetUser) {
+    res.status(404).json({ error: 'User not found' });
+    return;
+  }
+  const chats = listUserConversations(userId).map((conv) => ({
+    ...conv,
+    isRunning: isConversationRunning(conv.id),
+    diskUsageBytes: calculateDirBytesSafe(getUserWorkspaceDir(userId, conv.id)),
+  }));
+  res.json({ user: targetUser, chats });
+});
+
+app.get('/api/admin/users/:id/chats/:convId/messages', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  const conv = getUserConversation(convId, userId);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  const messages = listUserMessages(convId, userId);
+  const artifacts = listConversationArtifacts(convId, userId);
+  res.json({ conversation: conv, messages, artifacts });
+});
+
+app.delete('/api/admin/users/:id/chats/:convId', requireAuth, requireAdmin, async (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  const conv = getUserConversation(convId, userId);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  await promptQueue.stop(conv.id);
+  promptQueue.clearConversation(conv.id);
+  await acpManager.destroyConversationContainer(conv.id);
+  cancelApiTurn(conv.id);
+  deleteUserConversation(conv.id, userId);
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/users/:id/chats/:convId/files', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  if (!getUserConversation(convId, userId)) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  try {
+    const dirPath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json(listWorkspaceDirectory(userId, convId, dirPath));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to list files' });
+  }
+});
+
+app.get('/api/admin/users/:id/chats/:convId/files/content', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  if (!getUserConversation(convId, userId)) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json({ file: readWorkspaceFileContent(userId, convId, filePath) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to read file' });
+  }
+});
+
+app.get('/api/admin/users/:id/chats/:convId/files/download', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  if (!getUserConversation(convId, userId)) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    const { hostPath, name } = resolveWorkspaceDownloadFile(userId, convId, filePath);
+    res.download(hostPath, name);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Download failed' });
+  }
+});
+
+app.delete('/api/admin/users/:id/chats/:convId/files', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  if (!getUserConversation(convId, userId)) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    deleteWorkspaceEntry(userId, convId, filePath);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Delete failed' });
+  }
 });
 
 // ---- Built-in Scoped Ensemble MCP Endpoint (HTTP Streamable JSON-RPC) ----
@@ -1281,14 +1477,16 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
   const conv = getUserConversation(item.conversationId, item.userId);
   if (!conv) return;
 
+  const userRecord = getUserById(item.userId);
+  const userRole = userRecord?.role ?? 'user';
   const modelEntry = getModelEntry(item.modelEntryId || conv.modelEntryId);
   const provider = modelEntry ? getProvider(modelEntry.providerId) : null;
-  if (!modelEntry || !provider || !modelEntry.enabled || !provider.enabled) {
+  if (!modelEntry || !provider || !canUserAccessModel(userRole, modelEntry, provider)) {
     broadcast(conv.id, {
       type: 'turn_complete',
       conversationId: conv.id,
       messageId: '',
-      error: 'Selected model is currently unavailable.',
+      error: 'Selected model is currently unavailable or restricted for your account.',
     });
     return;
   }
@@ -1544,13 +1742,13 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
 
       const modelEntry = getModelEntry(msg.modelEntryId);
       const provider = modelEntry ? getProvider(modelEntry.providerId) : null;
-      if (!modelEntry || !provider || !modelEntry.enabled || !provider.enabled) {
+      if (!modelEntry || !provider || !canUserAccessModel(clientState.role, modelEntry, provider)) {
         ws.send(
           JSON.stringify({
             type: 'turn_complete',
             conversationId: conv.id,
             messageId: '',
-            error: 'Selected model is currently unavailable.',
+            error: 'Selected model is currently unavailable or restricted for your account.',
           } satisfies WsServerMessage)
         );
         return;

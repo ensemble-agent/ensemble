@@ -152,6 +152,11 @@ export function ModelPicker({
                 <span className="truncate text-[13.5px] font-medium text-[var(--cgpt-text)]">
                   {model.displayName}
                 </span>
+                {model.accessScope === 'admin_only' && (
+                  <span className="shrink-0 rounded-md border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-400">
+                    Admin
+                  </span>
+                )}
                 {groupLabel && (
                   <span className="shrink-0 rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cgpt-text-muted)]">
                     {groupLabel}

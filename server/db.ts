@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -8,12 +8,14 @@ import type {
   AcpAuthAccountInfo,
   AcpAuthMethodInfo,
   AcpAuthState,
+  AdminUserSummary,
   ApiFormat,
   ArtifactItem,
   ArtifactType,
   ChatMessage,
   ContainerLifecycleStatus,
   Conversation,
+  ModelAccessScope,
   ModelEntry,
   ModelIconKey,
   PermissionPolicy,
@@ -265,6 +267,10 @@ ensureColumn('provider_accounts', 'api_format', 'TEXT');
 ensureColumn('provider_accounts', 'base_url', 'TEXT');
 ensureColumn('models', 'account_id', 'TEXT');
 ensureColumn('models', 'provider_group', 'TEXT');
+ensureColumn('models', 'access_scope', "TEXT NOT NULL DEFAULT 'all'");
+db.prepare(
+  `UPDATE models SET access_scope = 'hidden' WHERE enabled = 0 AND access_scope = 'all'`
+).run();
 
 // Clean up legacy untouched OpenAI-compatible provider row and modernize Ensemble provider name
 db.prepare(
@@ -582,9 +588,10 @@ export function createUser(input: {
   return { id, username: input.username.trim(), email: input.email.trim().toLowerCase(), role: input.role, createdAt: now };
 }
 
-export function updateUserRole(userId: string, role: UserRole): UserPublic | null {
-  db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, userId);
-  const row = db.prepare('SELECT id, username, email, role, created_at FROM users WHERE id = ?').get(userId) as Record<string, unknown> | undefined;
+export function getUserById(userId: string): UserPublic | null {
+  const row = db
+    .prepare('SELECT id, username, email, role, created_at FROM users WHERE id = ?')
+    .get(userId) as Record<string, unknown> | undefined;
   if (!row) return null;
   return {
     id: String(row.id),
@@ -593,6 +600,95 @@ export function updateUserRole(userId: string, role: UserRole): UserPublic | nul
     role: row.role as UserRole,
     createdAt: Number(row.created_at),
   };
+}
+
+export function countAdmins(): number {
+  const row = db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").get() as { cnt: number };
+  return row.cnt;
+}
+
+export function updateUserEmail(userId: string, email: string): UserPublic | null {
+  const normalized = email.trim().toLowerCase();
+  db.prepare('UPDATE users SET email = ? WHERE id = ?').run(normalized, userId);
+  return getUserById(userId);
+}
+
+export function updateUserPassword(userId: string, passwordHash: string): boolean {
+  const res = db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, userId);
+  return res.changes > 0;
+}
+
+export function calculateDirBytesSafe(dirPath: string): number {
+  if (!existsSync(dirPath)) return 0;
+  let total = 0;
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const fullPath = resolve(current, entry.name);
+      try {
+        const st = lstatSync(fullPath);
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) {
+          stack.push(fullPath);
+        } else if (st.isFile()) {
+          total += st.size;
+        }
+      } catch {
+        // ignore unreadable entries
+      }
+    }
+  }
+  return total;
+}
+
+export function listAdminUsers(): AdminUserSummary[] {
+  const rows = db
+    .prepare(
+      `SELECT
+        u.id,
+        u.username,
+        u.email,
+        u.role,
+        u.created_at,
+        (SELECT COUNT(*) FROM conversations c WHERE c.user_id = u.id) AS conversation_count,
+        (SELECT COUNT(*) FROM messages m WHERE m.user_id = u.id) AS message_count,
+        (SELECT COUNT(*) FROM conversations c WHERE c.user_id = u.id AND c.container_status IN ('ready', 'starting', 'initializing', 'provisioning')) AS containers_running,
+        (SELECT COUNT(*) FROM conversations c WHERE c.user_id = u.id AND c.container_status = 'stopped') AS containers_stopped,
+        (SELECT MAX(c.updated_at) FROM conversations c WHERE c.user_id = u.id) AS last_active_at
+       FROM users u
+       ORDER BY u.created_at ASC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  return rows.map((r) => {
+    const id = String(r.id);
+    const userWsRoot = resolve(WORKSPACES_DIR, id);
+    return {
+      id,
+      username: String(r.username),
+      email: String(r.email),
+      role: r.role as UserRole,
+      createdAt: Number(r.created_at),
+      conversationCount: Number(r.conversation_count || 0),
+      messageCount: Number(r.message_count || 0),
+      containersRunning: Number(r.containers_running || 0),
+      containersStopped: Number(r.containers_stopped || 0),
+      diskUsageBytes: calculateDirBytesSafe(userWsRoot),
+      lastActiveAt: r.last_active_at ? Number(r.last_active_at) : null,
+    };
+  });
+}
+
+export function updateUserRole(userId: string, role: UserRole): UserPublic | null {
+  db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, userId);
+  return getUserById(userId);
 }
 
 export function createSessionToken(userId: string, ttlMs = 14 * 24 * 60 * 60 * 1000): string {
@@ -980,7 +1076,16 @@ export function deleteProviderAccount(id: string): boolean {
 }
 
 // ---- Models ----
+function normalizeAccessScope(raw: unknown, enabled: boolean): ModelAccessScope {
+  if (raw === 'admin_only' || raw === 'hidden' || raw === 'all') {
+    return raw;
+  }
+  return enabled ? 'all' : 'hidden';
+}
+
 function mapModel(r: Record<string, unknown>): ModelEntry {
+  const enabled = Boolean(r.enabled);
+  const accessScope = normalizeAccessScope(r.access_scope, enabled);
   return {
     id: String(r.id),
     rawModelId: String(r.raw_model_id),
@@ -995,10 +1100,22 @@ function mapModel(r: Record<string, unknown>): ModelEntry {
     thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
     defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
     source: r.source as 'manual' | 'scanned',
-    enabled: Boolean(r.enabled),
+    enabled: accessScope !== 'hidden' && enabled,
+    accessScope,
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };
+}
+
+export function canUserAccessModel(
+  userRole: UserRole,
+  model: ModelEntry | null | undefined,
+  provider: ProviderConfig | null | undefined
+): boolean {
+  if (!model || !provider || !provider.enabled || !model.enabled) return false;
+  if (model.accessScope === 'hidden') return false;
+  if (model.accessScope === 'admin_only') return userRole === 'admin';
+  return true;
 }
 
 export function listAllModels(): ModelEntry[] {
@@ -1006,14 +1123,15 @@ export function listAllModels(): ModelEntry[] {
   return rows.map(mapModel);
 }
 
-/** Public list exposed to standard users (hides provider/harness internals). */
-export function listUserModels(): UserModelOption[] {
+/** Public list scoped by caller role (hides harness details and enforces model permissions). */
+export function listUserModels(userRole: UserRole = 'user'): UserModelOption[] {
+  const roleClause = userRole === 'admin' ? '' : "AND m.access_scope = 'all'";
   const rows = db
     .prepare(
-      `SELECT m.id, m.display_name, m.icon_key, m.provider_group, m.description, m.thinking_levels_json, m.default_thinking_level
+      `SELECT m.id, m.display_name, m.icon_key, m.provider_group, m.description, m.thinking_levels_json, m.default_thinking_level, m.access_scope
        FROM models m
        JOIN providers p ON p.id = m.provider_id
-       WHERE m.enabled = 1 AND p.enabled = 1
+       WHERE m.enabled = 1 AND m.access_scope != 'hidden' AND p.enabled = 1 ${roleClause}
        ORDER BY p.built_in DESC, m.created_at ASC`
     )
     .all() as Array<Record<string, unknown>>;
@@ -1025,6 +1143,7 @@ export function listUserModels(): UserModelOption[] {
     description: r.description ? String(r.description) : undefined,
     thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
     defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
+    accessScope: normalizeAccessScope(r.access_scope, true),
   }));
 }
 
@@ -1048,6 +1167,7 @@ export function upsertModelEntry(input: {
   defaultThinkingLevel?: ThinkingLevel | null;
   source?: 'manual' | 'scanned';
   enabled?: boolean;
+  accessScope?: ModelAccessScope;
 }): ModelEntry {
   const existingByRaw = db
     .prepare('SELECT * FROM models WHERE provider_id = ? AND raw_model_id = ?')
@@ -1080,10 +1200,22 @@ export function upsertModelEntry(input: {
       ? input.providerGroup?.trim() || null
       : existing?.providerGroup ?? (input.rawModelId.trim().startsWith('opencode-go/') ? 'OpenCode Go' : null);
 
+  let accessScope: ModelAccessScope;
+  if (input.accessScope) {
+    accessScope = normalizeAccessScope(input.accessScope, true);
+  } else if (input.enabled === false) {
+    accessScope = 'hidden';
+  } else if (input.enabled === true) {
+    accessScope = existing?.accessScope === 'admin_only' ? 'admin_only' : 'all';
+  } else {
+    accessScope = existing?.accessScope ?? 'all';
+  }
+  const enabledInt = accessScope !== 'hidden' ? 1 : 0;
+
   db.prepare(
     `INSERT INTO models (
-      id, raw_model_id, provider_id, account_id, display_name, icon_key, provider_group, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, source, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, raw_model_id, provider_id, account_id, display_name, icon_key, provider_group, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, source, enabled, access_scope, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       raw_model_id = excluded.raw_model_id,
       provider_id = excluded.provider_id,
@@ -1097,6 +1229,7 @@ export function upsertModelEntry(input: {
       thinking_levels_json = excluded.thinking_levels_json,
       default_thinking_level = excluded.default_thinking_level,
       enabled = excluded.enabled,
+      access_scope = excluded.access_scope,
       updated_at = excluded.updated_at`
   ).run(
     id,
@@ -1112,12 +1245,76 @@ export function upsertModelEntry(input: {
     thinkingLevels ? JSON.stringify(thinkingLevels) : null,
     defaultThinkingLevel,
     input.source ?? existing?.source ?? 'manual',
-    (input.enabled ?? existing?.enabled ?? true) ? 1 : 0,
+    enabledInt,
+    accessScope,
     existing?.createdAt ?? now,
     now
   );
 
   return getModelEntry(id)!;
+}
+
+export function bulkUpdateModels(
+  modelIds: string[],
+  patch: {
+    iconKey?: ModelIconKey;
+    providerGroup?: string | null;
+    accessScope?: ModelAccessScope;
+    systemPrompt?: string | null;
+    temperature?: number | null;
+    accountId?: string | null;
+    thinkingLevels?: ThinkingLevel[] | null;
+    defaultThinkingLevel?: ThinkingLevel | null;
+  }
+): ModelEntry[] {
+  const uniqueIds = Array.from(new Set(modelIds.filter((id) => typeof id === 'string' && id.trim())));
+  if (uniqueIds.length === 0) return [];
+  const updated: ModelEntry[] = [];
+  db.exec('BEGIN');
+  try {
+    for (const id of uniqueIds) {
+      const existing = getModelEntry(id);
+      if (!existing) continue;
+      updated.push(
+        upsertModelEntry({
+          ...existing,
+          ...(patch.iconKey !== undefined ? { iconKey: patch.iconKey } : {}),
+          ...(patch.providerGroup !== undefined ? { providerGroup: patch.providerGroup } : {}),
+          ...(patch.accessScope !== undefined ? { accessScope: patch.accessScope } : {}),
+          ...(patch.systemPrompt !== undefined ? { systemPrompt: patch.systemPrompt } : {}),
+          ...(patch.temperature !== undefined ? { temperature: patch.temperature } : {}),
+          ...(patch.accountId !== undefined ? { accountId: patch.accountId } : {}),
+          ...(patch.thinkingLevels !== undefined ? { thinkingLevels: patch.thinkingLevels } : {}),
+          ...(patch.defaultThinkingLevel !== undefined
+            ? { defaultThinkingLevel: patch.defaultThinkingLevel }
+            : {}),
+        })
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return updated;
+}
+
+export function bulkDeleteModels(modelIds: string[]): number {
+  const uniqueIds = Array.from(new Set(modelIds.filter((id) => typeof id === 'string' && id.trim())));
+  if (uniqueIds.length === 0) return 0;
+  let removed = 0;
+  db.exec('BEGIN');
+  try {
+    const stmt = db.prepare('DELETE FROM models WHERE id = ?');
+    for (const id of uniqueIds) {
+      removed += Number(stmt.run(id).changes);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return removed;
 }
 
 export function deleteModelEntry(id: string): boolean {

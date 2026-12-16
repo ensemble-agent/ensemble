@@ -1635,6 +1635,7 @@ export function App() {
           onClose={() => setAdminOpen(false)}
           onModelsUpdated={refreshModels}
           onSettingsUpdated={refreshAuth}
+          currentUserId={user.id}
         />
       )}
 

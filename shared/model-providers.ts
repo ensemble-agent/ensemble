@@ -46,29 +46,62 @@ export interface ModelProviderGroup {
   order: number;
 }
 
+export const MODEL_ICON_OPTIONS: Array<{ value: ModelIconKey; label: string }> = [
+  { value: 'claude', label: 'Claude (Anthropic)' },
+  { value: 'openai', label: 'GPT / OpenAI' },
+  { value: 'gemini', label: 'Gemini (Google)' },
+  { value: 'deepseek', label: 'DeepSeek' },
+  { value: 'qwen', label: 'Qwen (Alibaba)' },
+  { value: 'glm', label: 'GLM (Zhipu)' },
+  { value: 'grok', label: 'Grok (xAI)' },
+  { value: 'kimi', label: 'Kimi (Moonshot)' },
+  { value: 'minimax', label: 'MiniMax' },
+  { value: 'llama', label: 'Llama (Meta)' },
+  { value: 'mistral', label: 'Mistral' },
+  { value: 'codex', label: 'Codex' },
+  { value: 'opencode', label: 'OpenCode' },
+  { value: 'cohere', label: 'Cohere' },
+  { value: 'perplexity', label: 'Perplexity' },
+  { value: 'nvidia', label: 'NVIDIA Nemotron' },
+  { value: 'phi', label: 'Phi (Microsoft)' },
+  { value: 'nova', label: 'Nova (Amazon)' },
+  { value: 'sandbox', label: 'Ensemble' },
+  { value: 'spark', label: 'Other / Spark' },
+];
+
 const ICON_TO_GROUP: Record<Exclude<ModelIconKey, 'spark'>, ModelProviderGroup> = {
   gemini: { key: 'gemini', label: 'Gemini', iconKey: 'gemini', order: 10 },
   openai: { key: 'openai', label: 'GPT / OpenAI', iconKey: 'openai', order: 20 },
   claude: { key: 'claude', label: 'Claude', iconKey: 'claude', order: 30 },
   deepseek: { key: 'deepseek', label: 'DeepSeek', iconKey: 'deepseek', order: 40 },
   qwen: { key: 'qwen', label: 'Qwen', iconKey: 'qwen', order: 50 },
+  glm: { key: 'glm', label: 'GLM', iconKey: 'glm', order: 55 },
   codex: { key: 'codex', label: 'Codex', iconKey: 'codex', order: 60 },
+  grok: { key: 'grok', label: 'Grok', iconKey: 'grok', order: 65 },
+  kimi: { key: 'kimi', label: 'Kimi', iconKey: 'kimi', order: 68 },
   llama: { key: 'llama', label: 'Llama', iconKey: 'llama', order: 70 },
   mistral: { key: 'mistral', label: 'Mistral', iconKey: 'mistral', order: 80 },
   opencode: { key: 'opencode', label: 'OpenCode', iconKey: 'opencode', order: 90 },
+  minimax: { key: 'minimax', label: 'MiniMax', iconKey: 'minimax', order: 92 },
+  nvidia: { key: 'nvidia', label: 'NVIDIA', iconKey: 'nvidia', order: 94 },
+  phi: { key: 'phi', label: 'Phi', iconKey: 'phi', order: 95 },
+  cohere: { key: 'cohere', label: 'Cohere', iconKey: 'cohere', order: 96 },
+  perplexity: { key: 'perplexity', label: 'Perplexity', iconKey: 'perplexity', order: 97 },
+  nova: { key: 'nova', label: 'Nova', iconKey: 'nova', order: 98 },
   ensemble: { key: 'ensemble', label: 'Ensemble', iconKey: 'ensemble', order: 100 },
   sandbox: { key: 'ensemble', label: 'Ensemble', iconKey: 'ensemble', order: 100 },
 };
 
 const EXTRA_BRAND_GROUPS: Array<{ pattern: RegExp; group: ModelProviderGroup }> = [
-  { pattern: /\b(grok|xai)\b/i, group: { key: 'grok', label: 'Grok', iconKey: 'spark', order: 110 } },
-  { pattern: /\b(glm|chatglm|zhipu)\b/i, group: { key: 'glm', label: 'GLM', iconKey: 'spark', order: 120 } },
-  { pattern: /\b(kimi|moonshot)\b/i, group: { key: 'kimi', label: 'Kimi', iconKey: 'spark', order: 130 } },
-  { pattern: /\bphi[-\s]?\d/i, group: { key: 'phi', label: 'Phi', iconKey: 'spark', order: 140 } },
-  { pattern: /\b(command|cohere)\b/i, group: { key: 'cohere', label: 'Cohere', iconKey: 'spark', order: 150 } },
-  { pattern: /\b(sonar|perplexity)\b/i, group: { key: 'perplexity', label: 'Perplexity', iconKey: 'spark', order: 160 } },
-  { pattern: /\bminimax\b/i, group: { key: 'minimax', label: 'MiniMax', iconKey: 'spark', order: 170 } },
-  { pattern: /\bnova\b/i, group: { key: 'nova', label: 'Nova', iconKey: 'spark', order: 180 } },
+  { pattern: /\b(grok|xai)\b/i, group: ICON_TO_GROUP.grok },
+  { pattern: /\b(glm|chatglm|zhipu)\b/i, group: ICON_TO_GROUP.glm },
+  { pattern: /\b(kimi|moonshot)\b/i, group: ICON_TO_GROUP.kimi },
+  { pattern: /\bphi[-\s]?\d/i, group: ICON_TO_GROUP.phi },
+  { pattern: /\b(command|cohere)\b/i, group: ICON_TO_GROUP.cohere },
+  { pattern: /\b(sonar|perplexity)\b/i, group: ICON_TO_GROUP.perplexity },
+  { pattern: /\bminimax\b/i, group: ICON_TO_GROUP.minimax },
+  { pattern: /\b(nemotron|nvidia)\b/i, group: ICON_TO_GROUP.nvidia },
+  { pattern: /\bnova\b/i, group: ICON_TO_GROUP.nova },
 ];
 
 /** Format a raw model identifier into a clean human-readable display name. */
@@ -137,11 +170,38 @@ function matchModelIconText(text: string): ModelIconKey | null {
   if (s.includes('qwen') || s.includes('qwq')) {
     return 'qwen';
   }
+  if (/\b(glm|chatglm|zhipu|zai)\b/.test(s) || s.includes('glm-')) {
+    return 'glm';
+  }
+  if (/\b(grok|xai)\b/.test(s) || s.includes('grok-')) {
+    return 'grok';
+  }
+  if (/\b(kimi|moonshot)\b/.test(s) || s.includes('kimi-')) {
+    return 'kimi';
+  }
+  if (s.includes('minimax') || s.includes('abab')) {
+    return 'minimax';
+  }
   if (s.includes('llama')) {
     return 'llama';
   }
-  if (s.includes('mistral') || s.includes('mixtral')) {
+  if (s.includes('mistral') || s.includes('mixtral') || s.includes('codestral') || s.includes('pixtral')) {
     return 'mistral';
+  }
+  if (/\b(command|cohere)\b/.test(s)) {
+    return 'cohere';
+  }
+  if (/\b(sonar|perplexity)\b/.test(s)) {
+    return 'perplexity';
+  }
+  if (s.includes('nemotron') || s.includes('nvidia')) {
+    return 'nvidia';
+  }
+  if (/\bphi[-\s]?\d/.test(s)) {
+    return 'phi';
+  }
+  if (/\bnova[-\s]/.test(s) || /\bamazon\.nova\b/.test(s)) {
+    return 'nova';
   }
   if (s.includes('opencode')) {
     return 'opencode';

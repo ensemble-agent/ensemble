@@ -16,11 +16,22 @@ export type ModelIconKey =
   | 'opencode'
   | 'deepseek'
   | 'qwen'
+  | 'glm'
+  | 'grok'
+  | 'kimi'
+  | 'minimax'
   | 'llama'
   | 'mistral'
+  | 'cohere'
+  | 'perplexity'
+  | 'nvidia'
+  | 'phi'
+  | 'nova'
   | 'ensemble'
   | 'sandbox'
   | 'spark';
+
+export type ModelAccessScope = 'all' | 'admin_only' | 'hidden';
 
 export interface UserPublic {
   id: string;
@@ -28,6 +39,15 @@ export interface UserPublic {
   email: string;
   role: UserRole;
   createdAt: number;
+}
+
+export interface AdminUserSummary extends UserPublic {
+  conversationCount: number;
+  messageCount: number;
+  containersRunning: number;
+  containersStopped: number;
+  diskUsageBytes: number;
+  lastActiveAt: number | null;
 }
 
 export interface SiteSettings {
@@ -175,11 +195,12 @@ export interface ModelEntry {
   defaultThinkingLevel?: ThinkingLevel | null;
   source: 'manual' | 'scanned';
   enabled: boolean;
+  accessScope: ModelAccessScope;
   createdAt: number;
   updatedAt: number;
 }
 
-/** Public model item returned to non-admin users (no harness details exposed). */
+/** Public model item returned to users (no harness details exposed). */
 export interface UserModelOption {
   id: string;
   displayName: string;
@@ -188,6 +209,7 @@ export interface UserModelOption {
   description?: string;
   thinkingLevels?: ThinkingLevel[] | null;
   defaultThinkingLevel?: ThinkingLevel | null;
+  accessScope?: ModelAccessScope;
 }
 
 export type ContainerLifecycleStatus =

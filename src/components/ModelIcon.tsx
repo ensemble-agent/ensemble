@@ -183,6 +183,138 @@ export function ModelIcon({
         </svg>
       );
 
+    case 'glm':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <GradientDef
+            id={`${uid}-glm`}
+            stops={[
+              ['0%', '#3857FF'],
+              ['100%', '#22D3EE'],
+            ]}
+          />
+          <path
+            fill={`url(#${uid}-glm)`}
+            d="M4.5 5.5h15l-2.1 3.4H9.9l6.8 6.4H4.5l2.1-3.4h7.4L7.2 5.5H4.5Zm0 10.6h15l-2.1 2.9h-15l2.1-2.9Z"
+          />
+        </svg>
+      );
+
+    case 'grok':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="2.1" />
+          <path
+            d="M6.2 17.8 18.2 5.8"
+            stroke="currentColor"
+            strokeWidth="2.4"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+
+    case 'kimi':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <GradientDef
+            id={`${uid}-kimi`}
+            stops={[
+              ['0%', '#6366F1'],
+              ['100%', '#38BDF8'],
+            ]}
+          />
+          <path
+            fill={`url(#${uid}-kimi)`}
+            d="M15.4 3.5a8.7 8.7 0 1 0 5.1 15.8 7.1 7.1 0 0 1-9.6-9.6 7.1 7.1 0 0 1 4.5-6.2Z"
+          />
+          <circle cx="16.5" cy="7.5" r="1.8" fill={`url(#${uid}-kimi)`} />
+        </svg>
+      );
+
+    case 'minimax':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <GradientDef
+            id={`${uid}-minimax`}
+            stops={[
+              ['0%', '#EC4899'],
+              ['100%', '#F43F5E'],
+            ]}
+          />
+          <path
+            fill={`url(#${uid}-minimax)`}
+            d="M4 17V7l4.2 5.2L12 7l3.8 5.2L20 7v10h-2.7v-5.2L14 16l-2-2.6L10 16l-3.3-4.2V17H4Z"
+          />
+        </svg>
+      );
+
+    case 'cohere':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <GradientDef
+            id={`${uid}-cohere`}
+            stops={[
+              ['0%', '#39594D'],
+              ['100%', '#2DD4BF'],
+            ]}
+          />
+          <rect x="4" y="4.5" width="16" height="6.5" rx="3.25" fill={`url(#${uid}-cohere)`} />
+          <rect x="4" y="13" width="9.5" height="6.5" rx="3.25" fill={`url(#${uid}-cohere)`} />
+          <circle cx="17.2" cy="16.25" r="3.25" fill={`url(#${uid}-cohere)`} />
+        </svg>
+      );
+
+    case 'perplexity':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <path
+            d="M12 2.5v19M6.5 5.5 12 10l5.5-4.5M5 9.5h14v7.5H5V9.5Zm1.5 9L12 14l5.5 4.5"
+            fill="none"
+            stroke="#14B8A6"
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+
+    case 'nvidia':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <path
+            fill="#76B900"
+            d="M12 5C6.8 5 2.7 8.4 2 12c.7 3.6 4.8 7 10 7 4.4 0 7.9-2.2 9.4-5.2h-3.1c-1.1 1.6-3.4 2.7-6.3 2.7-3.4 0-6-1.9-6.9-4.5.9-2.6 3.5-4.5 6.9-4.5 2.8 0 5.1 1.1 6.2 2.6h3.2C19.8 7.1 16.3 5 12 5Zm0 4.2A2.8 2.8 0 1 0 14.8 12 2.8 2.8 0 0 0 12 9.2Z"
+          />
+        </svg>
+      );
+
+    case 'phi':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <rect x="3.5" y="3.5" width="7.5" height="7.5" rx="1.2" fill="#F25022" />
+          <rect x="13" y="3.5" width="7.5" height="7.5" rx="1.2" fill="#7FBA00" />
+          <rect x="3.5" y="13" width="7.5" height="7.5" rx="1.2" fill="#00A4EF" />
+          <rect x="13" y="13" width="7.5" height="7.5" rx="1.2" fill="#0EA5E9" />
+        </svg>
+      );
+
+    case 'nova':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <GradientDef
+            id={`${uid}-nova`}
+            stops={[
+              ['0%', '#6366F1'],
+              ['100%', '#EC4899'],
+            ]}
+          />
+          <path
+            fill={`url(#${uid}-nova)`}
+            d="M12 2.5 14.9 9.1 21.5 12l-6.6 2.9L12 21.5l-2.9-6.6L2.5 12l6.6-2.9L12 2.5Z"
+          />
+        </svg>
+      );
+
     case 'ensemble':
     case 'sandbox':
       return (
@@ -203,6 +335,6 @@ export function ModelIcon({
       );
 
     default:
-      return <Sparkles className={`${className} shrink-0 text-amber-400`} />;
+      return <Sparkles className={`${className} shrink-0 text-[var(--cgpt-text-secondary)]`} />;
   }
 }

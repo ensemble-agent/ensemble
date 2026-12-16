@@ -8,12 +8,14 @@ import type {
   AcpAuthMethodInfo,
   AcpAuthState,
   AcpRegistryAgent,
+  AdminUserSummary,
   ArtifactItem,
   ArtifactType,
   ChatMessage,
   Conversation,
   DetectedContainerPort,
   ManagedContainerInfo,
+  ModelAccessScope,
   ModelEntry,
   ModelIconKey,
   PermissionPolicy,
@@ -416,6 +418,34 @@ export function adminDeleteModel(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/admin/models/${id}`, { method: 'DELETE' });
 }
 
+export async function adminBulkUpdateModels(
+  modelIds: string[],
+  patch: {
+    iconKey?: ModelIconKey;
+    providerGroup?: string | null;
+    accessScope?: ModelAccessScope;
+    systemPrompt?: string | null;
+    temperature?: number | null;
+    accountId?: string | null;
+    thinkingLevels?: ThinkingLevel[] | null;
+    defaultThinkingLevel?: ThinkingLevel | null;
+  }
+): Promise<ModelEntry[]> {
+  const data = await apiFetch<{ models: ModelEntry[] }>('/api/admin/models/bulk', {
+    method: 'PATCH',
+    body: JSON.stringify({ modelIds, patch }),
+  });
+  return data.models;
+}
+
+export async function adminBulkDeleteModels(modelIds: string[]): Promise<number> {
+  const data = await apiFetch<{ deleted: number }>('/api/admin/models/bulk', {
+    method: 'PATCH',
+    body: JSON.stringify({ modelIds, delete: true }),
+  });
+  return data.deleted;
+}
+
 export async function adminFetchContainers(): Promise<ManagedContainerInfo[]> {
   const data = await apiFetch<{ containers: ManagedContainerInfo[] }>('/api/admin/containers');
   return data.containers;
@@ -438,17 +468,107 @@ export function adminDeleteForward(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/admin/forwards/${id}`, { method: 'DELETE' });
 }
 
-export async function adminFetchUsers(): Promise<UserPublic[]> {
-  const data = await apiFetch<{ users: UserPublic[] }>('/api/admin/users');
+export async function adminFetchUsers(): Promise<AdminUserSummary[]> {
+  const data = await apiFetch<{ users: AdminUserSummary[] }>('/api/admin/users');
   return data.users;
 }
 
-export async function adminUpdateUserRole(id: string, role: UserRole): Promise<UserPublic> {
-  const data = await apiFetch<{ user: UserPublic }>(`/api/admin/users/${id}`, {
+export async function adminUpdateUser(
+  id: string,
+  payload: { role?: UserRole; email?: string; newPassword?: string }
+): Promise<{ user: AdminUserSummary; passwordReset: boolean }> {
+  return apiFetch(`/api/admin/users/${encodeURIComponent(id)}`, {
     method: 'PATCH',
-    body: JSON.stringify({ role }),
+    body: JSON.stringify(payload),
   });
+}
+
+export async function adminUpdateUserRole(id: string, role: UserRole): Promise<AdminUserSummary> {
+  const data = await adminUpdateUser(id, { role });
   return data.user;
+}
+
+export interface AdminUserChatSummary extends Conversation {
+  diskUsageBytes: number;
+}
+
+export async function adminFetchUserChats(
+  userId: string
+): Promise<{ user: UserPublic; chats: AdminUserChatSummary[] }> {
+  return apiFetch(`/api/admin/users/${encodeURIComponent(userId)}/chats`);
+}
+
+export async function adminFetchUserChatMessages(
+  userId: string,
+  convId: string
+): Promise<{ conversation: Conversation; messages: ChatMessage[]; artifacts: ArtifactItem[] }> {
+  return apiFetch(
+    `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}/messages`
+  );
+}
+
+export async function adminDeleteUserChat(userId: string, convId: string): Promise<{ ok: boolean }> {
+  return apiFetch(
+    `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function adminFetchUserChatFiles(
+  userId: string,
+  convId: string,
+  dirPath = ''
+): Promise<{ path: string; entries: WorkspaceFileEntry[] }> {
+  return apiFetch(
+    `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}/files?path=${encodeURIComponent(
+      dirPath
+    )}`
+  );
+}
+
+export async function adminFetchUserChatFileContent(
+  userId: string,
+  convId: string,
+  filePath: string
+): Promise<{
+  file: {
+    path: string;
+    name: string;
+    size: number;
+    mimeType: string;
+    isBinary: boolean;
+    tooLarge: boolean;
+    content: string;
+  };
+}> {
+  return apiFetch(
+    `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}/files/content?path=${encodeURIComponent(
+      filePath
+    )}`
+  );
+}
+
+export async function adminDeleteUserChatFile(
+  userId: string,
+  convId: string,
+  filePath: string
+): Promise<{ ok: boolean }> {
+  return apiFetch(
+    `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}/files?path=${encodeURIComponent(
+      filePath
+    )}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function adminUserChatFileDownloadUrl(
+  userId: string,
+  convId: string,
+  filePath: string
+): string {
+  return `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}/files/download?path=${encodeURIComponent(
+    filePath
+  )}`;
 }
 
 // ---- Admin ACP Registry & Account Auth ----
