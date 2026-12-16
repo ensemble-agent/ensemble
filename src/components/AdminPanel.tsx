@@ -125,6 +125,7 @@ export function AdminPanel({
   const [accPriority, setAccPriority] = useState(1);
   const [accApiKey, setAccApiKey] = useState('');
   const [accEnvText, setAccEnvText] = useState('');
+  const [showManualCreds, setShowManualCreds] = useState(false);
 
   // ACP Registry state
   const [registryAgents, setRegistryAgents] = useState<AcpRegistryAgent[]>([]);
@@ -347,24 +348,32 @@ export function AdminPanel({
     }
   };
 
-  const handleSubmitAuthResponse = async (action: 'accept' | 'decline') => {
+  const handleSubmitAuthResponse = async (
+    action: 'accept' | 'decline',
+    overrides?: { callbackUrl?: string; input?: string }
+  ) => {
     if (!activeAuthFlow) return;
     setSubmittingAuthInput(true);
     try {
       const updated = await adminRespondAuthFlow(activeAuthFlow.flowId, {
         action,
         values: activeAuthFlow.elicitationForm ? elicitationValues : undefined,
-        input: activeAuthFlow.needsCodeInput ? authCodeInput : undefined,
+        input: overrides?.input ?? (activeAuthFlow.needsCodeInput ? authCodeInput : undefined),
+        callbackUrl: overrides?.callbackUrl,
       });
       setActiveAuthFlow(updated);
-      setAuthCodeInput('');
+      if (overrides?.callbackUrl || overrides?.input || activeAuthFlow.needsCodeInput) {
+        setAuthCodeInput('');
+      }
     } finally {
       setSubmittingAuthInput(false);
     }
   };
 
-  const handleAddAccount = async () => {
-    if (!currentProvider || !accLabel.trim()) return;
+  const handleAddAccount = async (startOAuth = false) => {
+    if (!currentProvider) return;
+    const label =
+      accLabel.trim() || `${currentProvider.kind === 'acp' ? 'OAuth Account' : 'Account'} ${providerAccounts.length + 1}`;
     const env: Record<string, string> = {};
     for (const line of accEnvText.split('\n')) {
       const eq = line.indexOf('=');
@@ -372,9 +381,9 @@ export function AdminPanel({
         env[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
       }
     }
-    await adminSaveAccount({
+    const created = await adminSaveAccount({
       providerId: currentProvider.id,
-      label: accLabel.trim(),
+      label,
       priority: Number(accPriority) || 1,
       apiKey: accApiKey.trim() || undefined,
       env: Object.keys(env).length > 0 ? env : undefined,
@@ -383,7 +392,11 @@ export function AdminPanel({
     setAccPriority((p) => p + 1);
     setAccApiKey('');
     setAccEnvText('');
+    setShowManualCreds(false);
     await loadAll();
+    if (startOAuth && currentProvider.kind === 'acp') {
+      await handleStartLogin(created);
+    }
   };
 
   const handleSaveSettings = async (patch: Partial<SiteSettings>) => {
@@ -1004,12 +1017,16 @@ export function AdminPanel({
                     <h3 className="mb-3 text-sm font-semibold">
                       Configured Accounts for {currentProvider.name} ({providerAccounts.length})
                     </h3>
-                    <div className="mb-4 space-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
+                    <div className="mb-4 space-y-3 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                         <input
                           value={accLabel}
                           onChange={(e) => setAccLabel(e.target.value)}
-                          placeholder="Account label (e.g. Primary Account)"
+                          placeholder={
+                            currentProvider.kind === 'acp'
+                              ? `Account label (e.g. OAuth Account ${providerAccounts.length + 1})`
+                              : 'Account label (e.g. Primary Account)'
+                          }
                           className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
                         />
                         <input
@@ -1020,31 +1037,71 @@ export function AdminPanel({
                           placeholder="Priority (1 = first)"
                           className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
                         />
-                        <input
-                          type="password"
-                          value={accApiKey}
-                          onChange={(e) => setAccApiKey(e.target.value)}
-                          placeholder="API key / token (optional)"
-                          className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
-                        />
+                        {currentProvider.kind !== 'acp' ? (
+                          <input
+                            type="password"
+                            value={accApiKey}
+                            onChange={(e) => setAccApiKey(e.target.value)}
+                            placeholder="API key"
+                            className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleAddAccount(true)}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-3.5 py-2 text-xs font-semibold text-[var(--cgpt-bg)]"
+                          >
+                            <LogIn className="h-3.5 w-3.5" />
+                            Add & Sign In with OAuth
+                          </button>
+                        )}
                       </div>
-                      <textarea
-                        rows={2}
-                        value={accEnvText}
-                        onChange={(e) => setAccEnvText(e.target.value)}
-                        placeholder="Optional env vars (KEY=VALUE per line)"
-                        className="w-full rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
-                      />
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          onClick={handleAddAccount}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cgpt-bg)]"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                          Add Account
-                        </button>
-                      </div>
+
+                      {currentProvider.kind === 'acp' && (
+                        <div className="flex items-center justify-between text-[11px] text-[var(--cgpt-text-muted)]">
+                          <span>
+                            Uses the ACP server&apos;s built-in OAuth or interactive login inside an isolated account home (no API key required).
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowManualCreds((v) => !v)}
+                            className="shrink-0 font-medium text-[var(--cgpt-text-secondary)] underline-offset-2 hover:underline"
+                          >
+                            {showManualCreds ? 'Hide manual key / env' : 'Use API key / env vars instead'}
+                          </button>
+                        </div>
+                      )}
+
+                      {(currentProvider.kind !== 'acp' || showManualCreds) && (
+                        <div className="space-y-2 pt-1">
+                          {currentProvider.kind === 'acp' && (
+                            <input
+                              type="password"
+                              value={accApiKey}
+                              onChange={(e) => setAccApiKey(e.target.value)}
+                              placeholder="Optional API key / token"
+                              className="w-full rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
+                            />
+                          )}
+                          <textarea
+                            rows={2}
+                            value={accEnvText}
+                            onChange={(e) => setAccEnvText(e.target.value)}
+                            placeholder="Optional env vars (KEY=VALUE per line)"
+                            className="w-full rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
+                          />
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => handleAddAccount(false)}
+                              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cgpt-bg)]"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              Add Account
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     <div className="space-y-2">
@@ -1141,7 +1198,7 @@ export function AdminPanel({
                                       className="inline-flex items-center gap-1 rounded-full bg-[var(--cgpt-text)] px-2.5 py-1 text-[11px] font-semibold text-[var(--cgpt-bg)]"
                                     >
                                       <LogIn className="h-3 w-3" />
-                                      Sign In
+                                      {acc.authState === 'authenticated' ? 'Re-auth' : 'Sign In (OAuth)'}
                                     </button>
                                     {acc.authState === 'authenticated' && (
                                       <button
@@ -1564,17 +1621,37 @@ export function AdminPanel({
                     )}
 
                     {activeAuthFlow.authorizationUrl && (
-                      <div className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
-                        <div className="mb-1 text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
-                          Open Sign-In URL:
+                      <div className="space-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                            OAuth Authorization URL
+                          </span>
+                          <a
+                            href={activeAuthFlow.authorizationUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={() => {
+                              if (activeAuthFlow.requiresBrowserConsent) {
+                                void handleSubmitAuthResponse('accept');
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-black hover:opacity-90"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Open OAuth Sign-In Page
+                          </a>
                         </div>
                         <a
                           href={activeAuthFlow.authorizationUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="inline-flex items-center gap-1.5 break-all font-mono text-[11px] text-emerald-400 underline"
+                          onClick={() => {
+                            if (activeAuthFlow.requiresBrowserConsent) {
+                              void handleSubmitAuthResponse('accept');
+                            }
+                          }}
+                          className="block break-all font-mono text-[11px] text-emerald-400 underline"
                         >
-                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
                           {activeAuthFlow.authorizationUrl}
                         </a>
                       </div>
@@ -1631,29 +1708,38 @@ export function AdminPanel({
                       </div>
                     )}
 
-                    {activeAuthFlow.needsCodeInput && !activeAuthFlow.elicitationForm && (
-                      <div className="space-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/30 p-3">
-                        <label className="block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
-                          Paste OAuth callback URL, authorization code, or terminal input:
-                        </label>
-                        <div className="flex gap-2">
-                          <input
-                            value={authCodeInput}
-                            onChange={(e) => setAuthCodeInput(e.target.value)}
-                            placeholder="Paste code or callback URL..."
-                            className="flex-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1.5 font-mono text-xs outline-none"
-                          />
-                          <button
-                            type="button"
-                            disabled={submittingAuthInput || !authCodeInput.trim()}
-                            onClick={() => handleSubmitAuthResponse('accept')}
-                            className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--cgpt-bg)] disabled:opacity-50"
-                          >
-                            Send
-                          </button>
+                    {(activeAuthFlow.needsCodeInput || activeAuthFlow.needsCallbackRelay) &&
+                      !activeAuthFlow.elicitationForm &&
+                      activeAuthFlow.phase !== 'completed' && (
+                        <div className="space-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/30 p-3">
+                          <label className="block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                            Paste OAuth callback URL (`http://localhost:...`), authorization code, or prompt input:
+                          </label>
+                          <div className="flex gap-2">
+                            <input
+                              value={authCodeInput}
+                              onChange={(e) => setAuthCodeInput(e.target.value)}
+                              placeholder="http://localhost:.../callback?code=... or auth code"
+                              className="flex-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1.5 font-mono text-xs outline-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={submittingAuthInput || !authCodeInput.trim()}
+                              onClick={() => {
+                                const trimmed = authCodeInput.trim();
+                                const isLoopbackUrl = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(trimmed);
+                                void handleSubmitAuthResponse(
+                                  'accept',
+                                  isLoopbackUrl ? { callbackUrl: trimmed } : { input: trimmed }
+                                );
+                              }}
+                              className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--cgpt-bg)] disabled:opacity-50"
+                            >
+                              Complete OAuth
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      )}
 
                     {activeAuthFlow.error && (
                       <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">

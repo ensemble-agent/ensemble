@@ -138,10 +138,10 @@ test('ACP account discovery, elicitation login flow, and logout work end-to-end'
   assert.equal(flow.phase, 'waiting_user');
   assert.ok(flow.elicitationForm, 'Expected sandbox-oauth to trigger elicitation/create form');
 
-  flow = respondToAuthFlow(flow.flowId, {
+  flow = (await respondToAuthFlow(flow.flowId, {
     action: 'accept',
     values: { displayName: 'Unit Test Engineer' },
-  });
+  })) || flow;
 
   for (let i = 0; i < 20; i += 1) {
     flow = getAuthFlow(flow.flowId) || flow;
@@ -152,6 +152,11 @@ test('ACP account discovery, elicitation login flow, and logout work end-to-end'
   const refreshed = getProviderAccount(account.id);
   assert.equal(refreshed?.authState, 'authenticated');
   assert.equal(refreshed?.authAccounts?.[0]?.label, 'Unit Test Engineer');
+
+  // Seeded ACP harnesses have default OAuth accounts ready without requiring API keys
+  const antigravityAcc = getProviderAccount('acc-antigravity-primary');
+  assert.ok(antigravityAcc, 'Default OAuth account should exist for antigravity-acp');
+  assert.equal(antigravityAcc?.apiKeyMasked, undefined);
 });
 
 test('listRegistryCatalog filters official ACP agents and detects supported platform binaries', async () => {

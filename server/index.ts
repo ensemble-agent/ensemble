@@ -549,8 +549,23 @@ app.get('/api/admin/registry', requireAuth, requireAdmin, async (req, res) => {
 app.post('/api/admin/registry/:agentId/install', requireAuth, requireAdmin, async (req, res) => {
   try {
     const provider = await installRegistryAgent(String(req.params.agentId));
+    let account = listProviderAccounts(provider.id)[0];
+    if (!account) {
+      account = upsertProviderAccount({
+        id: `acc_${provider.id}_1`,
+        providerId: provider.id,
+        label: 'Primary Account',
+        priority: 1,
+      });
+    }
+    try {
+      const discovered = await discoverAccountAuth(account.id);
+      account = discovered.account;
+    } catch {
+      // Initial auth probe is best-effort (agent may require login before responding cleanly)
+    }
     const scan = await acpManager.scanProviderModels(provider.id).catch(() => ({ added: [] }));
-    res.json({ provider, scannedModels: scan.added.length });
+    res.json({ provider, scannedModels: scan.added.length, account });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Install failed' });
   }
@@ -589,11 +604,12 @@ app.get('/api/admin/auth/flows/:flowId', requireAuth, requireAdmin, (req, res) =
   res.json({ flow });
 });
 
-app.post('/api/admin/auth/flows/:flowId/respond', requireAuth, requireAdmin, (req, res) => {
-  const flow = respondToAuthFlow(String(req.params.flowId), {
+app.post('/api/admin/auth/flows/:flowId/respond', requireAuth, requireAdmin, async (req, res) => {
+  const flow = await respondToAuthFlow(String(req.params.flowId), {
     action: req.body?.action === 'decline' ? 'decline' : 'accept',
     values: req.body?.values,
     input: typeof req.body?.input === 'string' ? req.body.input : undefined,
+    callbackUrl: typeof req.body?.callbackUrl === 'string' ? req.body.callbackUrl : undefined,
   });
   if (!flow) {
     res.status(404).json({ error: 'Sign-in flow expired or not found' });

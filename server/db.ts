@@ -432,13 +432,29 @@ function seedDefaults(): void {
     );
   }
 
-  // Seed default sandbox account so admins can test ACP auth/status/login right away
+  // Seed default accounts for built-in ACP harnesses so OAuth / ACP login is ready immediately
   mkdirSync(resolve(ACCOUNTS_DIR, 'acc-sandbox-primary'), { recursive: true });
   db.prepare(
     `INSERT OR IGNORE INTO provider_accounts (
       id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
     ) VALUES ('acc-sandbox-primary', 'ensemble-sandbox', 'Sandbox Account 1', 1, 'acc-sandbox-primary', 'active', 'authenticated', ?, ?)`
   ).run(now, now);
+
+  const acpDefaultAccounts: Array<[string, string, string]> = [
+    ['acc-antigravity-primary', 'antigravity-acp', 'Primary OAuth Account'],
+    ['acc-claude-primary', 'claude-code-acp', 'Primary OAuth Account'],
+    ['acc-opencode-primary', 'opencode-acp', 'Primary OAuth Account'],
+    ['acc-codex-primary', 'codex-acp', 'Primary OAuth Account'],
+    ['acc-gemini-primary', 'gemini-acp', 'Primary OAuth Account'],
+  ];
+  for (const [accId, provId, label] of acpDefaultAccounts) {
+    mkdirSync(resolve(ACCOUNTS_DIR, accId), { recursive: true });
+    db.prepare(
+      `INSERT OR IGNORE INTO provider_accounts (
+        id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, ?, 'active', 'unauthenticated', ?, ?)`
+    ).run(accId, provId, label, accId, now, now);
+  }
 }
 
 seedDefaults();

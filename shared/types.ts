@@ -70,6 +70,8 @@ export interface AcpAuthMethodInfo {
   type: 'agent' | 'terminal' | 'env_var';
   args?: string[];
   env?: Record<string, string>;
+  envVarNames?: string[];
+  link?: string | null;
 }
 
 export interface AcpAuthAccountInfo {
@@ -86,6 +88,8 @@ export interface AcpAuthFlowState {
   phase: 'starting' | 'waiting_user' | 'verifying' | 'completed' | 'failed';
   message?: string;
   authorizationUrl?: string | null;
+  requiresBrowserConsent?: boolean;
+  needsCallbackRelay?: boolean;
   needsCodeInput?: boolean;
   terminalOutput?: string;
   elicitationForm?: {

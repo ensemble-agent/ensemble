@@ -310,7 +310,7 @@ export async function adminFetchRegistry(query = ''): Promise<AcpRegistryAgent[]
 
 export function adminInstallRegistryAgent(
   agentId: string
-): Promise<{ provider: ProviderConfig; scannedModels: number }> {
+): Promise<{ provider: ProviderConfig; scannedModels: number; account?: ProviderAccount }> {
   return apiFetch(`/api/admin/registry/${encodeURIComponent(agentId)}/install`, {
     method: 'POST',
   });
@@ -356,7 +356,12 @@ export async function adminPollAuthFlow(flowId: string): Promise<AcpAuthFlowStat
 
 export async function adminRespondAuthFlow(
   flowId: string,
-  payload: { action: 'accept' | 'decline'; values?: Record<string, unknown>; input?: string }
+  payload: {
+    action: 'accept' | 'decline';
+    values?: Record<string, unknown>;
+    input?: string;
+    callbackUrl?: string;
+  }
 ): Promise<AcpAuthFlowState> {
   const data = await apiFetch<{ flow: AcpAuthFlowState }>(
     `/api/admin/auth/flows/${encodeURIComponent(flowId)}/respond`,

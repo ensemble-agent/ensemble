@@ -32,7 +32,12 @@ const URL_REGEX = /https:\/\/[^\s"'<>]+/g;
 
 interface InternalFlow {
   state: AcpAuthFlowState;
-  respond?: (payload: { action: 'accept' | 'decline'; values?: Record<string, unknown>; input?: string }) => void;
+  respond?: (payload: {
+    action: 'accept' | 'decline';
+    values?: Record<string, unknown>;
+    input?: string;
+    callbackUrl?: string;
+  }) => void;
   cleanup?: () => void;
 }
 
@@ -128,22 +133,48 @@ function normalizeAuthMethods(raw: unknown): AcpAuthMethodInfo[] {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
     if (typeof obj.id !== 'string' || typeof obj.name !== 'string') continue;
-    const type =
-      obj.type === 'terminal'
+    const meta = obj._meta && typeof obj._meta === 'object' ? (obj._meta as Record<string, unknown>) : undefined;
+    const terminalMeta =
+      meta && meta['terminal-auth'] && typeof meta['terminal-auth'] === 'object'
+        ? (meta['terminal-auth'] as Record<string, unknown>)
+        : undefined;
+
+    const type: AcpAuthMethodInfo['type'] =
+      obj.type === 'terminal' || (!obj.type && terminalMeta)
         ? 'terminal'
         : obj.type === 'env_var'
           ? 'env_var'
           : 'agent';
+
+    const rawVars = Array.isArray(obj.vars) ? obj.vars : [];
+    const envVarNames =
+      type === 'env_var'
+        ? rawVars
+            .map((v) => (v && typeof v === 'object' ? (v as { name?: unknown }).name : undefined))
+            .filter((x): x is string => typeof x === 'string' && x.length > 0)
+        : undefined;
+
+    const rawArgs = Array.isArray(obj.args)
+      ? obj.args
+      : Array.isArray(terminalMeta?.args)
+        ? terminalMeta.args
+        : [];
+    const rawEnv =
+      obj.env && typeof obj.env === 'object'
+        ? (obj.env as Record<string, string>)
+        : terminalMeta?.env && typeof terminalMeta.env === 'object'
+          ? (terminalMeta.env as Record<string, string>)
+          : undefined;
+
     out.push({
       id: obj.id,
       name: obj.name,
       description: typeof obj.description === 'string' ? obj.description : null,
       type,
-      args: Array.isArray(obj.args) ? obj.args.filter((x): x is string => typeof x === 'string') : undefined,
-      env:
-        obj.env && typeof obj.env === 'object'
-          ? (obj.env as Record<string, string>)
-          : undefined,
+      args: rawArgs.filter((x): x is string => typeof x === 'string'),
+      env: rawEnv,
+      envVarNames: envVarNames && envVarNames.length > 0 ? envVarNames : undefined,
+      link: typeof obj.link === 'string' ? obj.link : null,
     });
   }
   return out;
@@ -280,15 +311,20 @@ export async function startAccountLoginFlow(
 
   let methods = account.authMethods ?? [];
   if (methods.length === 0) {
-    const discovered = await discoverAccountAuth(accountId);
-    methods = discovered.authMethods;
+    try {
+      const discovered = await discoverAccountAuth(accountId);
+      methods = discovered.authMethods;
+    } catch {
+      // Probe may fail if binary needs login first or hasn't been started; proceed with default OAuth/agent flow
+    }
   }
 
   const chosenMethod: AcpAuthMethodInfo =
     methods.find((m) => m.id === methodId) ??
+    methods.find((m) => m.type === 'agent') ??
     methods[0] ?? {
-      id: methodId || 'default',
-      name: 'Interactive Login',
+      id: methodId || 'oauth',
+      name: 'OAuth Sign-In',
       type: 'agent',
     };
 
@@ -301,6 +337,8 @@ export async function startAccountLoginFlow(
     phase: 'starting',
     message: `Starting ${chosenMethod.name}...`,
     authorizationUrl: null,
+    requiresBrowserConsent: false,
+    needsCallbackRelay: false,
     needsCodeInput: false,
     terminalOutput: '',
     elicitationForm: null,
@@ -320,7 +358,9 @@ export async function startAccountLoginFlow(
     }
   }, AUTH_FLOW_TTL_MS).unref();
 
-  if (chosenMethod.type === 'terminal') {
+  if (chosenMethod.type === 'env_var') {
+    runEnvVarLogin(entry, account, chosenMethod);
+  } else if (chosenMethod.type === 'terminal') {
     runTerminalLogin(entry, provider, account, chosenMethod);
   } else {
     runAcpAuthenticateLogin(entry, provider, account, chosenMethod);
@@ -331,6 +371,62 @@ export async function startAccountLoginFlow(
   return entry.state;
 }
 
+function runEnvVarLogin(
+  entry: InternalFlow,
+  account: ProviderAccount,
+  method: AcpAuthMethodInfo
+): void {
+  const vars = method.envVarNames && method.envVarNames.length > 0 ? method.envVarNames : ['API_KEY'];
+  entry.state.phase = 'waiting_user';
+  entry.state.authorizationUrl = method.link ?? null;
+  entry.state.message = method.description || `Enter credentials required by ${method.name}.`;
+  entry.state.elicitationForm = {
+    elicitationId: `env_${Date.now()}`,
+    message: `${method.name} Environment Credentials`,
+    fields: vars.map((name) => ({
+      name,
+      title: name,
+      type: 'string',
+      required: true,
+      secret: true,
+    })),
+  };
+
+  entry.respond = async (payload) => {
+    if (payload.action === 'decline') {
+      entry.state.phase = 'failed';
+      entry.state.error = 'Sign-in cancelled.';
+      return;
+    }
+    const nextEnv: Record<string, string> = { ...(account.env ?? {}) };
+    for (const key of vars) {
+      const val = payload.values?.[key];
+      if (typeof val === 'string' && val.trim()) {
+        nextEnv[key] = val.trim();
+      }
+    }
+    entry.state.elicitationForm = null;
+    entry.state.phase = 'verifying';
+    entry.state.message = 'Saving credentials and verifying ACP status...';
+    upsertProviderAccount({
+      id: account.id,
+      providerId: account.providerId,
+      label: account.label,
+      env: nextEnv,
+      authState: 'authenticated',
+      status: 'active',
+      lastError: null,
+    });
+    try {
+      await discoverAccountAuth(account.id);
+    } catch {
+      // keep authenticated state if agent has no auth/status endpoint
+    }
+    entry.state.phase = 'completed';
+    entry.state.message = 'Credentials saved and authenticated.';
+  };
+}
+
 function captureAuthUrls(entry: InternalFlow, text: string): void {
   const markerIdx = text.indexOf(AUTH_URL_MARKER);
   if (markerIdx >= 0) {
@@ -338,8 +434,9 @@ function captureAuthUrls(entry: InternalFlow, text: string): void {
     if (raw && raw.startsWith('http')) {
       entry.state.authorizationUrl = raw;
       entry.state.phase = 'waiting_user';
+      entry.state.needsCallbackRelay = true;
       entry.state.needsCodeInput = true;
-      entry.state.message = 'Open the authorization link and complete sign-in.';
+      entry.state.message = 'Open the OAuth link in your browser to sign in.';
       return;
     }
   }
@@ -347,8 +444,9 @@ function captureAuthUrls(entry: InternalFlow, text: string): void {
   if (matches && matches.length > 0) {
     entry.state.authorizationUrl = matches[matches.length - 1];
     entry.state.phase = 'waiting_user';
+    entry.state.needsCallbackRelay = true;
     entry.state.needsCodeInput = true;
-    entry.state.message = 'Open the authorization link and paste any code/URL if prompted.';
+    entry.state.message = 'Open the OAuth link in your browser to sign in.';
   }
 }
 
@@ -471,8 +569,10 @@ function runAcpAuthenticateLogin(
 
           if (req.mode === 'url' && req.url) {
             entry.state.authorizationUrl = req.url;
+            entry.state.requiresBrowserConsent = true;
+            entry.state.needsCallbackRelay = true;
             entry.state.phase = 'waiting_user';
-            entry.state.message = req.message || 'Complete authorization in your browser, then confirm.';
+            entry.state.message = req.message || 'Open the OAuth link in your browser to authorize this account.';
           } else {
             const props = req.requestedSchema?.properties ?? {};
             const requiredSet = new Set(req.requestedSchema?.required ?? []);
@@ -495,6 +595,7 @@ function runAcpAuthenticateLogin(
           return await new Promise((resolveElicit) => {
             entry.respond = (payload) => {
               entry.state.elicitationForm = null;
+              entry.state.requiresBrowserConsent = false;
               if (payload.action === 'decline') {
                 resolveElicit({ action: 'decline' } as never);
               } else {
@@ -565,16 +666,60 @@ export function getAuthFlow(flowId: string): AcpAuthFlowState | null {
   return activeFlows.get(flowId)?.state ?? null;
 }
 
-export function respondToAuthFlow(
+async function relayLoopbackOAuthCallback(rawUrl: string): Promise<string | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'localhost' && host !== '127.0.0.1') return null;
+
+  const target = new URL(parsed.pathname + parsed.search, `http://127.0.0.1:${parsed.port || '80'}`);
+  const res = await fetch(target, {
+    method: 'GET',
+    redirect: 'manual',
+    signal: AbortSignal.timeout(10_000),
+  });
+  return `Relayed OAuth callback to loopback listener (HTTP ${res.status}).`;
+}
+
+export async function respondToAuthFlow(
   flowId: string,
-  payload: { action: 'accept' | 'decline'; values?: Record<string, unknown>; input?: string }
-): AcpAuthFlowState | null {
+  payload: {
+    action: 'accept' | 'decline';
+    values?: Record<string, unknown>;
+    input?: string;
+    callbackUrl?: string;
+  }
+): Promise<AcpAuthFlowState | null> {
   const entry = activeFlows.get(flowId);
   if (!entry) return null;
   if (payload.action === 'decline') {
     entry.state.phase = 'failed';
     entry.state.error = 'Sign-in cancelled.';
+    entry.respond?.(payload);
+    return entry.state;
   }
+
+  const possibleCallback = payload.callbackUrl?.trim() || payload.input?.trim();
+  if (possibleCallback && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(possibleCallback)) {
+    try {
+      const msg = await relayLoopbackOAuthCallback(possibleCallback);
+      if (msg) {
+        entry.state.message = msg;
+        entry.state.phase = 'verifying';
+        entry.respond?.({ action: 'accept' });
+        return entry.state;
+      }
+    } catch (err) {
+      entry.state.error = err instanceof Error ? err.message : 'Failed to relay OAuth callback URL.';
+      return entry.state;
+    }
+  }
+
   entry.respond?.(payload);
   return entry.state;
 }
