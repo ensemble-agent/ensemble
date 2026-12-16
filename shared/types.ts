@@ -140,6 +140,7 @@ export interface AcpAuthMethodInfo {
   name: string;
   description?: string | null;
   type: 'agent' | 'terminal' | 'env_var';
+  command?: string | null;
   args?: string[];
   env?: Record<string, string>;
   envVarNames?: string[];

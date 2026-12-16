@@ -117,13 +117,16 @@ const {
 const {
   buildIsolatedAccountEnv,
   completeManualAccountAuth,
+  deriveDefaultShellCommand,
   discoverAccountAuth,
+  ensureCopilotPlaintextConfig,
   getAccountCredentialEnvForContainer,
   getAuthFlow,
   getServerAuthPresetMethods,
   logoutAccountAuth,
   mergeAuthMethods,
   normalizeAuthMethods,
+  resolveTerminalLoginSpawn,
   respondToAuthFlow,
   startAccountLoginFlow,
 } = await import('../dist/server/acp-auth.js');
@@ -3800,4 +3803,96 @@ test('isHardenedEnsembleSessionImage recognizes local and GHCR session image ref
   assert.equal(isHardenedEnsembleSessionImage('ghcr.io/ensemble-agent/ensemble-acp-session:latest'), true);
   assert.equal(isHardenedEnsembleSessionImage('ghcr.io/ensemble-agent/ensemble-acp-session:sha-abc1234'), true);
   assert.equal(isHardenedEnsembleSessionImage('ubuntu:24.04'), false);
+});
+
+test('Copilot & Kiro auth presets, terminal-auth spawn resolution, plaintext config, and fast probe exit errors work cleanly', async () => {
+  const now = Date.now();
+  const copilotProv = upsertProvider({
+    id: `reg-copilot-${now}`,
+    name: 'GitHub Copilot',
+    kind: 'acp',
+    description: 'Copilot CLI',
+    command: 'npx',
+    args: ['-y', '@github/copilot@1.0.128', '--acp'],
+    registryAgentId: 'github-copilot-cli',
+    enabled: true,
+  });
+  assert.equal(deriveDefaultShellCommand(copilotProv), 'npx -y @github/copilot login --device-code');
+  const copilotPresets = getServerAuthPresetMethods(copilotProv);
+  const cliPreset = copilotPresets.find((m) => m.id === 'copilot-cli-login');
+  assert.equal(cliPreset?.shellCommand, 'npx -y @github/copilot login --device-code');
+
+  const normalizedCopilot = normalizeAuthMethods([
+    {
+      id: 'copilot-login',
+      name: 'Log in with Copilot CLI',
+      description: 'Run `copilot login` in the terminal',
+      _meta: {
+        'terminal-auth': {
+          command: '/nonexistent/_npx/abc/node_modules/@github/copilot-linux-x64/copilot',
+          args: ['login'],
+        },
+      },
+    },
+  ]);
+  assert.equal(normalizedCopilot[0]?.type, 'terminal');
+  assert.equal(
+    normalizedCopilot[0]?.command,
+    '/nonexistent/_npx/abc/node_modules/@github/copilot-linux-x64/copilot'
+  );
+
+  // Even if cached _meta command path doesn't exist, fallback strips --acp and passes --device-code
+  const spawnSpec = resolveTerminalLoginSpawn(copilotProv, normalizedCopilot[0]);
+  assert.equal(spawnSpec.command, 'npx');
+  assert.deepEqual(spawnSpec.args, ['-y', '@github/copilot@1.0.128', 'login', '--device-code']);
+
+  const tmpHome = mkdtempSync(join(tmpdir(), 'copilot-cfg-'));
+  try {
+    mkdirSync(join(tmpHome, '.copilot'), { recursive: true });
+    writeFileSync(join(tmpHome, '.copilot', 'config.json'), JSON.stringify({ theme: 'dark' }));
+    ensureCopilotPlaintextConfig(tmpHome);
+    const cfg = JSON.parse(readFileSync(join(tmpHome, '.copilot', 'config.json'), 'utf8'));
+    assert.equal(cfg.storeTokenPlaintext, true);
+    assert.equal(cfg.theme, 'dark');
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  const kiroProv = upsertProvider({
+    id: `reg-kiro-${now}`,
+    name: 'Kiro CLI',
+    kind: 'acp',
+    description: 'Kiro agent',
+    command: '/opt/acp-tools/kiro/kirocli/bin/kiro-cli',
+    args: ['acp'],
+    registryAgentId: 'kiro',
+    installedToolDir: '/tmp',
+    enabled: true,
+  });
+  assert.equal(deriveDefaultShellCommand(kiroProv), 'kiro-cli login --use-device-flow || kiro login --use-device-flow');
+  const kiroPresets = getServerAuthPresetMethods(kiroProv);
+  assert.equal(kiroPresets.some((m) => m.id === 'kiro-api-key' && m.envVarNames?.includes('KIRO_API_KEY')), true);
+
+  // Exiting ACP binary should fail fast with stderr message instead of timing out at 45s
+  const failingProv = upsertProvider({
+    id: `failing-acp-${now}`,
+    name: 'Failing ACP',
+    kind: 'acp',
+    description: 'Exits immediately',
+    command: process.execPath,
+    args: ['-e', 'process.stderr.write("missing auth configuration\\n"); process.exit(2);'],
+    enabled: true,
+  });
+  const acc = upsertProviderAccount({
+    id: `acc_fail_${now}`,
+    providerId: failingProv.id,
+    label: 'Failing Test',
+    authSubdir: `acc_fail_${now}`,
+    authState: 'unknown',
+    status: 'active',
+  });
+  await assert.rejects(
+    () => discoverAccountAuth(acc.id),
+    /missing auth configuration/
+  );
 });
