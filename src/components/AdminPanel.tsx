@@ -2481,6 +2481,14 @@ export function AdminPanel({
                               label="Enable Workspace Artifacts"
                               description="Allow agents to present live artifacts via show_artifact"
                             />
+                            <AdminSwitch
+                              checked={settings.fileUploadsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ fileUploadsEnabled: checked })
+                              }
+                              label="Enable Chat File Uploads"
+                              description="Allow attaching images, videos, docs, text, and databases into /workspace/uploads"
+                            />
                           </div>
                           <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
                             <label className="w-56 text-[11px] text-[var(--cgpt-text-secondary)]">

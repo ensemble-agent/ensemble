@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   chownSync,
@@ -12,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, extname, posix, resolve } from 'node:path';
-import type { WorkspaceFileEntry } from '../shared/types.js';
+import type { AttachmentCategory, ChatAttachment, WorkspaceFileEntry } from '../shared/types.js';
 import {
   SANDBOX_GID,
   SANDBOX_UID,
@@ -27,12 +28,15 @@ const MIME_BY_EXT: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.htm': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
+  '.scss': 'text/x-scss; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
   '.mjs': 'application/javascript; charset=utf-8',
+  '.cjs': 'application/javascript; charset=utf-8',
   '.jsx': 'text/javascript; charset=utf-8',
   '.ts': 'text/typescript; charset=utf-8',
   '.tsx': 'text/typescript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.jsonl': 'application/x-ndjson; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
   '.markdown': 'text/markdown; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
@@ -42,14 +46,45 @@ const MIME_BY_EXT: Record<string, string> = {
   '.xml': 'application/xml; charset=utf-8',
   '.yaml': 'text/yaml; charset=utf-8',
   '.yml': 'text/yaml; charset=utf-8',
+  '.toml': 'text/plain; charset=utf-8',
+  '.ini': 'text/plain; charset=utf-8',
+  '.sql': 'text/x-sql; charset=utf-8',
   '.svg': 'image/svg+xml; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
   '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
   '.ico': 'image/x-icon',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/x-m4v',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.flac': 'audio/flac',
   '.pdf': 'application/pdf',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.doc': 'application/msword',
+  '.xls': 'application/vnd.ms-excel',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.rtf': 'application/rtf',
+  '.odt': 'application/vnd.oasis.opendocument.text',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  '.odp': 'application/vnd.oasis.opendocument.presentation',
+  '.db': 'application/x-sqlite3',
+  '.sqlite': 'application/x-sqlite3',
+  '.sqlite3': 'application/x-sqlite3',
+  '.duckdb': 'application/octet-stream',
+  '.parquet': 'application/octet-stream',
   '.zip': 'application/zip',
   '.tar': 'application/x-tar',
   '.gz': 'application/gzip',
@@ -59,6 +94,10 @@ const MIME_BY_EXT: Record<string, string> = {
   '.cpp': 'text/x-c++; charset=utf-8',
   '.rs': 'text/x-rust; charset=utf-8',
   '.go': 'text/x-go; charset=utf-8',
+  '.java': 'text/x-java-source; charset=utf-8',
+  '.rb': 'text/x-ruby; charset=utf-8',
+  '.php': 'text/x-php; charset=utf-8',
+  '.swift': 'text/x-swift; charset=utf-8',
 };
 
 const BINARY_EXTENSIONS = new Set([
@@ -67,9 +106,21 @@ const BINARY_EXTENSIONS = new Set([
   '.jpeg',
   '.gif',
   '.webp',
+  '.avif',
+  '.heic',
   '.ico',
   '.bmp',
   '.pdf',
+  '.docx',
+  '.xlsx',
+  '.pptx',
+  '.doc',
+  '.xls',
+  '.ppt',
+  '.rtf',
+  '.odt',
+  '.ods',
+  '.odp',
   '.zip',
   '.tar',
   '.gz',
@@ -85,8 +136,14 @@ const BINARY_EXTENSIONS = new Set([
   '.mp3',
   '.mp4',
   '.webm',
+  '.mov',
+  '.m4v',
+  '.mkv',
+  '.avi',
   '.ogg',
   '.wav',
+  '.m4a',
+  '.flac',
   '.exe',
   '.so',
   '.dylib',
@@ -94,8 +151,78 @@ const BINARY_EXTENSIONS = new Set([
   '.bin',
   '.wasm',
   '.sqlite',
+  '.sqlite3',
   '.db',
+  '.duckdb',
+  '.parquet',
 ]);
+
+const DATABASE_EXTENSIONS = new Set(['.db', '.sqlite', '.sqlite3', '.duckdb', '.parquet', '.mdb', '.accdb']);
+const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.avif', '.heic']);
+const VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi']);
+const DOC_EXTENSIONS = new Set(['.pdf', '.docx', '.xlsx', '.pptx', '.doc', '.xls', '.ppt', '.rtf', '.odt', '.ods', '.odp']);
+const TEXT_EXTENSIONS = new Set([
+  '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.jsonl', '.xml', '.yaml', '.yml', '.toml', '.ini', '.conf',
+  '.cfg', '.log', '.env', '.html', '.htm', '.css', '.scss', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.py',
+  '.sh', '.bash', '.zsh', '.sql', '.c', '.h', '.cpp', '.hpp', '.rs', '.go', '.java', '.kt', '.swift', '.rb', '.php',
+  '.vue', '.svelte', '.svg', '.dockerfile', '.gitignore',
+]);
+
+export function classifyAttachmentCategory(
+  filename: string,
+  mimeType?: string | null,
+  buf?: Buffer
+): AttachmentCategory {
+  const ext = extname(filename).toLowerCase();
+  const baseLower = basename(filename).toLowerCase();
+  const mime = (mimeType || '').toLowerCase().split(';')[0].trim();
+
+  if (DATABASE_EXTENSIONS.has(ext) || mime === 'application/x-sqlite3' || mime === 'application/vnd.sqlite3') {
+    return 'database';
+  }
+  if (ext === '.svg' || mime === 'image/svg+xml') {
+    return 'text';
+  }
+  if (IMAGE_EXTENSIONS.has(ext) || mime.startsWith('image/')) {
+    return 'image';
+  }
+  if (VIDEO_EXTENSIONS.has(ext) || mime.startsWith('video/')) {
+    return 'video';
+  }
+  if (
+    DOC_EXTENSIONS.has(ext) ||
+    mime === 'application/pdf' ||
+    mime === 'application/msword' ||
+    mime === 'application/rtf' ||
+    mime.startsWith('application/vnd.openxmlformats-officedocument.') ||
+    mime.startsWith('application/vnd.ms-') ||
+    mime.startsWith('application/vnd.oasis.opendocument.')
+  ) {
+    return 'doc';
+  }
+  if (
+    TEXT_EXTENSIONS.has(ext) ||
+    baseLower === 'dockerfile' ||
+    baseLower === 'makefile' ||
+    baseLower === 'readme' ||
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    mime === 'application/x-ndjson' ||
+    mime === 'application/xml' ||
+    mime === 'application/javascript' ||
+    mime === 'application/typescript'
+  ) {
+    return 'text';
+  }
+  if (buf && !isProbablyBinary(filename, buf)) {
+    return 'text';
+  }
+  return 'binary';
+}
+
+export function isAttachmentCategoryAttachedToContext(category: AttachmentCategory): boolean {
+  return category === 'image' || category === 'video' || category === 'text' || category === 'doc';
+}
 
 export function detectMimeType(filePath: string): string {
   const ext = extname(filePath).toLowerCase();
@@ -479,6 +606,56 @@ export function writeWorkspaceUploadedFile(
     data,
     maxBytes
   );
+}
+
+export function uploadConversationAttachment(params: {
+  userId: string;
+  conversationId: string;
+  filename: string;
+  mimeType?: string | null;
+  data: Buffer;
+  maxBytes: number;
+}): ChatAttachment {
+  const sanitized = basename((params.filename || '').trim()).replace(/[/\\]/g, '_') || 'upload.bin';
+  const ext = extname(sanitized);
+  const stem = ext ? sanitized.slice(0, -ext.length) : sanitized;
+  let finalName = sanitized;
+  let attempt = 0;
+  while (attempt < 20) {
+    const candidateRel = `uploads/${finalName}`;
+    const { hostPath } = resolveSafeHostPath(params.userId, params.conversationId, candidateRel);
+    if (!existsSync(hostPath)) {
+      break;
+    }
+    const suffix = randomBytes(3).toString('hex');
+    finalName = `${stem}-${suffix}${ext}`;
+    attempt += 1;
+  }
+
+  const entry = writeWorkspaceUploadedFile(
+    params.userId,
+    params.conversationId,
+    'uploads',
+    finalName,
+    params.data,
+    params.maxBytes
+  );
+  const detectedMime = detectMimeType(finalName);
+  const rawMime = (params.mimeType || '').split(';')[0].trim();
+  const mimeType =
+    detectedMime !== 'application/octet-stream'
+      ? detectedMime.split(';')[0].trim()
+      : rawMime || 'application/octet-stream';
+  const category = classifyAttachmentCategory(finalName, mimeType, params.data);
+  return {
+    id: `att_${Date.now()}_${randomBytes(4).toString('hex')}`,
+    name: entry.name,
+    workspacePath: entry.path,
+    mimeType,
+    size: entry.size ?? params.data.byteLength,
+    category,
+    attachedToContext: isAttachmentCategoryAttachedToContext(category),
+  };
 }
 
 export function writeProjectUploadedFile(

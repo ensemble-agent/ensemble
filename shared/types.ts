@@ -101,6 +101,7 @@ export interface SiteSettings {
   ttsApiKey?: string;
   draftsEnabled: boolean;
   blockedPortForwards: string;
+  fileUploadsEnabled: boolean;
 }
 
 export type SpeechEngineMode = 'web' | 'openai';
@@ -528,10 +529,25 @@ export interface ToolCallItem {
   locations?: Array<{ path: string; line?: number | null }>;
 }
 
+export type AttachmentCategory = 'image' | 'video' | 'text' | 'doc' | 'database' | 'binary';
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  /** Workspace-relative path under /workspace, always starting with "uploads/". */
+  workspacePath: string;
+  mimeType: string;
+  size: number;
+  category: AttachmentCategory;
+  /** True when the file's contents/media are attached to model context; false for disk-only files like databases. */
+  attachedToContext: boolean;
+}
+
 export interface QueuedPromptItem {
   id: string;
   conversationId: string;
   content: string;
+  attachments?: ChatAttachment[];
   modelEntryId: string;
   permissionPolicy?: PermissionPolicy;
   thinkingLevel?: ThinkingLevel | null;
@@ -611,6 +627,7 @@ export interface ChatMessage {
   userId: string;
   role: 'user' | 'assistant';
   content: string;
+  attachments?: ChatAttachment[];
   thought?: string;
   blocks?: MessageBlock[];
   toolCalls?: ToolCallItem[];
@@ -722,6 +739,7 @@ export type WsClientMessage =
       type: 'send_prompt';
       conversationId: string;
       content: string;
+      attachments?: ChatAttachment[];
       modelEntryId: string;
       permissionPolicy?: PermissionPolicy;
       thinkingLevel?: ThinkingLevel;

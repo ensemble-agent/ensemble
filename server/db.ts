@@ -16,6 +16,7 @@ import type {
   ApiFormat,
   ArtifactItem,
   ArtifactType,
+  ChatAttachment,
   ChatMessage,
   ContainerLifecycleStatus,
   Conversation,
@@ -319,6 +320,8 @@ ensureColumn('site_settings', 'tts_voice', "TEXT NOT NULL DEFAULT 'alloy'");
 ensureColumn('site_settings', 'tts_api_key_enc', 'TEXT');
 ensureColumn('site_settings', 'drafts_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'blocked_port_forwards', "TEXT NOT NULL DEFAULT '18080, 22'");
+ensureColumn('site_settings', 'file_uploads_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('messages', 'attachments_json', 'TEXT');
 ensureColumn('conversations', 'project_id', 'TEXT');
 ensureColumn('conversations', 'mcp_server_ids_json', 'TEXT');
 ensureColumn('port_forwards', 'expires_at', 'INTEGER');
@@ -1007,6 +1010,7 @@ export function getSiteSettings(): SiteSettings {
       typeof row.blocked_port_forwards === 'string' && row.blocked_port_forwards.trim().length > 0
         ? row.blocked_port_forwards
         : '18080, 22',
+    fileUploadsEnabled: row.file_uploads_enabled === undefined ? true : Boolean(row.file_uploads_enabled),
   };
 }
 
@@ -1118,7 +1122,8 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       tts_voice = ?,
       tts_api_key_enc = ?,
       drafts_enabled = ?,
-      blocked_port_forwards = ?
+      blocked_port_forwards = ?,
+      file_uploads_enabled = ?
     WHERE id = 1`
   ).run(
     next.allowRegistration ? 1 : 0,
@@ -1167,7 +1172,8 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     (next.ttsVoice || 'alloy').trim() || 'alloy',
     nextTtsKeyEnc,
     next.draftsEnabled ? 1 : 0,
-    cleanBlockedPorts
+    cleanBlockedPorts,
+    next.fileUploadsEnabled === false ? 0 : 1
   );
   return getSiteSettings();
 }
@@ -1979,6 +1985,7 @@ function mapMessage(r: Record<string, unknown>): ChatMessage {
     userId: String(r.user_id),
     role: r.role as ChatMessage['role'],
     content: String(r.content),
+    attachments: r.attachments_json ? (JSON.parse(String(r.attachments_json)) as ChatAttachment[]) : undefined,
     thought: r.thought ? String(r.thought) : undefined,
     blocks: r.blocks_json ? (JSON.parse(String(r.blocks_json)) as ChatMessage['blocks']) : undefined,
     toolCalls: r.tool_calls_json ? JSON.parse(String(r.tool_calls_json)) : undefined,
@@ -2003,11 +2010,12 @@ export function listUserMessages(conversationId: string, userId: string): ChatMe
 export function saveMessage(msg: ChatMessage): ChatMessage {
   db.prepare(
     `INSERT INTO messages (
-      id, conversation_id, user_id, role, content, thought, blocks_json, tool_calls_json, plan_json,
+      id, conversation_id, user_id, role, content, attachments_json, thought, blocks_json, tool_calls_json, plan_json,
       permissions_json, trace_json, model_entry_id, model_display_name, stop_reason, error, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       content = excluded.content,
+      attachments_json = excluded.attachments_json,
       thought = excluded.thought,
       blocks_json = excluded.blocks_json,
       tool_calls_json = excluded.tool_calls_json,
@@ -2024,6 +2032,7 @@ export function saveMessage(msg: ChatMessage): ChatMessage {
     msg.userId,
     msg.role,
     msg.content,
+    msg.attachments ? JSON.stringify(msg.attachments) : null,
     msg.thought ?? null,
     msg.blocks ? JSON.stringify(msg.blocks) : null,
     msg.toolCalls ? JSON.stringify(msg.toolCalls) : null,

@@ -29,6 +29,7 @@ import {
   buildProjectContextAddon,
   buildSkillsContextAddon,
 } from './agent-runtime.js';
+import { estimateAttachmentTokens } from './attachments.js';
 import { resolveActiveCustomMcpServerIds } from './custom-mcp.js';
 import {
   getMcpServer,
@@ -230,7 +231,11 @@ export function computeConversationContextUsage(params: {
     for (const m of allMessages) {
       if (m.createdAt <= compactedBefore) continue;
       if (!m.isStreaming) uncompactedCompletedCount += 1;
-      messagesTokens += estimateTokensFromText(m.content) + estimateTokensFromText(m.thought) + 8;
+      messagesTokens +=
+        estimateTokensFromText(m.content) +
+        estimateTokensFromText(m.thought) +
+        estimateAttachmentTokens(m.attachments) +
+        8;
 
       if (m.toolCalls && m.toolCalls.length > 0) {
         for (const tc of m.toolCalls) {

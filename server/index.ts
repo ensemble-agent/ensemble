@@ -1,11 +1,17 @@
 import { createServer } from 'node:http';
-import { readFileSync, existsSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { readFileSync, existsSync, statSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { ChatMessage, Conversation, WsClientMessage, WsServerMessage } from '../shared/types.js';
+import type {
+  ChatAttachment,
+  ChatMessage,
+  Conversation,
+  WsClientMessage,
+  WsServerMessage,
+} from '../shared/types.js';
 import {
   bulkDeleteModels,
   bulkUpdateModels,
@@ -109,7 +115,7 @@ import {
   verifyPassword,
   type AuthedRequest,
 } from './auth.js';
-import { AcpManager, isDockerAvailable } from './acp-manager.js';
+import { AcpManager, isDockerAvailable, mapContainerPathToHost } from './acp-manager.js';
 import {
   cancelApiTurn,
   getActiveApiTurnMessage,
@@ -130,22 +136,26 @@ import {
   startMcpOAuthFlow,
 } from './custom-mcp.js';
 import {
+  classifyAttachmentCategory,
   createProjectDirectory,
   createWorkspaceDirectory,
   deleteProjectEntry,
   deleteWorkspaceEntry,
   detectMimeType,
+  isAttachmentCategoryAttachedToContext,
   listProjectDirectory,
   listWorkspaceDirectory,
   readProjectFileContent,
   readWorkspaceFileContent,
   resolveProjectDownloadFile,
   resolveWorkspaceDownloadFile,
+  uploadConversationAttachment,
   writeProjectTextFile,
   writeProjectUploadedFile,
   writeWorkspaceTextFile,
   writeWorkspaceUploadedFile,
 } from './workspace-files.js';
+import { sanitizeAttachmentWorkspacePath } from './attachments.js';
 import { handleWorkspaceTerminalWs } from './workspace-terminal.js';
 import { recordExternalOrigin, setConversationOrigin } from './public-url.js';
 import { maybeGenerateConversationTitle } from './title-generator.js';
@@ -355,6 +365,7 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     sttMode: settings.sttMode,
     ttsMode: settings.ttsMode,
     draftsEnabled: settings.draftsEnabled,
+    fileUploadsEnabled: settings.fileUploadsEnabled,
   });
 });
 
@@ -1080,6 +1091,44 @@ app.post('/api/conversations/:id/files/mkdir', requireAuth, (req: AuthedRequest,
 });
 
 app.post(
+  '/api/conversations/:id/attachments',
+  requireAuth,
+  express.raw({ type: ['application/octet-stream', '*/*'], limit: '205mb' }),
+  (req: AuthedRequest, res) => {
+    const settings = getSiteSettings();
+    if (!settings.fileUploadsEnabled) {
+      res.status(403).json({ error: 'File uploads are disabled by administrator' });
+      return;
+    }
+    const conv = getUserConversation(String(req.params.id), req.user!.id);
+    if (!conv) {
+      res.status(404).json({ error: 'Conversation not found' });
+      return;
+    }
+    const filename = typeof req.query.filename === 'string' ? req.query.filename : '';
+    const mimeType = typeof req.query.mimeType === 'string' ? req.query.mimeType : '';
+    const payload = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!filename.trim()) {
+      res.status(400).json({ error: 'filename query parameter is required' });
+      return;
+    }
+    try {
+      const attachment = uploadConversationAttachment({
+        userId: req.user!.id,
+        conversationId: conv.id,
+        filename,
+        mimeType,
+        data: payload,
+        maxBytes: settings.maxUploadSizeMb * 1024 * 1024,
+      });
+      res.status(201).json({ attachment });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Attachment upload failed' });
+    }
+  }
+);
+
+app.post(
   '/api/conversations/:id/files/upload',
   requireAuth,
   express.raw({ type: ['application/octet-stream', '*/*'], limit: '205mb' }),
@@ -1661,6 +1710,7 @@ app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
     sttMode: settings.sttMode,
     ttsMode: settings.ttsMode,
     draftsEnabled: settings.draftsEnabled,
+    fileUploadsEnabled: settings.fileUploadsEnabled,
   });
 });
 
@@ -3174,6 +3224,61 @@ server.on('upgrade', (req, socket, head) => {
   socket.destroy();
 });
 
+function sanitizeSubmittedAttachments(
+  userId: string,
+  conversationId: string,
+  rawAttachments: unknown
+): ChatAttachment[] | undefined {
+  if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) return undefined;
+  const settings = getSiteSettings();
+  if (!settings.fileUploadsEnabled) return undefined;
+
+  const workspaceHostDir = getUserWorkspaceDir(userId, conversationId);
+  const sanitized: ChatAttachment[] = [];
+  for (const raw of rawAttachments.slice(0, 20)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Record<string, unknown>;
+    if (typeof item.workspacePath !== 'string') continue;
+    let relPath: string;
+    try {
+      relPath = sanitizeAttachmentWorkspacePath(item.workspacePath);
+    } catch {
+      continue;
+    }
+    let hostPath: string;
+    try {
+      hostPath = mapContainerPathToHost('/workspace', workspaceHostDir, `/workspace/${relPath}`);
+    } catch {
+      continue;
+    }
+    if (!existsSync(hostPath)) continue;
+    const st = statSync(hostPath);
+    if (!st.isFile()) continue;
+
+    const name = basename(relPath);
+    const detected = detectMimeType(name).split(';')[0].trim();
+    const fallbackMime =
+      typeof item.mimeType === 'string' && item.mimeType.trim()
+        ? item.mimeType.split(';')[0].trim()
+        : 'application/octet-stream';
+    const mimeType = detected !== 'application/octet-stream' ? detected : fallbackMime;
+    const category = classifyAttachmentCategory(name, mimeType);
+    sanitized.push({
+      id:
+        typeof item.id === 'string' && item.id.trim()
+          ? item.id.trim().slice(0, 80)
+          : `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      workspacePath: relPath,
+      mimeType,
+      size: st.size,
+      category,
+      attachedToContext: isAttachmentCategoryAttachedToContext(category),
+    });
+  }
+  return sanitized.length > 0 ? sanitized : undefined;
+}
+
 async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
   const conv = getUserConversation(item.conversationId, item.userId);
   if (!conv) return;
@@ -3204,8 +3309,12 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
       : conv.thinkingLevel ?? modelEntry.defaultThinkingLevel ?? null;
   const existingMessages = listUserMessages(conv.id, item.userId);
   const shouldUpdateTitle = existingMessages.length === 0 || conv.title === 'New chat';
+  const fallbackAttachmentTitle =
+    item.attachments && item.attachments.length > 0
+      ? item.attachments.map((a) => a.name).join(', ').slice(0, 52)
+      : '';
   const autoTitle = shouldUpdateTitle
-    ? item.content.trim().replace(/\s+/g, ' ').slice(0, 52) || 'New chat'
+    ? item.content.trim().replace(/\s+/g, ' ').slice(0, 52) || fallbackAttachmentTitle || 'New chat'
     : conv.title;
 
   const updatedConv = updateConversation(conv.id, item.userId, {
@@ -3225,6 +3334,7 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
     userId: item.userId,
     role: 'user',
     content: item.content,
+    attachments: item.attachments && item.attachments.length > 0 ? item.attachments : undefined,
     modelEntryId: selectedEntryId,
     modelDisplayName: modelEntry.displayName,
     createdAt: now,
@@ -3252,14 +3362,19 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
   broadcast(conv.id, { type: 'message_created', message: assistantMsg });
 
   const triggerTitleGeneration = () => {
-    if (!shouldUpdateTitle || assistantMsg.error || !assistantMsg.content.trim()) return;
+    const titleSeedText =
+      item.content.trim() ||
+      (item.attachments && item.attachments.length > 0
+        ? `User attached files: ${item.attachments.map((a) => a.name).join(', ')}`
+        : '');
+    if (!shouldUpdateTitle || assistantMsg.error || !assistantMsg.content.trim() || !titleSeedText) return;
     void maybeGenerateConversationTitle({
       conversationId: conv.id,
       userId: item.userId,
       expectedProvisionalTitle: autoTitle,
       chatProvider: provider,
       chatModelEntry: modelEntry,
-      userText: item.content,
+      userText: titleSeedText,
       assistantText: assistantMsg.content,
       broadcast,
     });
@@ -3277,6 +3392,7 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
         permissionPolicy,
         thinkingLevel,
         promptText: item.content,
+        attachments: item.attachments,
         assistantMessage: assistantMsg,
       });
       triggerTitleGeneration();
@@ -3496,11 +3612,17 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
         return;
       }
 
+      const attachments = sanitizeSubmittedAttachments(clientState.userId, conv.id, msg.attachments);
+      if (!msg.content?.trim() && (!attachments || attachments.length === 0)) {
+        return;
+      }
+
       await promptQueue.submit(
         {
           conversationId: conv.id,
           userId: clientState.userId,
-          content: msg.content,
+          content: msg.content || '',
+          attachments,
           modelEntryId: resolved.agent ? resolved.agent.id : resolved.modelEntry.id,
           permissionPolicy: msg.permissionPolicy || conv.permissionPolicy || 'ask',
           thinkingLevel:

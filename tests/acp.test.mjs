@@ -150,6 +150,11 @@ const {
   synthesizeSpeechWithSettings,
   transcribeAudioWithSettings,
 } = await import('../dist/server/speech.js');
+const { uploadConversationAttachment } = await import('../dist/server/workspace-files.js');
+const {
+  prepareAttachmentContextForPrompt,
+  sanitizeAttachmentWorkspacePath,
+} = await import('../dist/server/attachments.js');
 const { resolvePublicBaseUrl, setConversationOrigin } = await import('../dist/server/public-url.js');
 const {
   maybeGenerateConversationTitle,
@@ -3596,5 +3601,135 @@ test('OpenAI-compatible STT and TTS use encrypted admin keys and handle GroqClou
       ttsApiKey: '__CLEAR__',
     });
     srv.close();
+  }
+});
+
+test('file input uploads save all types under /workspace/uploads and attach text/image/video/doc context while keeping databases disk-only', () => {
+  const prevSettings = getSiteSettings();
+  const owner = createUser({
+    username: `upload_u_${Date.now()}`,
+    email: `upload_u_${Date.now()}@example.com`,
+    passwordHash: hashPassword('Password123!'),
+    role: 'user',
+  });
+  const conv = createConversation({
+    id: `conv_att_${Date.now()}`,
+    userId: owner.id,
+    title: 'File Attachment Test',
+  });
+
+  try {
+    const toggledOff = updateSiteSettings({ fileUploadsEnabled: false });
+    assert.equal(toggledOff.fileUploadsEnabled, false);
+    const toggledOn = updateSiteSettings({ fileUploadsEnabled: true });
+    assert.equal(toggledOn.fileUploadsEnabled, true);
+
+    const maxBytes = 10 * 1024 * 1024;
+    const txtAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'notes.md',
+      mimeType: 'text/markdown',
+      data: Buffer.from('# Hello\nSecret context line\n', 'utf8'),
+      maxBytes,
+    });
+    const txtCollisionAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'notes.md',
+      mimeType: 'text/markdown',
+      data: Buffer.from('# Second copy\n', 'utf8'),
+      maxBytes,
+    });
+    const imgAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'diagram.png',
+      mimeType: 'image/png',
+      data: Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'),
+      maxBytes,
+    });
+    const vidAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'clip.mp4',
+      mimeType: 'video/mp4',
+      data: Buffer.from('00000018667479706d703432', 'hex'),
+      maxBytes,
+    });
+    const pdfAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'spec.pdf',
+      mimeType: 'application/pdf',
+      data: Buffer.from('%PDF-1.4\n%%EOF\n', 'utf8'),
+      maxBytes,
+    });
+    const dbAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'analytics.sqlite',
+      mimeType: 'application/octet-stream',
+      data: Buffer.from('SQLite format 3\0mock_db_payload', 'utf8'),
+      maxBytes,
+    });
+
+    assert.equal(txtAtt.workspacePath, 'uploads/notes.md');
+    assert.notEqual(txtCollisionAtt.workspacePath, 'uploads/notes.md');
+    assert.ok(txtCollisionAtt.workspacePath.startsWith('uploads/notes-'));
+    assert.equal(txtAtt.attachedToContext, true);
+    assert.equal(imgAtt.category, 'image');
+    assert.equal(imgAtt.attachedToContext, true);
+    assert.equal(vidAtt.category, 'video');
+    assert.equal(vidAtt.attachedToContext, true);
+    assert.equal(pdfAtt.category, 'doc');
+    assert.equal(pdfAtt.attachedToContext, true);
+    assert.equal(dbAtt.category, 'database');
+    assert.equal(dbAtt.attachedToContext, false);
+
+    const wsDir = getUserWorkspaceDir(owner.id, conv.id);
+    for (const att of [txtAtt, txtCollisionAtt, imgAtt, vidAtt, pdfAtt, dbAtt]) {
+      assert.equal(existsSync(join(wsDir, att.workspacePath)), true);
+    }
+
+    assert.throws(() => sanitizeAttachmentWorkspacePath('../etc/passwd'));
+    assert.throws(() => sanitizeAttachmentWorkspacePath('other/file.txt'));
+
+    const allAtts = [txtAtt, imgAtt, vidAtt, pdfAtt, dbAtt];
+    const prep = prepareAttachmentContextForPrompt({
+      userId: owner.id,
+      conversationId: conv.id,
+      attachments: allAtts,
+    });
+    assert.ok(prep.textSection.includes('# Hello'));
+    assert.ok(prep.textSection.includes('/workspace/uploads/analytics.sqlite'));
+    assert.ok(!prep.textSection.includes('SQLite format 3'));
+    assert.equal(prep.binaries.some((b) => b.name === 'diagram.png' && Boolean(b.base64Data)), true);
+    assert.equal(prep.binaries.some((b) => b.name === 'clip.mp4' && Boolean(b.base64Data)), true);
+    assert.equal(prep.binaries.some((b) => b.name === 'spec.pdf' && Boolean(b.base64Data)), true);
+    assert.equal(prep.binaries.some((b) => b.name === 'analytics.sqlite'), false);
+
+    const msgId = `msg_att_${Date.now()}`;
+    saveMessage({
+      id: msgId,
+      conversationId: conv.id,
+      userId: owner.id,
+      role: 'user',
+      content: 'Check attached files',
+      attachments: allAtts,
+      createdAt: Date.now(),
+    });
+    const stored = listUserMessages(conv.id, owner.id).find((m) => m.id === msgId);
+    assert.equal(stored?.attachments?.length, 5);
+    assert.equal(stored?.attachments?.[4]?.workspacePath, 'uploads/analytics.sqlite');
+
+    const usage = computeConversationContextUsage({
+      conversationId: conv.id,
+      userId: owner.id,
+      userRole: 'user',
+    });
+    assert.ok(usage.usedTokens > 3000);
+  } finally {
+    updateSiteSettings(prevSettings);
   }
 });

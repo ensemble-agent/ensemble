@@ -1,4 +1,4 @@
-import type { PermissionPolicy, QueuedPromptItem, ThinkingLevel } from '../shared/types.js';
+import type { ChatAttachment, PermissionPolicy, QueuedPromptItem, ThinkingLevel } from '../shared/types.js';
 
 export interface QueuedPromptRequest extends QueuedPromptItem {
   userId: string;
@@ -66,6 +66,7 @@ export class PromptQueueCoordinator {
       conversationId: string;
       userId: string;
       content: string;
+      attachments?: ChatAttachment[];
       modelEntryId: string;
       permissionPolicy?: PermissionPolicy;
       thinkingLevel?: ThinkingLevel | null;
@@ -79,6 +80,7 @@ export class PromptQueueCoordinator {
       conversationId: params.conversationId,
       userId: params.userId,
       content: params.content,
+      attachments: params.attachments,
       modelEntryId: params.modelEntryId,
       permissionPolicy: params.permissionPolicy,
       thinkingLevel: params.thinkingLevel,

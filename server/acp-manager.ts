@@ -29,6 +29,7 @@ import type {
   AcpTraceEntry,
   AgentConfig,
   AgentToolsConfig,
+  ChatAttachment,
   ChatMessage,
   ContainerProgress,
   ManagedContainerInfo,
@@ -56,6 +57,7 @@ import {
   syncAgentFilesToWorkspace,
   syncUserSkillsToWorkspace,
 } from './agent-runtime.js';
+import { prepareAttachmentContextForPrompt } from './attachments.js';
 import { closeConversationMcpTransports, resolveActiveCustomMcpServerIds } from './custom-mcp.js';
 import {
   clearRuntimeContextUsage,
@@ -172,6 +174,11 @@ interface LiveAcpSession {
   pendingPermissions: Map<string, PendingPermission>;
   terminals: Map<string, ManagedTerminal>;
   releasedTerminalOutputs: Map<string, string>;
+  promptCapabilities?: {
+    image?: boolean;
+    audio?: boolean;
+    embeddedContext?: boolean;
+  };
   stderrBuffer: string;
 }
 
@@ -1632,6 +1639,9 @@ export class AcpManager {
           plan: {},
         } as never,
       });
+      liveSession.promptCapabilities = initRes.agentCapabilities?.promptCapabilities as
+        | LiveAcpSession['promptCapabilities']
+        | undefined;
 
       const settings = getSiteSettings();
       const mcpServers: Array<Record<string, unknown>> = [];
@@ -2466,6 +2476,7 @@ export class AcpManager {
     permissionPolicy: PermissionPolicy;
     thinkingLevel?: ThinkingLevel | null;
     promptText: string;
+    attachments?: ChatAttachment[];
     assistantMessage: ChatMessage;
   }): Promise<void> {
     let account = selectActiveAccountForModel(params.provider.id, params.modelEntry);
@@ -2547,13 +2558,17 @@ export class AcpManager {
                 !m.isStreaming &&
                 m.createdAt > compactedBefore &&
                 m.createdAt < params.assistantMessage.createdAt - 1 &&
-                m.content.trim().length > 0
+                (m.content.trim().length > 0 || (m.attachments?.length ?? 0) > 0)
             );
             let totalChars = 0;
             const selectedReversed: Array<{ role: 'user' | 'assistant'; content: string }> = [];
             for (let i = pastMsgs.length - 1; i >= 0 && selectedReversed.length < 30; i -= 1) {
               const m = pastMsgs[i];
-              const clipped = m.content.trim().slice(0, 6000);
+              const attNote =
+                m.attachments && m.attachments.length > 0
+                  ? `\n[Attachments: ${m.attachments.map((a) => `${a.name} (/workspace/${a.workspacePath})`).join(', ')}]`
+                  : '';
+              const clipped = `${m.content.trim()}${attNote}`.trim().slice(0, 6000);
               if (totalChars + clipped.length > 28_000 && selectedReversed.length > 0) break;
               totalChars += clipped.length;
               selectedReversed.push({ role: m.role, content: clipped });
@@ -2562,13 +2577,22 @@ export class AcpManager {
             session.historyNeedsReplay = false;
           }
 
+          const preparedAttachments = prepareAttachmentContextForPrompt({
+            userId: params.userId,
+            conversationId: params.conversationId,
+            attachments: params.attachments,
+          });
+          const promptWithAttachmentText =
+            [params.promptText.trim(), preparedAttachments.textSection].filter(Boolean).join('\n\n') ||
+            'Please examine the attached file(s).';
+
           const isSandbox = params.provider.id === 'ensemble-sandbox';
-          let userTurnText = params.promptText;
+          let userTurnText = promptWithAttachmentText;
           if (!isSandbox && priorHistory.length > 0) {
             const transcript = priorHistory
               .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
               .join('\n\n');
-            userTurnText = `[Restored conversation history from earlier in this chat]\n${transcript}\n\n[Current user message]\n${params.promptText}`;
+            userTurnText = `[Restored conversation history from earlier in this chat]\n${transcript}\n\n[Current user message]\n${promptWithAttachmentText}`;
           }
 
           const workspaceGuidance =
@@ -2611,9 +2635,48 @@ export class AcpManager {
             ? `[System instructions]\n${combinedSystem}\n\n[User message]\n${userTurnText}`
             : userTurnText;
 
+          const promptBlocks: Array<Record<string, unknown>> = [{ type: 'text', text: finalPrompt }];
+          if (!isSandbox) {
+            for (const b of preparedAttachments.binaries) {
+              if (b.category === 'image' && b.base64Data && session.promptCapabilities?.image) {
+                promptBlocks.push({
+                  type: 'image',
+                  mimeType: b.mimeType,
+                  data: b.base64Data,
+                });
+              } else if (
+                b.category === 'doc' &&
+                b.mimeType === 'application/pdf' &&
+                b.base64Data &&
+                session.promptCapabilities?.embeddedContext
+              ) {
+                promptBlocks.push({
+                  type: 'resource',
+                  resource: {
+                    uri: `file://${b.containerPath}`,
+                    mimeType: b.mimeType,
+                    blob: b.base64Data,
+                  },
+                });
+              }
+            }
+          }
+
+          const sandboxAttachments = isSandbox
+            ? preparedAttachments.binaries
+                .filter((b) => Boolean(b.base64Data))
+                .map((b) => ({
+                  name: b.name,
+                  mimeType: b.mimeType,
+                  category: b.category,
+                  containerPath: b.containerPath,
+                  base64Data: b.base64Data!,
+                }))
+            : undefined;
+
           const res = await session.connection.agent.request(AGENT_METHODS.session_prompt, {
             sessionId: session.acpSessionId,
-            prompt: [{ type: 'text', text: finalPrompt }],
+            prompt: promptBlocks,
             _meta: {
               ensemble: {
                 model: params.modelEntry.rawModelId,
@@ -2622,7 +2685,8 @@ export class AcpManager {
                     .filter(Boolean)
                     .join('\n\n') || undefined,
                 temperature: params.modelEntry.temperature ?? undefined,
-                rawUserPrompt: params.promptText,
+                rawUserPrompt: promptWithAttachmentText,
+                attachments: sandboxAttachments && sandboxAttachments.length > 0 ? sandboxAttachments : undefined,
                 history: isSandbox && priorHistory.length > 0 ? priorHistory : undefined,
                 agentTools: params.agent?.enabledTools,
               },

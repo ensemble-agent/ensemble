@@ -15,6 +15,7 @@ import type {
   AgentToolsConfig,
   ArtifactItem,
   ArtifactType,
+  ChatAttachment,
   ChatMessage,
   Conversation,
   ConversationContextUsage,
@@ -89,6 +90,7 @@ export function fetchAuthStatus(): Promise<{
   sttMode?: SpeechEngineMode;
   ttsMode?: SpeechEngineMode;
   draftsEnabled?: boolean;
+  fileUploadsEnabled?: boolean;
 }> {
   return apiFetch('/api/auth/status');
 }
@@ -577,6 +579,30 @@ export async function uploadWorkspaceFile(
     throw new Error(err.error || `Upload failed (${res.status})`);
   }
   return res.json() as Promise<{ entry: WorkspaceFileEntry }>;
+}
+
+export async function uploadConversationAttachment(
+  conversationId: string,
+  file: File
+): Promise<{ attachment: ChatAttachment }> {
+  const res = await fetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/attachments?filename=${encodeURIComponent(
+      file.name
+    )}&mimeType=${encodeURIComponent(file.type || '')}`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+      },
+      body: file,
+    }
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Attachment upload failed (${res.status})`);
+  }
+  return res.json() as Promise<{ attachment: ChatAttachment }>;
 }
 
 export function deleteWorkspaceFile(

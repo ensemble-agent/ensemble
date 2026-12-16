@@ -17,6 +17,7 @@ import {
   syncAgentFilesToWorkspace,
   syncUserSkillsToWorkspace,
 } from './agent-runtime.js';
+import { prepareAttachmentContextForPrompt, type PreparedAttachmentBinary } from './attachments.js';
 import {
   callCustomMcpToolDirect,
   closeConversationMcpTransports,
@@ -203,15 +204,40 @@ export async function runDirectApiTurn(params: {
   const rawHistory = listUserMessages(conversationId, userId).filter(
     (m) => m.id !== assistantMessage.id && m.createdAt > compactedBefore
   );
+  const preparedByIndex = rawHistory.map((m) =>
+    m.role === 'user' && m.attachments && m.attachments.length > 0
+      ? prepareAttachmentContextForPrompt({ userId, conversationId, attachments: m.attachments })
+      : null
+  );
+  const attachmentIndices = preparedByIndex
+    .map((p, idx) => (p && p.binaries.some((b) => Boolean(b.base64Data)) ? idx : -1))
+    .filter((idx) => idx >= 0);
+  const keepBinarySet = new Set(attachmentIndices.slice(-2));
+  const preparedHistory: Array<{
+    role: 'user' | 'assistant';
+    content: string;
+    binaries?: PreparedAttachmentBinary[];
+  }> = rawHistory.map((m, idx) => {
+    const prep = preparedByIndex[idx];
+    const combined = prep
+      ? [m.content, prep.textSection].filter(Boolean).join('\n\n') || 'Please examine the attached file(s).'
+      : m.content;
+    return {
+      role: m.role,
+      content: combined,
+      binaries: prep && keepBinarySet.has(idx) ? prep.binaries.filter((b) => Boolean(b.base64Data)) : undefined,
+    };
+  });
   const history = conv?.compactionSummary?.trim()
     ? [
         {
           role: 'user' as const,
           content: `[Compacted summary of earlier conversation]\n${conv.compactionSummary.trim()}`,
+          binaries: undefined,
         },
-        ...rawHistory,
+        ...preparedHistory,
       ]
-    : rawHistory;
+    : preparedHistory;
   let account = selectActiveAccount(provider.id);
 
   activeApiTurns.set(conversationId, { userId, message: assistantMessage, saveTimer: null });
@@ -252,10 +278,28 @@ export async function runDirectApiTurn(params: {
         if (isOpenCodeEndpoint) {
           headers['x-opencode-session'] = conversationId;
         }
-        const anthropicMessages: Array<Record<string, unknown>> = history.map((m) => ({
-          role: m.role,
-          content: m.content,
-        }));
+        const anthropicMessages: Array<Record<string, unknown>> = history.map((m) => {
+          if (m.role === 'user' && m.binaries && m.binaries.length > 0) {
+            const blocks: Array<Record<string, unknown>> = [];
+            for (const att of m.binaries) {
+              if (!att.base64Data) continue;
+              if (att.category === 'image') {
+                blocks.push({
+                  type: 'image',
+                  source: { type: 'base64', media_type: att.mimeType || 'image/png', data: att.base64Data },
+                });
+              } else if (att.category === 'doc' && att.mimeType === 'application/pdf') {
+                blocks.push({
+                  type: 'document',
+                  source: { type: 'base64', media_type: 'application/pdf', data: att.base64Data },
+                });
+              }
+            }
+            if (m.content) blocks.push({ type: 'text', text: m.content });
+            return { role: m.role, content: blocks.length > 0 ? blocks : m.content };
+          }
+          return { role: m.role, content: m.content };
+        });
         const anthropicTools =
           mcpTools.length > 0
             ? mcpTools.map((t) => ({
@@ -402,9 +446,35 @@ export async function runDirectApiTurn(params: {
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
         if (isOpenCodeEndpoint) headers['x-opencode-session'] = conversationId;
 
+        const isFilePartGateway =
+          baseUrl.includes('openrouter.ai') || baseUrl.includes('api.openai.com');
         const apiMessages: Array<Record<string, unknown>> = [
           { role: 'system', content: systemPromptText },
-          ...history.map((m) => ({ role: m.role, content: m.content })),
+          ...history.map((m) => {
+            if (m.role === 'user' && m.binaries && m.binaries.length > 0) {
+              const parts: Array<Record<string, unknown>> = [];
+              if (m.content) parts.push({ type: 'text', text: m.content });
+              for (const att of m.binaries) {
+                if (!att.base64Data) continue;
+                if (att.category === 'image') {
+                  parts.push({
+                    type: 'image_url',
+                    image_url: { url: `data:${att.mimeType || 'image/png'};base64,${att.base64Data}` },
+                  });
+                } else if (att.category === 'doc' && att.mimeType === 'application/pdf' && isFilePartGateway) {
+                  parts.push({
+                    type: 'file',
+                    file: {
+                      filename: att.name,
+                      file_data: `data:application/pdf;base64,${att.base64Data}`,
+                    },
+                  });
+                }
+              }
+              return { role: m.role, content: parts.length > 0 ? parts : m.content };
+            }
+            return { role: m.role, content: m.content };
+          }),
         ];
 
         const reasoningEffort =

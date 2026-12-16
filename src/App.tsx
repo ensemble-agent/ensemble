@@ -6,8 +6,12 @@ import {
   Check,
   Copy,
   CornerDownRight,
+  Database,
   ExternalLink,
+  File as FileIcon,
   FileSearch,
+  FileText,
+  Film,
   Folder,
   Globe,
   ListChecks,
@@ -17,6 +21,7 @@ import {
   MicOff,
   Network,
   PanelLeft,
+  Paperclip,
   Plug,
   Power,
   Shield,
@@ -31,6 +36,7 @@ import {
 import type {
   AcpCommandInfo,
   ArtifactItem,
+  ChatAttachment,
   ChatMessage,
   ContainerProgress as ContainerProgressType,
   Conversation,
@@ -73,6 +79,7 @@ import {
   saveProject,
   transcribeAudioBlob,
   truncateConversationMessages,
+  uploadConversationAttachment,
 } from './lib/api';
 import { Sidebar } from './components/Sidebar';
 import { ModelPicker } from './components/ModelPicker';
@@ -94,6 +101,18 @@ import { TopToast } from './components/TopToast';
 import { copyToClipboard } from './lib/clipboard';
 import { notifySaved } from './lib/toast';
 import { speakTextWithMode, stopSpeaking } from './lib/tts';
+
+interface PendingComposerAttachment {
+  localId: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  status: 'staged' | 'uploading' | 'ready' | 'error';
+  error?: string;
+  previewUrl?: string;
+  file?: File;
+  attachment?: ChatAttachment;
+}
 
 interface StoredNewChatDraft {
   text: string;
@@ -246,6 +265,10 @@ export function App() {
   const [sttMode, setSttMode] = useState<SpeechEngineMode>('web');
   const [ttsMode, setTtsMode] = useState<SpeechEngineMode>('web');
   const [draftsEnabled, setDraftsEnabled] = useState(true);
+  const [fileUploadsEnabled, setFileUploadsEnabled] = useState(true);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingComposerAttachment[]>([]);
+  const [composerDragOver, setComposerDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [customPrompts, setCustomPrompts] = useState<CustomPrompt[]>([]);
   const [customSkills, setCustomSkills] = useState<CustomSkill[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -418,6 +441,7 @@ export function App() {
     setSttMode(st.sttMode ?? 'web');
     setTtsMode(st.ttsMode ?? 'web');
     setDraftsEnabled(st.draftsEnabled ?? true);
+    setFileUploadsEnabled(st.fileUploadsEnabled ?? true);
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
     setAuthChecked(true);
@@ -444,6 +468,95 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [portNotification]);
 
+  const clearPendingAttachments = useCallback(() => {
+    setPendingAttachments((prev) => {
+      for (const item of prev) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+      return [];
+    });
+  }, []);
+
+  const removePendingAttachment = useCallback((localId: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((p) => p.localId === localId);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((p) => p.localId !== localId);
+    });
+  }, []);
+
+  const handleFilesSelected = useCallback(
+    async (fileList: FileList | File[]) => {
+      if (!fileUploadsEnabled) {
+        notifySaved('File uploads are disabled by administrator.', 'info');
+        return;
+      }
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+      const maxBytes = maxUploadSizeMb * 1024 * 1024;
+      const currentConvId = activeIdRef.current;
+
+      const added: PendingComposerAttachment[] = files.map((file) => {
+        const localId = `att_loc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const previewUrl = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined;
+        if (file.size > maxBytes) {
+          return {
+            localId,
+            name: file.name,
+            size: file.size,
+            mimeType: file.type || 'application/octet-stream',
+            status: 'error',
+            error: `Exceeds ${maxUploadSizeMb} MB limit`,
+            previewUrl,
+          };
+        }
+        return {
+          localId,
+          name: file.name,
+          size: file.size,
+          mimeType: file.type || 'application/octet-stream',
+          status: currentConvId ? 'uploading' : 'staged',
+          previewUrl,
+          file,
+        };
+      });
+
+      setPendingAttachments((prev) => [...prev, ...added]);
+
+      if (!currentConvId) return;
+
+      await Promise.all(
+        added
+          .filter((item) => item.status === 'uploading' && item.file)
+          .map(async (item) => {
+            try {
+              const { attachment } = await uploadConversationAttachment(currentConvId, item.file!);
+              setPendingAttachments((prev) =>
+                prev.map((p) =>
+                  p.localId === item.localId
+                    ? { ...p, status: 'ready', attachment, file: undefined }
+                    : p
+                )
+              );
+            } catch (err) {
+              setPendingAttachments((prev) =>
+                prev.map((p) =>
+                  p.localId === item.localId
+                    ? {
+                        ...p,
+                        status: 'error',
+                        error: err instanceof Error ? err.message : 'Upload failed',
+                      }
+                    : p
+                )
+              );
+            }
+          })
+      );
+    },
+    [fileUploadsEnabled, maxUploadSizeMb]
+  );
+
   const openConversation = useCallback(
     async (convId: string) => {
       const seq = ++openSeqRef.current;
@@ -468,6 +581,7 @@ export function App() {
         setDraftMcpServerIds(null);
         setPromptPickerOpen(false);
         setMcpPickerOpen(false);
+        clearPendingAttachments();
         const restoredDraft = draftsEnabledRef.current
           ? (storedDraftsRef.current.byConversation[convId]?.text ?? '')
           : '';
@@ -1234,6 +1348,7 @@ export function App() {
         setInput('');
       }
       setDraftMcpServerIds(null);
+      clearPendingAttachments();
       setMainTab('chat');
       setMessages([]);
       setArtifacts([]);
@@ -1366,7 +1481,11 @@ export function App() {
 
   const sendPrompt = async (text: string, deliveryMode: 'steer' | 'queue' = 'steer') => {
     const trimmed = expandCustomPromptText(text);
-    if (!trimmed) return;
+    const readyItems = pendingAttachments.filter((p) => p.status === 'ready' && p.attachment);
+    const stagedItems = pendingAttachments.filter((p) => p.status === 'staged' && p.file);
+    const uploadingNow = pendingAttachments.some((p) => p.status === 'uploading');
+    if (uploadingNow) return;
+    if (!trimmed && readyItems.length === 0 && stagedItems.length === 0) return;
     if (isRecordingVoice) {
       try {
         recognitionRef.current?.stop();
@@ -1429,10 +1548,39 @@ export function App() {
       if (textareaRef.current) textareaRef.current.style.height = 'auto';
     }
 
+    const uploadedStaged: ChatAttachment[] = [];
+    if (stagedItems.length > 0) {
+      setPendingAttachments((prev) =>
+        prev.map((p) => (p.status === 'staged' ? { ...p, status: 'uploading' } : p))
+      );
+      try {
+        for (const item of stagedItems) {
+          if (!item.file) continue;
+          const { attachment } = await uploadConversationAttachment(targetConvId, item.file);
+          uploadedStaged.push(attachment);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Attachment upload failed';
+        notifySaved(msg, 'info');
+        setInput(text);
+        setPendingAttachments((prev) =>
+          prev.map((p) => (p.status === 'uploading' ? { ...p, status: 'staged' } : p))
+        );
+        return;
+      }
+    }
+
+    const finalAttachments: ChatAttachment[] = [
+      ...readyItems.map((p) => p.attachment!),
+      ...uploadedStaged,
+    ];
+    clearPendingAttachments();
+
     sendWs({
       type: 'send_prompt',
       conversationId: targetConvId,
       content: trimmed,
+      attachments: finalAttachments.length > 0 ? finalAttachments : undefined,
       modelEntryId: selectedModelId,
       permissionPolicy,
       thinkingLevel: thinkingLevel ?? undefined,
@@ -1997,11 +2145,149 @@ export function App() {
         )}
       </AnimatePresence>
 
-      <div className="rounded-[28px] border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-3.5 pb-2.5 pt-2 shadow-sm transition focus-within:border-black/20 dark:focus-within:border-white/20">
+      <div
+        onDragEnter={(e) => {
+          if (!fileUploadsEnabled) return;
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault();
+            setComposerDragOver(true);
+          }
+        }}
+        onDragOver={(e) => {
+          if (!fileUploadsEnabled) return;
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault();
+            setComposerDragOver(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+          setComposerDragOver(false);
+        }}
+        onDrop={(e) => {
+          setComposerDragOver(false);
+          if (!fileUploadsEnabled) return;
+          if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+            e.preventDefault();
+            void handleFilesSelected(e.dataTransfer.files);
+          }
+        }}
+        className={`rounded-[28px] border bg-[var(--cgpt-surface)] px-3.5 pb-2.5 pt-2 shadow-sm transition ${
+          composerDragOver
+            ? 'border-sky-500 ring-2 ring-sky-500/20'
+            : 'border-[var(--cgpt-border)] focus-within:border-black/20 dark:focus-within:border-white/20'
+        }`}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void handleFilesSelected(e.target.files);
+            }
+            e.target.value = '';
+          }}
+        />
+        <AnimatePresence initial={false}>
+          {pendingAttachments.length > 0 && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              className="overflow-hidden"
+            >
+              <div className="flex flex-wrap gap-2 px-1 pb-2 pt-1">
+                {pendingAttachments.map((item) => {
+                  const thumbSrc =
+                    item.previewUrl ||
+                    (item.attachment?.category === 'image' && activeId
+                      ? `/api/conversations/${encodeURIComponent(
+                          activeId
+                        )}/files/download?path=${encodeURIComponent(item.attachment.workspacePath)}`
+                      : undefined);
+                  const category = item.attachment?.category;
+                  const ChipIcon =
+                    category === 'database' || /\.(db|sqlite|sqlite3|duckdb|parquet)$/i.test(item.name)
+                      ? Database
+                      : category === 'video' || item.mimeType.startsWith('video/')
+                        ? Film
+                        : category === 'doc' || /\.(pdf|docx|xlsx|pptx)$/i.test(item.name)
+                          ? FileText
+                          : FileIcon;
+
+                  return (
+                    <motion.div
+                      key={item.localId}
+                      layout
+                      initial={{ opacity: 0, scale: 0.92 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={{ opacity: 0, scale: 0.9 }}
+                      transition={{ type: 'spring', stiffness: 460, damping: 32 }}
+                      className={`group relative flex items-center gap-2 rounded-2xl border px-2.5 py-1.5 text-xs ${
+                        item.status === 'error'
+                          ? 'border-rose-500/40 bg-rose-500/10 text-rose-400'
+                          : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)]'
+                      }`}
+                    >
+                      {thumbSrc ? (
+                        <img
+                          src={thumbSrc}
+                          alt={item.name}
+                          className="h-9 w-9 shrink-0 rounded-xl object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)]">
+                          <ChipIcon className="h-4 w-4" />
+                        </div>
+                      )}
+                      <div className="min-w-0 max-w-[160px]">
+                        <div className="truncate font-medium">{item.name}</div>
+                        <div className="truncate text-[10px] text-[var(--cgpt-text-muted)]">
+                          {item.status === 'uploading'
+                            ? 'Uploading...'
+                            : item.status === 'error'
+                              ? item.error || 'Error'
+                              : item.attachment
+                                ? item.attachment.attachedToContext
+                                  ? 'Context + /workspace/uploads'
+                                  : '/workspace/uploads only'
+                                : 'Ready to upload'}
+                        </div>
+                      </div>
+                      {item.status === 'uploading' ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text-muted)]" />
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => removePendingAttachment(item.localId)}
+                          aria-label={`Remove ${item.name}`}
+                          className="ml-0.5 rounded-full p-1 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </motion.div>
+                  );
+                })}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
         <textarea
           ref={textareaRef}
           value={input}
           rows={1}
+          onPaste={(e) => {
+            if (!fileUploadsEnabled) return;
+            const files = e.clipboardData?.files;
+            if (files && files.length > 0) {
+              e.preventDefault();
+              void handleFilesSelected(files);
+            }
+          }}
           enterKeyHint={
             typeof window !== 'undefined' &&
             window.matchMedia?.('(any-pointer: fine)').matches &&
@@ -2055,6 +2341,18 @@ export function App() {
 
         <div className="mt-1 flex items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
+            {fileUploadsEnabled && (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.92 }}
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="Attach files"
+                title="Attach images, videos, docs, text, or databases (saved to /workspace/uploads)"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+              >
+                <Paperclip className="h-4 w-4" />
+              </motion.button>
+            )}
             <ThemedSelect<PermissionPolicy>
               variant="pill"
               placement="top"
@@ -2184,7 +2482,9 @@ export function App() {
               />
             )}
             <AnimatePresence initial={false} mode="popLayout">
-              {isStreaming && input.trim().length > 0 && (
+              {isStreaming &&
+                (input.trim().length > 0 ||
+                  pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged')) && (
                 <motion.button
                   key={ctrlPressed ? 'queue-btn' : 'steer-btn'}
                   type="button"
@@ -2234,7 +2534,11 @@ export function App() {
               <motion.button
                 type="button"
                 whileTap={{ scale: 0.92 }}
-                disabled={!input.trim()}
+                disabled={
+                  pendingAttachments.some((p) => p.status === 'uploading') ||
+                  (!input.trim() &&
+                    !pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged'))
+                }
                 onClick={(e) => sendPrompt(input, e.ctrlKey || ctrlPressed ? 'queue' : 'steer')}
                 aria-label="Send message"
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
