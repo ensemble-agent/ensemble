@@ -932,13 +932,37 @@ export async function discoverAccountAuth(accountId: string): Promise<{
             }));
           }
         } catch {
-          // Some ACP v1 servers do not implement auth/status; fall back to provider-specific check or unknown
+          // Some ACP v1 servers do not implement auth/status; probe via provider-specific check or session/new
           if (isOpenCodeProvider(readyProvider)) {
             const oc = await inspectOpenCodeAuth(readyProvider, account);
             authState = oc.authState;
             authAccounts = oc.authAccounts;
+          } else if (!initRes.authMethods?.length) {
+            authState = 'not_required';
           } else {
-            authState = initRes.authMethods?.length ? 'unknown' : 'not_required';
+            try {
+              await Promise.race([
+                ctx.request(AGENT_METHODS.session_new, {
+                  cwd,
+                  mcpServers: [] as never,
+                }),
+                new Promise<never>((_res, rej) =>
+                  setTimeout(() => rej(new Error('session_probe_timeout')), 8000)
+                ),
+              ]);
+              authState = 'authenticated';
+            } catch (probeErr) {
+              const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+              if (
+                /auth|unauthenticated|unauthorized|login|sign[\s_-]?in|credential|api[\s_-]?key|token|401|403/i.test(
+                  msg
+                )
+              ) {
+                authState = 'unauthenticated';
+              } else {
+                authState = account.authState === 'authenticated' ? 'authenticated' : 'unknown';
+              }
+            }
           }
         }
 

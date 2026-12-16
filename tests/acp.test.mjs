@@ -248,6 +248,91 @@ test('ACP account discovery, elicitation login flow, and logout work end-to-end'
   assert.equal(antigravityAcc?.apiKeyMasked, undefined);
 });
 
+test('discoverAccountAuth probes session/new when auth/status is unsupported and maskKey never leaks characters', async () => {
+  const scriptDir = mkdtempSync(join(tmpdir(), 'ensemble-mock-probe-'));
+  const agentScript = join(scriptDir, 'agent.mjs');
+  writeFileSync(
+    agentScript,
+    `
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    return send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {},
+        authMethods: [{ id: 'oauth', name: 'OAuth Login', type: 'agent' }]
+      }
+    });
+  }
+  if (msg.method === 'auth/status') {
+    return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
+  }
+  if (msg.method === 'session/new') {
+    if (process.env.MOCK_AUTHED === '1') {
+      return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_probe_1' } });
+    }
+    return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } });
+  }
+});
+`,
+    'utf8'
+  );
+
+  const provId = `prov_probe_${Date.now()}`;
+  const accAuthedId = `acc_probe_ok_${Date.now()}`;
+  const accUnauthedId = `acc_probe_no_${Date.now()}`;
+
+  try {
+    upsertProvider({
+      id: provId,
+      name: 'Mock Probe Provider',
+      kind: 'acp',
+      command: process.execPath,
+      args: [agentScript],
+      enabled: true,
+    });
+    upsertProviderAccount({
+      id: accAuthedId,
+      providerId: provId,
+      label: 'Authed Acc',
+      priority: 1,
+      apiKey: '9charPass',
+      env: { MOCK_AUTHED: '1' },
+      authState: 'unknown',
+    });
+    upsertProviderAccount({
+      id: accUnauthedId,
+      providerId: provId,
+      label: 'Unauthed Acc',
+      priority: 2,
+      env: { MOCK_AUTHED: '0' },
+      authState: 'unknown',
+    });
+
+    // maskKey must never leak prefix/suffix characters of a 9-char secret
+    const pubAcc = getProviderAccount(accAuthedId, false);
+    assert.equal(pubAcc?.apiKeyMasked, '••••••••');
+
+    const resOk = await discoverAccountAuth(accAuthedId);
+    assert.equal(resOk.authState, 'authenticated');
+
+    const resNo = await discoverAccountAuth(accUnauthedId);
+    assert.equal(resNo.authState, 'unauthenticated');
+  } finally {
+    deleteProviderAccount(accAuthedId);
+    deleteProviderAccount(accUnauthedId);
+    deleteProvider(provId);
+    rmSync(scriptDir, { recursive: true, force: true });
+  }
+});
+
 test('listRegistryCatalog filters official ACP agents and detects supported platform binaries', async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () =>

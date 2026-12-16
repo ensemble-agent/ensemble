@@ -270,6 +270,12 @@ export function AdminPanel({
     : visibleProviders.find((p) => p.id === selectedProviderId) ?? visibleProviders[0];
 
   useEffect(() => {
+    setAccApiKey('');
+    setAccEnvText('');
+    setShowManualCreds(false);
+  }, [currentProvider?.id]);
+
+  useEffect(() => {
     if (!creatingProvider && currentProvider) {
       setPName(currentProvider.name);
       setPKind(currentProvider.kind);
@@ -501,8 +507,15 @@ export function AdminPanel({
         priority: Number(accPriority) || 1,
         apiFormat: isEnsembleHarness ? accApiFormat : undefined,
         baseUrl: isEnsembleHarness ? accBaseUrl.trim() || defaultUrl : undefined,
-        apiKey: accApiKey.trim() || undefined,
-        env: Object.keys(env).length > 0 ? env : undefined,
+        apiKey:
+          isEnsembleHarness || currentProvider.kind !== 'acp' || showManualCreds
+            ? accApiKey.trim() || undefined
+            : undefined,
+        env:
+          (isEnsembleHarness || currentProvider.kind !== 'acp' || showManualCreds) &&
+          Object.keys(env).length > 0
+            ? env
+            : undefined,
         authState: isEnsembleHarness ? 'not_required' : undefined,
       });
       setAccLabel('');
@@ -1204,6 +1217,10 @@ export function AdminPanel({
                                     />
                                     <input
                                       type="password"
+                                      name="ensemble_api_key"
+                                      autoComplete="new-password"
+                                      data-lpignore="true"
+                                      data-1p-ignore="true"
                                       value={accApiKey}
                                       onChange={(e) => setAccApiKey(e.target.value)}
                                       placeholder="API key (optional for local Ollama/vLLM)"
@@ -1253,6 +1270,10 @@ export function AdminPanel({
                                     {currentProvider.kind !== 'acp' ? (
                                       <input
                                         type="password"
+                                        name="ensemble_provider_api_key"
+                                        autoComplete="new-password"
+                                        data-lpignore="true"
+                                        data-1p-ignore="true"
                                         value={accApiKey}
                                         onChange={(e) => setAccApiKey(e.target.value)}
                                         placeholder="API key"
@@ -1292,6 +1313,10 @@ export function AdminPanel({
                                       {currentProvider.kind === 'acp' && (
                                         <input
                                           type="password"
+                                          name="ensemble_acp_api_key"
+                                          autoComplete="new-password"
+                                          data-lpignore="true"
+                                          data-1p-ignore="true"
                                           value={accApiKey}
                                           onChange={(e) => setAccApiKey(e.target.value)}
                                           placeholder="Optional API key / token"
@@ -1380,12 +1405,9 @@ export function AdminPanel({
                                             )}
                                           </div>
                                           <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
-                                            {acc.baseUrl ? `${acc.baseUrl} · ` : ''}
-                                            {acc.apiKeyMasked
-                                              ? `Key: ${acc.apiKeyMasked}`
-                                              : acc.baseUrl
-                                                ? 'No API key'
-                                                : `Isolated home: ${acc.authSubdir || acc.id}`}
+                                            {acc.baseUrl
+                                              ? `${acc.baseUrl}${acc.hasApiKey ? '' : ' · No API key'}`
+                                              : `Isolated home: ${acc.authSubdir || acc.id}`}
                                             {activeIdentity ? ` · ${activeIdentity}` : ''}
                                             {acc.rateLimitedUntil
                                               ? ` · Resets ${new Date(acc.rateLimitedUntil).toLocaleTimeString()}`
@@ -2567,6 +2589,9 @@ export function AdminPanel({
                                         </label>
                                         <input
                                           type={field.secret ? 'password' : 'text'}
+                                          autoComplete={field.secret ? 'new-password' : 'off'}
+                                          data-lpignore="true"
+                                          data-1p-ignore="true"
                                           value={elicitationValues[field.name] ?? ''}
                                           onChange={(e) =>
                                             setElicitationValues((prev) => ({

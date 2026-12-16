@@ -444,6 +444,9 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
                   Shared Bearer Token
                   <input
                     type="password"
+                    autoComplete="new-password"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
                     value={sharedBearer}
                     onChange={(e) => setSharedBearer(e.target.value)}
                     placeholder="Leave blank to keep existing"
@@ -463,6 +466,9 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
                   Shared API Key Value
                   <input
                     type="password"
+                    autoComplete="new-password"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
                     value={sharedApiKey}
                     onChange={(e) => setSharedApiKey(e.target.value)}
                     placeholder="Leave blank to keep existing"
@@ -653,6 +659,9 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
                   Client Secret (optional for public PKCE)
                   <input
                     type="password"
+                    autoComplete="new-password"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
                     value={oauthClientSecret}
                     onChange={(e) => setOauthClientSecret(e.target.value)}
                     placeholder="Leave blank to keep existing"

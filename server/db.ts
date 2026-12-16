@@ -1040,8 +1040,7 @@ export function deleteProvider(id: string): boolean {
 // ---- Provider Accounts ----
 function maskKey(val: string | null): string | undefined {
   if (!val) return undefined;
-  if (val.length <= 8) return '••••••••';
-  return `${val.slice(0, 4)}••••${val.slice(-4)}`;
+  return '••••••••';
 }
 
 function mapAccount(r: Record<string, unknown>, includeSecrets: boolean): ProviderAccount {

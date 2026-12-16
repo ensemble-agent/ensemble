@@ -856,6 +856,9 @@ export function UserSettingsModal({
                                         {field.required ? ' *' : ''}
                                         <input
                                           type={field.secret ? 'password' : 'text'}
+                                          autoComplete={field.secret ? 'new-password' : 'off'}
+                                          data-lpignore="true"
+                                          data-1p-ignore="true"
                                           required={field.required}
                                           value={credValues[field.key] ?? ''}
                                           onChange={(e) =>
