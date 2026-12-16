@@ -19,6 +19,7 @@ import type {
   ChatMessage,
   ContainerProgress,
   ManagedContainerInfo,
+  MessageBlock,
   ModelEntry,
   PermissionPolicy,
   PermissionRequestItem,
@@ -26,9 +27,12 @@ import type {
   ProviderAccount,
   ProviderConfig,
   SessionRuntimeState,
+  ThinkingLevel,
   ToolCallItem,
   WsServerMessage,
 } from '../shared/types.js';
+import { createMcpSessionToken } from './auth.js';
+import { MCP_BRIDGE_CONTAINER_DIR, MCP_BRIDGE_HOST_DIR, ensureMcpBridgeScript } from './ensemble-mcp.js';
 import { nodeReadableToWeb, nodeWritableToWeb } from './stream-utils.js';
 import {
   ACCOUNTS_DIR,
@@ -95,6 +99,9 @@ interface LiveAcpSession {
   containerName: string | null;
   dockerMode: boolean;
   permissionPolicy: PermissionPolicy;
+  thinkingLevel: ThinkingLevel | null;
+  thoughtConfigOptionId: string | null;
+  thoughtOptionValues: string[];
   child: ChildProcessWithoutNullStreams;
   connection: ClientConnection;
   acpSessionId: string;
@@ -464,6 +471,11 @@ export class AcpManager {
       dockerArgs.push('-v', `${toolHostDir}:/opt/acp-tools/${safeId}:ro`);
     }
 
+    // Mount read-only Ensemble MCP stdio bridge script so stdio-only ACP servers can use ensemble tools
+    ensureMcpBridgeScript();
+    const mcpHostDir = toHostWorkspacePath(MCP_BRIDGE_HOST_DIR);
+    dockerArgs.push('-v', `${mcpHostDir}:${MCP_BRIDGE_CONTAINER_DIR}:ro`);
+
     dockerArgs.push(image, 'sleep', 'infinity');
 
     await execDocker(dockerArgs, 25_000);
@@ -482,6 +494,7 @@ export class AcpManager {
     modelEntry: ModelEntry;
     account: ProviderAccount | null;
     permissionPolicy: PermissionPolicy;
+    thinkingLevel?: ThinkingLevel | null;
   }): Promise<LiveAcpSession> {
     const existing = this.sessions.get(params.conversationId);
     if (
@@ -492,6 +505,9 @@ export class AcpManager {
       existing.child.exitCode === null
     ) {
       existing.permissionPolicy = params.permissionPolicy;
+      if (params.thinkingLevel !== undefined && params.thinkingLevel !== existing.thinkingLevel) {
+        await this.setThinkingLevel(params.conversationId, params.thinkingLevel).catch(() => {});
+      }
       if (existing.rawModelId !== params.modelEntry.rawModelId) {
         existing.rawModelId = params.modelEntry.rawModelId;
         existing.modelEntryId = params.modelEntry.id;
@@ -605,6 +621,13 @@ export class AcpManager {
       containerName,
       dockerMode,
       permissionPolicy: params.permissionPolicy,
+      thinkingLevel:
+        params.thinkingLevel ??
+        getConversationInternal(params.conversationId)?.thinkingLevel ??
+        params.modelEntry.defaultThinkingLevel ??
+        null,
+      thoughtConfigOptionId: null,
+      thoughtOptionValues: [],
       child,
       connection: null as unknown as ClientConnection,
       acpSessionId: '',
@@ -784,15 +807,46 @@ export class AcpManager {
     this.sessions.set(params.conversationId, liveSession);
 
     try {
-      await connection.agent.request(AGENT_METHODS.initialize, {
+      const initRes = await connection.agent.request(AGENT_METHODS.initialize, {
         protocolVersion: PROTOCOL_VERSION,
         clientInfo: { name: 'ensemble', title: 'Ensemble', version: '0.2.0' },
         clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
       });
 
+      const settings = getSiteSettings();
+      const mcpServers: Array<Record<string, unknown>> = [];
+      if (settings.ensembleMcpEnabled) {
+        const mcpToken = createMcpSessionToken(params.conversationId, params.userId);
+        const port = process.env.PORT || '3001';
+        const mcpUrl = dockerMode
+          ? `http://ensemble-web:${port}/api/mcp/ensemble`
+          : `http://127.0.0.1:${port}/api/mcp/ensemble`;
+        if (initRes.agentCapabilities?.mcpCapabilities?.http) {
+          mcpServers.push({
+            type: 'http',
+            name: 'ensemble',
+            url: mcpUrl,
+            headers: [{ name: 'Authorization', value: `Bearer ${mcpToken}` }],
+          });
+        } else {
+          const bridgePath = dockerMode
+            ? `${MCP_BRIDGE_CONTAINER_DIR}/bridge.mjs`
+            : ensureMcpBridgeScript();
+          mcpServers.push({
+            name: 'ensemble',
+            command: dockerMode ? 'node' : process.execPath,
+            args: [bridgePath],
+            env: [
+              { name: 'ENSEMBLE_MCP_URL', value: mcpUrl },
+              { name: 'ENSEMBLE_MCP_TOKEN', value: mcpToken },
+            ],
+          });
+        }
+      }
+
       const sessionRes = await connection.agent.request(AGENT_METHODS.session_new, {
         cwd: containerCwd,
-        mcpServers: [],
+        mcpServers: mcpServers as never,
       });
 
       liveSession.acpSessionId = sessionRes.sessionId;
@@ -806,6 +860,29 @@ export class AcpManager {
             value: params.modelEntry.rawModelId,
           } as never)
           .catch(() => {});
+      }
+
+      const thoughtOpt = sessionRes.configOptions?.find(
+        (o) => o.category === 'thought_level' || o.id === 'thought_level' || o.id === 'reasoning_effort'
+      );
+      if (thoughtOpt && thoughtOpt.type === 'select') {
+        liveSession.thoughtConfigOptionId = thoughtOpt.id;
+        liveSession.thoughtOptionValues = this.flattenOptionValues(thoughtOpt);
+        if (liveSession.thinkingLevel) {
+          const matchedVal = this.matchThinkingOption(
+            liveSession.thinkingLevel,
+            liveSession.thoughtOptionValues
+          );
+          if (matchedVal) {
+            await connection.agent
+              .request(AGENT_METHODS.session_set_config_option, {
+                sessionId: sessionRes.sessionId,
+                configId: thoughtOpt.id,
+                value: matchedVal,
+              } as never)
+              .catch(() => {});
+          }
+        }
       }
 
       if (params.provider.autoScanModels && sessionRes.configOptions) {
@@ -828,6 +905,7 @@ export class AcpManager {
         progress: { step: 'ready', progress: 100, label: 'Workspace ready' },
         acpSessionId: sessionRes.sessionId,
         modes: (sessionRes.modes as AcpModeState | null | undefined) ?? null,
+        thinkingLevel: liveSession.thinkingLevel,
         availableCommands: liveSession.state.availableCommands ?? [],
         error: null,
       };
@@ -859,9 +937,46 @@ export class AcpManager {
     }
   }
 
+  private flattenOptionValues(opt: SessionConfigOption): string[] {
+    if (opt.type !== 'select') return [];
+    const vals: string[] = [];
+    for (const item of opt.options) {
+      if ('options' in item) {
+        for (const sub of item.options) vals.push(sub.value);
+      } else {
+        vals.push(item.value);
+      }
+    }
+    return vals;
+  }
+
+  private matchThinkingOption(level: ThinkingLevel, candidates: string[]): string | null {
+    const clean = level.toLowerCase();
+    const exact = candidates.find((c) => c.toLowerCase() === clean);
+    if (exact) return exact;
+    const partial = candidates.find((c) => c.toLowerCase().includes(clean));
+    if (partial) return partial;
+    if (clean === 'minimal') return candidates.find((c) => c.toLowerCase().includes('low')) ?? null;
+    if (clean === 'max') return candidates.find((c) => c.toLowerCase().includes('high')) ?? null;
+    if (clean === 'off') return candidates.find((c) => /none|off|disabled/i.test(c)) ?? null;
+    return null;
+  }
+
   private ingestScannedConfigOptions(provider: ProviderConfig, options: SessionConfigOption[]): void {
     const modelOpt = options.find((o) => o.category === 'model' || o.id === 'model');
     if (!modelOpt || modelOpt.type !== 'select') return;
+
+    const thoughtOpt = options.find(
+      (o) => o.category === 'thought_level' || o.id === 'thought_level' || o.id === 'reasoning_effort'
+    );
+    const knownLevels: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'max'];
+    const discoveredLevels = thoughtOpt
+      ? this.flattenOptionValues(thoughtOpt)
+          .map((v) => v.toLowerCase() as ThinkingLevel)
+          .filter((v) => knownLevels.includes(v))
+      : [];
+    const scannedThinking = discoveredLevels.length > 0 ? discoveredLevels : undefined;
+
     for (const item of modelOpt.options) {
       if ('options' in item) {
         for (const sub of item.options) {
@@ -869,6 +984,7 @@ export class AcpManager {
             rawModelId: sub.value,
             providerId: provider.id,
             description: sub.description ?? undefined,
+            thinkingLevels: scannedThinking,
             source: 'scanned',
           });
         }
@@ -877,9 +993,37 @@ export class AcpManager {
           rawModelId: item.value,
           providerId: provider.id,
           description: item.description ?? undefined,
+          thinkingLevels: scannedThinking,
           source: 'scanned',
         });
       }
+    }
+  }
+
+  private appendBlock(message: ChatMessage, type: 'thought' | 'text', delta: string): void {
+    const blocks: MessageBlock[] = message.blocks ? [...message.blocks] : [];
+    const last = blocks[blocks.length - 1];
+    if (last && (last.type === 'thought' || last.type === 'text') && last.type === type) {
+      blocks[blocks.length - 1] = { ...last, text: last.text + delta };
+    } else {
+      blocks.push({
+        id: `blk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        type,
+        text: delta,
+      });
+    }
+    message.blocks = blocks;
+  }
+
+  private appendToolBlock(message: ChatMessage, toolCallId: string): void {
+    const blocks: MessageBlock[] = message.blocks ? [...message.blocks] : [];
+    if (!blocks.some((b) => b.type === 'tool_call' && b.toolCallId === toolCallId)) {
+      blocks.push({
+        id: `blk_tc_${toolCallId}`,
+        type: 'tool_call',
+        toolCallId,
+      });
+      message.blocks = blocks;
     }
   }
 
@@ -913,6 +1057,7 @@ export class AcpManager {
     if (update.sessionUpdate === 'agent_message_chunk') {
       if (update.content.type === 'text') {
         turn.message.content += update.content.text;
+        this.appendBlock(turn.message, 'text', update.content.text);
         this.broadcast(session.conversationId, {
           type: 'turn_delta',
           conversationId: session.conversationId,
@@ -927,6 +1072,7 @@ export class AcpManager {
     if (update.sessionUpdate === 'agent_thought_chunk') {
       if (update.content.type === 'text') {
         turn.message.thought = (turn.message.thought ?? '') + update.content.text;
+        this.appendBlock(turn.message, 'thought', update.content.text);
         this.broadcast(session.conversationId, {
           type: 'turn_delta',
           conversationId: session.conversationId,
@@ -969,6 +1115,7 @@ export class AcpManager {
       const tools = turn.message.toolCalls ?? [];
       tools.push(tool);
       turn.message.toolCalls = tools;
+      this.appendToolBlock(turn.message, tool.toolCallId);
       this.broadcast(session.conversationId, {
         type: 'tool_call_update',
         conversationId: session.conversationId,
@@ -999,6 +1146,7 @@ export class AcpManager {
       if (update.rawInput !== undefined) existing.rawInput = update.rawInput;
       if (update.rawOutput !== undefined) existing.rawOutput = update.rawOutput;
       turn.message.toolCalls = tools;
+      this.appendToolBlock(turn.message, existing.toolCallId);
       this.broadcast(session.conversationId, {
         type: 'tool_call_update',
         conversationId: session.conversationId,
@@ -1119,6 +1267,7 @@ export class AcpManager {
     provider: ProviderConfig;
     modelEntry: ModelEntry;
     permissionPolicy: PermissionPolicy;
+    thinkingLevel?: ThinkingLevel | null;
     promptText: string;
     assistantMessage: ChatMessage;
   }): Promise<void> {
@@ -1133,6 +1282,7 @@ export class AcpManager {
           modelEntry: params.modelEntry,
           account,
           permissionPolicy: params.permissionPolicy,
+          thinkingLevel: params.thinkingLevel,
         });
 
         session.activeTurn = {
@@ -1240,6 +1390,25 @@ export class AcpManager {
         modes: { ...session.state.modes, currentModeId: modeId },
       };
       this.emitState(session);
+    }
+  }
+
+  async setThinkingLevel(conversationId: string, thinkingLevel: ThinkingLevel | null): Promise<void> {
+    const session = this.sessions.get(conversationId);
+    if (!session) return;
+    session.thinkingLevel = thinkingLevel;
+    session.state = { ...session.state, thinkingLevel };
+    this.emitState(session);
+    if (thinkingLevel && session.thoughtConfigOptionId) {
+      const matched =
+        this.matchThinkingOption(thinkingLevel, session.thoughtOptionValues) ?? thinkingLevel;
+      await session.connection.agent
+        .request(AGENT_METHODS.session_set_config_option, {
+          sessionId: session.acpSessionId,
+          configId: session.thoughtConfigOptionId,
+          value: matched,
+        } as never)
+        .catch(() => {});
     }
   }
 

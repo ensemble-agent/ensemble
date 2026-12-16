@@ -5,20 +5,26 @@ import {
   FileSearch,
   Globe,
   ListChecks,
+  Moon,
   PanelLeft,
   Power,
+  Settings,
   Shield,
   ShieldCheck,
   Square,
   SquarePen,
+  Sun,
+  X,
 } from 'lucide-react';
 import type {
   ChatMessage,
   ContainerProgress as ContainerProgressType,
   Conversation,
+  MessageBlock,
   PermissionPolicy,
   PortForward,
   SessionRuntimeState,
+  ThinkingLevel,
   UserModelOption,
   UserPublic,
   WsClientMessage,
@@ -89,11 +95,13 @@ export function App() {
   const [containerProgress, setContainerProgress] = useState<ContainerProgressType | null>(null);
 
   const [selectedModelId, setSelectedModelId] = useState<string>('model-ensemble-sandbox-pro');
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel | null>(null);
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('ask');
 
   const [input, setInput] = useState('');
   const swipeStartRef = useRef<{ x: number; y: number; ignored: boolean } | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
 
@@ -145,6 +153,7 @@ export function App() {
       setRuntimeState(detail.runtimeState);
       setSelectedModelId(detail.conversation.modelEntryId);
       setPermissionPolicy(detail.conversation.permissionPolicy);
+      setThinkingLevel(detail.conversation.thinkingLevel ?? null);
     },
     [sendWs]
   );
@@ -255,10 +264,22 @@ export function App() {
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== msg.messageId) return m;
-              if (msg.deltaType === 'thought') {
-                return { ...m, thought: (m.thought ?? '') + msg.delta };
+              const blocks: MessageBlock[] = m.blocks ? [...m.blocks] : [];
+              const blockType = msg.deltaType === 'thought' ? 'thought' : 'text';
+              const last = blocks[blocks.length - 1];
+              if (last && (last.type === 'thought' || last.type === 'text') && last.type === blockType) {
+                blocks[blocks.length - 1] = { ...last, text: last.text + msg.delta };
+              } else {
+                blocks.push({
+                  id: `blk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                  type: blockType,
+                  text: msg.delta,
+                });
               }
-              return { ...m, content: m.content + msg.delta };
+              if (msg.deltaType === 'thought') {
+                return { ...m, thought: (m.thought ?? '') + msg.delta, blocks };
+              }
+              return { ...m, content: m.content + msg.delta, blocks };
             })
           );
           return;
@@ -273,7 +294,15 @@ export function App() {
               const idx = list.findIndex((t) => t.toolCallId === msg.toolCall.toolCallId);
               if (idx >= 0) list[idx] = msg.toolCall;
               else list.push(msg.toolCall);
-              return { ...m, toolCalls: list };
+              const blocks: MessageBlock[] = m.blocks ? [...m.blocks] : [];
+              if (!blocks.some((b) => b.type === 'tool_call' && b.toolCallId === msg.toolCall.toolCallId)) {
+                blocks.push({
+                  id: `blk_tc_${msg.toolCall.toolCallId}`,
+                  type: 'tool_call',
+                  toolCallId: msg.toolCall.toolCallId,
+                });
+              }
+              return { ...m, toolCalls: list, blocks };
             })
           );
           return;
@@ -413,8 +442,22 @@ export function App() {
 
   const handleSelectModel = async (model: UserModelOption) => {
     setSelectedModelId(model.id);
+    const supported = model.thinkingLevels ?? [];
+    const nextThinking =
+      thinkingLevel && supported.includes(thinkingLevel)
+        ? thinkingLevel
+        : model.defaultThinkingLevel ?? supported[0] ?? null;
+    setThinkingLevel(nextThinking);
     if (activeId) {
-      await patchConversation(activeId, { modelEntryId: model.id });
+      await patchConversation(activeId, { modelEntryId: model.id, thinkingLevel: nextThinking });
+    }
+  };
+
+  const handleSelectThinkingLevel = async (level: ThinkingLevel) => {
+    setThinkingLevel(level);
+    if (activeId) {
+      sendWs({ type: 'set_thinking_level', conversationId: activeId, thinkingLevel: level });
+      await patchConversation(activeId, { thinkingLevel: level });
     }
   };
 
@@ -437,6 +480,7 @@ export function App() {
       content: trimmed,
       modelEntryId: selectedModelId,
       permissionPolicy,
+      thinkingLevel: thinkingLevel ?? undefined,
     });
   };
 
@@ -654,6 +698,7 @@ export function App() {
         }}
         onTogglePin={handleTogglePin}
         onOpenAdmin={() => setAdminOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
         onLogout={async () => {
           await logoutAccount();
           setUser(null);
@@ -714,7 +759,9 @@ export function App() {
             <ModelPicker
               models={models}
               selectedModelId={selectedModelId}
+              thinkingLevel={thinkingLevel}
               onSelectModel={handleSelectModel}
+              onSelectThinkingLevel={handleSelectThinkingLevel}
             />
           </div>
 
@@ -736,18 +783,6 @@ export function App() {
               >
                 <Power className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">End chat</span>
-              </button>
-            )}
-
-            {user.role === 'admin' && (
-              <button
-                type="button"
-                onClick={() => setAdminOpen(true)}
-                aria-label="Open Admin Panel"
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
-              >
-                <ShieldCheck className="h-4 w-4 text-emerald-500" />
-                <span className="hidden md:inline">Admin</span>
               </button>
             )}
           </div>
@@ -876,6 +911,89 @@ export function App() {
           onSettingsUpdated={refreshAuth}
         />
       )}
+
+      {/* User Settings Modal (opened from bottom-left account menu) */}
+      <AnimatePresence>
+        {settingsOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setSettingsOpen(false)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+              onClick={(e) => e.stopPropagation()}
+              className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] shadow-2xl"
+            >
+              <div className="flex shrink-0 items-center justify-between border-b border-[var(--cgpt-border)] px-5 py-3.5">
+                <div className="flex items-center gap-2">
+                  <Settings className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+                  <h2 className="text-[15px] font-semibold">Settings</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(false)}
+                  aria-label="Close Settings"
+                  className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+                <div className="flex items-center justify-between rounded-xl border border-[var(--cgpt-border)] p-3">
+                  <div>
+                    <div className="font-medium text-[var(--cgpt-text)]">Account</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                      {user.username} • {user.email}
+                    </div>
+                  </div>
+                  <span className="rounded-full bg-[var(--cgpt-surface)] px-2.5 py-0.5 text-[11px] capitalize text-[var(--cgpt-text-secondary)]">
+                    {user.role}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between rounded-xl border border-[var(--cgpt-border)] p-3">
+                  <div>
+                    <div className="font-medium text-[var(--cgpt-text)]">Appearance</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                      Switch between dark and light theme
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDarkMode((d) => !d)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-3 py-1.5 font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    {darkMode ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+                    <span>{darkMode ? 'Dark' : 'Light'}</span>
+                  </button>
+                </div>
+
+                <div className="rounded-xl border border-[var(--cgpt-border)] p-3">
+                  <div className="mb-1.5 font-medium text-[var(--cgpt-text)]">
+                    Tool Permission Policy
+                  </div>
+                  <ThemedSelect<PermissionPolicy>
+                    value={permissionPolicy}
+                    onChange={handleChangePermissionPolicy}
+                    options={[
+                      { value: 'ask', label: 'Ask', description: 'Prompt before running tools or edits' },
+                      { value: 'auto-read', label: 'Auto reads', description: 'Allow reads; ask for writes' },
+                      { value: 'auto-all', label: 'Auto all', description: 'Auto-approve tool requests' },
+                    ]}
+                  />
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <ConfirmDialog
         open={Boolean(pendingDeleteConv)}

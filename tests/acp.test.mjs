@@ -31,7 +31,9 @@ const {
   startAccountLoginFlow,
 } = await import('../dist/server/acp-auth.js');
 const { listRegistryCatalog } = await import('../dist/server/acp-registry.js');
-const { hashPassword } = await import('../dist/server/auth.js');
+const { createMcpSessionToken, hashPassword, verifyMcpSessionToken } = await import('../dist/server/auth.js');
+const { handleEnsembleMcpHttp } = await import('../dist/server/ensemble-mcp.js');
+const { scanConversationListeningPorts } = await import('../dist/server/port-scanner.js');
 
 after(() => {
   db.close();
@@ -97,6 +99,13 @@ test('AcpManager provisions isolated workspace, runs ACP turn, and stops contain
 
     assert.equal(assistantMsg.stopReason, 'end_turn');
     assert.ok(assistantMsg.thought && assistantMsg.thought.length > 0, 'Expected thought chunks');
+    assert.ok(Array.isArray(assistantMsg.blocks) && assistantMsg.blocks.length >= 3, 'Expected interleaved message blocks');
+    const firstToolIdx = assistantMsg.blocks.findIndex((b) => b.type === 'tool_call');
+    const thoughtAfterTool = assistantMsg.blocks.findIndex(
+      (b, idx) => idx > firstToolIdx && b.type === 'thought'
+    );
+    assert.ok(firstToolIdx >= 0, 'Expected tool_call block in timeline');
+    assert.ok(thoughtAfterTool > firstToolIdx, 'Expected thinking block interleaved after/between tool calls');
     assert.ok(assistantMsg.plan && assistantMsg.plan.length === 3, 'Expected 3 plan entries');
     assert.ok(
       assistantMsg.toolCalls?.some((t) => t.name === 'fs/read_text_file' && t.status === 'completed'),
@@ -254,4 +263,83 @@ test('auth-bin xdg-open shim captures OAuth URLs for headless ACP servers', () =
   execFileSync('xdg-open', ['https://accounts.google.com/o/oauth2/auth?client_id=test'], { env });
   const recorded = readFileSync(captureFile, 'utf8').trim();
   assert.equal(recorded, 'https://accounts.google.com/o/oauth2/auth?client_id=test');
+});
+
+test('ensemble MCP server exposes scoped port-forwarder tools and scanConversationListeningPorts finds live server', async () => {
+  const http = await import('node:http');
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<title>Detected Test Web App</title>ok');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  const user = createUser({
+    username: `mcpuser_${Date.now()}`,
+    email: `mcpuser_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const convId = `conv_mcp_${Date.now()}`;
+  createConversation({ id: convId, userId: user.id, title: 'MCP Port Test' });
+
+  try {
+    const scanned = await scanConversationListeningPorts(convId, user.id);
+    const match = scanned.find((p) => p.port === port);
+    assert.ok(match, 'Scanner should detect active HTTP listener');
+    assert.equal(match?.isHttp, true);
+    assert.equal(match?.title, 'Detected Test Web App');
+
+    const token = createMcpSessionToken(convId, user.id);
+    const verified = verifyMcpSessionToken(token);
+    assert.deepEqual(verified, { conversationId: convId, userId: user.id });
+
+    const calls = [];
+    const callMcp = async (rpc) => {
+      let status = 200;
+      let payload = null;
+      const req = {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body: rpc,
+      };
+      const res = {
+        status(code) { status = code; return this; },
+        json(obj) { payload = obj; return this; },
+        end() { return this; },
+      };
+      await handleEnsembleMcpHttp(req, res, (cId, m) => calls.push({ cId, m }));
+      return { status, payload };
+    };
+
+    const listRes = await callMcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    assert.equal(listRes.status, 200);
+    assert.ok(listRes.payload.result.tools.some((t) => t.name === 'expose_port'));
+    assert.ok(listRes.payload.result.tools.some((t) => t.name === 'scan_ports'));
+
+    const exposeRes = await callMcp({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'expose_port', arguments: { port, label: 'MCP Exposed', publicAccess: false } },
+    });
+    const exposedData = JSON.parse(exposeRes.payload.result.content[0].text);
+    assert.equal(exposedData.forward.containerPort, port);
+    assert.ok(exposedData.proxyPath.startsWith('/p/'));
+    assert.ok(calls.some((c) => c.cId === convId && c.m.type === 'forwards_updated'));
+
+    const rmRes = await callMcp({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'remove_port_forward', arguments: { forwardId: exposedData.forward.id } },
+    });
+    const rmData = JSON.parse(rmRes.payload.result.content[0].text);
+    assert.equal(rmData.removed, true);
+  } finally {
+    await new Promise((r) => srv.close(r));
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
 });

@@ -6,6 +6,7 @@ import type {
   AcpRegistryAgent,
   ChatMessage,
   Conversation,
+  DetectedContainerPort,
   ManagedContainerInfo,
   ModelEntry,
   ModelIconKey,
@@ -15,6 +16,7 @@ import type {
   ProviderConfig,
   SessionRuntimeState,
   SiteSettings,
+  ThinkingLevel,
   UserModelOption,
   UserPublic,
   UserRole,
@@ -85,6 +87,7 @@ export async function fetchConversations(): Promise<Conversation[]> {
 export async function createConversation(input?: {
   modelEntryId?: string;
   permissionPolicy?: PermissionPolicy;
+  thinkingLevel?: ThinkingLevel | null;
 }): Promise<Conversation> {
   const data = await apiFetch<{ conversation: Conversation }>('/api/conversations', {
     method: 'POST',
@@ -104,7 +107,7 @@ export function fetchConversationDetail(id: string): Promise<{
 
 export async function patchConversation(
   id: string,
-  patch: Partial<Pick<Conversation, 'title' | 'modelEntryId' | 'permissionPolicy' | 'pinned'>>
+  patch: Partial<Pick<Conversation, 'title' | 'modelEntryId' | 'permissionPolicy' | 'thinkingLevel' | 'pinned'>>
 ): Promise<Conversation> {
   const data = await apiFetch<{ conversation: Conversation }>(`/api/conversations/${id}`, {
     method: 'PATCH',
@@ -136,6 +139,13 @@ export async function truncateConversationMessages(
 }
 
 // ---- Port Forwarding ----
+export async function scanConversationPorts(conversationId: string): Promise<DetectedContainerPort[]> {
+  const data = await apiFetch<{ ports: DetectedContainerPort[] }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/ports/scan`
+  );
+  return data.ports;
+}
+
 export async function createPortForward(
   conversationId: string,
   input: { port: number; label?: string; publicAccess?: boolean }

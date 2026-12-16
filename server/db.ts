@@ -18,6 +18,7 @@ import type {
   ProviderAccount,
   ProviderConfig,
   SiteSettings,
+  ThinkingLevel,
   UserModelOption,
   UserPublic,
   UserRole,
@@ -242,6 +243,11 @@ ensureColumn('provider_accounts', 'auth_methods_json', 'TEXT');
 ensureColumn('provider_accounts', 'auth_accounts_json', 'TEXT');
 ensureColumn('models', 'system_prompt', 'TEXT');
 ensureColumn('models', 'temperature', 'REAL');
+ensureColumn('models', 'thinking_levels_json', 'TEXT');
+ensureColumn('models', 'default_thinking_level', 'TEXT');
+ensureColumn('conversations', 'thinking_level', 'TEXT');
+ensureColumn('messages', 'blocks_json', 'TEXT');
+ensureColumn('site_settings', 'ensemble_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
 
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
@@ -381,13 +387,23 @@ function seedDefaults(): void {
     );
   }
 
-  const seedModels: Array<{ id: string; rawId: string; providerId: string; desc: string; enabled: boolean }> = [
+  const seedModels: Array<{
+    id: string;
+    rawId: string;
+    providerId: string;
+    desc: string;
+    enabled: boolean;
+    thinkingLevels?: ThinkingLevel[];
+    defaultThinkingLevel?: ThinkingLevel;
+  }> = [
     {
       id: 'model-ensemble-sandbox-pro',
       rawId: 'ensemble-sandbox-pro',
       providerId: 'ensemble-sandbox',
       desc: 'Full ACP reasoning, planning, file inspection, and web preview sandbox.',
       enabled: true,
+      thinkingLevels: ['low', 'high'],
+      defaultThinkingLevel: 'high',
     },
     {
       id: 'model-ensemble-sandbox-fast',
@@ -395,6 +411,8 @@ function seedDefaults(): void {
       providerId: 'ensemble-sandbox',
       desc: 'Low-latency ACP sandbox profile.',
       enabled: true,
+      thinkingLevels: ['low'],
+      defaultThinkingLevel: 'low',
     },
     {
       id: 'model-gemini-4-hydrogen',
@@ -402,6 +420,8 @@ function seedDefaults(): void {
       providerId: 'antigravity-acp',
       desc: 'Next-gen Gemini coding and reasoning model.',
       enabled: true,
+      thinkingLevels: ['low', 'medium', 'high'],
+      defaultThinkingLevel: 'medium',
     },
     {
       id: 'model-claude-sonnet-4-5',
@@ -409,13 +429,15 @@ function seedDefaults(): void {
       providerId: 'claude-code-acp',
       desc: 'Claude Sonnet 4.5 via official ACP harness.',
       enabled: true,
+      thinkingLevels: ['off', 'low', 'medium', 'high'],
+      defaultThinkingLevel: 'medium',
     },
   ];
 
   const insertModel = db.prepare(`
     INSERT OR IGNORE INTO models (
-      id, raw_model_id, provider_id, display_name, icon_key, description, source, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?)
+      id, raw_model_id, provider_id, display_name, icon_key, description, thinking_levels_json, default_thinking_level, source, enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?)
   `);
 
   for (const m of seedModels) {
@@ -426,10 +448,17 @@ function seedDefaults(): void {
       formatModelDisplayName(m.rawId),
       inferModelIcon(m.rawId, m.providerId),
       m.desc,
+      m.thinkingLevels ? JSON.stringify(m.thinkingLevels) : null,
+      m.defaultThinkingLevel ?? null,
       m.enabled ? 1 : 0,
       now,
       now
     );
+    if (m.thinkingLevels) {
+      db.prepare(
+        `UPDATE models SET thinking_levels_json = COALESCE(thinking_levels_json, ?), default_thinking_level = COALESCE(default_thinking_level, ?) WHERE id = ?`
+      ).run(JSON.stringify(m.thinkingLevels), m.defaultThinkingLevel ?? null, m.id);
+    }
   }
 
   // Seed default accounts for built-in ACP harnesses so OAuth / ACP login is ready immediately
@@ -574,6 +603,7 @@ export function getSiteSettings(): SiteSettings {
     autoScanIntervalMinutes: Number(row.auto_scan_interval_minutes),
     portForwardingEnabled: Boolean(row.port_forwarding_enabled),
     maxPortForwardsPerUser: Number(row.max_port_forwards_per_user),
+    ensembleMcpEnabled: row.ensemble_mcp_enabled === undefined ? true : Boolean(row.ensemble_mcp_enabled),
     rateLimitSwitchDelaySeconds: Number(row.rate_limit_switch_delay_seconds),
     accountResetCheckMinutes: Number(row.account_reset_check_minutes),
   };
@@ -592,6 +622,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       auto_scan_interval_minutes = ?,
       port_forwarding_enabled = ?,
       max_port_forwards_per_user = ?,
+      ensemble_mcp_enabled = ?,
       rate_limit_switch_delay_seconds = ?,
       account_reset_check_minutes = ?
     WHERE id = 1`
@@ -604,6 +635,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.autoScanIntervalMinutes,
     next.portForwardingEnabled ? 1 : 0,
     next.maxPortForwardsPerUser,
+    next.ensembleMcpEnabled ? 1 : 0,
     next.rateLimitSwitchDelaySeconds,
     next.accountResetCheckMinutes
   );
@@ -865,6 +897,8 @@ function mapModel(r: Record<string, unknown>): ModelEntry {
     description: r.description ? String(r.description) : undefined,
     systemPrompt: r.system_prompt ? String(r.system_prompt) : null,
     temperature: r.temperature !== null && r.temperature !== undefined ? Number(r.temperature) : null,
+    thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
+    defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
     source: r.source as 'manual' | 'scanned',
     enabled: Boolean(r.enabled),
     createdAt: Number(r.created_at),
@@ -881,7 +915,7 @@ export function listAllModels(): ModelEntry[] {
 export function listUserModels(): UserModelOption[] {
   const rows = db
     .prepare(
-      `SELECT m.id, m.display_name, m.icon_key, m.description
+      `SELECT m.id, m.display_name, m.icon_key, m.description, m.thinking_levels_json, m.default_thinking_level
        FROM models m
        JOIN providers p ON p.id = m.provider_id
        WHERE m.enabled = 1 AND p.enabled = 1
@@ -893,6 +927,8 @@ export function listUserModels(): UserModelOption[] {
     displayName: String(r.display_name),
     iconKey: r.icon_key as ModelIconKey,
     description: r.description ? String(r.description) : undefined,
+    thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
+    defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
   }));
 }
 
@@ -910,6 +946,8 @@ export function upsertModelEntry(input: {
   description?: string;
   systemPrompt?: string | null;
   temperature?: number | null;
+  thinkingLevels?: ThinkingLevel[] | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
   source?: 'manual' | 'scanned';
   enabled?: boolean;
 }): ModelEntry {
@@ -930,10 +968,17 @@ export function upsertModelEntry(input: {
   const iconKey =
     input.iconKey ?? existing?.iconKey ?? inferModelIcon(input.rawModelId, provider?.name ?? input.providerId);
 
+  const thinkingLevels =
+    input.thinkingLevels !== undefined ? input.thinkingLevels : existing?.thinkingLevels ?? null;
+  const defaultThinkingLevel =
+    input.defaultThinkingLevel !== undefined
+      ? input.defaultThinkingLevel
+      : existing?.defaultThinkingLevel ?? null;
+
   db.prepare(
     `INSERT INTO models (
-      id, raw_model_id, provider_id, display_name, icon_key, description, system_prompt, temperature, source, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, raw_model_id, provider_id, display_name, icon_key, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, source, enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       raw_model_id = excluded.raw_model_id,
       provider_id = excluded.provider_id,
@@ -942,6 +987,8 @@ export function upsertModelEntry(input: {
       description = excluded.description,
       system_prompt = excluded.system_prompt,
       temperature = excluded.temperature,
+      thinking_levels_json = excluded.thinking_levels_json,
+      default_thinking_level = excluded.default_thinking_level,
       enabled = excluded.enabled,
       updated_at = excluded.updated_at`
   ).run(
@@ -953,6 +1000,8 @@ export function upsertModelEntry(input: {
     input.description ?? existing?.description ?? null,
     input.systemPrompt !== undefined ? input.systemPrompt : existing?.systemPrompt ?? null,
     input.temperature !== undefined ? input.temperature : existing?.temperature ?? null,
+    thinkingLevels ? JSON.stringify(thinkingLevels) : null,
+    defaultThinkingLevel,
     input.source ?? existing?.source ?? 'manual',
     (input.enabled ?? existing?.enabled ?? true) ? 1 : 0,
     existing?.createdAt ?? now,
@@ -975,6 +1024,7 @@ function mapConversation(r: Record<string, unknown>): Conversation {
     title: String(r.title),
     modelEntryId: String(r.model_entry_id),
     permissionPolicy: (r.permission_policy as PermissionPolicy) || 'ask',
+    thinkingLevel: r.thinking_level ? (String(r.thinking_level) as ThinkingLevel) : null,
     acpSessionId: r.acp_session_id ? String(r.acp_session_id) : null,
     containerName: r.container_name ? String(r.container_name) : null,
     containerStatus: (r.container_status as ContainerLifecycleStatus) || 'none',
@@ -1024,19 +1074,21 @@ export function createConversation(input: {
   title?: string;
   modelEntryId?: string;
   permissionPolicy?: PermissionPolicy;
+  thinkingLevel?: ThinkingLevel | null;
 }): Conversation {
   const now = Date.now();
   const modelEntryId = input.modelEntryId || 'model-ensemble-sandbox-pro';
   db.prepare(
     `INSERT INTO conversations (
-      id, user_id, title, model_entry_id, permission_policy, container_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 'none', ?, ?)`
+      id, user_id, title, model_entry_id, permission_policy, thinking_level, container_status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'none', ?, ?)`
   ).run(
     input.id,
     input.userId,
     input.title ?? 'New chat',
     modelEntryId,
     input.permissionPolicy ?? 'ask',
+    input.thinkingLevel ?? null,
     now,
     now
   );
@@ -1052,6 +1104,7 @@ export function updateConversation(
       | 'title'
       | 'modelEntryId'
       | 'permissionPolicy'
+      | 'thinkingLevel'
       | 'acpSessionId'
       | 'containerName'
       | 'containerStatus'
@@ -1069,6 +1122,7 @@ export function updateConversation(
       title = ?,
       model_entry_id = ?,
       permission_policy = ?,
+      thinking_level = ?,
       acp_session_id = ?,
       container_name = ?,
       container_status = ?,
@@ -1081,6 +1135,7 @@ export function updateConversation(
     patch.title ?? existing.title,
     patch.modelEntryId ?? existing.modelEntryId,
     patch.permissionPolicy ?? existing.permissionPolicy,
+    patch.thinkingLevel !== undefined ? patch.thinkingLevel : existing.thinkingLevel ?? null,
     patch.acpSessionId !== undefined ? patch.acpSessionId : existing.acpSessionId ?? null,
     patch.containerName !== undefined ? patch.containerName : existing.containerName ?? null,
     patch.containerStatus ?? existing.containerStatus,
@@ -1108,6 +1163,7 @@ function mapMessage(r: Record<string, unknown>): ChatMessage {
     role: r.role as ChatMessage['role'],
     content: String(r.content),
     thought: r.thought ? String(r.thought) : undefined,
+    blocks: r.blocks_json ? (JSON.parse(String(r.blocks_json)) as ChatMessage['blocks']) : undefined,
     toolCalls: r.tool_calls_json ? JSON.parse(String(r.tool_calls_json)) : undefined,
     plan: r.plan_json ? JSON.parse(String(r.plan_json)) : undefined,
     permissions: r.permissions_json ? JSON.parse(String(r.permissions_json)) : undefined,
@@ -1130,12 +1186,13 @@ export function listUserMessages(conversationId: string, userId: string): ChatMe
 export function saveMessage(msg: ChatMessage): ChatMessage {
   db.prepare(
     `INSERT INTO messages (
-      id, conversation_id, user_id, role, content, thought, tool_calls_json, plan_json,
+      id, conversation_id, user_id, role, content, thought, blocks_json, tool_calls_json, plan_json,
       permissions_json, trace_json, model_entry_id, model_display_name, stop_reason, error, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       content = excluded.content,
       thought = excluded.thought,
+      blocks_json = excluded.blocks_json,
       tool_calls_json = excluded.tool_calls_json,
       plan_json = excluded.plan_json,
       permissions_json = excluded.permissions_json,
@@ -1151,6 +1208,7 @@ export function saveMessage(msg: ChatMessage): ChatMessage {
     msg.role,
     msg.content,
     msg.thought ?? null,
+    msg.blocks ? JSON.stringify(msg.blocks) : null,
     msg.toolCalls ? JSON.stringify(msg.toolCalls) : null,
     msg.plan ? JSON.stringify(msg.plan) : null,
     msg.permissions ? JSON.stringify(msg.permissions) : null,

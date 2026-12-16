@@ -23,6 +23,7 @@ const {
   getUserConversation,
   listUserConversations,
   listUserMessages,
+  listUserModels,
   saveMessage,
   updateConversation,
   upsertModelEntry,
@@ -195,10 +196,20 @@ test('Encrypted credentials and model specs persist safely in SQLite', () => {
     providerId: pid,
     systemPrompt: 'Always respond concisely.',
     temperature: 0.4,
+    thinkingLevels: ['low', 'medium', 'high'],
+    defaultThinkingLevel: 'high',
+    enabled: true,
   });
   const loadedModel = getModelEntry(model.id);
   assert.equal(loadedModel?.systemPrompt, 'Always respond concisely.');
   assert.equal(loadedModel?.temperature, 0.4);
+  assert.deepEqual(loadedModel?.thinkingLevels, ['low', 'medium', 'high']);
+  assert.equal(loadedModel?.defaultThinkingLevel, 'high');
+
+  const userModels = listUserModels();
+  assert.ok(userModels.some((m) => m.id === 'model-ensemble-sandbox-pro' && Array.isArray(m.thinkingLevels)));
+
+  assert.equal(getSiteSettings().ensembleMcpEnabled, true);
 
   deleteProviderAccount(acc.id);
   deleteProvider(pid);

@@ -105,6 +105,7 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
       agentCapabilities: {
         loadSession: false,
         promptCapabilities: { embeddedContext: true },
+        mcpCapabilities: { http: true },
       },
       authMethods: [
         {
@@ -329,6 +330,19 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
           status: 'completed',
           rawOutput: { initialized: targetPath },
         });
+      }
+
+      if (wantsServe || wantsPermission) {
+        await sendUpdate({
+          sessionUpdate: 'agent_thought_chunk',
+          content: {
+            type: 'text',
+            text: wantsServe
+              ? 'Workspace inspected; preparing isolated HTTP server on port 4173.'
+              : 'Workspace inspected; requesting approval for protected action.',
+          },
+        });
+        await sleep(30);
       }
     }
 

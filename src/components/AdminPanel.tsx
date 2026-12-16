@@ -38,6 +38,7 @@ import type {
   ProviderConfig,
   ProviderKind,
   SiteSettings,
+  ThinkingLevel,
   UserPublic,
   UserRole,
 } from '../../shared/types';
@@ -121,6 +122,8 @@ export function AdminPanel({
   const [customIconKey, setCustomIconKey] = useState<ModelIconKey | 'auto'>('auto');
   const [modelSystemPrompt, setModelSystemPrompt] = useState('');
   const [modelTemperature, setModelTemperature] = useState('');
+  const [modelThinkingLevels, setModelThinkingLevels] = useState<ThinkingLevel[]>(['low', 'medium', 'high']);
+  const [modelDefaultThinking, setModelDefaultThinking] = useState<ThinkingLevel | ''>('medium');
   const [scanning, setScanning] = useState(false);
   const [scanFeedback, setScanFeedback] = useState<string | null>(null);
 
@@ -258,6 +261,11 @@ export function AdminPanel({
       iconKey: customIconKey === 'auto' ? undefined : customIconKey,
       systemPrompt: modelSystemPrompt.trim() || undefined,
       temperature: Number.isFinite(parsedTemp) ? parsedTemp : undefined,
+      thinkingLevels: modelThinkingLevels.length > 0 ? modelThinkingLevels : null,
+      defaultThinkingLevel:
+        modelDefaultThinking && modelThinkingLevels.includes(modelDefaultThinking)
+          ? modelDefaultThinking
+          : modelThinkingLevels[0] ?? null,
       source: 'manual',
       enabled: true,
     });
@@ -764,6 +772,50 @@ export function AdminPanel({
                             className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
                           />
                         </div>
+                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <span className="text-[var(--cgpt-text-secondary)]">Thinking levels:</span>
+                            {(['off', 'minimal', 'low', 'medium', 'high', 'max'] as ThinkingLevel[]).map((lvl) => {
+                              const checked = modelThinkingLevels.includes(lvl);
+                              return (
+                                <button
+                                  key={lvl}
+                                  type="button"
+                                  onClick={() =>
+                                    setModelThinkingLevels((prev) =>
+                                      prev.includes(lvl)
+                                        ? prev.filter((x) => x !== lvl)
+                                        : [...prev, lvl]
+                                    )
+                                  }
+                                  className={`rounded-full border px-2 py-0.5 capitalize transition ${
+                                    checked
+                                      ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-400'
+                                      : 'border-[var(--cgpt-border)] text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)]'
+                                  }`}
+                                >
+                                  {lvl}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          {modelThinkingLevels.length > 0 && (
+                            <div className="w-40">
+                              <ThemedSelect<ThinkingLevel>
+                                value={
+                                  modelDefaultThinking && modelThinkingLevels.includes(modelDefaultThinking)
+                                    ? modelDefaultThinking
+                                    : modelThinkingLevels[0]
+                                }
+                                onChange={(v) => setModelDefaultThinking(v)}
+                                options={modelThinkingLevels.map((lvl) => ({
+                                  value: lvl,
+                                  label: `Default: ${lvl}`,
+                                }))}
+                              />
+                            </div>
+                          )}
+                        </div>
                         {rawModelId.trim() && (
                           <div className="mt-2 flex items-center gap-2 text-xs text-[var(--cgpt-text-secondary)]">
                             <span>User Preview:</span>
@@ -792,6 +844,11 @@ export function AdminPanel({
                                   {m.systemPrompt && (
                                     <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
                                       systemPrompt
+                                    </span>
+                                  )}
+                                  {m.thinkingLevels && m.thinkingLevels.length > 0 && (
+                                    <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
+                                      thinking: {m.thinkingLevels.join('/')}
                                     </span>
                                   )}
                                 </div>
@@ -1434,6 +1491,17 @@ export function AdminPanel({
                           className="h-4 w-4 rounded"
                         />
                         <span>Enable Container Port Forwarding (/p/:id)</span>
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={settings.ensembleMcpEnabled}
+                          onChange={(e) =>
+                            handleSaveSettings({ ensembleMcpEnabled: e.target.checked })
+                          }
+                          className="h-4 w-4 rounded"
+                        />
+                        <span>Expose Ensemble MCP Port Forwarder Server to all ACP sessions</span>
                       </label>
                       <div className="flex items-center gap-2">
                         <span>Max active forwards per user:</span>

@@ -2,6 +2,8 @@ export type ProviderKind = 'acp' | 'openai-compatible' | 'anthropic';
 
 export type PermissionPolicy = 'ask' | 'auto-read' | 'auto-all';
 
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'max';
+
 export type UserRole = 'admin' | 'user';
 
 export type ModelIconKey =
@@ -34,6 +36,7 @@ export interface SiteSettings {
   autoScanIntervalMinutes: number;
   portForwardingEnabled: boolean;
   maxPortForwardsPerUser: number;
+  ensembleMcpEnabled: boolean;
   rateLimitSwitchDelaySeconds: number;
   accountResetCheckMinutes: number;
 }
@@ -149,6 +152,8 @@ export interface ModelEntry {
   description?: string;
   systemPrompt?: string | null;
   temperature?: number | null;
+  thinkingLevels?: ThinkingLevel[] | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
   source: 'manual' | 'scanned';
   enabled: boolean;
   createdAt: number;
@@ -161,6 +166,8 @@ export interface UserModelOption {
   displayName: string;
   iconKey: ModelIconKey;
   description?: string;
+  thinkingLevels?: ThinkingLevel[] | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
 }
 
 export type ContainerLifecycleStatus =
@@ -190,6 +197,16 @@ export interface PortForward {
   shareToken: string;
   status: 'active' | 'stopped';
   createdAt: number;
+}
+
+export interface DetectedContainerPort {
+  port: number;
+  address: string;
+  processName: string;
+  isHttp: boolean;
+  title?: string | null;
+  loopbackOnly?: boolean;
+  forwardId?: string | null;
 }
 
 export interface AcpModeOption {
@@ -255,6 +272,11 @@ export interface AcpTraceEntry {
   payload?: unknown;
 }
 
+export type MessageBlock =
+  | { id: string; type: 'thought'; text: string }
+  | { id: string; type: 'text'; text: string }
+  | { id: string; type: 'tool_call'; toolCallId: string };
+
 export interface ChatMessage {
   id: string;
   conversationId: string;
@@ -262,6 +284,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   thought?: string;
+  blocks?: MessageBlock[];
   toolCalls?: ToolCallItem[];
   plan?: PlanEntryItem[];
   permissions?: PermissionRequestItem[];
@@ -280,6 +303,7 @@ export interface Conversation {
   title: string;
   modelEntryId: string;
   permissionPolicy: PermissionPolicy;
+  thinkingLevel?: ThinkingLevel | null;
   acpSessionId?: string | null;
   containerName?: string | null;
   containerStatus: ContainerLifecycleStatus;
@@ -298,6 +322,7 @@ export interface SessionRuntimeState {
   progress?: ContainerProgress | null;
   acpSessionId?: string | null;
   modes?: AcpModeState | null;
+  thinkingLevel?: ThinkingLevel | null;
   availableCommands?: AcpCommandInfo[];
   notice?: string | null;
   error?: string | null;
@@ -322,6 +347,7 @@ export type WsClientMessage =
       content: string;
       modelEntryId: string;
       permissionPolicy?: PermissionPolicy;
+      thinkingLevel?: ThinkingLevel;
     }
   | { type: 'cancel_turn'; conversationId: string }
   | {
@@ -332,6 +358,7 @@ export type WsClientMessage =
       cancelled?: boolean;
     }
   | { type: 'set_mode'; conversationId: string; modeId: string }
+  | { type: 'set_thinking_level'; conversationId: string; thinkingLevel: ThinkingLevel }
   | { type: 'end_chat'; conversationId: string };
 
 export type WsServerMessage =

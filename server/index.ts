@@ -61,6 +61,8 @@ import { AcpManager, isDockerAvailable } from './acp-manager.js';
 import { cancelApiTurn, runDirectApiTurn } from './api-runner.js';
 import { refreshExpiredRateLimits } from './account-rotator.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
+import { handleEnsembleMcpHttp } from './ensemble-mcp.js';
+import { scanConversationListeningPorts } from './port-scanner.js';
 import {
   installRegistryAgent,
   listRegistryCatalog,
@@ -257,6 +259,8 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
     title: typeof req.body?.title === 'string' ? req.body.title : undefined,
     modelEntryId: typeof req.body?.modelEntryId === 'string' ? req.body.modelEntryId : undefined,
     permissionPolicy: req.body?.permissionPolicy,
+    thinkingLevel:
+      req.body?.thinkingLevel !== undefined ? req.body.thinkingLevel : undefined,
     pinned: typeof req.body?.pinned === 'boolean' ? req.body.pinned : undefined,
   });
   if (!updated) {
@@ -309,6 +313,17 @@ app.post('/api/conversations/:id/truncate', requireAuth, (req: AuthedRequest, re
 });
 
 // ---- User Port Forwarding ----
+app.get('/api/conversations/:id/ports/scan', requireAuth, async (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const ports = await scanConversationListeningPorts(conv.id, req.user!.id);
+  res.json({ ports });
+});
+
 app.get('/api/conversations/:id/forwards', requireAuth, (req: AuthedRequest, res) => {
   const convId = String(req.params.id);
   const conv = getUserConversation(convId, req.user!.id);
@@ -697,6 +712,11 @@ app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
   res.json({ user: updated });
 });
 
+// ---- Built-in Scoped Ensemble MCP Endpoint (HTTP Streamable JSON-RPC) ----
+app.all('/api/mcp/ensemble', (req, res) => {
+  void handleEnsembleMcpHttp(req, res, broadcast);
+});
+
 // ---- Reverse Proxy for Container Port Forwarding ----
 app.all('/p/:forwardId', handleHttpPortProxy);
 app.all('/p/:forwardId/*splat', handleHttpPortProxy);
@@ -788,6 +808,19 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       return;
     }
 
+    if (msg.type === 'set_thinking_level') {
+      const conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) return;
+      const updated = updateConversation(conv.id, clientState.userId, {
+        thinkingLevel: msg.thinkingLevel,
+      });
+      if (updated) {
+        broadcast(conv.id, { type: 'conversation_updated', conversation: updated });
+      }
+      await acpManager.setThinkingLevel(conv.id, msg.thinkingLevel).catch(() => {});
+      return;
+    }
+
     if (msg.type === 'end_chat') {
       const conv = getUserConversation(msg.conversationId, clientState.userId);
       if (!conv) return;
@@ -822,6 +855,8 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       }
 
       const permissionPolicy = msg.permissionPolicy || conv.permissionPolicy || 'ask';
+      const thinkingLevel =
+        msg.thinkingLevel ?? conv.thinkingLevel ?? modelEntry.defaultThinkingLevel ?? null;
       const existingMessages = listUserMessages(conv.id, clientState.userId);
       const shouldUpdateTitle = existingMessages.length === 0 || conv.title === 'New chat';
       const autoTitle = shouldUpdateTitle
@@ -832,6 +867,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
         title: autoTitle,
         modelEntryId: modelEntry.id,
         permissionPolicy,
+        thinkingLevel,
       });
       if (updatedConv) {
         broadcast(conv.id, { type: 'conversation_updated', conversation: updatedConv });
@@ -878,6 +914,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
             provider,
             modelEntry,
             permissionPolicy,
+            thinkingLevel,
             promptText: msg.content,
             assistantMessage: assistantMsg,
           })
@@ -898,6 +935,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
           userId: clientState.userId,
           provider,
           modelEntry,
+          thinkingLevel,
           assistantMessage: assistantMsg,
           broadcast,
         });

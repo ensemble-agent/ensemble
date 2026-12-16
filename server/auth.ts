@@ -207,3 +207,37 @@ export function requireAdmin(req: AuthedRequest, res: Response, next: NextFuncti
   req.user = user;
   next();
 }
+
+/** Issues an HMAC-signed MCP session token scoped strictly to one (conversationId, userId). */
+export function createMcpSessionToken(conversationId: string, userId: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({ conversationId, userId, iat: Date.now() }),
+    'utf8'
+  ).toString('base64url');
+  const sig = createHmac('sha256', getSessionSecret()).update(`mcp:${payload}`).digest('hex');
+  return `${payload}.${sig}`;
+}
+
+export function verifyMcpSessionToken(
+  token: string | undefined
+): { conversationId: string; userId: string } | null {
+  if (!token) return null;
+  const dot = token.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const payload = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const expected = createHmac('sha256', getSessionSecret()).update(`mcp:${payload}`).digest('hex');
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      conversationId?: string;
+      userId?: string;
+    };
+    if (!parsed.conversationId || !parsed.userId) return null;
+    return { conversationId: parsed.conversationId, userId: parsed.userId };
+  } catch {
+    return null;
+  }
+}
