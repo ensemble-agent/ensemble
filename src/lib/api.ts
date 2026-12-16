@@ -742,7 +742,11 @@ export async function adminFetchModels(): Promise<ModelEntry[]> {
 }
 
 export async function adminSaveModel(
-  model: Partial<ModelEntry> & { rawModelId: string; providerId: string }
+  model: Partial<Omit<ModelEntry, 'description'>> & {
+    rawModelId: string;
+    providerId: string;
+    description?: string | null;
+  }
 ): Promise<ModelEntry> {
   const isUpdate = Boolean(model.id);
   const data = await apiFetch<{ model: ModelEntry }>(
@@ -764,6 +768,7 @@ export async function adminBulkUpdateModels(
   patch: {
     iconKey?: ModelIconKey;
     providerGroup?: string | null;
+    description?: string | null;
     accessScope?: ModelAccessScope;
     systemPrompt?: string | null;
     temperature?: number | null;

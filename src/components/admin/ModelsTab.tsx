@@ -91,6 +91,7 @@ export function ModelsTab({
   const [customDisplayName, setCustomDisplayName] = useState('');
   const [customIconKey, setCustomIconKey] = useState<ModelIconKey | 'auto'>('auto');
   const [modelProviderGroup, setModelProviderGroup] = useState('');
+  const [modelDescription, setModelDescription] = useState('');
   const [modelAccessScope, setModelAccessScope] = useState<ModelAccessScope>('all');
   const [modelSystemPrompt, setModelSystemPrompt] = useState('');
   const [modelTemperature, setModelTemperature] = useState('');
@@ -108,6 +109,7 @@ export function ModelsTab({
     id: string;
     displayName: string;
     providerGroup: string;
+    description: string;
     temperature: string;
     systemPrompt: string;
     contextWindowTokens: string;
@@ -120,6 +122,7 @@ export function ModelsTab({
   const [bulkAccess, setBulkAccess] = useState<ModelAccessScope | '__keep__'>('__keep__');
   const [bulkGroupInput, setBulkGroupInput] = useState('');
   const [showBulkSpecs, setShowBulkSpecs] = useState(false);
+  const [bulkDescription, setBulkDescription] = useState('');
   const [bulkTemperature, setBulkTemperature] = useState('');
   const [bulkSystemPrompt, setBulkSystemPrompt] = useState('');
   const [bulkContextWindow, setBulkContextWindow] = useState('');
@@ -247,6 +250,7 @@ export function ModelsTab({
       displayName: customDisplayName.trim() || undefined,
       iconKey: customIconKey === 'auto' ? undefined : customIconKey,
       providerGroup: modelProviderGroup.trim() || null,
+      description: modelDescription.trim() || undefined,
       accessScope: modelAccessScope,
       enabled: modelAccessScope !== 'hidden',
       systemPrompt: modelSystemPrompt.trim() || undefined,
@@ -266,6 +270,7 @@ export function ModelsTab({
     setCustomDisplayName('');
     setCustomIconKey('auto');
     setModelProviderGroup('');
+    setModelDescription('');
     setModelAccessScope('all');
     setModelSystemPrompt('');
     setModelTemperature('');
@@ -490,6 +495,12 @@ export function ModelsTab({
                   value={modelProviderGroup}
                   onChange={(e) => setModelProviderGroup(e.target.value)}
                   placeholder="Group override (optional)"
+                  className={ADMIN_INPUT}
+                />
+                <input
+                  value={modelDescription}
+                  onChange={(e) => setModelDescription(e.target.value)}
+                  placeholder="Description (shown in model picker)"
                   className={ADMIN_INPUT}
                 />
                 <input
@@ -727,6 +738,33 @@ export function ModelsTab({
                   className="overflow-hidden"
                 >
                   <div className="mt-3 grid grid-cols-1 gap-2.5 border-t border-[var(--cgpt-border)] pt-3 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                        Description
+                      </label>
+                      <div className="flex gap-1.5">
+                        <input
+                          value={bulkDescription}
+                          onChange={(e) => setBulkDescription(e.target.value)}
+                          placeholder="Picker description (blank clears)"
+                          className={ADMIN_INPUT}
+                        />
+                        <button
+                          type="button"
+                          disabled={bulkBusy}
+                          onClick={() =>
+                            applyBulkPatch(
+                              { description: bulkDescription.trim() || null },
+                              'Applied description to selected models'
+                            )
+                          }
+                          className={ADMIN_BTN.primary}
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    </div>
+
                     <div>
                       <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
                         Temperature
@@ -1009,6 +1047,11 @@ export function ModelsTab({
                                 <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
                                   {m.rawModelId} · {provName} · {m.source}
                                 </div>
+                                {m.description && (
+                                  <div className="mt-0.5 line-clamp-1 text-[11px] text-[var(--cgpt-text-secondary)]">
+                                    {m.description}
+                                  </div>
+                                )}
                               </div>
                             </div>
 
@@ -1058,6 +1101,7 @@ export function ModelsTab({
                                           id: m.id,
                                           displayName: m.displayName,
                                           providerGroup: m.providerGroup ?? '',
+                                          description: m.description ?? '',
                                           temperature:
                                             typeof m.temperature === 'number'
                                               ? String(m.temperature)
@@ -1185,6 +1229,23 @@ export function ModelsTab({
 
                                   <div>
                                     <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                                      Description
+                                    </label>
+                                    <input
+                                      value={editingModel.description}
+                                      onChange={(e) =>
+                                        setEditingModel({
+                                          ...editingModel,
+                                          description: e.target.value,
+                                        })
+                                      }
+                                      placeholder="Short description shown under the model in the picker"
+                                      className={ADMIN_INPUT}
+                                    />
+                                  </div>
+
+                                  <div>
+                                    <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
                                       System Prompt
                                     </label>
                                     <textarea
@@ -1263,6 +1324,8 @@ export function ModelsTab({
                                               editingModel.displayName.trim() || m.displayName,
                                             providerGroup:
                                               editingModel.providerGroup.trim() || null,
+                                            description:
+                                              editingModel.description.trim() || null,
                                             temperature: Number.isFinite(temp) ? temp : null,
                                             contextWindowTokens:
                                               ctxWin !== null &&
