@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Check, Copy, ExternalLink, Globe, Lock, Network, Plus, Trash2 } from 'lucide-react';
-import type { PortForward } from '../../shared/types';
-import { createPortForward, deletePortForward, updatePortForward } from '../lib/api';
+import { Check, Copy, ExternalLink, Globe, Loader2, Lock, Network, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import type { DetectedContainerPort, PortForward } from '../../shared/types';
+import { copyToClipboard } from '../lib/clipboard';
+import { createPortForward, deletePortForward, scanConversationPorts, updatePortForward } from '../lib/api';
 
 interface PortForwardPopoverProps {
   conversationId: string;
@@ -24,10 +25,27 @@ export function PortForwardPopover({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [detectedPorts, setDetectedPorts] = useState<DetectedContainerPort[]>([]);
+  const [scanningPorts, setScanningPorts] = useState(false);
+  const [exposingPort, setExposingPort] = useState<number | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+
+  const runScan = useCallback(async () => {
+    if (!conversationId) return;
+    setScanningPorts(true);
+    try {
+      const list = await scanConversationPorts(conversationId);
+      setDetectedPorts(list);
+    } catch {
+      // ignore if container is not running yet
+    } finally {
+      setScanningPorts(false);
+    }
+  }, [conversationId]);
 
   useEffect(() => {
     if (!open) return;
+    void runScan();
     const onMouseDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
@@ -76,6 +94,26 @@ export function PortForwardPopover({
     }
   };
 
+  const handleExposeDetected = async (item: DetectedContainerPort) => {
+    setExposingPort(item.port);
+    setError(null);
+    try {
+      const created = await createPortForward(conversationId, {
+        port: item.port,
+        label: item.title || `${item.processName} (${item.port})`,
+        publicAccess,
+      });
+      onForwardsChange([created, ...forwards]);
+      setDetectedPorts((prev) =>
+        prev.map((d) => (d.port === item.port ? { ...d, forwardId: created.id } : d))
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to forward port');
+    } finally {
+      setExposingPort(null);
+    }
+  };
+
   const handleTogglePublic = async (f: PortForward) => {
     const updated = await updatePortForward(f.id, { publicAccess: !f.publicAccess });
     onForwardsChange(forwards.map((item) => (item.id === f.id ? updated : item)));
@@ -111,14 +149,96 @@ export function PortForwardPopover({
             transition={{ type: 'spring', stiffness: 440, damping: 34 }}
             className="fixed inset-x-3 top-14 z-50 origin-top overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-4 shadow-2xl shadow-black/25 sm:absolute sm:inset-x-auto sm:right-0 sm:top-auto sm:mt-1.5 sm:w-[360px] sm:origin-top-right"
           >
-            <div className="mb-3">
-              <div className="text-[13.5px] font-semibold text-[var(--cgpt-text)]">
-                Container Port Forwarding
+            <div className="mb-3 flex items-start justify-between gap-2">
+              <div>
+                <div className="text-[13.5px] font-semibold text-[var(--cgpt-text)]">
+                  Container Port Forwarding
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[var(--cgpt-text-muted)]">
+                  Running web servers in this chat&apos;s container are scanned automatically for quick exposure.
+                </p>
               </div>
-              <p className="mt-0.5 text-[11.5px] text-[var(--cgpt-text-muted)]">
-                Expose a web app or API running inside this chat&apos;s container through the website domain.
-              </p>
+              <button
+                type="button"
+                onClick={() => runScan()}
+                disabled={scanningPorts}
+                aria-label="Scan container ports"
+                className="rounded-lg p-1.5 text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] disabled:opacity-50"
+              >
+                {scanningPorts ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+              </button>
             </div>
+
+            {detectedPorts.length > 0 && (
+              <div className="mb-3 space-y-1.5 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/45 p-2.5">
+                <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--cgpt-text-muted)]">
+                  Detected Running Servers
+                </div>
+                <div className="max-h-32 space-y-1.5 overflow-y-auto">
+                  {detectedPorts.map((item) => {
+                    const existing = forwards.find(
+                      (f) => f.id === item.forwardId || f.containerPort === item.port
+                    );
+                    return (
+                      <div
+                        key={item.port}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-[var(--cgpt-border)]/70 bg-[var(--cgpt-surface)]/40 px-2.5 py-1.5 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-medium text-[var(--cgpt-text)]">
+                            <span className="rounded bg-[var(--cgpt-bg)] px-1.5 py-0.5 font-mono text-[10.5px]">
+                              :{item.port}
+                            </span>
+                            <span className="truncate">
+                              {item.title || item.processName}
+                            </span>
+                            {item.isHttp && (
+                              <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-400">
+                                HTTP
+                              </span>
+                            )}
+                          </div>
+                          {item.loopbackOnly && (
+                            <div className="mt-0.5 text-[10px] text-amber-400">
+                              Bound to 127.0.0.1 (bind 0.0.0.0 to proxy)
+                            </div>
+                          )}
+                        </div>
+                        {existing ? (
+                          <a
+                            href={buildProxyUrl(existing)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Open
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={exposingPort === item.port}
+                            onClick={() => handleExposeDetected(item)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--cgpt-text)] px-2.5 py-1 text-[10.5px] font-semibold text-[var(--cgpt-bg)] disabled:opacity-50"
+                          >
+                            {exposingPort === item.port ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Plus className="h-3 w-3" />
+                            )}
+                            Expose
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="space-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/60 p-3">
               <div className="flex gap-2">
@@ -182,6 +302,12 @@ export function PortForwardPopover({
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--cgpt-text-muted)]">
                             /p/{f.id}/
+                            {f.expiresAt
+                              ? ` • exp ${new Date(f.expiresAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}`
+                              : ''}
                           </div>
                         </div>
 
@@ -201,7 +327,8 @@ export function PortForwardPopover({
                           <button
                             type="button"
                             onClick={async () => {
-                              await navigator.clipboard.writeText(url);
+                              const ok = await copyToClipboard(url);
+                              if (!ok) return;
                               setCopiedId(f.id);
                               setTimeout(() => setCopiedId(null), 1500);
                             }}

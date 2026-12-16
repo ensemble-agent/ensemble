@@ -1,6 +1,10 @@
 export type ProviderKind = 'acp' | 'openai-compatible' | 'anthropic';
 
+export type ApiFormat = 'openai-compatible' | 'anthropic' | 'gemini';
+
 export type PermissionPolicy = 'ask' | 'auto-read' | 'auto-all';
+
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'max';
 
 export type UserRole = 'admin' | 'user';
 
@@ -14,6 +18,7 @@ export type ModelIconKey =
   | 'qwen'
   | 'llama'
   | 'mistral'
+  | 'ensemble'
   | 'sandbox'
   | 'spark';
 
@@ -34,6 +39,11 @@ export interface SiteSettings {
   autoScanIntervalMinutes: number;
   portForwardingEnabled: boolean;
   maxPortForwardsPerUser: number;
+  portForwardRetentionHours: number;
+  publicBaseUrl: string;
+  ensembleMcpEnabled: boolean;
+  titleGenerationEnabled: boolean;
+  titleGenerationModelId: string | null;
   rateLimitSwitchDelaySeconds: number;
   accountResetCheckMinutes: number;
 }
@@ -46,6 +56,9 @@ export interface ProviderConfig {
   command?: string;
   args?: string[];
   baseUrl?: string;
+  registryAgentId?: string | null;
+  registryVersion?: string | null;
+  installedToolDir?: string | null;
   autoScanModels: boolean;
   lastScannedAt?: number | null;
   rateLimitSwitchDelaySeconds: number;
@@ -58,6 +71,66 @@ export interface ProviderConfig {
   updatedAt: number;
 }
 
+export type AcpAuthState = 'authenticated' | 'unauthenticated' | 'not_required' | 'unknown';
+
+export interface AcpAuthMethodInfo {
+  id: string;
+  name: string;
+  description?: string | null;
+  type: 'agent' | 'terminal' | 'env_var';
+  args?: string[];
+  env?: Record<string, string>;
+  envVarNames?: string[];
+  link?: string | null;
+  shellCommand?: string | null;
+  isShellFallback?: boolean;
+}
+
+export interface AcpAuthAccountInfo {
+  label: string;
+  description?: string | null;
+  active?: boolean;
+}
+
+export interface AcpAuthFlowState {
+  flowId: string;
+  accountId: string;
+  providerId: string;
+  methodId: string;
+  phase: 'starting' | 'waiting_user' | 'verifying' | 'completed' | 'failed';
+  message?: string;
+  authorizationUrl?: string | null;
+  requiresBrowserConsent?: boolean;
+  needsCallbackRelay?: boolean;
+  needsCodeInput?: boolean;
+  supportsShell?: boolean;
+  defaultShellCommand?: string | null;
+  availableMethods?: AcpAuthMethodInfo[];
+  terminalOutput?: string;
+  elicitationForm?: {
+    elicitationId: string;
+    message: string;
+    fields: Array<{ name: string; title: string; type: string; required?: boolean; secret?: boolean }>;
+  } | null;
+  error?: string | null;
+  expiresAt: number;
+}
+
+export interface AcpRegistryAgent {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  icon?: string;
+  website?: string;
+  repository?: string;
+  authors?: string[];
+  license?: string;
+  distributionKinds: Array<'binary' | 'npx' | 'uvx'>;
+  supportedOnCurrentPlatform: boolean;
+  installedVersion?: string | null;
+}
+
 export type AccountStatus = 'active' | 'rate_limited' | 'cooling_down' | 'disabled';
 
 export interface ProviderAccount {
@@ -65,12 +138,17 @@ export interface ProviderAccount {
   providerId: string;
   label: string;
   priority: number;
+  apiFormat?: ApiFormat | null;
+  baseUrl?: string | null;
   hasApiKey?: boolean;
   apiKeyMasked?: string;
   apiKey?: string;
   env?: Record<string, string>;
   authSubdir?: string;
   status: AccountStatus;
+  authState?: AcpAuthState;
+  authMethods?: AcpAuthMethodInfo[];
+  authAccounts?: AcpAuthAccountInfo[];
   rateLimitedUntil?: number | null;
   lastUsedAt?: number | null;
   lastError?: string | null;
@@ -82,9 +160,14 @@ export interface ModelEntry {
   id: string;
   rawModelId: string;
   providerId: string;
+  accountId?: string | null;
   displayName: string;
   iconKey: ModelIconKey;
   description?: string;
+  systemPrompt?: string | null;
+  temperature?: number | null;
+  thinkingLevels?: ThinkingLevel[] | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
   source: 'manual' | 'scanned';
   enabled: boolean;
   createdAt: number;
@@ -97,6 +180,8 @@ export interface UserModelOption {
   displayName: string;
   iconKey: ModelIconKey;
   description?: string;
+  thinkingLevels?: ThinkingLevel[] | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
 }
 
 export type ContainerLifecycleStatus =
@@ -125,7 +210,18 @@ export interface PortForward {
   publicAccess: boolean;
   shareToken: string;
   status: 'active' | 'stopped';
+  expiresAt?: number | null;
   createdAt: number;
+}
+
+export interface DetectedContainerPort {
+  port: number;
+  address: string;
+  processName: string;
+  isHttp: boolean;
+  title?: string | null;
+  loopbackOnly?: boolean;
+  forwardId?: string | null;
 }
 
 export interface AcpModeOption {
@@ -191,6 +287,11 @@ export interface AcpTraceEntry {
   payload?: unknown;
 }
 
+export type MessageBlock =
+  | { id: string; type: 'thought'; text: string }
+  | { id: string; type: 'text'; text: string }
+  | { id: string; type: 'tool_call'; toolCallId: string };
+
 export interface ChatMessage {
   id: string;
   conversationId: string;
@@ -198,6 +299,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   thought?: string;
+  blocks?: MessageBlock[];
   toolCalls?: ToolCallItem[];
   plan?: PlanEntryItem[];
   permissions?: PermissionRequestItem[];
@@ -216,6 +318,7 @@ export interface Conversation {
   title: string;
   modelEntryId: string;
   permissionPolicy: PermissionPolicy;
+  thinkingLevel?: ThinkingLevel | null;
   acpSessionId?: string | null;
   containerName?: string | null;
   containerStatus: ContainerLifecycleStatus;
@@ -234,6 +337,7 @@ export interface SessionRuntimeState {
   progress?: ContainerProgress | null;
   acpSessionId?: string | null;
   modes?: AcpModeState | null;
+  thinkingLevel?: ThinkingLevel | null;
   availableCommands?: AcpCommandInfo[];
   notice?: string | null;
   error?: string | null;
@@ -258,6 +362,7 @@ export type WsClientMessage =
       content: string;
       modelEntryId: string;
       permissionPolicy?: PermissionPolicy;
+      thinkingLevel?: ThinkingLevel;
     }
   | { type: 'cancel_turn'; conversationId: string }
   | {
@@ -268,6 +373,7 @@ export type WsClientMessage =
       cancelled?: boolean;
     }
   | { type: 'set_mode'; conversationId: string; modeId: string }
+  | { type: 'set_thinking_level'; conversationId: string; thinkingLevel: ThinkingLevel }
   | { type: 'end_chat'; conversationId: string };
 
 export type WsServerMessage =

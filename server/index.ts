@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { existsSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -61,6 +61,28 @@ import { AcpManager, isDockerAvailable } from './acp-manager.js';
 import { cancelApiTurn, runDirectApiTurn } from './api-runner.js';
 import { refreshExpiredRateLimits } from './account-rotator.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
+import { handleEnsembleMcpHttp } from './ensemble-mcp.js';
+import { recordExternalOrigin, setConversationOrigin } from './public-url.js';
+import { maybeGenerateConversationTitle } from './title-generator.js';
+import { closeAllSocketServers, handleGatewayExpress } from './secret-gateway.js';
+import { scanConversationListeningPorts } from './port-scanner.js';
+import {
+  getColoredRegistryIconSvg,
+  installRegistryAgent,
+  isProviderInstalledOrCustom,
+  listRegistryCatalog,
+  uninstallRegistryAgent,
+} from './acp-registry.js';
+import {
+  completeManualAccountAuth,
+  discoverAccountAuth,
+  getAuthFlow,
+  logoutAccountAuth,
+  relayLoopbackOAuthCallback,
+  respondToAuthFlow,
+  startAccountLoginFlow,
+} from './acp-auth.js';
+import { handleAdminAuthShellWs } from './acp-auth-shell.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3001);
@@ -68,16 +90,45 @@ const PORT = Number(process.env.PORT ?? 3001);
 const app = express();
 app.disable('x-powered-by');
 app.use(securityHeaders);
+app.use((req, _res, next) => {
+  recordExternalOrigin(req);
+  next();
+});
 app.use(
   cors({
     origin: true,
     credentials: true,
   })
 );
+// Internal secret-injecting LLM gateway (before express.json so raw streaming bodies pass through untouched)
+app.all('/api/gateway/:token/:upstream', (req, res) => {
+  void handleGatewayExpress(req, res);
+});
+app.all('/api/gateway/:token/:upstream/*splat', (req, res) => {
+  void handleGatewayExpress(req, res);
+});
 app.use(express.json({ limit: '4mb' }));
+
+// Dedicated minimal Express handler for per-container Unix socket IPC (ONLY MCP + Secret Gateway)
+const internalIpcApp = express();
+internalIpcApp.disable('x-powered-by');
+internalIpcApp.all('/api/gateway/:token/:upstream', (req, res) => {
+  void handleGatewayExpress(req, res);
+});
+internalIpcApp.all('/api/gateway/:token/:upstream/*splat', (req, res) => {
+  void handleGatewayExpress(req, res);
+});
+internalIpcApp.use(express.json({ limit: '4mb' }));
+internalIpcApp.all('/api/mcp/ensemble', (req, res) => {
+  void handleEnsembleMcpHttp(req, res, broadcast);
+});
+internalIpcApp.use((_req, res) => {
+  res.status(404).json({ error: 'Not exposed on container IPC' });
+});
 
 const server = createServer(app);
 const wss = new WebSocketServer({ noServer: true });
+const adminAuthShellWss = new WebSocketServer({ noServer: true });
 
 interface WsClientState {
   userId: string;
@@ -100,7 +151,7 @@ function broadcast(conversationId: string, msg: WsServerMessage): void {
   }
 }
 
-const acpManager = new AcpManager(broadcast);
+const acpManager = new AcpManager(broadcast, internalIpcApp);
 acpManager.startReaper();
 
 // Periodic background rate-limit recovery (switches back to Account 1 when limit resets)
@@ -245,6 +296,8 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
     title: typeof req.body?.title === 'string' ? req.body.title : undefined,
     modelEntryId: typeof req.body?.modelEntryId === 'string' ? req.body.modelEntryId : undefined,
     permissionPolicy: req.body?.permissionPolicy,
+    thinkingLevel:
+      req.body?.thinkingLevel !== undefined ? req.body.thinkingLevel : undefined,
     pinned: typeof req.body?.pinned === 'boolean' ? req.body.pinned : undefined,
   });
   if (!updated) {
@@ -297,6 +350,17 @@ app.post('/api/conversations/:id/truncate', requireAuth, (req: AuthedRequest, re
 });
 
 // ---- User Port Forwarding ----
+app.get('/api/conversations/:id/ports/scan', requireAuth, async (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const ports = await scanConversationListeningPorts(conv.id, req.user!.id);
+  res.json({ ports });
+});
+
 app.get('/api/conversations/:id/forwards', requireAuth, (req: AuthedRequest, res) => {
   const convId = String(req.params.id);
   const conv = getUserConversation(convId, req.user!.id);
@@ -408,7 +472,7 @@ app.patch('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
 });
 
 app.get('/api/admin/providers', requireAuth, requireAdmin, (_req, res) => {
-  res.json({ providers: listProviders() });
+  res.json({ providers: listProviders().filter(isProviderInstalledOrCustom) });
 });
 
 app.post('/api/admin/providers', requireAuth, requireAdmin, (req, res) => {
@@ -421,6 +485,14 @@ app.post('/api/admin/providers', requireAuth, requireAdmin, (req, res) => {
     body.id?.trim() ||
     `${body.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${Math.random().toString(36).slice(2, 6)}`;
   const saved = upsertProvider({ ...body, id });
+  if (saved.kind === 'acp' && saved.id !== 'ensemble-sandbox' && listProviderAccounts(saved.id).length === 0) {
+    upsertProviderAccount({
+      id: `acc_${saved.id}_1`,
+      providerId: saved.id,
+      label: 'Primary Account',
+      priority: 1,
+    });
+  }
   res.json({ provider: saved });
 });
 
@@ -470,7 +542,13 @@ app.post('/api/admin/providers/:id/scan', requireAuth, requireAdmin, async (req,
 app.get('/api/admin/accounts', requireAuth, requireAdmin, (req, res) => {
   const providerId = typeof req.query.providerId === 'string' ? req.query.providerId : undefined;
   refreshExpiredRateLimits(providerId);
-  res.json({ accounts: listProviderAccounts(providerId, false) });
+  const installedIds = new Set(
+    listProviders().filter(isProviderInstalledOrCustom).map((p) => p.id)
+  );
+  const accounts = listProviderAccounts(providerId, false).filter((a) =>
+    installedIds.has(a.providerId)
+  );
+  res.json({ accounts });
 });
 
 app.post('/api/admin/accounts', requireAuth, requireAdmin, (req, res) => {
@@ -519,8 +597,148 @@ app.post('/api/admin/accounts/:id/reset', requireAuth, requireAdmin, (req, res) 
   res.json({ account: saved });
 });
 
+app.post('/api/admin/accounts/:id/scan', requireAuth, requireAdmin, async (req, res) => {
+  const result = await acpManager.scanAccountModels(String(req.params.id));
+  res.json(result);
+});
+
 app.delete('/api/admin/accounts/:id', requireAuth, requireAdmin, (req, res) => {
   res.json({ ok: deleteProviderAccount(String(req.params.id)) });
+});
+
+// ---- ACP Registry Icons (same-origin colored SVGs) ----
+app.get('/api/registry/icon/:agentId', async (req, res) => {
+  try {
+    const svg = await getColoredRegistryIconSvg(String(req.params.agentId));
+    if (!svg) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(svg);
+  } catch {
+    res.status(502).end();
+  }
+});
+
+// ---- Admin ACP Registry & Account Auth Flows ----
+app.get('/api/admin/registry', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const agents = await listRegistryCatalog(q);
+    res.json({ agents });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to fetch ACP Registry' });
+  }
+});
+
+app.post('/api/admin/registry/:agentId/install', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const provider = await installRegistryAgent(String(req.params.agentId));
+    let account = listProviderAccounts(provider.id)[0];
+    if (!account) {
+      account = upsertProviderAccount({
+        id: `acc_${provider.id}_1`,
+        providerId: provider.id,
+        label: 'Primary Account',
+        priority: 1,
+      });
+    }
+    try {
+      const discovered = await discoverAccountAuth(account.id);
+      account = discovered.account;
+    } catch {
+      // Initial auth probe is best-effort (agent may require login before responding cleanly)
+    }
+    const scan = await acpManager.scanProviderModels(provider.id).catch(() => ({ added: [] }));
+    res.json({ provider, scannedModels: scan.added.length, account });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Install failed' });
+  }
+});
+
+app.delete('/api/admin/registry/:providerId', requireAuth, requireAdmin, (req, res) => {
+  uninstallRegistryAgent(String(req.params.providerId));
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/accounts/:id/auth/discover', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const result = await discoverAccountAuth(String(req.params.id));
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Auth probe failed' });
+  }
+});
+
+app.post('/api/admin/accounts/:id/auth/login', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const methodId = typeof req.body?.methodId === 'string' ? req.body.methodId : undefined;
+    const flow = await startAccountLoginFlow(String(req.params.id), methodId);
+    res.json({ flow });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to start sign-in' });
+  }
+});
+
+app.get('/api/admin/auth/flows/:flowId', requireAuth, requireAdmin, (req, res) => {
+  const flow = getAuthFlow(String(req.params.flowId));
+  if (!flow) {
+    res.status(404).json({ error: 'Sign-in flow expired or not found' });
+    return;
+  }
+  res.json({ flow });
+});
+
+app.post('/api/admin/auth/flows/:flowId/respond', requireAuth, requireAdmin, async (req, res) => {
+  const flow = await respondToAuthFlow(String(req.params.flowId), {
+    action: req.body?.action === 'decline' ? 'decline' : 'accept',
+    values: req.body?.values,
+    input: typeof req.body?.input === 'string' ? req.body.input : undefined,
+    callbackUrl: typeof req.body?.callbackUrl === 'string' ? req.body.callbackUrl : undefined,
+  });
+  if (!flow) {
+    res.status(404).json({ error: 'Sign-in flow expired or not found' });
+    return;
+  }
+  res.json({ flow });
+});
+
+app.post('/api/admin/accounts/:id/auth/logout', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const account = await logoutAccountAuth(String(req.params.id));
+    res.json({ account });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Logout failed' });
+  }
+});
+
+app.post('/api/admin/accounts/:id/auth/complete-manual', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const account = await completeManualAccountAuth(String(req.params.id));
+    res.json({ account });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save connection' });
+  }
+});
+
+app.post('/api/admin/accounts/:id/auth/relay', requireAuth, requireAdmin, async (req, res) => {
+  const callbackUrl = typeof req.body?.callbackUrl === 'string' ? req.body.callbackUrl.trim() : '';
+  if (!callbackUrl) {
+    res.status(400).json({ error: 'callbackUrl is required' });
+    return;
+  }
+  try {
+    const message = await relayLoopbackOAuthCallback(callbackUrl);
+    if (!message) {
+      res.status(400).json({ error: 'Only http://localhost:... or http://127.0.0.1:... URLs can be relayed' });
+      return;
+    }
+    res.json({ ok: true, message });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Callback relay failed' });
+  }
 });
 
 app.get('/api/admin/models', requireAuth, requireAdmin, (_req, res) => {
@@ -593,9 +811,30 @@ app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
   res.json({ user: updated });
 });
 
+// ---- Built-in Scoped Ensemble MCP Endpoint (HTTP Streamable JSON-RPC) ----
+app.all('/api/mcp/ensemble', (req, res) => {
+  void handleEnsembleMcpHttp(req, res, broadcast);
+});
+
 // ---- Reverse Proxy for Container Port Forwarding ----
 app.all('/p/:forwardId', handleHttpPortProxy);
 app.all('/p/:forwardId/*splat', handleHttpPortProxy);
+
+app.get('/favicon.ico', (_req, res) => {
+  const candidates = [
+    resolve(__dirname, '../../public/icon.svg'),
+    resolve(__dirname, '../public/icon.svg'),
+    resolve(__dirname, '../icon.svg'),
+  ];
+  const iconPath = candidates.find((p) => existsSync(p));
+  if (!iconPath) {
+    res.status(404).end();
+    return;
+  }
+  res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(readFileSync(iconPath, 'utf8'));
+});
 
 // ---- Production Static Assets ----
 if (process.env.NODE_ENV === 'production') {
@@ -620,7 +859,25 @@ server.on('upgrade', (req, socket, head) => {
     handleWsPortProxy(req, socket, head);
     return;
   }
+  if (url.startsWith('/ws/admin/auth-shell')) {
+    const user = authenticateCookieHeader(req.headers.cookie);
+    if (!user) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (user.role !== 'admin') {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    adminAuthShellWss.handleUpgrade(req, socket, head, (ws) => {
+      handleAdminAuthShellWs(req, ws);
+    });
+    return;
+  }
   if (url.startsWith('/ws')) {
+    const origin = recordExternalOrigin(req);
     const user = authenticateCookieHeader(req.headers.cookie);
     if (!user) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -628,14 +885,14 @@ server.on('upgrade', (req, socket, head) => {
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, user);
+      wss.emit('connection', ws, user, origin);
     });
     return;
   }
   socket.destroy();
 });
 
-wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' }) => {
+wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' }, wsOrigin?: string | null) => {
   const clientState: WsClientState = {
     userId: user.id,
     role: user.role,
@@ -655,6 +912,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       const conv = getUserConversation(msg.conversationId, clientState.userId);
       if (!conv) return;
       clientState.conversations.add(conv.id);
+      if (wsOrigin) setConversationOrigin(conv.id, wsOrigin);
       const state = acpManager.getRuntimeState(conv.id);
       if (state) {
         ws.send(JSON.stringify({ type: 'session_state', state } satisfies WsServerMessage));
@@ -684,6 +942,19 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       return;
     }
 
+    if (msg.type === 'set_thinking_level') {
+      const conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) return;
+      const updated = updateConversation(conv.id, clientState.userId, {
+        thinkingLevel: msg.thinkingLevel,
+      });
+      if (updated) {
+        broadcast(conv.id, { type: 'conversation_updated', conversation: updated });
+      }
+      await acpManager.setThinkingLevel(conv.id, msg.thinkingLevel).catch(() => {});
+      return;
+    }
+
     if (msg.type === 'end_chat') {
       const conv = getUserConversation(msg.conversationId, clientState.userId);
       if (!conv) return;
@@ -702,6 +973,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
         });
       }
       clientState.conversations.add(conv.id);
+      if (wsOrigin) setConversationOrigin(conv.id, wsOrigin);
 
       const modelEntry = getModelEntry(msg.modelEntryId);
       const provider = modelEntry ? getProvider(modelEntry.providerId) : null;
@@ -718,6 +990,8 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       }
 
       const permissionPolicy = msg.permissionPolicy || conv.permissionPolicy || 'ask';
+      const thinkingLevel =
+        msg.thinkingLevel ?? conv.thinkingLevel ?? modelEntry.defaultThinkingLevel ?? null;
       const existingMessages = listUserMessages(conv.id, clientState.userId);
       const shouldUpdateTitle = existingMessages.length === 0 || conv.title === 'New chat';
       const autoTitle = shouldUpdateTitle
@@ -728,6 +1002,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
         title: autoTitle,
         modelEntryId: modelEntry.id,
         permissionPolicy,
+        thinkingLevel,
       });
       if (updatedConv) {
         broadcast(conv.id, { type: 'conversation_updated', conversation: updatedConv });
@@ -766,6 +1041,20 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       saveMessage(assistantMsg);
       broadcast(conv.id, { type: 'message_created', message: assistantMsg });
 
+      const triggerTitleGeneration = () => {
+        if (!shouldUpdateTitle || assistantMsg.error || !assistantMsg.content.trim()) return;
+        void maybeGenerateConversationTitle({
+          conversationId: conv!.id,
+          userId: clientState.userId,
+          expectedProvisionalTitle: autoTitle,
+          chatProvider: provider,
+          chatModelEntry: modelEntry,
+          userText: msg.content,
+          assistantText: assistantMsg.content,
+          broadcast,
+        });
+      };
+
       if (provider.kind === 'acp') {
         acpManager
           .runPrompt({
@@ -774,9 +1063,11 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
             provider,
             modelEntry,
             permissionPolicy,
+            thinkingLevel,
             promptText: msg.content,
             assistantMessage: assistantMsg,
           })
+          .then(triggerTitleGeneration)
           .catch((err) => {
             assistantMsg.error = err instanceof Error ? err.message : String(err);
             assistantMsg.isStreaming = false;
@@ -794,9 +1085,10 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
           userId: clientState.userId,
           provider,
           modelEntry,
+          thinkingLevel,
           assistantMessage: assistantMsg,
           broadcast,
-        });
+        }).then(triggerTitleGeneration);
       }
     }
   });
@@ -809,11 +1101,13 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
 process.on('SIGINT', async () => {
   acpManager.stopReaper();
   await acpManager.closeAll();
+  await closeAllSocketServers();
   process.exit(0);
 });
 process.on('SIGTERM', async () => {
   acpManager.stopReaper();
   await acpManager.closeAll();
+  await closeAllSocketServers();
   process.exit(0);
 });
 

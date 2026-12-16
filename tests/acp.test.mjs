@@ -1,22 +1,71 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const tempDataDir = mkdtempSync(join(tmpdir(), 'ensemble-acp-test-'));
 process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 
-const { AcpManager } = await import('../dist/server/acp-manager.js');
+const { AcpManager, mapContainerPathToHost } = await import('../dist/server/acp-manager.js');
 const {
   createConversation,
+  createPortForward,
   createUser,
   db,
+  deleteModelEntry,
+  deleteProvider,
+  deleteProviderAccount,
   deleteUserConversation,
   getModelEntry,
+  getPortForwardById,
   getProvider,
+  getProviderAccount,
+  getSiteSettings,
+  getUserConversation,
+  getUserWorkspaceDir,
+  pruneExpiredPortForwards,
+  saveMessage,
+  updateSiteSettings,
+  upsertModelEntry,
+  upsertProvider,
+  upsertProviderAccount,
 } = await import('../dist/server/db.js');
-const { hashPassword } = await import('../dist/server/auth.js');
+const {
+  buildIsolatedAccountEnv,
+  completeManualAccountAuth,
+  discoverAccountAuth,
+  getAccountCredentialEnvForContainer,
+  getAuthFlow,
+  getServerAuthPresetMethods,
+  logoutAccountAuth,
+  mergeAuthMethods,
+  normalizeAuthMethods,
+  respondToAuthFlow,
+  startAccountLoginFlow,
+} = await import('../dist/server/acp-auth.js');
+const {
+  getColoredRegistryIconSvg,
+  isProviderInstalledOrCustom,
+  listRegistryCatalog,
+} = await import('../dist/server/acp-registry.js');
+const { createMcpSessionToken, hashPassword, verifyMcpSessionToken } = await import('../dist/server/auth.js');
+const { handleEnsembleMcpHttp } = await import('../dist/server/ensemble-mcp.js');
+const {
+  isSystemOrHarnessPort,
+  scanConversationListeningPorts,
+} = await import('../dist/server/port-scanner.js');
+const { resolvePublicBaseUrl, setConversationOrigin } = await import('../dist/server/public-url.js');
+const {
+  maybeGenerateConversationTitle,
+  sanitizeGeneratedTitle,
+} = await import('../dist/server/title-generator.js');
+const {
+  handleGatewayHttp,
+  registerSessionGateway,
+  revokeConversationGateways,
+} = await import('../dist/server/secret-gateway.js');
 
 after(() => {
   db.close();
@@ -82,6 +131,13 @@ test('AcpManager provisions isolated workspace, runs ACP turn, and stops contain
 
     assert.equal(assistantMsg.stopReason, 'end_turn');
     assert.ok(assistantMsg.thought && assistantMsg.thought.length > 0, 'Expected thought chunks');
+    assert.ok(Array.isArray(assistantMsg.blocks) && assistantMsg.blocks.length >= 3, 'Expected interleaved message blocks');
+    const firstToolIdx = assistantMsg.blocks.findIndex((b) => b.type === 'tool_call');
+    const thoughtAfterTool = assistantMsg.blocks.findIndex(
+      (b, idx) => idx > firstToolIdx && b.type === 'thought'
+    );
+    assert.ok(firstToolIdx >= 0, 'Expected tool_call block in timeline');
+    assert.ok(thoughtAfterTool > firstToolIdx, 'Expected thinking block interleaved after/between tool calls');
     assert.ok(assistantMsg.plan && assistantMsg.plan.length === 3, 'Expected 3 plan entries');
     assert.ok(
       assistantMsg.toolCalls?.some((t) => t.name === 'fs/read_text_file' && t.status === 'completed'),
@@ -100,5 +156,967 @@ test('AcpManager provisions isolated workspace, runs ACP turn, and stops contain
     await manager.closeAll();
     deleteUserConversation(convId, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('ACP account discovery, elicitation login flow, and logout work end-to-end', async () => {
+  const account = getProviderAccount('acc-sandbox-primary', true);
+  assert.ok(account, 'Seeded acc-sandbox-primary must exist');
+
+  const env = buildIsolatedAccountEnv(account);
+  assert.ok(env.HOME && env.HOME.includes(account.authSubdir || account.id));
+  assert.ok(env.BROWSER && env.BROWSER.includes('xdg-open'));
+
+  const discovered = await discoverAccountAuth(account.id);
+  assert.equal(discovered.authState, 'authenticated');
+  assert.ok(discovered.authMethods.some((m) => m.id === 'sandbox-oauth'));
+  assert.ok(discovered.authMethods.some((m) => m.id === 'sandbox-terminal'));
+
+  const loggedOut = await logoutAccountAuth(account.id);
+  assert.equal(loggedOut.authState, 'unauthenticated');
+
+  let flow = await startAccountLoginFlow(account.id, 'sandbox-oauth');
+  for (let i = 0; i < 20; i += 1) {
+    flow = getAuthFlow(flow.flowId) || flow;
+    if (flow.phase === 'waiting_user' || flow.phase === 'failed') break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(flow.phase, 'waiting_user');
+  assert.ok(flow.elicitationForm, 'Expected sandbox-oauth to trigger elicitation/create form');
+
+  flow = (await respondToAuthFlow(flow.flowId, {
+    action: 'accept',
+    values: { displayName: 'Unit Test Engineer' },
+  })) || flow;
+
+  for (let i = 0; i < 20; i += 1) {
+    flow = getAuthFlow(flow.flowId) || flow;
+    if (flow.phase === 'completed' || flow.phase === 'failed') break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(flow.phase, 'completed');
+  const refreshed = getProviderAccount(account.id);
+  assert.equal(refreshed?.authState, 'authenticated');
+  assert.equal(refreshed?.authAccounts?.[0]?.label, 'Unit Test Engineer');
+
+  // Seeded ACP harnesses have default OAuth accounts ready without requiring API keys
+  const antigravityAcc = getProviderAccount('acc-antigravity-primary');
+  assert.ok(antigravityAcc, 'Default OAuth account should exist for antigravity-acp');
+  assert.equal(antigravityAcc?.apiKeyMasked, undefined);
+});
+
+test('listRegistryCatalog filters official ACP agents and detects supported platform binaries', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        agents: [
+          {
+            id: 'claude-acp',
+            name: 'Claude Code ACP',
+            version: '1.2.0',
+            description: 'Official Claude Code ACP bridge',
+            license: 'Apache-2.0',
+            distribution: {
+              binary: {
+                'linux-x86_64': { archive: 'https://example.com/claude.tar.gz', cmd: 'claude-acp' },
+                'linux-aarch64': { archive: 'https://example.com/claude-arm.tar.gz', cmd: 'claude-acp' },
+              },
+            },
+          },
+          {
+            id: 'other-agent',
+            name: 'Other Agent',
+            version: '0.1.0',
+            description: 'Another agent',
+            distribution: { npx: { package: 'other-acp' } },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  try {
+    const filtered = await listRegistryCatalog('claude');
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0].id, 'claude-acp');
+    assert.deepEqual(filtered[0].distributionKinds, ['binary']);
+    assert.equal(filtered[0].supportedOnCurrentPlatform, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('discoverAccountAuth and startAccountLoginFlow handle missing ACP binary (ENOENT) without crashing', async () => {
+  const pid = `prov_missing_${Date.now()}`;
+  upsertProvider({
+    id: pid,
+    name: 'Missing Binary ACP',
+    kind: 'acp',
+    command: 'nonexistent-acp-binary-xyz',
+    args: ['acp'],
+  });
+  const acc = upsertProviderAccount({
+    id: `acc_missing_${Date.now()}`,
+    providerId: pid,
+    label: 'Missing Account',
+    priority: 1,
+  });
+
+  try {
+    await assert.rejects(
+      () => discoverAccountAuth(acc.id),
+      /not installed/i
+    );
+
+    // Custom ACP provider defaults cleanly to interactive CLI shell when probe has no standard methods
+    const customFlow = await startAccountLoginFlow(acc.id);
+    assert.equal(customFlow.methodId, 'custom-cli-shell');
+    assert.equal(customFlow.phase, 'waiting_user');
+    assert.equal(customFlow.supportsShell, true);
+    assert.equal(customFlow.defaultShellCommand, 'nonexistent-acp-binary-xyz login');
+
+    // Explicitly invoking a missing binary ACP agent flow fails gracefully without crashing Node
+    upsertProviderAccount({
+      id: acc.id,
+      providerId: pid,
+      label: 'Missing Account',
+      authMethods: [{ id: 'oauth', name: 'OAuth', type: 'agent' }],
+    });
+    const flow = await startAccountLoginFlow(acc.id, 'oauth');
+    await new Promise((r) => setTimeout(r, 100));
+    const latest = getAuthFlow(flow.flowId) || flow;
+    assert.equal(latest.phase, 'failed');
+    assert.match(latest.error || '', /not installed/i);
+  } finally {
+    deleteProviderAccount(acc.id);
+    deleteProvider(pid);
+  }
+});
+
+test('auth-bin xdg-open shim captures OAuth URLs for headless ACP servers', () => {
+  const account = getProviderAccount('acc-sandbox-primary', true);
+  assert.ok(account);
+
+  const captureFile = join(tempDataDir, 'captured-urls.txt');
+  writeFileSync(captureFile, '');
+
+  const env = buildIsolatedAccountEnv(account, {
+    ENSEMBLE_AUTH_URL_FILE: captureFile,
+  });
+  assert.ok(env.BROWSER && env.BROWSER.endsWith('/xdg-open'));
+  assert.ok(env.PATH && env.PATH.includes('auth-bin'));
+
+  execFileSync('xdg-open', ['https://accounts.google.com/o/oauth2/auth?client_id=test'], { env });
+  const recorded = readFileSync(captureFile, 'utf8').trim();
+  assert.equal(recorded, 'https://accounts.google.com/o/oauth2/auth?client_id=test');
+});
+
+test('ensemble MCP server exposes scoped port-forwarder tools and scanConversationListeningPorts finds live server', async () => {
+  const http = await import('node:http');
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<title>Detected Test Web App</title>ok');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  const user = createUser({
+    username: `mcpuser_${Date.now()}`,
+    email: `mcpuser_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const convId = `conv_mcp_${Date.now()}`;
+  createConversation({ id: convId, userId: user.id, title: 'MCP Port Test' });
+
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  try {
+    const scanned = await scanConversationListeningPorts(convId, user.id);
+    const match = scanned.find((p) => p.port === port);
+    assert.ok(match, 'Scanner should detect active HTTP listener');
+    assert.equal(match?.isHttp, true);
+    assert.equal(match?.title, 'Detected Test Web App');
+
+    const token = createMcpSessionToken(convId, user.id);
+    const verified = verifyMcpSessionToken(token);
+    assert.deepEqual(verified, { conversationId: convId, userId: user.id });
+
+    const calls = [];
+    const callMcp = async (rpc) => {
+      let status = 200;
+      let payload = null;
+      const req = {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body: rpc,
+      };
+      const res = {
+        status(code) { status = code; return this; },
+        json(obj) { payload = obj; return this; },
+        end() { return this; },
+      };
+      await handleEnsembleMcpHttp(req, res, (cId, m) => calls.push({ cId, m }));
+      return { status, payload };
+    };
+
+    const listRes = await callMcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    assert.equal(listRes.status, 200);
+    assert.ok(listRes.payload.result.tools.some((t) => t.name === 'expose_port'));
+    assert.ok(listRes.payload.result.tools.some((t) => t.name === 'scan_ports'));
+
+    const exposeRes = await callMcp({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'expose_port', arguments: { port, label: 'MCP Exposed', publicAccess: false } },
+    });
+    const exposedData = JSON.parse(exposeRes.payload.result.content[0].text);
+    assert.equal(exposedData.forward.containerPort, port);
+    assert.ok(exposedData.proxyPath.startsWith('/p/'));
+    assert.ok(calls.some((c) => c.cId === convId && c.m.type === 'forwards_updated'));
+
+    const rmRes = await callMcp({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'remove_port_forward', arguments: { forwardId: exposedData.forward.id } },
+    });
+    const rmData = JSON.parse(rmRes.payload.result.content[0].text);
+    assert.equal(rmData.removed, true);
+  } finally {
+    if (prevDisableDocker === undefined) {
+      delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    } else {
+      process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    }
+    await new Promise((r) => srv.close(r));
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('ACP registry rewrites agent icons to colored same-origin SVGs', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const href = String(url);
+    if (href.endsWith('/registry.json')) {
+      return new Response(
+        JSON.stringify({
+          version: '1.0.0',
+          agents: [
+            {
+              id: 'claude-acp',
+              name: 'Claude Agent',
+              version: '1.0.0',
+              description: 'Claude ACP adapter',
+              icon: 'https://cdn.agentclientprotocol.com/registry/v1/latest/claude-acp.svg',
+              distribution: { npx: { package: '@zed-industries/claude-agent-acp@1.0.0' } },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (href.endsWith('/claude-acp.svg')) {
+      return new Response(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" d="M0 0h16v16z"/></svg>',
+        { status: 200, headers: { 'Content-Type': 'image/svg+xml' } }
+      );
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const catalog = await listRegistryCatalog('', true);
+    const claude = catalog.find((entry) => entry.id === 'claude-acp');
+    assert.ok(claude);
+    assert.equal(claude.icon, '/api/registry/icon/claude-acp');
+
+    const coloredSvg = await getColoredRegistryIconSvg('claude-acp');
+    assert.ok(coloredSvg);
+    assert.match(coloredSvg, /<linearGradient id="acpGrad_/);
+    assert.ok(!coloredSvg.includes('currentColor'));
+    assert.equal(await getColoredRegistryIconSvg('../etc/passwd'), null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('secret-gateway keeps API keys out of container env and injects credentials server-side', async () => {
+  const originalSessionSecret = process.env.ENSEMBLE_SESSION_SECRET;
+  process.env.ENSEMBLE_SESSION_SECRET = 'super-secret-host-key-must-never-leak';
+
+  const saved = upsertProviderAccount({
+    id: `acc_gw_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'Gateway Test',
+    apiKey: 'sk-ant-real-secret-key-12345',
+    env: {
+      OPENAI_API_KEY: 'sk-openai-real-secret-67890',
+      CUSTOM_PROVIDER_SECRET: 'custom-secret-value',
+    },
+  });
+  const account = getProviderAccount(saved.id, true);
+  assert.ok(account);
+
+  try {
+    const isolated = buildIsolatedAccountEnv(account);
+    assert.equal(isolated.ENSEMBLE_SESSION_SECRET, undefined);
+
+    const containerCreds = getAccountCredentialEnvForContainer(account);
+    assert.equal(containerCreds.env.ANTHROPIC_API_KEY, undefined);
+    assert.equal(containerCreds.env.OPENAI_API_KEY, undefined);
+    assert.equal(containerCreds.env.GEMINI_API_KEY, undefined);
+    assert.equal(containerCreds.env.HOME, '/var/lib/ensemble-acp');
+    assert.ok(containerCreds.secretKeys.includes('CUSTOM_PROVIDER_SECRET'));
+    assert.equal(containerCreds.gatewayCreds.anthropicApiKey, 'sk-ant-real-secret-key-12345');
+    assert.equal(containerCreds.gatewayCreds.openaiApiKey, 'sk-openai-real-secret-67890');
+
+    const http = await import('node:http');
+    let seenHeader = '';
+    const upstreamSrv = http.createServer((req, res) => {
+      seenHeader = String(req.headers['x-api-key'] || '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((r) => upstreamSrv.listen(0, '127.0.0.1', r));
+    const uAddr = upstreamSrv.address();
+    const uPort = typeof uAddr === 'object' && uAddr ? uAddr.port : 0;
+
+    const gwToken = registerSessionGateway({
+      conversationId: 'conv_gw_1',
+      userId: 'usr_1',
+      anthropicApiKey: containerCreds.gatewayCreds.anthropicApiKey,
+      anthropicBaseUrl: `http://127.0.0.1:${uPort}`,
+    });
+
+    const gwSrv = http.createServer((req, res) => {
+      void handleGatewayHttp(req, res);
+    });
+    await new Promise((r) => gwSrv.listen(0, '127.0.0.1', r));
+    const gAddr = gwSrv.address();
+    const gPort = typeof gAddr === 'object' && gAddr ? gAddr.port : 0;
+
+    try {
+      const resp = await fetch(`http://127.0.0.1:${gPort}/api/gateway/${gwToken}/anthropic/v1/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': 'ensemble-gw-proxy' },
+        body: JSON.stringify({ model: 'claude' }),
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(seenHeader, 'sk-ant-real-secret-key-12345');
+
+      revokeConversationGateways('conv_gw_1');
+      const afterRevoke = await fetch(
+        `http://127.0.0.1:${gPort}/api/gateway/${gwToken}/anthropic/v1/messages`,
+        { method: 'POST', body: '{}' }
+      );
+      assert.equal(afterRevoke.status, 401);
+    } finally {
+      await new Promise((r) => gwSrv.close(r));
+      await new Promise((r) => upstreamSrv.close(r));
+    }
+  } finally {
+    deleteProviderAccount(account.id);
+    if (originalSessionSecret === undefined) {
+      delete process.env.ENSEMBLE_SESSION_SECRET;
+    } else {
+      process.env.ENSEMBLE_SESSION_SECRET = originalSessionSecret;
+    }
+  }
+});
+
+test('mapContainerPathToHost blocks symlinks and path traversals escaping workspace', () => {
+  const base = mkdtempSync(join(tmpdir(), 'ensemble-ws-sec-'));
+  const workspace = join(base, 'workspace');
+  const outside = join(base, 'outside-secret.txt');
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(outside, 'SECRET_DATA');
+  const safeFile = join(workspace, 'ok.txt');
+  writeFileSync(safeFile, 'ok');
+  const linkPath = join(workspace, 'escape-link.txt');
+  symlinkSync(outside, linkPath);
+
+  try {
+    assert.equal(mapContainerPathToHost('/workspace', workspace, '/workspace/ok.txt'), safeFile);
+    assert.throws(
+      () => mapContainerPathToHost('/workspace', workspace, '/workspace/escape-link.txt'),
+      /escapes isolated workspace/i
+    );
+    assert.throws(
+      () => mapContainerPathToHost('/workspace', workspace, '/workspace/../../outside-secret.txt'),
+      /escapes isolated workspace/i
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('isProviderInstalledOrCustom hides uninstalled built-in ACP placeholders', () => {
+  const claude = getProvider('claude-code-acp');
+  const sandbox = getProvider('ensemble-sandbox');
+  assert.ok(claude);
+  assert.ok(sandbox);
+  assert.equal(isProviderInstalledOrCustom(sandbox), true);
+  assert.equal(isProviderInstalledOrCustom(claude), false);
+  assert.equal(
+    isProviderInstalledOrCustom({ ...claude, registryAgentId: 'claude-acp', registryVersion: '1.0.0' }),
+    true
+  );
+  assert.equal(
+    isProviderInstalledOrCustom({ ...claude, id: 'custom-acp-agent', enabled: false }),
+    true
+  );
+});
+
+test('Ensemble built-in harness supports multiple API URLs/keys, model scanning, and workspace tool calls', async () => {
+  assert.equal(getProvider('openai-api'), null);
+  const ensembleProvider = getProvider('ensemble-sandbox');
+  assert.equal(ensembleProvider?.name, 'Ensemble');
+
+  const http = await import('node:http');
+  let sawAuthHeader = '';
+  let roundCount = 0;
+
+  // Mock OpenAI-compatible LLM server with /v1/models and streaming tool call -> final response
+  const mockOpenAi = http.createServer(async (req, res) => {
+    if (req.url === '/v1/models' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'gpt-4o-ensemble-test' }] }));
+      return;
+    }
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      sawAuthHeader = String(req.headers.authorization || '');
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      roundCount += 1;
+
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (roundCount === 1) {
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  reasoning_content: 'Creating hello.txt in workspace. ',
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'tc_write_1',
+                      function: {
+                        name: 'write_file',
+                        arguments: JSON.stringify({ path: 'hello.txt', content: 'from-ensemble-harness' }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          })}\n\n`
+        );
+      } else {
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: 'Done writing hello.txt.' } }],
+          })}\n\n`
+        );
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  // Mock Anthropic API server for multi-API verification
+  const mockAnthropic = http.createServer((req, res) => {
+    if (req.url === '/v1/models' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'claude-sonnet-test', display_name: 'Claude Sonnet Test' }] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockOpenAi.listen(0, '127.0.0.1', r));
+  await new Promise((r) => mockAnthropic.listen(0, '127.0.0.1', r));
+  const oaiPort = mockOpenAi.address().port;
+  const antPort = mockAnthropic.address().port;
+
+  // Start local gateway HTTP listener matching PORT for non-Docker test execution
+  const gwSrv = http.createServer((req, res) => {
+    void handleGatewayHttp(req, res);
+  });
+  await new Promise((r) => gwSrv.listen(0, '127.0.0.1', r));
+  const gwPort = gwSrv.address().port;
+  const prevPort = process.env.PORT;
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.PORT = String(gwPort);
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  const accOpenAi = upsertProviderAccount({
+    id: `acc_ens_oai_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'OpenAI Test Endpoint',
+    priority: 1,
+    apiFormat: 'openai-compatible',
+    baseUrl: `http://127.0.0.1:${oaiPort}/v1`,
+    apiKey: 'sk-ensemble-test-key',
+    authState: 'not_required',
+  });
+  const accAnthropic = upsertProviderAccount({
+    id: `acc_ens_ant_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'Anthropic Test Endpoint',
+    priority: 2,
+    apiFormat: 'anthropic',
+    baseUrl: `http://127.0.0.1:${antPort}`,
+    apiKey: 'sk-ant-test-key',
+    authState: 'not_required',
+  });
+
+  const user = createUser({
+    username: `ensuser_${Date.now()}`,
+    email: `ensuser_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const convId = `conv_ens_${Date.now()}`;
+  const events = [];
+  const manager = new AcpManager((_cId, msg) => events.push(msg));
+
+  let scannedOpenAi = [];
+  let scannedAnthropic = [];
+  try {
+    const scan1 = await manager.scanAccountModels(accOpenAi.id);
+    assert.equal(scan1.error, undefined);
+    scannedOpenAi = scan1.added;
+    assert.equal(scannedOpenAi.length, 1);
+    assert.equal(scannedOpenAi[0].accountId, accOpenAi.id);
+
+    const scan2 = await manager.scanAccountModels(accAnthropic.id);
+    assert.equal(scan2.error, undefined);
+    scannedAnthropic = scan2.added;
+    assert.equal(scannedAnthropic.length, 1);
+    assert.equal(scannedAnthropic[0].accountId, accAnthropic.id);
+
+    createConversation({
+      id: convId,
+      userId: user.id,
+      title: 'Ensemble Multi-API Turn',
+      modelEntryId: scannedOpenAi[0].id,
+      permissionPolicy: 'auto-all',
+    });
+
+    const assistantMsg = {
+      id: `msg_ens_${Date.now()}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      blocks: [],
+      isStreaming: true,
+      createdAt: Date.now(),
+    };
+
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider: ensembleProvider,
+      modelEntry: scannedOpenAi[0],
+      permissionPolicy: 'auto-all',
+      thinkingLevel: 'high',
+      promptText: 'Write hello.txt',
+      assistantMessage: assistantMsg,
+    });
+
+    assert.equal(sawAuthHeader, 'Bearer sk-ensemble-test-key');
+    assert.equal(assistantMsg.error, undefined);
+    assert.match(assistantMsg.content, /Done writing hello\.txt/);
+    assert.match(assistantMsg.thought || '', /Creating hello\.txt/);
+    assert.equal(
+      readFileSync(join(getUserWorkspaceDir(user.id, convId), 'hello.txt'), 'utf8'),
+      'from-ensemble-harness'
+    );
+  } finally {
+    await manager.closeAll();
+    if (prevPort === undefined) delete process.env.PORT;
+    else process.env.PORT = prevPort;
+    if (prevDisableDocker === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    for (const m of [...scannedOpenAi, ...scannedAnthropic]) deleteModelEntry(m.id);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    deleteProviderAccount(accOpenAi.id);
+    deleteProviderAccount(accAnthropic.id);
+    await new Promise((r) => gwSrv.close(r));
+    await new Promise((r) => mockOpenAi.close(r));
+    await new Promise((r) => mockAnthropic.close(r));
+  }
+});
+
+test('normalizeAuthMethods, server auth presets, and completeManualAccountAuth support exact ACP & custom servers', async () => {
+  const normalized = normalizeAuthMethods([
+    { id: 'chat-gpt', name: 'Use ChatGPT to authenticate' },
+    {
+      id: 'api-key',
+      name: 'OpenAI API Key',
+      _meta: { 'api-key': { provider: 'openai' } },
+    },
+    { id: 'gemini-api-key', name: 'Gemini API key' },
+    {
+      id: 'claude-terminal',
+      name: 'Claude CLI Login',
+      _meta: { 'terminal-auth': { command: 'claude', args: ['auth', 'login'] } },
+    },
+  ]);
+
+  assert.equal(normalized.length, 4);
+  assert.equal(normalized[0].type, 'agent');
+  assert.equal(normalized[1].type, 'env_var');
+  assert.deepEqual(normalized[1].envVarNames, ['OPENAI_API_KEY']);
+  assert.equal(normalized[2].type, 'env_var');
+  assert.deepEqual(normalized[2].envVarNames, ['GEMINI_API_KEY']);
+  assert.equal(normalized[3].type, 'terminal');
+  assert.equal(normalized[3].shellCommand, 'claude auth login');
+
+  const codexProvider = getProvider('codex-acp');
+  assert.ok(codexProvider);
+  const codexMethods = mergeAuthMethods(normalized.slice(0, 2), codexProvider);
+  assert.ok(codexMethods.some((m) => m.id === 'codex-device-auth' && m.isShellFallback));
+  assert.ok(codexMethods.some((m) => m.id === 'custom-cli-shell' && m.isShellFallback));
+
+  const customPid = `prov_custom_${Date.now()}`;
+  const customProv = upsertProvider({
+    id: customPid,
+    name: 'My Custom ACP',
+    kind: 'acp',
+    command: '/usr/local/bin/my-agent',
+    args: ['--acp'],
+  });
+  const presets = getServerAuthPresetMethods(customProv);
+  assert.equal(presets.length, 1);
+  assert.equal(presets[0].id, 'custom-cli-shell');
+  assert.equal(presets[0].shellCommand, '/usr/local/bin/my-agent login');
+
+  const customAcc = upsertProviderAccount({
+    id: `acc_custom_${Date.now()}`,
+    providerId: customPid,
+    label: 'Custom Shell Account',
+    priority: 1,
+  });
+
+  try {
+    const saved = await completeManualAccountAuth(customAcc.id);
+    assert.equal(saved.authState, 'authenticated');
+    assert.equal(saved.status, 'active');
+  } finally {
+    deleteProviderAccount(customAcc.id);
+    deleteProvider(customPid);
+  }
+});
+
+test('system/harness ports are filtered, public URL resolves for exposed ports with 6h TTL, and title generation works with default or admin-chosen model', async () => {
+  // 1. Port filtering
+  assert.equal(isSystemOrHarnessPort(18080, 'node', 'node /opt/acp-sandbox/container-init.js'), true);
+  assert.equal(isSystemOrHarnessPort(43210, 'node', 'node /opt/acp-tools/codex-acp/dist/index.js'), true);
+  assert.equal(isSystemOrHarnessPort(49100, 'agy', 'antigravity --acp'), true);
+  assert.equal(isSystemOrHarnessPort(22, 'sshd', '/usr/sbin/sshd -D'), true);
+  assert.equal(isSystemOrHarnessPort(4173, 'node', 'node /workspace/server.js'), false);
+  assert.equal(isSystemOrHarnessPort(8000, 'python3', 'python3 -m http.server 8000'), false);
+
+  // 2. Public URL resolution + 6h port forward expiration
+  const prevSettings = getSiteSettings();
+  const user = createUser({
+    username: `urltest_${Date.now()}`,
+    email: `urltest_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const conv = createConversation({
+    id: `conv_url_${Date.now()}`,
+    userId: user.id,
+    modelEntryId: 'model-ensemble-sandbox-pro',
+    title: 'New chat',
+  });
+  setConversationOrigin(conv.id, 'https://ensemble.example.test');
+  assert.equal(resolvePublicBaseUrl(conv.id), 'https://ensemble.example.test');
+
+  updateSiteSettings({ publicBaseUrl: 'https://custom.ensemble.dev/' });
+  assert.equal(resolvePublicBaseUrl(conv.id), 'https://custom.ensemble.dev');
+
+  const pf = createPortForward({
+    userId: user.id,
+    conversationId: conv.id,
+    containerName: '',
+    containerPort: 5173,
+    label: 'Vite',
+    publicAccess: true,
+  });
+  assert.ok(pf.expiresAt && pf.expiresAt > Date.now() + 5 * 3_600_000, 'Default ~6h TTL expected');
+  // Simulate expiration past deadline
+  db.prepare('UPDATE port_forwards SET expires_at = ? WHERE id = ?').run(Date.now() - 1000, pf.id);
+  assert.equal(pruneExpiredPortForwards(), 1);
+  assert.equal(getPortForwardById(pf.id), null);
+
+  // 3. Title generation (default chat model vs admin chosen model)
+  assert.equal(sanitizeGeneratedTitle('  "Build REST API!"  ', 'fallback'), 'Build REST API');
+  const http = await import('node:http');
+  let usedModel = '';
+  const titleSrv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString(); });
+    req.on('end', () => {
+      try {
+        usedModel = JSON.parse(body).model || '';
+      } catch {}
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'Interactive Weather Dashboard' } }] }));
+    });
+  });
+  await new Promise((r) => titleSrv.listen(0, '127.0.0.1', r));
+  const addr = titleSrv.address();
+  const titlePort = typeof addr === 'object' && addr ? addr.port : 0;
+
+  const ensembleProv = getProvider('ensemble-sandbox');
+  assert.ok(ensembleProv);
+  const titleAcc = upsertProviderAccount({
+    id: `acc_title_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'Title API',
+    priority: 9,
+    apiFormat: 'openai-compatible',
+    baseUrl: `http://127.0.0.1:${titlePort}/v1`,
+    apiKey: 'sk-title',
+    authState: 'not_required',
+  });
+  const chatModel = upsertModelEntry({
+    id: `m_chat_${Date.now()}`,
+    rawModelId: 'chat-main-model',
+    providerId: 'ensemble-sandbox',
+    accountId: titleAcc.id,
+    displayName: 'Chat Main',
+    iconKey: 'openai',
+    source: 'manual',
+    enabled: true,
+  });
+  const adminTitleModel = upsertModelEntry({
+    id: `m_title_${Date.now()}`,
+    rawModelId: 'fast-title-model',
+    providerId: 'ensemble-sandbox',
+    accountId: titleAcc.id,
+    displayName: 'Fast Title Model',
+    iconKey: 'gemini',
+    source: 'manual',
+    enabled: true,
+  });
+
+  const emitted = [];
+  const captureBroadcast = (_cid, msg) => emitted.push(msg);
+
+  try {
+    updateSiteSettings({ titleGenerationEnabled: true, titleGenerationModelId: null });
+    const title1 = await maybeGenerateConversationTitle({
+      conversationId: conv.id,
+      userId: user.id,
+      expectedProvisionalTitle: 'New chat',
+      chatProvider: ensembleProv,
+      chatModelEntry: chatModel,
+      userText: 'Build me a live weather dashboard in React',
+      assistantText: 'Sure! Here is a React weather dashboard component...',
+      broadcast: captureBroadcast,
+    });
+    assert.equal(usedModel, 'chat-main-model');
+    assert.equal(title1, 'Interactive Weather Dashboard');
+    assert.equal(getUserConversation(conv.id, user.id)?.title, 'Interactive Weather Dashboard');
+    assert.ok(emitted.some((m) => m.type === 'conversation_updated'));
+
+    // Now test Admin-chosen single model for title generation on a fresh conversation
+    const conv2 = createConversation({
+      id: `conv_url2_${Date.now()}`,
+      userId: user.id,
+      modelEntryId: chatModel.id,
+      title: 'New chat',
+    });
+    updateSiteSettings({ titleGenerationEnabled: true, titleGenerationModelId: adminTitleModel.id });
+    const title2 = await maybeGenerateConversationTitle({
+      conversationId: conv2.id,
+      userId: user.id,
+      expectedProvisionalTitle: 'New chat',
+      chatProvider: ensembleProv,
+      chatModelEntry: chatModel,
+      userText: 'Build me a weather app',
+      assistantText: 'Created the weather app...',
+      broadcast: captureBroadcast,
+    });
+    assert.equal(usedModel, 'fast-title-model');
+    assert.equal(title2, 'Interactive Weather Dashboard');
+    deleteUserConversation(conv2.id, user.id);
+  } finally {
+    updateSiteSettings({
+      publicBaseUrl: prevSettings.publicBaseUrl,
+      portForwardRetentionHours: prevSettings.portForwardRetentionHours,
+      titleGenerationEnabled: prevSettings.titleGenerationEnabled,
+      titleGenerationModelId: prevSettings.titleGenerationModelId,
+    });
+    deleteModelEntry(chatModel.id);
+    deleteModelEntry(adminTitleModel.id);
+    deleteProviderAccount(titleAcc.id);
+    deleteUserConversation(conv.id, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    await new Promise((r) => titleSrv.close(r));
+  }
+});
+
+test('AcpManager restores prior conversation history when resuming an ended chat session', async () => {
+  const http = await import('node:http');
+  const prevPort = process.env.PORT;
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  const seenBodies = [];
+  const mockUpstream = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString(); });
+    req.on('end', () => {
+      try {
+        seenBodies.push(JSON.parse(body));
+      } catch {}
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Your secret code is 42.' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+  await new Promise((r) => mockUpstream.listen(0, '127.0.0.1', r));
+  const upAddr = mockUpstream.address();
+  const upPort = typeof upAddr === 'object' && upAddr ? upAddr.port : 0;
+
+  const { handleGatewayHttp } = await import('../dist/server/secret-gateway.js');
+  const gwSrv = http.createServer((req, res) => {
+    void handleGatewayHttp(req, res);
+  });
+  await new Promise((r) => gwSrv.listen(0, '127.0.0.1', r));
+  const gwAddr = gwSrv.address();
+  const gwPort = typeof gwAddr === 'object' && gwAddr ? gwAddr.port : 0;
+  process.env.PORT = String(gwPort);
+
+  const user = createUser({
+    username: `resumetest_${Date.now()}`,
+    email: `resumetest_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const ensembleProv = getProvider('ensemble-sandbox');
+  assert.ok(ensembleProv);
+  const acc = upsertProviderAccount({
+    id: `acc_resume_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'Resume API',
+    priority: 1,
+    apiFormat: 'openai-compatible',
+    baseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKey: 'sk-resume-key',
+    authState: 'not_required',
+  });
+  const model = upsertModelEntry({
+    id: `m_resume_${Date.now()}`,
+    rawModelId: 'resume-model',
+    providerId: 'ensemble-sandbox',
+    accountId: acc.id,
+    displayName: 'Resume Model',
+    iconKey: 'openai',
+    source: 'manual',
+    enabled: true,
+  });
+  const convId = `conv_resume_${Date.now()}`;
+  createConversation({
+    id: convId,
+    userId: user.id,
+    modelEntryId: model.id,
+    title: 'Resume Test',
+  });
+
+  // Simulate prior turns saved in SQLite before container/session stopped
+  const t0 = Date.now() - 10_000;
+  saveMessage({
+    id: `msg_u_prev_${t0}`,
+    conversationId: convId,
+    userId: user.id,
+    role: 'user',
+    content: 'Remember my secret code is 42.',
+    createdAt: t0,
+  });
+  saveMessage({
+    id: `msg_a_prev_${t0}`,
+    conversationId: convId,
+    userId: user.id,
+    role: 'assistant',
+    content: 'Got it, I will remember 42.',
+    createdAt: t0 + 1,
+  });
+
+  const manager = new AcpManager(() => {});
+  try {
+    const t1 = Date.now();
+    saveMessage({
+      id: `msg_u_cur_${t1}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'user',
+      content: 'What was my secret code?',
+      createdAt: t1,
+    });
+    const assistantMsg = {
+      id: `msg_a_cur_${t1}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      permissions: [],
+      trace: [],
+      blocks: [],
+      isStreaming: true,
+      createdAt: t1 + 1,
+    };
+
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider: ensembleProv,
+      modelEntry: model,
+      permissionPolicy: 'auto-all',
+      promptText: 'What was my secret code?',
+      assistantMessage: assistantMsg,
+    });
+
+    assert.equal(seenBodies.length, 1);
+    const sentMessages = seenBodies[0].messages;
+    assert.ok(sentMessages.some((m) => m.role === 'user' && m.content.includes('secret code is 42')));
+    assert.ok(sentMessages.some((m) => m.role === 'assistant' && m.content.includes('remember 42')));
+    assert.ok(sentMessages.some((m) => m.role === 'user' && m.content === 'What was my secret code?'));
+  } finally {
+    await manager.closeAll();
+    if (prevPort === undefined) delete process.env.PORT;
+    else process.env.PORT = prevPort;
+    if (prevDisableDocker === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    deleteModelEntry(model.id);
+    deleteProviderAccount(acc.id);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    await new Promise((r) => gwSrv.close(r));
+    await new Promise((r) => mockUpstream.close(r));
   }
 });

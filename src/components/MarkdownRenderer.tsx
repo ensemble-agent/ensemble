@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import { Check, Copy } from 'lucide-react';
+import { copyToClipboard } from '../lib/clipboard';
 
 interface CodeBlockProps {
   className?: string;
@@ -26,7 +27,8 @@ function CodeBlock({ className, children }: CodeBlockProps) {
   const rawCode = extractText(children).replace(/\n$/, '');
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(rawCode);
+    const ok = await copyToClipboard(rawCode);
+    if (!ok) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 1600);
   };

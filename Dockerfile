@@ -12,6 +12,11 @@ COPY src ./src
 RUN npm run build
 
 FROM node:24-bookworm-slim AS runner
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    tar \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY package.json package-lock.json ./

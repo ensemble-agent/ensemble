@@ -2,23 +2,33 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowUp,
+  Check,
+  Copy,
+  ExternalLink,
   FileSearch,
   Globe,
   ListChecks,
+  Moon,
+  Network,
   PanelLeft,
   Power,
+  Settings,
   Shield,
   ShieldCheck,
   Square,
   SquarePen,
+  Sun,
+  X,
 } from 'lucide-react';
 import type {
   ChatMessage,
   ContainerProgress as ContainerProgressType,
   Conversation,
+  MessageBlock,
   PermissionPolicy,
   PortForward,
   SessionRuntimeState,
+  ThinkingLevel,
   UserModelOption,
   UserPublic,
   WsClientMessage,
@@ -45,6 +55,8 @@ import { AuthView } from './components/AuthView';
 import { ContainerProgress } from './components/ContainerProgress';
 import { PortForwardPopover } from './components/PortForwardPopover';
 import { AdminPanel } from './components/AdminPanel';
+import { ModelIcon } from './components/ModelIcon';
+import { copyToClipboard } from './lib/clipboard';
 
 const STARTER_CHIPS = [
   {
@@ -89,12 +101,18 @@ export function App() {
   const [containerProgress, setContainerProgress] = useState<ContainerProgressType | null>(null);
 
   const [selectedModelId, setSelectedModelId] = useState<string>('model-ensemble-sandbox-pro');
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel | null>(null);
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('ask');
 
   const [input, setInput] = useState('');
+  const swipeStartRef = useRef<{ x: number; y: number; ignored: boolean } | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
+  const [portNotification, setPortNotification] = useState<PortForward | null>(null);
+  const [copiedToastId, setCopiedToastId] = useState<string | null>(null);
+  const knownForwardIdsRef = useRef<Set<string>>(new Set());
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeIdRef = useRef<string>('');
@@ -133,19 +151,42 @@ export function App() {
     setAuthChecked(true);
   }, []);
 
+  const syncForwardsWithNotification = useCallback((nextForwards: PortForward[], notifyNew: boolean) => {
+    if (notifyNew) {
+      const newlyAdded = nextForwards.find(
+        (f) => f.status === 'active' && !knownForwardIdsRef.current.has(f.id)
+      );
+      if (newlyAdded) {
+        setPortNotification(newlyAdded);
+      }
+    }
+    knownForwardIdsRef.current = new Set(nextForwards.map((f) => f.id));
+    setForwards(nextForwards);
+  }, []);
+
+  useEffect(() => {
+    if (!portNotification) return;
+    const timer = window.setTimeout(() => {
+      setPortNotification((cur) => (cur?.id === portNotification.id ? null : cur));
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [portNotification]);
+
   const openConversation = useCallback(
     async (convId: string) => {
       setActiveId(convId);
       setContainerProgress(null);
+      setPortNotification(null);
       sendWs({ type: 'subscribe', conversationId: convId });
       const detail = await fetchConversationDetail(convId);
       setMessages(detail.messages);
-      setForwards(detail.forwards);
+      syncForwardsWithNotification(detail.forwards, false);
       setRuntimeState(detail.runtimeState);
       setSelectedModelId(detail.conversation.modelEntryId);
       setPermissionPolicy(detail.conversation.permissionPolicy);
+      setThinkingLevel(detail.conversation.thinkingLevel ?? null);
     },
-    [sendWs]
+    [sendWs, syncForwardsWithNotification]
   );
 
   useEffect(() => {
@@ -228,7 +269,7 @@ export function App() {
 
         if (msg.type === 'forwards_updated') {
           if (msg.conversationId === activeIdRef.current) {
-            setForwards(msg.forwards);
+            syncForwardsWithNotification(msg.forwards, true);
           }
           return;
         }
@@ -254,10 +295,22 @@ export function App() {
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== msg.messageId) return m;
-              if (msg.deltaType === 'thought') {
-                return { ...m, thought: (m.thought ?? '') + msg.delta };
+              const blocks: MessageBlock[] = m.blocks ? [...m.blocks] : [];
+              const blockType = msg.deltaType === 'thought' ? 'thought' : 'text';
+              const last = blocks[blocks.length - 1];
+              if (last && (last.type === 'thought' || last.type === 'text') && last.type === blockType) {
+                blocks[blocks.length - 1] = { ...last, text: last.text + msg.delta };
+              } else {
+                blocks.push({
+                  id: `blk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                  type: blockType,
+                  text: msg.delta,
+                });
               }
-              return { ...m, content: m.content + msg.delta };
+              if (msg.deltaType === 'thought') {
+                return { ...m, thought: (m.thought ?? '') + msg.delta, blocks };
+              }
+              return { ...m, content: m.content + msg.delta, blocks };
             })
           );
           return;
@@ -272,7 +325,15 @@ export function App() {
               const idx = list.findIndex((t) => t.toolCallId === msg.toolCall.toolCallId);
               if (idx >= 0) list[idx] = msg.toolCall;
               else list.push(msg.toolCall);
-              return { ...m, toolCalls: list };
+              const blocks: MessageBlock[] = m.blocks ? [...m.blocks] : [];
+              if (!blocks.some((b) => b.type === 'tool_call' && b.toolCallId === msg.toolCall.toolCallId)) {
+                blocks.push({
+                  id: `blk_tc_${msg.toolCall.toolCallId}`,
+                  type: 'tool_call',
+                  toolCallId: msg.toolCall.toolCallId,
+                });
+              }
+              return { ...m, toolCalls: list, blocks };
             })
           );
           return;
@@ -371,6 +432,11 @@ export function App() {
     [conversations, activeId]
   );
 
+  useEffect(() => {
+    const t = activeConversation?.title?.trim();
+    document.title = t && t !== 'New chat' ? `${t} — Ensemble` : 'Ensemble';
+  }, [activeConversation?.title]);
+
   const isStreaming = useMemo(
     () => messages.some((m) => m.isStreaming) || runtimeState?.status === 'streaming',
     [messages, runtimeState?.status]
@@ -412,8 +478,26 @@ export function App() {
 
   const handleSelectModel = async (model: UserModelOption) => {
     setSelectedModelId(model.id);
+    const supported = model.thinkingLevels ?? [];
+    const nextThinking =
+      thinkingLevel && supported.includes(thinkingLevel)
+        ? thinkingLevel
+        : model.defaultThinkingLevel ?? supported[0] ?? null;
+    setThinkingLevel(nextThinking);
     if (activeId) {
-      await patchConversation(activeId, { modelEntryId: model.id });
+      const updated = await patchConversation(activeId, {
+        modelEntryId: model.id,
+        thinkingLevel: nextThinking,
+      });
+      setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+    }
+  };
+
+  const handleSelectThinkingLevel = async (level: ThinkingLevel) => {
+    setThinkingLevel(level);
+    if (activeId) {
+      sendWs({ type: 'set_thinking_level', conversationId: activeId, thinkingLevel: level });
+      await patchConversation(activeId, { thinkingLevel: level });
     }
   };
 
@@ -436,6 +520,7 @@ export function App() {
       content: trimmed,
       modelEntryId: selectedModelId,
       permissionPolicy,
+      thinkingLevel: thinkingLevel ?? undefined,
     });
   };
 
@@ -465,8 +550,9 @@ export function App() {
 
   if (!authChecked) {
     return (
-      <div className="flex h-dvh w-full items-center justify-center bg-[var(--cgpt-bg)] text-sm text-[var(--cgpt-text-muted)]">
-        Loading Ensemble...
+      <div className="flex h-dvh w-full flex-col items-center justify-center gap-3 bg-[var(--cgpt-bg)] text-sm text-[var(--cgpt-text-muted)]">
+        <ModelIcon iconKey="ensemble" className="h-8 w-8 animate-pulse" />
+        <span>Loading Ensemble...</span>
       </div>
     );
   }
@@ -490,11 +576,7 @@ export function App() {
     runtimeState?.containerStatus === 'ready';
 
   const composerElement = (
-    <motion.div
-      layoutId="chatgptComposer"
-      transition={{ type: 'spring', stiffness: 360, damping: 34 }}
-      className="relative mx-auto w-full max-w-[48rem]"
-    >
+    <div className="relative mx-auto w-full max-w-[48rem]">
       <AnimatePresence>
         {slashSuggestions.length > 0 && (
           <motion.div
@@ -502,7 +584,7 @@ export function App() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 4, scale: 0.98 }}
             transition={{ type: 'spring', stiffness: 440, damping: 34 }}
-            className="mb-2 overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-xl"
+            className="absolute inset-x-0 bottom-full z-30 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-xl"
           >
             {slashSuggestions.map((cmd) => (
               <button
@@ -533,7 +615,7 @@ export function App() {
             e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
               e.preventDefault();
               sendPrompt(input);
             }
@@ -634,7 +716,7 @@ export function App() {
           )}
         </div>
       </div>
-    </motion.div>
+    </div>
   );
 
   return (
@@ -642,6 +724,7 @@ export function App() {
       <Sidebar
         open={sidebarOpen}
         user={user}
+        models={models}
         conversations={conversations}
         activeConversationId={activeId}
         darkMode={darkMode}
@@ -657,6 +740,7 @@ export function App() {
         }}
         onTogglePin={handleTogglePin}
         onOpenAdmin={() => setAdminOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
         onLogout={async () => {
           await logoutAccount();
           setUser(null);
@@ -666,35 +750,71 @@ export function App() {
         onClose={() => setSidebarOpen(false)}
       />
 
-      <main className="relative flex min-w-0 flex-1 flex-col bg-[var(--cgpt-bg)]">
+      <main
+        onTouchStart={(e) => {
+          if (e.touches.length !== 1) return;
+          const t = e.touches[0];
+          const target = e.target as HTMLElement | null;
+          const ignored = Boolean(target?.closest('pre, table, input, textarea, [data-no-swipe]'));
+          swipeStartRef.current = { x: t.clientX, y: t.clientY, ignored };
+        }}
+        onTouchEnd={(e) => {
+          const start = swipeStartRef.current;
+          swipeStartRef.current = null;
+          if (!start || start.ignored || e.changedTouches.length !== 1) return;
+          const t = e.changedTouches[0];
+          const dx = t.clientX - start.x;
+          const dy = t.clientY - start.y;
+          if (Math.abs(dx) < Math.abs(dy) * 1.25) return;
+          if (!sidebarOpen && dx > 48 && (start.x <= 80 || dx > 84)) {
+            setSidebarOpen(true);
+          } else if (sidebarOpen && dx < -48) {
+            setSidebarOpen(false);
+          }
+        }}
+        className="touch-pan-y relative flex min-w-0 flex-1 flex-col bg-[var(--cgpt-bg)]"
+      >
         {/* Minimal ChatGPT Top Bar */}
         <header className="relative z-20 flex min-h-14 shrink-0 items-center justify-between gap-1 px-2 pt-[env(safe-area-inset-top)] sm:px-3">
           <div className="flex min-w-0 items-center gap-0.5 sm:gap-1">
-            {!sidebarOpen && (
-              <div className="flex shrink-0 items-center gap-0.5">
-                <button
-                  type="button"
-                  onClick={() => setSidebarOpen(true)}
-                  aria-label="Open sidebar"
-                  className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
+            <AnimatePresence initial={false}>
+              {!sidebarOpen && (
+                <motion.div
+                  key="header-sidebar-controls"
+                  initial={{ width: 0, opacity: 0 }}
+                  animate={{ width: 'auto', opacity: 1 }}
+                  exit={{ width: 0, opacity: 0 }}
+                  transition={{ type: 'spring', stiffness: 400, damping: 38 }}
+                  className="flex shrink-0 items-center overflow-hidden"
                 >
-                  <PanelLeft className="h-5 w-5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleNewChat}
-                  aria-label="New chat"
-                  className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
-                >
-                  <SquarePen className="h-[18px] w-[18px]" />
-                </button>
-              </div>
-            )}
+                  <div className="flex shrink-0 items-center gap-0.5 pr-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setSidebarOpen(true)}
+                      aria-label="Open sidebar"
+                      className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
+                    >
+                      <PanelLeft className="h-5 w-5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleNewChat}
+                      aria-label="New chat"
+                      className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
+                    >
+                      <SquarePen className="h-[18px] w-[18px]" />
+                    </button>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             <ModelPicker
               models={models}
               selectedModelId={selectedModelId}
+              thinkingLevel={thinkingLevel}
               onSelectModel={handleSelectModel}
+              onSelectThinkingLevel={handleSelectThinkingLevel}
             />
           </div>
 
@@ -704,7 +824,7 @@ export function App() {
                 conversationId={activeId}
                 enabled={portForwardingEnabled}
                 forwards={forwards}
-                onForwardsChange={setForwards}
+                onForwardsChange={(next) => syncForwardsWithNotification(next, true)}
               />
             )}
 
@@ -716,18 +836,6 @@ export function App() {
               >
                 <Power className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">End chat</span>
-              </button>
-            )}
-
-            {user.role === 'admin' && (
-              <button
-                type="button"
-                onClick={() => setAdminOpen(true)}
-                aria-label="Open Admin Panel"
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
-              >
-                <ShieldCheck className="h-4 w-4 text-emerald-500" />
-                <span className="hidden md:inline">Admin</span>
               </button>
             )}
           </div>
@@ -749,48 +857,31 @@ export function App() {
           </div>
         )}
 
-        {isEmpty ? (
-          <div className="flex flex-1 flex-col items-center justify-center px-3 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16">
-            <motion.div
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-              className="w-full max-w-[48rem]"
-            >
-              <h1 className="mb-5 text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:mb-7 sm:text-[32px]">
+        {/* Single persistent flex column so the composer smoothly slides UP from bottom to center on New Chat */}
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div
+            className={`min-h-0 flex-1 overflow-y-auto px-3 sm:px-4 ${
+              isEmpty ? 'flex flex-col justify-end pb-5 sm:pb-7' : 'pb-4 pt-3 sm:pb-6 sm:pt-4'
+            }`}
+          >
+            {isEmpty ? (
+              <motion.h1
+                key="empty-heading"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+                className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]"
+              >
                 What can I help with?
-              </h1>
-
-              {composerElement}
-
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
-                {STARTER_CHIPS.map((chip) => {
-                  const Icon = chip.icon;
-                  return (
-                    <button
-                      key={chip.label}
-                      type="button"
-                      onClick={() => sendPrompt(chip.prompt)}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
-                    >
-                      <Icon className="h-3.5 w-3.5 shrink-0" />
-                      <span>{chip.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </motion.div>
-          </div>
-        ) : (
-          <>
-            <div className="flex-1 overflow-y-auto px-3 pb-4 pt-3 sm:px-4 sm:pb-6 sm:pt-4">
+              </motion.h1>
+            ) : (
               <div className="mx-auto max-w-[48rem] space-y-5 pb-2 sm:space-y-6 sm:pb-4">
                 {messages.map((msg) => (
                   <MessageItem
                     key={msg.id}
                     message={msg}
                     modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
-                    onCopy={(text) => navigator.clipboard.writeText(text)}
+                    onCopy={(text) => copyToClipboard(text)}
                     onRegenerate={
                       msg.role === 'assistant' ? () => handleRegenerate(msg) : undefined
                     }
@@ -813,16 +904,56 @@ export function App() {
                 ))}
                 <div ref={scrollEndRef} />
               </div>
-            </div>
+            )}
+          </div>
 
-            <div className="shrink-0 bg-[var(--cgpt-bg)] px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:px-4 sm:pb-3">
-              {composerElement}
+          <motion.div
+            layout="position"
+            transition={{ type: 'spring', stiffness: 320, damping: 32, mass: 0.9 }}
+            className={`shrink-0 bg-[var(--cgpt-bg)] px-3 sm:px-4 ${
+              isEmpty ? 'pt-0' : 'pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:pb-3'
+            }`}
+          >
+            {composerElement}
+            {!isEmpty && (
               <p className="mt-2 hidden text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block">
                 Each chat runs in an isolated container with persistent workspace storage.
               </p>
-            </div>
-          </>
-        )}
+            )}
+          </motion.div>
+
+          <div
+            className={
+              isEmpty
+                ? 'flex-1 px-3 pt-4 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16'
+                : 'h-0 shrink-0 overflow-hidden'
+            }
+          >
+            {isEmpty && (
+              <motion.div
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.04, duration: 0.2 }}
+                className="mx-auto flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2"
+              >
+                {STARTER_CHIPS.map((chip) => {
+                  const Icon = chip.icon;
+                  return (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      onClick={() => sendPrompt(chip.prompt)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <span>{chip.label}</span>
+                    </button>
+                  );
+                })}
+              </motion.div>
+            )}
+          </div>
+        </div>
       </main>
 
       {user.role === 'admin' && (
@@ -833,6 +964,89 @@ export function App() {
           onSettingsUpdated={refreshAuth}
         />
       )}
+
+      {/* User Settings Modal (opened from bottom-left account menu) */}
+      <AnimatePresence>
+        {settingsOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setSettingsOpen(false)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+              onClick={(e) => e.stopPropagation()}
+              className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] shadow-2xl"
+            >
+              <div className="flex shrink-0 items-center justify-between border-b border-[var(--cgpt-border)] px-5 py-3.5">
+                <div className="flex items-center gap-2">
+                  <Settings className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+                  <h2 className="text-[15px] font-semibold">Settings</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(false)}
+                  aria-label="Close Settings"
+                  className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+                <div className="flex items-center justify-between rounded-xl border border-[var(--cgpt-border)] p-3">
+                  <div>
+                    <div className="font-medium text-[var(--cgpt-text)]">Account</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                      {user.username} • {user.email}
+                    </div>
+                  </div>
+                  <span className="rounded-full bg-[var(--cgpt-surface)] px-2.5 py-0.5 text-[11px] capitalize text-[var(--cgpt-text-secondary)]">
+                    {user.role}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between rounded-xl border border-[var(--cgpt-border)] p-3">
+                  <div>
+                    <div className="font-medium text-[var(--cgpt-text)]">Appearance</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                      Switch between dark and light theme
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDarkMode((d) => !d)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-3 py-1.5 font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    {darkMode ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+                    <span>{darkMode ? 'Dark' : 'Light'}</span>
+                  </button>
+                </div>
+
+                <div className="rounded-xl border border-[var(--cgpt-border)] p-3">
+                  <div className="mb-1.5 font-medium text-[var(--cgpt-text)]">
+                    Tool Permission Policy
+                  </div>
+                  <ThemedSelect<PermissionPolicy>
+                    value={permissionPolicy}
+                    onChange={handleChangePermissionPolicy}
+                    options={[
+                      { value: 'ask', label: 'Ask', description: 'Prompt before running tools or edits' },
+                      { value: 'auto-read', label: 'Auto reads', description: 'Allow reads; ask for writes' },
+                      { value: 'auto-all', label: 'Auto all', description: 'Auto-approve tool requests' },
+                    ]}
+                  />
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <ConfirmDialog
         open={Boolean(pendingDeleteConv)}
@@ -866,6 +1080,77 @@ export function App() {
           }
         }}
       />
+
+      {/* Floating Port Exposed Notification Popup */}
+      <AnimatePresence>
+        {portNotification && (() => {
+          const url = `${window.location.origin}/p/${portNotification.id}/${
+            portNotification.publicAccess ? '' : `?token=${portNotification.shareToken}`
+          }`;
+          return (
+            <motion.div
+              key={portNotification.id}
+              initial={{ opacity: 0, y: -14, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -10, scale: 0.96 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              className="fixed inset-x-3 top-[calc(env(safe-area-inset-top)+0.75rem)] z-50 mx-auto max-w-[380px] rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-3.5 text-xs shadow-2xl shadow-black/30 sm:inset-x-auto sm:right-4 sm:top-16 sm:mx-0 sm:w-[360px]"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]">
+                    <Network className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[var(--cgpt-text)]">
+                      Port {portNotification.containerPort} Exposed
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
+                      {url}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPortNotification(null)}
+                  aria-label="Dismiss port notification"
+                  className="rounded-lg p-1 text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="mt-2.5 flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyToClipboard(url);
+                    if (!ok) return;
+                    setCopiedToastId(portNotification.id);
+                    setTimeout(() => setCopiedToastId(null), 1500);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--cgpt-surface)]"
+                >
+                  {copiedToastId === portNotification.id ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  {copiedToastId === portNotification.id ? 'Copied' : 'Copy URL'}
+                </button>
+                <a
+                  href={url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--cgpt-text)] px-3 py-1 text-[11px] font-semibold text-[var(--cgpt-bg)] hover:opacity-90"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  Open
+                </a>
+              </div>
+            </motion.div>
+          );
+        })()}
+      </AnimatePresence>
     </div>
   );
 }

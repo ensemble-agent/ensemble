@@ -1,11 +1,26 @@
-import type { ChatMessage, ModelEntry, ProviderConfig, WsServerMessage } from '../shared/types.js';
-import { listUserMessages, saveMessage } from './db.js';
+import type { ChatMessage, MessageBlock, ModelEntry, ProviderConfig, ThinkingLevel, WsServerMessage } from '../shared/types.js';
+import { getConversationInternal, listUserMessages, saveMessage } from './db.js';
 import {
   handleRateLimitAndRotate,
   isRateLimitError,
   markAccountUsed,
   selectActiveAccount,
 } from './account-rotator.js';
+
+function appendBlock(message: ChatMessage, type: 'thought' | 'text', delta: string): void {
+  const blocks: MessageBlock[] = message.blocks ? [...message.blocks] : [];
+  const last = blocks[blocks.length - 1];
+  if (last && (last.type === 'thought' || last.type === 'text') && last.type === type) {
+    blocks[blocks.length - 1] = { ...last, text: last.text + delta };
+  } else {
+    blocks.push({
+      id: `blk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      type,
+      text: delta,
+    });
+  }
+  message.blocks = blocks;
+}
 
 type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
 
@@ -26,10 +41,16 @@ export async function runDirectApiTurn(params: {
   userId: string;
   provider: ProviderConfig;
   modelEntry: ModelEntry;
+  thinkingLevel?: ThinkingLevel | null;
   assistantMessage: ChatMessage;
   broadcast: BroadcastFn;
 }): Promise<void> {
   const { conversationId, userId, provider, modelEntry, assistantMessage, broadcast } = params;
+  const effectiveThinking =
+    params.thinkingLevel ??
+    getConversationInternal(conversationId)?.thinkingLevel ??
+    modelEntry.defaultThinkingLevel ??
+    null;
   const baseUrl = (provider.baseUrl ?? '').replace(/\/$/, '');
   if (!baseUrl) {
     assistantMessage.error = 'Provider has no Base URL configured.';
@@ -55,6 +76,14 @@ export async function runDirectApiTurn(params: {
       const apiKey = account?.apiKey ?? '';
 
       if (provider.kind === 'anthropic') {
+        const budgetByLevel: Record<string, number> = {
+          minimal: 1024,
+          low: 2048,
+          medium: 6144,
+          high: 16384,
+          max: 32768,
+        };
+        const thinkingBudget = effectiveThinking ? budgetByLevel[effectiveThinking] : undefined;
         const res = await fetch(`${baseUrl}/v1/messages`, {
           method: 'POST',
           headers: {
@@ -64,8 +93,11 @@ export async function runDirectApiTurn(params: {
           },
           body: JSON.stringify({
             model: modelEntry.rawModelId,
-            max_tokens: 4096,
+            max_tokens: thinkingBudget ? Math.max(4096, thinkingBudget + 4096) : 4096,
             stream: true,
+            system: modelEntry.systemPrompt || undefined,
+            temperature: thinkingBudget ? undefined : (modelEntry.temperature ?? undefined),
+            thinking: thinkingBudget ? { type: 'enabled', budget_tokens: thinkingBudget } : undefined,
             messages: history.map((m) => ({ role: m.role, content: m.content })),
           }),
           signal: controller.signal,
@@ -76,8 +108,20 @@ export async function runDirectApiTurn(params: {
         if (account) markAccountUsed(account);
 
         await readSseLines(res.body, (data) => {
+          if (data.type === 'content_block_delta' && data.delta?.type === 'thinking_delta' && data.delta.thinking) {
+            assistantMessage.thought = (assistantMessage.thought ?? '') + data.delta.thinking;
+            appendBlock(assistantMessage, 'thought', data.delta.thinking);
+            broadcast(conversationId, {
+              type: 'turn_delta',
+              conversationId,
+              messageId: assistantMessage.id,
+              deltaType: 'thought',
+              delta: data.delta.thinking,
+            });
+          }
           if (data.type === 'content_block_delta' && data.delta?.type === 'text_delta' && data.delta.text) {
             assistantMessage.content += data.delta.text;
+            appendBlock(assistantMessage, 'text', data.delta.text);
             broadcast(conversationId, {
               type: 'turn_delta',
               conversationId,
@@ -92,13 +136,27 @@ export async function runDirectApiTurn(params: {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
+        const apiMessages = [
+          ...(modelEntry.systemPrompt ? [{ role: 'system', content: modelEntry.systemPrompt }] : []),
+          ...history.map((m) => ({ role: m.role, content: m.content })),
+        ];
+
+        const reasoningEffort =
+          effectiveThinking && effectiveThinking !== 'off'
+            ? effectiveThinking === 'max'
+              ? 'high'
+              : effectiveThinking
+            : undefined;
+
         const res = await fetch(url, {
           method: 'POST',
           headers,
           body: JSON.stringify({
             model: modelEntry.rawModelId,
             stream: true,
-            messages: history.map((m) => ({ role: m.role, content: m.content })),
+            temperature: modelEntry.temperature ?? undefined,
+            reasoning_effort: reasoningEffort,
+            messages: apiMessages,
           }),
           signal: controller.signal,
         });
@@ -111,6 +169,7 @@ export async function runDirectApiTurn(params: {
           const delta = data.choices?.[0]?.delta;
           if (delta?.reasoning_content) {
             assistantMessage.thought = (assistantMessage.thought ?? '') + delta.reasoning_content;
+            appendBlock(assistantMessage, 'thought', delta.reasoning_content);
             broadcast(conversationId, {
               type: 'turn_delta',
               conversationId,
@@ -121,6 +180,7 @@ export async function runDirectApiTurn(params: {
           }
           if (delta?.content) {
             assistantMessage.content += delta.content;
+            appendBlock(assistantMessage, 'text', delta.content);
             broadcast(conversationId, {
               type: 'turn_delta',
               conversationId,

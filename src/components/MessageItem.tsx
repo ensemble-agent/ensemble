@@ -25,7 +25,7 @@ import { ModelIcon } from './ModelIcon';
 interface MessageItemProps {
   message: ChatMessage;
   modelIcon?: ModelIconKey;
-  onCopy: (text: string) => void;
+  onCopy: (text: string) => Promise<boolean> | boolean | void;
   onRegenerate?: () => void;
   onEditUserMessage?: (newText: string) => void;
   onResolvePermission?: (requestId: string, optionId?: string, cancelled?: boolean) => void;
@@ -188,6 +188,51 @@ function PermissionCard({
   );
 }
 
+function ThoughtBlockDisclosure({
+  text,
+  isStreaming,
+  defaultOpen = false,
+}: {
+  text: string;
+  isStreaming: boolean;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  if (!text.trim()) return null;
+
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--cgpt-text-secondary)] transition hover:text-[var(--cgpt-text)]"
+      >
+        <span className={isStreaming ? 'thinking-shimmer' : ''}>
+          {isStreaming ? 'Thinking' : 'Thought process'}
+        </span>
+        <ChevronRight
+          className={`h-3.5 w-3.5 transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
+        />
+      </button>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+            className="overflow-hidden"
+          >
+            <div className="mt-2 border-l-2 border-[var(--cgpt-border)] pl-3.5 text-[13px] leading-relaxed text-[var(--cgpt-text-muted)] whitespace-pre-wrap">
+              {text}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
 export function MessageItem({
   message,
   modelIcon = 'spark',
@@ -197,13 +242,20 @@ export function MessageItem({
   onResolvePermission,
 }: MessageItemProps) {
   const [copied, setCopied] = useState(false);
-  const [thoughtOpen, setThoughtOpen] = useState(Boolean(message.isStreaming));
   const [traceOpen, setTraceOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
 
-  const handleCopy = () => {
-    onCopy(message.content);
+  const copyableContent =
+    message.content ||
+    (message.blocks ?? [])
+      .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+      .map((b) => b.text)
+      .join('');
+
+  const handleCopy = async () => {
+    const res = await onCopy(copyableContent);
+    if (res === false) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
@@ -284,11 +336,13 @@ export function MessageItem({
     );
   }
 
+  const hasBlocks = Boolean(message.blocks && message.blocks.length > 0);
   const hasThought = Boolean(message.thought && message.thought.trim().length > 0);
   const hasTools = Boolean(message.toolCalls && message.toolCalls.length > 0);
   const hasPlan = Boolean(message.plan && message.plan.length > 0);
   const hasPermissions = Boolean(message.permissions && message.permissions.length > 0);
   const hasTrace = Boolean(message.trace && message.trace.length > 0);
+  const toolById = new Map((message.toolCalls ?? []).map((t) => [t.toolCallId, t]));
 
   return (
     <motion.div
@@ -306,39 +360,6 @@ export function MessageItem({
       </div>
 
       <div className="min-w-0 flex-1 space-y-3">
-        {/* ChatGPT o1/o3-style minimal inline Thought disclosure */}
-        {hasThought && (
-          <div>
-            <button
-              type="button"
-              onClick={() => setThoughtOpen((v) => !v)}
-              className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--cgpt-text-secondary)] transition hover:text-[var(--cgpt-text)]"
-            >
-              <span className={message.isStreaming ? 'thinking-shimmer' : ''}>
-                {message.isStreaming ? 'Thinking' : 'Thought process'}
-              </span>
-              <ChevronRight
-                className={`h-3.5 w-3.5 transition-transform duration-200 ${thoughtOpen ? 'rotate-90' : ''}`}
-              />
-            </button>
-            <AnimatePresence initial={false}>
-              {thoughtOpen && (
-                <motion.div
-                  initial={{ height: 0, opacity: 0 }}
-                  animate={{ height: 'auto', opacity: 1 }}
-                  exit={{ height: 0, opacity: 0 }}
-                  transition={{ type: 'spring', stiffness: 420, damping: 36 }}
-                  className="overflow-hidden"
-                >
-                  <div className="mt-2 border-l-2 border-[var(--cgpt-border)] pl-3.5 text-[13px] leading-relaxed text-[var(--cgpt-text-muted)] whitespace-pre-wrap">
-                    {message.thought}
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-        )}
-
         {/* Execution Plan */}
         {hasPlan && (
           <div className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 p-3.5">
@@ -371,32 +392,78 @@ export function MessageItem({
           </div>
         )}
 
-        {/* Tool Calls */}
-        {hasTools && (
-          <div className="space-y-2">
-            {message.toolCalls!.map((tool) => (
-              <ToolCallRow key={tool.toolCallId} tool={tool} />
-            ))}
-          </div>
-        )}
+        {/* Chronological interleaved timeline: Thought -> Tool Call -> Thought -> Tool Call -> Markdown */}
+        {hasBlocks ? (
+          <>
+            {message.blocks!.map((block, idx) => {
+              const isLast = idx === message.blocks!.length - 1;
+              if (block.type === 'thought') {
+                return (
+                  <ThoughtBlockDisclosure
+                    key={block.id}
+                    text={block.text}
+                    isStreaming={Boolean(message.isStreaming && isLast)}
+                    defaultOpen={false}
+                  />
+                );
+              }
+              if (block.type === 'tool_call') {
+                const tool = toolById.get(block.toolCallId);
+                if (!tool) return null;
+                return <ToolCallRow key={block.id} tool={tool} />;
+              }
+              return block.text ? <MarkdownRenderer key={block.id} content={block.text} /> : null;
+            })}
 
-        {/* Interactive Permission Cards */}
-        {hasPermissions && (
-          <div className="space-y-2">
-            {message.permissions!.map((perm) => (
-              <PermissionCard key={perm.requestId} perm={perm} onResolve={onResolvePermission} />
-            ))}
-          </div>
-        )}
+            {hasPermissions && (
+              <div className="space-y-2">
+                {message.permissions!.map((perm) => (
+                  <PermissionCard key={perm.requestId} perm={perm} onResolve={onResolvePermission} />
+                ))}
+              </div>
+            )}
 
-        {/* Main Assistant Markdown */}
-        {message.content ? (
-          <MarkdownRenderer content={message.content} />
-        ) : message.isStreaming && !message.error ? (
-          <div className="flex items-center gap-1.5 py-2">
-            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--cgpt-text)]" />
-          </div>
-        ) : null}
+            {!message.content && message.isStreaming && !message.error && message.blocks!.every((b) => b.type !== 'text') && (
+              <div className="flex items-center gap-1.5 py-2">
+                <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--cgpt-text)]" />
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            {hasThought && (
+              <ThoughtBlockDisclosure
+                text={message.thought!}
+                isStreaming={Boolean(message.isStreaming)}
+                defaultOpen={false}
+              />
+            )}
+
+            {hasTools && (
+              <div className="space-y-2">
+                {message.toolCalls!.map((tool) => (
+                  <ToolCallRow key={tool.toolCallId} tool={tool} />
+                ))}
+              </div>
+            )}
+
+            {hasPermissions && (
+              <div className="space-y-2">
+                {message.permissions!.map((perm) => (
+                  <PermissionCard key={perm.requestId} perm={perm} onResolve={onResolvePermission} />
+                ))}
+              </div>
+            )}
+
+            {message.content ? (
+              <MarkdownRenderer content={message.content} />
+            ) : message.isStreaming && !message.error ? (
+              <div className="flex items-center gap-1.5 py-2">
+                <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--cgpt-text)]" />
+              </div>
+            ) : null}
+          </>
+        )}
 
         {message.error && (
           <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500">
@@ -408,7 +475,7 @@ export function MessageItem({
         {/* ChatGPT-style compact bottom action icons */}
         {!message.isStreaming && (
           <div className="flex items-center gap-1 pt-0.5">
-            {message.content && (
+            {copyableContent && (
               <button
                 type="button"
                 onClick={handleCopy}

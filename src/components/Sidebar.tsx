@@ -1,21 +1,25 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  ChevronUp,
   LogOut,
   Moon,
   PanelLeftClose,
   Pin,
   Search,
+  Settings,
   ShieldCheck,
   SquarePen,
   Sun,
   Trash2,
 } from 'lucide-react';
-import type { Conversation, UserPublic } from '../../shared/types';
+import type { Conversation, ModelIconKey, UserModelOption, UserPublic } from '../../shared/types';
+import { ModelIcon } from './ModelIcon';
 
 interface SidebarProps {
   open: boolean;
   user: UserPublic;
+  models: UserModelOption[];
   conversations: Conversation[];
   activeConversationId: string;
   darkMode: boolean;
@@ -25,6 +29,7 @@ interface SidebarProps {
   onDeleteConversation: (id: string) => void;
   onTogglePin: (conv: Conversation) => void;
   onOpenAdmin: () => void;
+  onOpenSettings: () => void;
   onLogout: () => void;
   onClose: () => void;
 }
@@ -61,6 +66,7 @@ function groupConversations(items: Conversation[]) {
 export function Sidebar({
   open,
   user,
+  models,
   conversations,
   activeConversationId,
   darkMode,
@@ -70,14 +76,65 @@ export function Sidebar({
   onDeleteConversation,
   onTogglePin,
   onOpenAdmin,
+  onOpenSettings,
   onLogout,
   onClose,
 }: SidebarProps) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+  const touchSwipeRef = useRef<{ x: number; y: number } | null>(null);
+  const wheelSwipeTriggeredRef = useRef(0);
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
+
+  const handleSwipeTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('input, textarea')) return;
+    touchSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  };
+
+  const handleSwipeTouchEnd = (e: React.TouchEvent) => {
+    const start = touchSwipeRef.current;
+    touchSwipeRef.current = null;
+    if (!start || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - start.x;
+    const dy = e.changedTouches[0].clientY - start.y;
+    if (dx < -44 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+      onClose();
+    }
+  };
+
+  const handleSidebarWheel = (e: React.WheelEvent) => {
+    if (e.deltaX > 36 && Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.8) {
+      const now = Date.now();
+      if (now - wheelSwipeTriggeredRef.current > 450) {
+        wheelSwipeTriggeredRef.current = now;
+        onClose();
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(e.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAccountMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [accountMenuOpen]);
 
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 767px)');
@@ -93,19 +150,43 @@ export function Sidebar({
     return conversations.filter((c) => c.title.toLowerCase().includes(q));
   }, [conversations, query]);
 
+  const modelIconMap = useMemo(() => {
+    const map = new Map<string, ModelIconKey>();
+    for (const m of models) {
+      map.set(m.id, m.iconKey);
+    }
+    return map;
+  }, [models]);
+
   const groups = useMemo(() => groupConversations(filtered), [filtered]);
 
   const sidebarContent = (
     <div className="flex h-full w-full flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
       <div className="flex h-14 items-center justify-between px-3">
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close sidebar"
-          className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
-        >
-          <PanelLeftClose className="h-5 w-5" />
-        </button>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close sidebar"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+          >
+            <PanelLeftClose className="h-5 w-5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onNewChat();
+              if (isMobile) onClose();
+            }}
+            className="flex items-center gap-2 rounded-lg px-1.5 py-1 text-left transition hover:bg-[var(--cgpt-surface-hover)]"
+            title="Ensemble"
+          >
+            <ModelIcon iconKey="ensemble" className="h-5 w-5" />
+            <span className="text-[14px] font-semibold tracking-tight text-[var(--cgpt-text)]">
+              Ensemble
+            </span>
+          </button>
+        </div>
 
         <div className="flex items-center gap-0.5">
           <button
@@ -145,20 +226,6 @@ export function Sidebar({
           <SquarePen className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
           <span>New chat</span>
         </button>
-
-        {user.role === 'admin' && (
-          <button
-            type="button"
-            onClick={() => {
-              onOpenAdmin();
-              if (isMobile) onClose();
-            }}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-[14px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
-          >
-            <ShieldCheck className="h-4 w-4 text-emerald-500" />
-            <span>Admin Panel</span>
-          </button>
-        )}
       </div>
 
       <AnimatePresence initial={false}>
@@ -210,9 +277,13 @@ export function Sidebar({
                       <button
                         type="button"
                         onClick={() => onSelectConversation(conv.id)}
-                        className="min-w-0 flex-1 truncate py-0.5 text-left"
+                        className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
                       >
-                        {conv.title}
+                        <ModelIcon
+                          iconKey={modelIconMap.get(conv.modelEntryId) ?? 'ensemble'}
+                          className="h-4 w-4 shrink-0"
+                        />
+                        <span className="truncate">{conv.title}</span>
                       </button>
 
                       <div
@@ -250,11 +321,97 @@ export function Sidebar({
         )}
       </div>
 
-      {/* Bottom User Row */}
-      <div className="border-t border-[var(--cgpt-border)] p-2">
-        <div className="flex items-center justify-between gap-1 rounded-lg px-2 py-1.5">
+      {/* Bottom Left Account Button + Popover Menu (Settings, Admin, Theme, Sign Out) */}
+      <div ref={accountMenuRef} className="relative border-t border-[var(--cgpt-border)] p-2">
+        <AnimatePresence>
+          {accountMenuOpen && (
+            <motion.div
+              initial={{ opacity: 0, y: 8, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 6, scale: 0.97 }}
+              transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+              className="absolute inset-x-2 bottom-full z-50 mb-2 overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-2xl shadow-black/25"
+            >
+              <div className="border-b border-[var(--cgpt-border)] px-3 py-2">
+                <div className="truncate text-[13px] font-semibold text-[var(--cgpt-text)]">
+                  {user.username}
+                </div>
+                <div className="truncate text-[11px] text-[var(--cgpt-text-muted)]">
+                  {user.email}
+                </div>
+              </div>
+
+              <div className="mt-1 space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    onOpenSettings();
+                    if (isMobile) onClose();
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                >
+                  <Settings className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+                  <span>Settings</span>
+                </button>
+
+                {user.role === 'admin' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      onOpenAdmin();
+                      if (isMobile) onClose();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    <ShieldCheck className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+                    <span>Admin Panel</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onToggleTheme();
+                    setAccountMenuOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                >
+                  {darkMode ? (
+                    <Sun className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+                  ) : (
+                    <Moon className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+                  )}
+                  <span>{darkMode ? 'Light mode' : 'Dark mode'}</span>
+                </button>
+
+                <div className="my-1 border-t border-[var(--cgpt-border)]" />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    onLogout();
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] text-rose-400 transition hover:bg-rose-500/10"
+                >
+                  <LogOut className="h-4 w-4" />
+                  <span>Sign out</span>
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <button
+          type="button"
+          onClick={() => setAccountMenuOpen((v) => !v)}
+          aria-expanded={accountMenuOpen}
+          className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition hover:bg-[var(--cgpt-surface-hover)]"
+        >
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-surface)] text-xs font-semibold text-[var(--cgpt-text)]">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-surface)] text-xs font-semibold text-[var(--cgpt-text)]">
               {user.username.charAt(0).toUpperCase()}
             </div>
             <div className="min-w-0">
@@ -266,24 +423,12 @@ export function Sidebar({
               </div>
             </div>
           </div>
-
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
-          >
-            {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </button>
-          <button
-            type="button"
-            onClick={onLogout}
-            aria-label="Sign out"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-rose-400"
-          >
-            <LogOut className="h-4 w-4" />
-          </button>
-        </div>
+          <ChevronUp
+            className={`h-4 w-4 shrink-0 text-[var(--cgpt-text-muted)] transition-transform duration-200 ${
+              accountMenuOpen ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
       </div>
     </div>
   );
@@ -298,14 +443,28 @@ export function Sidebar({
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={onClose}
+              onTouchStart={handleSwipeTouchStart}
+              onTouchEnd={handleSwipeTouchEnd}
               className="fixed inset-0 z-40 bg-black/55 backdrop-blur-[2px]"
             />
             <motion.aside
               initial={{ x: '-100%' }}
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
+              drag="x"
+              dragDirectionLock
+              dragConstraints={{ left: -300, right: 0 }}
+              dragElastic={{ left: 0.08, right: 0 }}
+              onDragEnd={(_e, info) => {
+                if (info.offset.x < -55 || info.velocity.x < -220) {
+                  onClose();
+                }
+              }}
+              onTouchStart={handleSwipeTouchStart}
+              onTouchEnd={handleSwipeTouchEnd}
+              onWheel={handleSidebarWheel}
               transition={{ type: 'spring', stiffness: 400, damping: 38 }}
-              className="fixed inset-y-0 left-0 z-50 flex w-[280px] max-w-[82vw] flex-col bg-[var(--cgpt-sidebar)] shadow-2xl dark:border-r dark:border-white/[0.06]"
+              className="touch-pan-y fixed inset-y-0 left-0 z-50 flex w-[280px] max-w-[82vw] flex-col bg-[var(--cgpt-sidebar)] shadow-2xl dark:border-r dark:border-white/[0.06]"
             >
               {sidebarContent}
             </motion.aside>
@@ -323,6 +482,9 @@ export function Sidebar({
           animate={{ width: 260, opacity: 1 }}
           exit={{ width: 0, opacity: 0 }}
           transition={{ type: 'spring', stiffness: 400, damping: 38 }}
+          onTouchStart={handleSwipeTouchStart}
+          onTouchEnd={handleSwipeTouchEnd}
+          onWheel={handleSidebarWheel}
           className="relative z-40 flex h-full shrink-0 flex-col overflow-hidden bg-[var(--cgpt-sidebar)] dark:border-r dark:border-white/[0.04]"
         >
           <div className="h-full w-[260px]">{sidebarContent}</div>

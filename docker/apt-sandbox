@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Unprivileged, workspace-isolated apt wrapper for hardened sandbox containers (--cap-drop=ALL, --read-only).
+# Stores package lists, archives, and extracted binaries exclusively inside /home/sandbox/.local/apt.
+
+APT_BASE="${ENSEMBLE_APT_DIR:-/home/sandbox/.local/apt}"
+APT_STATE="$APT_BASE/state"
+APT_CACHE="$APT_BASE/cache"
+APT_DPKG_STATUS="$APT_BASE/dpkg/status"
+APT_ROOT="$APT_BASE/root"
+
+mkdir -p "$APT_STATE/lists/partial" "$APT_CACHE/archives/partial" "$APT_BASE/dpkg" "$APT_ROOT"
+if [ ! -f "$APT_DPKG_STATUS" ]; then
+  cp /var/lib/dpkg/status "$APT_DPKG_STATUS"
+fi
+
+COMMON_OPTS=(
+  -o "Dir::State=$APT_STATE"
+  -o "Dir::State::status=$APT_DPKG_STATUS"
+  -o "Dir::Cache=$APT_CACHE"
+  -o "Dir::Cache::Archives=$APT_CACHE/archives"
+  -o "Dir::Etc::sourcelist=/etc/apt/sources.list"
+  -o "Dir::Etc::sourceparts=/etc/apt/sources.list.d"
+  -o "Debug::NoLocking=1"
+  -o "APT::Sandbox::User="
+)
+
+has_lists() {
+  ls "$APT_STATE/lists/"*_Packages* >/dev/null 2>&1
+}
+
+record_deb_status() {
+  local deb="$1"
+  local pkg ver arch deps
+  pkg=$(dpkg-deb -f "$deb" Package 2>/dev/null || true)
+  ver=$(dpkg-deb -f "$deb" Version 2>/dev/null || true)
+  arch=$(dpkg-deb -f "$deb" Architecture 2>/dev/null || echo "all")
+  deps=$(dpkg-deb -f "$deb" Depends 2>/dev/null || true)
+  if [ -z "$pkg" ]; then return; fi
+  {
+    printf '\nPackage: %s\nStatus: install ok installed\nPriority: optional\nSection: user\nMaintainer: ensemble-sandbox\nArchitecture: %s\nVersion: %s\n' "$pkg" "$arch" "$ver"
+    if [ -n "$deps" ]; then
+      printf 'Depends: %s\n' "$deps"
+    fi
+    printf 'Description: User-space extracted package (%s)\n' "$pkg"
+  } >> "$APT_DPKG_STATUS"
+}
+
+CMD="${1:-}"
+if [ -z "$CMD" ]; then
+  exec /usr/bin/apt-get --help
+fi
+shift || true
+
+case "$CMD" in
+  update)
+    /usr/bin/apt-get "${COMMON_OPTS[@]}" update "$@"
+    ;;
+  search|show|policy|madison|depends|rdepends)
+    if ! has_lists; then
+      /usr/bin/apt-get "${COMMON_OPTS[@]}" update -qq
+    fi
+    /usr/bin/apt-cache "${COMMON_OPTS[@]}" "$CMD" "$@"
+    ;;
+  list)
+    if ! has_lists; then
+      /usr/bin/apt-get "${COMMON_OPTS[@]}" update -qq
+    fi
+    /usr/bin/apt "${COMMON_OPTS[@]}" list "$@"
+    ;;
+  install)
+    if ! has_lists; then
+      /usr/bin/apt-get "${COMMON_OPTS[@]}" update -qq
+    fi
+    PKGS=()
+    for arg in "$@"; do
+      case "$arg" in
+        -y|--yes|-qq|-q|--no-install-recommends) ;;
+        -*) ;;
+        *) PKGS+=("$arg") ;;
+      esac
+    done
+    if [ ${#PKGS[@]} -eq 0 ]; then
+      echo "No package names provided to apt install." >&2
+      exit 1
+    fi
+
+    rm -f "$APT_CACHE/archives/"*.deb
+    /usr/bin/apt-get "${COMMON_OPTS[@]}" -y --no-install-recommends --download-only install "${PKGS[@]}"
+
+    count=0
+    shopt -s nullglob
+    for deb in "$APT_CACHE/archives/"*.deb; do
+      dpkg-deb -x "$deb" "$APT_ROOT"
+      record_deb_status "$deb"
+      count=$((count + 1))
+    done
+    rm -f "$APT_CACHE/archives/"*.deb
+    echo "[ensemble-apt] Extracted $count package(s) into $APT_ROOT"
+    ;;
+  *)
+    /usr/bin/apt-get "${COMMON_OPTS[@]}" "$CMD" "$@"
+    ;;
+esac

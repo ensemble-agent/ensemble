@@ -10,6 +10,31 @@ import {
 } from '@agentclientprotocol/sdk';
 import { nodeReadableToWeb, nodeWritableToWeb } from './stream-utils.js';
 
+type ApiFormat = 'openai-compatible' | 'anthropic' | 'gemini';
+
+interface McpEndpointConfig {
+  name: string;
+  url: string;
+  headers: Record<string, string>;
+}
+
+interface McpToolDef {
+  serverName: string;
+  endpoint: McpEndpointConfig;
+  name: string;
+  fullName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+interface HarnessMessage {
+  role: 'user' | 'assistant' | 'tool';
+  content: string;
+  toolCallId?: string;
+  toolName?: string;
+  toolCalls?: Array<{ id: string; name: string; argumentsJson: string }>;
+}
+
 interface DemoSession {
   id: string;
   cwd: string;
@@ -17,10 +42,15 @@ interface DemoSession {
   model: string;
   thoughtLevel: string;
   cancelled: boolean;
+  abortController: AbortController | null;
+  history: HarnessMessage[];
+  mcpTools: McpToolDef[];
 }
 
 const sessions = new Map<string, DemoSession>();
 let demoWebServer: Server | null = null;
+let demoAuthState: 'authenticated' | 'unauthenticated' = 'authenticated';
+let demoAccountLabel = 'Ensemble Harness';
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -59,7 +89,7 @@ function buildConfigOptions(session: DemoSession): SessionConfigOption[] {
     {
       id: 'model',
       name: 'Model',
-      description: 'Sandbox model profile for testing ACP config updates',
+      description: 'Active model profile for Ensemble Harness',
       category: 'model',
       type: 'select',
       currentValue: session.model,
@@ -67,54 +97,861 @@ function buildConfigOptions(session: DemoSession): SessionConfigOption[] {
         {
           value: 'ensemble-sandbox-pro',
           name: 'Ensemble Sandbox Pro',
-          description: 'Full reasoning, plan & permission demo',
+          description: 'Offline ACP sandbox with plans, permissions & preview demo',
         },
         {
           value: 'ensemble-sandbox-fast',
           name: 'Ensemble Sandbox Fast',
-          description: 'Quick low-latency ACP stream',
+          description: 'Quick low-latency ACP sandbox profile',
         },
       ],
     },
     {
       id: 'thought_level',
       name: 'Thinking',
-      description: 'Controls streamed agent_thought_chunk verbosity',
+      description: 'Controls reasoning effort / streamed thought level',
       category: 'thought_level',
       type: 'select',
       currentValue: session.thoughtLevel,
       options: [
-        { value: 'high', name: 'High' },
+        { value: 'off', name: 'Off' },
+        { value: 'minimal', name: 'Minimal' },
         { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'max', name: 'Max' },
       ],
     },
   ];
 }
 
-const app = agent({ name: 'Ensemble ACP Sandbox' })
+async function discoverHttpMcpTools(rawServers: unknown): Promise<McpToolDef[]> {
+  if (!Array.isArray(rawServers)) return [];
+  const discovered: McpToolDef[] = [];
+
+  for (const item of rawServers) {
+    if (!item || typeof item !== 'object') continue;
+    const srv = item as {
+      type?: string;
+      name?: string;
+      url?: string;
+      headers?: Array<{ name: string; value: string }>;
+    };
+    if (srv.type !== 'http' || !srv.url || !srv.name) continue;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    for (const h of srv.headers ?? []) {
+      headers[h.name] = h.value;
+    }
+    const endpoint: McpEndpointConfig = { name: srv.name, url: srv.url, headers };
+    try {
+      const res = await fetch(srv.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as {
+        result?: {
+          tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
+        };
+      };
+      for (const t of json.result?.tools ?? []) {
+        discovered.push({
+          serverName: srv.name,
+          endpoint,
+          name: t.name,
+          fullName: `mcp_${srv.name}_${t.name}`,
+          description: t.description || `${srv.name} MCP tool: ${t.name}`,
+          inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
+        });
+      }
+    } catch {
+      // ignore unreachable MCP server
+    }
+  }
+  return discovered;
+}
+
+async function callHttpMcpTool(
+  tool: McpToolDef,
+  args: Record<string, unknown>
+): Promise<{ text: string; isError?: boolean }> {
+  const res = await fetch(tool.endpoint.url, {
+    method: 'POST',
+    headers: tool.endpoint.headers,
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: Date.now(),
+      method: 'tools/call',
+      params: { name: tool.name, arguments: args },
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const json = (await res.json()) as {
+    result?: { isError?: boolean; content?: Array<{ type: string; text?: string }> };
+    error?: { message?: string };
+  };
+  if (json.error) {
+    return { text: json.error.message || 'MCP error', isError: true };
+  }
+  const text = (json.result?.content ?? [])
+    .map((c) => c.text ?? '')
+    .filter(Boolean)
+    .join('\n');
+  return { text: text || JSON.stringify(json.result ?? {}), isError: json.result?.isError };
+}
+
+interface ToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+function getWorkspaceTools(session: DemoSession): ToolDefinition[] {
+  if (session.modeId === 'ask') return [];
+  const readTools: ToolDefinition[] = [
+    {
+      name: 'read_file',
+      description: 'Read a text file inside the /workspace directory.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path to file (e.g. /workspace/index.html)' },
+          line: { type: 'integer', description: 'Optional 1-based start line' },
+          limit: { type: 'integer', description: 'Optional max lines to read' },
+        },
+        required: ['path'],
+      },
+    },
+    {
+      name: 'list_files',
+      description: 'List files inside /workspace or a subdirectory.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Directory path (defaults to /workspace)' },
+        },
+      },
+    },
+  ];
+
+  const mcpReadOnly = new Set(['scan_ports', 'list_port_forwards']);
+  const mcpDefs: ToolDefinition[] = session.mcpTools
+    .filter((t) => session.modeId !== 'architect' || mcpReadOnly.has(t.name))
+    .map((t) => ({
+      name: t.fullName,
+      description: t.description,
+      parameters: t.inputSchema,
+    }));
+
+  if (session.modeId === 'architect') {
+    return [...readTools, ...mcpDefs];
+  }
+
+  return [
+    ...readTools,
+    {
+      name: 'write_file',
+      description: 'Create or overwrite a text file inside /workspace.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Target file path inside /workspace' },
+          content: { type: 'string', description: 'Complete file content' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+    {
+      name: 'run_command',
+      description: 'Run a shell command inside the isolated /workspace container.',
+      parameters: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Shell command to execute via bash -c' },
+          cwd: { type: 'string', description: 'Working directory inside /workspace (defaults to /workspace)' },
+        },
+        required: ['command'],
+      },
+    },
+    ...mcpDefs,
+  ];
+}
+
+async function requestPermissionForTool(
+  clientConn: { request: (method: string, params: never) => Promise<unknown> },
+  session: DemoSession,
+  toolCallId: string,
+  title: string,
+  name: string,
+  kind: 'read' | 'edit' | 'execute',
+  rawInput: unknown
+): Promise<boolean> {
+  const decision = (await clientConn.request(CLIENT_METHODS.session_request_permission, {
+    sessionId: session.id,
+    toolCall: { toolCallId, title, name, kind, rawInput },
+    options: [
+      { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'allow_always', name: 'Allow in session', kind: 'allow_always' },
+      { optionId: 'reject_once', name: 'Decline', kind: 'reject_once' },
+    ],
+  } as never)) as { outcome: { outcome: string; optionId?: string } };
+
+  return (
+    decision.outcome.outcome === 'selected' &&
+    decision.outcome.optionId !== 'reject_once' &&
+    decision.outcome.optionId !== 'reject_always'
+  );
+}
+
+async function executeHarnessTool(
+  clientConn: {
+    request: (method: string, params: never) => Promise<unknown>;
+    notify: (method: string, params: never) => Promise<void>;
+  },
+  session: DemoSession,
+  toolCallId: string,
+  name: string,
+  rawArgs: Record<string, unknown>
+): Promise<{ output: string; ok: boolean }> {
+  const sendUpdate = (update: SessionUpdate) =>
+    clientConn.notify(CLIENT_METHODS.session_update, { sessionId: session.id, update } as never);
+
+  const normalizePath = (p: unknown): string => {
+    const s = typeof p === 'string' && p.trim() ? p.trim() : session.cwd;
+    return s.startsWith('/') ? s : `${session.cwd.replace(/\/$/, '')}/${s}`;
+  };
+
+  if (name === 'read_file') {
+    const targetPath = normalizePath(rawArgs.path);
+    await sendUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      title: `Read ${targetPath}`,
+      name: 'fs/read_text_file',
+      kind: 'read',
+      status: 'in_progress',
+      locations: [{ path: targetPath, line: Number(rawArgs.line) || 1 }],
+      rawInput: rawArgs,
+    });
+    const allowed = await requestPermissionForTool(
+      clientConn,
+      session,
+      toolCallId,
+      `Read ${targetPath}`,
+      'fs/read_text_file',
+      'read',
+      rawArgs
+    );
+    if (!allowed) {
+      await sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed', rawOutput: { cancelled: true } });
+      return { ok: false, output: 'Permission declined by user.' };
+    }
+    try {
+      const res = (await clientConn.request(CLIENT_METHODS.fs_read_text_file, {
+        sessionId: session.id,
+        path: targetPath,
+        line: typeof rawArgs.line === 'number' ? rawArgs.line : 1,
+        limit: typeof rawArgs.limit === 'number' ? rawArgs.limit : 400,
+      } as never)) as { content: string };
+      await sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: 'completed',
+        rawOutput: { preview: res.content.slice(0, 240) },
+      });
+      return { ok: true, output: res.content };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed', rawOutput: { error: msg } });
+      return { ok: false, output: `Error reading file: ${msg}` };
+    }
+  }
+
+  if (name === 'write_file') {
+    const targetPath = normalizePath(rawArgs.path);
+    const content = typeof rawArgs.content === 'string' ? rawArgs.content : '';
+    await sendUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      title: `Write ${targetPath}`,
+      name: 'fs/write_text_file',
+      kind: 'edit',
+      status: 'pending',
+      locations: [{ path: targetPath, line: 1 }],
+      rawInput: { path: targetPath, bytes: content.length },
+    });
+    const allowed = await requestPermissionForTool(
+      clientConn,
+      session,
+      toolCallId,
+      `Write ${targetPath}`,
+      'fs/write_text_file',
+      'edit',
+      { path: targetPath, bytes: content.length }
+    );
+    if (!allowed) {
+      await sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed', rawOutput: { cancelled: true } });
+      return { ok: false, output: 'Permission declined by user.' };
+    }
+    try {
+      await clientConn.request(CLIENT_METHODS.fs_write_text_file, {
+        sessionId: session.id,
+        path: targetPath,
+        content,
+      } as never);
+      await sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: 'completed',
+        rawOutput: { written: targetPath, bytes: content.length },
+      });
+      return { ok: true, output: `Wrote ${content.length} bytes to ${targetPath}` };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed', rawOutput: { error: msg } });
+      return { ok: false, output: `Error writing file: ${msg}` };
+    }
+  }
+
+  if (name === 'list_files' || name === 'run_command') {
+    const isList = name === 'list_files';
+    const targetDir = normalizePath(rawArgs.path);
+    const cmd = isList ? 'ls' : 'bash';
+    const args = isList ? ['-la', targetDir] : ['-c', String(rawArgs.command || '')];
+    const title = isList ? `List ${targetDir}` : String(rawArgs.command || 'Run command').slice(0, 90);
+    const kind = isList ? 'read' : 'execute';
+
+    await sendUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      title,
+      name: isList ? 'fs/list_files' : 'terminal/create',
+      kind,
+      status: 'pending',
+      rawInput: rawArgs,
+    });
+    const allowed = await requestPermissionForTool(
+      clientConn,
+      session,
+      toolCallId,
+      title,
+      isList ? 'fs/list_files' : 'terminal/create',
+      kind,
+      rawArgs
+    );
+    if (!allowed) {
+      await sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed', rawOutput: { cancelled: true } });
+      return { ok: false, output: 'Permission declined by user.' };
+    }
+    try {
+      const created = (await clientConn.request(CLIENT_METHODS.terminal_create, {
+        sessionId: session.id,
+        command: cmd,
+        args,
+        cwd: !isList && typeof rawArgs.cwd === 'string' ? rawArgs.cwd : session.cwd,
+      } as never)) as { terminalId: string };
+      const exitStatus = (await clientConn.request(CLIENT_METHODS.terminal_wait_for_exit, {
+        sessionId: session.id,
+        terminalId: created.terminalId,
+      } as never)) as { exitCode?: number | null };
+      const outRes = (await clientConn.request(CLIENT_METHODS.terminal_output, {
+        sessionId: session.id,
+        terminalId: created.terminalId,
+      } as never)) as { output: string };
+      await clientConn
+        .request(CLIENT_METHODS.terminal_release, {
+          sessionId: session.id,
+          terminalId: created.terminalId,
+        } as never)
+        .catch(() => {});
+      const ok = exitStatus.exitCode === 0;
+      await sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: ok ? 'completed' : 'failed',
+        rawOutput: { exitCode: exitStatus.exitCode, output: outRes.output.slice(0, 1000) },
+      });
+      return {
+        ok,
+        output: `Exit code: ${exitStatus.exitCode ?? 0}\n${outRes.output}`.trim(),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed', rawOutput: { error: msg } });
+      return { ok: false, output: `Command error: ${msg}` };
+    }
+  }
+
+  const mcpTool = session.mcpTools.find((t) => t.fullName === name || t.name === name);
+  if (mcpTool) {
+    const kind = mcpTool.name === 'scan_ports' || mcpTool.name === 'list_port_forwards' ? 'read' : 'execute';
+    await sendUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      title: `Ensemble MCP: ${mcpTool.name}`,
+      name: mcpTool.fullName,
+      kind,
+      status: 'pending',
+      rawInput: rawArgs,
+    });
+    const allowed = await requestPermissionForTool(
+      clientConn,
+      session,
+      toolCallId,
+      `Ensemble MCP: ${mcpTool.name}`,
+      mcpTool.fullName,
+      kind,
+      rawArgs
+    );
+    if (!allowed) {
+      await sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed', rawOutput: { cancelled: true } });
+      return { ok: false, output: 'Permission declined by user.' };
+    }
+    try {
+      const res = await callHttpMcpTool(mcpTool, rawArgs);
+      await sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: res.isError ? 'failed' : 'completed',
+        rawOutput: res.text.slice(0, 600),
+      });
+      return { ok: !res.isError, output: res.text };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed', rawOutput: { error: msg } });
+      return { ok: false, output: `MCP tool error: ${msg}` };
+    }
+  }
+
+  return { ok: false, output: `Unknown tool: ${name}` };
+}
+
+async function readSseJsonEvents(
+  body: ReadableStream<Uint8Array>,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  onEvent: (parsed: any) => Promise<void> | void
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      try {
+        await onEvent(JSON.parse(payload));
+      } catch {
+        // ignore partial JSON chunks
+      }
+    }
+  }
+}
+
+async function callModelRound(params: {
+  gatewayUrl: string;
+  apiFormat: ApiFormat;
+  model: string;
+  thoughtLevel: string;
+  systemPrompt?: string;
+  temperature?: number;
+  history: HarnessMessage[];
+  tools: ToolDefinition[];
+  signal: AbortSignal;
+  onThoughtDelta: (delta: string) => Promise<void>;
+  onTextDelta: (delta: string) => Promise<void>;
+}): Promise<{
+  text: string;
+  toolCalls: Array<{ id: string; name: string; argumentsJson: string }>;
+}> {
+  const { gatewayUrl, apiFormat, model, thoughtLevel, systemPrompt, temperature, history, tools, signal } =
+    params;
+  const base = gatewayUrl.replace(/\/+$/, '');
+
+  if (apiFormat === 'anthropic') {
+    const budgetByLevel: Record<string, number> = {
+      minimal: 1024,
+      low: 2048,
+      medium: 6144,
+      high: 16384,
+      max: 32768,
+    };
+    const thinkingBudget = budgetByLevel[thoughtLevel];
+    const anthropicMessages: Array<Record<string, unknown>> = [];
+    for (const m of history) {
+      if (m.role === 'user') {
+        anthropicMessages.push({ role: 'user', content: m.content });
+      } else if (m.role === 'assistant') {
+        const contentBlocks: Array<Record<string, unknown>> = [];
+        if (m.content) contentBlocks.push({ type: 'text', text: m.content });
+        for (const tc of m.toolCalls ?? []) {
+          let input: unknown = {};
+          try {
+            input = JSON.parse(tc.argumentsJson || '{}');
+          } catch {
+            input = {};
+          }
+          contentBlocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input });
+        }
+        anthropicMessages.push({
+          role: 'assistant',
+          content: contentBlocks.length > 0 ? contentBlocks : m.content || '',
+        });
+      } else if (m.role === 'tool') {
+        const block = { type: 'tool_result', tool_use_id: m.toolCallId, content: m.content };
+        const prev = anthropicMessages[anthropicMessages.length - 1];
+        if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
+          (prev.content as Array<unknown>).push(block);
+        } else {
+          anthropicMessages.push({ role: 'user', content: [block] });
+        }
+      }
+    }
+
+    const res = await fetch(`${base}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: thinkingBudget ? Math.max(4096, thinkingBudget + 4096) : 4096,
+        stream: true,
+        system: systemPrompt || undefined,
+        temperature: thinkingBudget ? undefined : temperature,
+        thinking: thinkingBudget ? { type: 'enabled', budget_tokens: thinkingBudget } : undefined,
+        tools:
+          tools.length > 0
+            ? tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }))
+            : undefined,
+        messages: anthropicMessages,
+      }),
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    }
+
+    let text = '';
+    const blockTools = new Map<number, { id: string; name: string; argumentsJson: string }>();
+    await readSseJsonEvents(res.body, async (data) => {
+      if (data.type === 'content_block_start' && data.content_block?.type === 'tool_use') {
+        blockTools.set(Number(data.index ?? 0), {
+          id: String(data.content_block.id || `tc_${Date.now()}`),
+          name: String(data.content_block.name || ''),
+          argumentsJson: '',
+        });
+      } else if (data.type === 'content_block_delta') {
+        if (data.delta?.type === 'thinking_delta' && data.delta.thinking) {
+          await params.onThoughtDelta(String(data.delta.thinking));
+        } else if (data.delta?.type === 'text_delta' && data.delta.text) {
+          const chunk = String(data.delta.text);
+          text += chunk;
+          await params.onTextDelta(chunk);
+        } else if (data.delta?.type === 'input_json_delta' && data.delta.partial_json) {
+          const entry = blockTools.get(Number(data.index ?? 0));
+          if (entry) entry.argumentsJson += String(data.delta.partial_json);
+        }
+      }
+    });
+
+    return { text, toolCalls: Array.from(blockTools.values()) };
+  }
+
+  if (apiFormat === 'gemini') {
+    const budgetByLevel: Record<string, number> = {
+      off: 0,
+      minimal: 512,
+      low: 2048,
+      medium: 8192,
+      high: 16384,
+      max: 24576,
+    };
+    const contents: Array<Record<string, unknown>> = [];
+    for (const m of history) {
+      if (m.role === 'user') {
+        contents.push({ role: 'user', parts: [{ text: m.content }] });
+      } else if (m.role === 'assistant') {
+        const parts: Array<Record<string, unknown>> = [];
+        if (m.content) parts.push({ text: m.content });
+        for (const tc of m.toolCalls ?? []) {
+          let args: unknown = {};
+          try {
+            args = JSON.parse(tc.argumentsJson || '{}');
+          } catch {
+            args = {};
+          }
+          parts.push({ functionCall: { name: tc.name, args } });
+        }
+        contents.push({ role: 'model', parts });
+      } else if (m.role === 'tool') {
+        contents.push({
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: m.toolName || 'tool',
+                response: { result: m.content },
+              },
+            },
+          ],
+        });
+      }
+    }
+
+    const res = await fetch(
+      `${base}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: systemPrompt ? { parts: [{ text: systemPrompt }] } : undefined,
+          contents,
+          tools:
+            tools.length > 0
+              ? [
+                  {
+                    functionDeclarations: tools.map((t) => ({
+                      name: t.name,
+                      description: t.description,
+                      parameters: t.parameters,
+                    })),
+                  },
+                ]
+              : undefined,
+          generationConfig: {
+            temperature,
+            thinkingConfig:
+              thoughtLevel in budgetByLevel ? { thinkingBudget: budgetByLevel[thoughtLevel] } : undefined,
+          },
+        }),
+        signal,
+      }
+    );
+    if (!res.ok || !res.body) {
+      throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    }
+
+    let text = '';
+    const toolCalls: Array<{ id: string; name: string; argumentsJson: string }> = [];
+    await readSseJsonEvents(res.body, async (data) => {
+      const parts = data.candidates?.[0]?.content?.parts;
+      if (!Array.isArray(parts)) return;
+      for (const p of parts) {
+        if (p.thought && p.text) {
+          await params.onThoughtDelta(String(p.text));
+        } else if (p.text) {
+          const chunk = String(p.text);
+          text += chunk;
+          await params.onTextDelta(chunk);
+        } else if (p.functionCall?.name) {
+          toolCalls.push({
+            id: `gem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: String(p.functionCall.name),
+            argumentsJson: JSON.stringify(p.functionCall.args ?? {}),
+          });
+        }
+      }
+    });
+
+    return { text, toolCalls };
+  }
+
+  // OpenAI-Compatible (/v1/chat/completions)
+  const openaiMessages: Array<Record<string, unknown>> = [];
+  if (systemPrompt) {
+    openaiMessages.push({ role: 'system', content: systemPrompt });
+  }
+  for (const m of history) {
+    if (m.role === 'user') {
+      openaiMessages.push({ role: 'user', content: m.content });
+    } else if (m.role === 'assistant') {
+      openaiMessages.push({
+        role: 'assistant',
+        content: m.content || null,
+        tool_calls:
+          m.toolCalls && m.toolCalls.length > 0
+            ? m.toolCalls.map((tc) => ({
+                id: tc.id,
+                type: 'function',
+                function: { name: tc.name, arguments: tc.argumentsJson },
+              }))
+            : undefined,
+      });
+    } else if (m.role === 'tool') {
+      openaiMessages.push({
+        role: 'tool',
+        tool_call_id: m.toolCallId,
+        content: m.content,
+      });
+    }
+  }
+
+  const reasoningEffort =
+    thoughtLevel && thoughtLevel !== 'off'
+      ? thoughtLevel === 'max'
+        ? 'high'
+        : thoughtLevel
+      : undefined;
+
+  const endpointUrl = base.endsWith('/v1') ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
+  const res = await fetch(endpointUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      stream: true,
+      temperature,
+      reasoning_effort: reasoningEffort,
+      tools:
+        tools.length > 0
+          ? tools.map((t) => ({
+              type: 'function',
+              function: { name: t.name, description: t.description, parameters: t.parameters },
+            }))
+          : undefined,
+      messages: openaiMessages,
+    }),
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  }
+
+  let text = '';
+  const tcByIndex = new Map<number, { id: string; name: string; argumentsJson: string }>();
+  await readSseJsonEvents(res.body, async (data) => {
+    const delta = data.choices?.[0]?.delta;
+    if (!delta) return;
+    if (delta.reasoning_content) {
+      await params.onThoughtDelta(String(delta.reasoning_content));
+    }
+    if (delta.content) {
+      const chunk = String(delta.content);
+      text += chunk;
+      await params.onTextDelta(chunk);
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = Number(tc.index ?? 0);
+        const existing = tcByIndex.get(idx) ?? {
+          id: tc.id ? String(tc.id) : `tc_${Date.now()}_${idx}`,
+          name: '',
+          argumentsJson: '',
+        };
+        if (tc.id) existing.id = String(tc.id);
+        if (tc.function?.name) existing.name += String(tc.function.name);
+        if (tc.function?.arguments) existing.argumentsJson += String(tc.function.arguments);
+        tcByIndex.set(idx, existing);
+      }
+    }
+  });
+
+  return { text, toolCalls: Array.from(tcByIndex.values()) };
+}
+
+const app = agent({ name: 'Ensemble Harness' })
   .onRequest(AGENT_METHODS.initialize, async ({ params }) => {
     return {
       protocolVersion: Math.min(params.protocolVersion, PROTOCOL_VERSION),
       agentInfo: {
-        name: 'ensemble-sandbox-acp',
-        title: 'Ensemble ACP Sandbox',
-        version: '0.2.0',
+        name: 'ensemble-harness-acp',
+        title: 'Ensemble ACP Harness',
+        version: '0.3.0',
       },
       agentCapabilities: {
         loadSession: false,
         promptCapabilities: { embeddedContext: true },
+        mcpCapabilities: { http: true },
       },
+      authMethods: [
+        {
+          id: 'sandbox-oauth',
+          name: 'Sandbox Interactive Sign-In',
+          description: 'Tests ACP authenticate + elicitation/create form flow',
+        },
+        {
+          id: 'sandbox-terminal',
+          name: 'Sandbox Token Prompt',
+          description: 'Tests ACP form elicitation credential entry',
+        },
+      ],
     };
+  })
+  .onRequest(AGENT_METHODS.auth_status, async () => {
+    return {
+      state: demoAuthState,
+      accounts:
+        demoAuthState === 'authenticated'
+          ? [{ label: demoAccountLabel, description: 'Ensemble Harness auth', active: true }]
+          : [],
+    };
+  })
+  .onRequest(AGENT_METHODS.authenticate, async ({ params, client }) => {
+    if (params.methodId === 'sandbox-terminal' || params.methodId === 'sandbox-oauth') {
+      const elicitation = await client.request(CLIENT_METHODS.elicitation_create, {
+        sessionId: 'auth',
+        mode: 'form',
+        message: 'Sign in to Ensemble Harness',
+        requestedSchema: {
+          type: 'object',
+          properties: {
+            displayName: {
+              type: 'string',
+              title: 'Account Display Name',
+              default: 'Demo Engineer',
+            },
+          },
+          required: ['displayName'],
+        },
+      } as never);
+      if (elicitation && typeof elicitation === 'object' && 'action' in elicitation && elicitation.action !== 'accept') {
+        throw new Error('Authentication declined by user');
+      }
+      const content =
+        elicitation && typeof elicitation === 'object' && 'content' in elicitation
+          ? (elicitation.content as Record<string, unknown>)
+          : {};
+      demoAccountLabel = String(content.displayName || 'Ensemble Harness');
+    }
+    demoAuthState = 'authenticated';
+    await client.notify(CLIENT_METHODS.auth_status_update, {
+      state: 'authenticated',
+      accounts: [{ label: demoAccountLabel, description: 'Ensemble Harness auth', active: true }],
+    });
+    return {};
+  })
+  .onRequest(AGENT_METHODS.logout, async ({ client }) => {
+    demoAuthState = 'unauthenticated';
+    await client.notify(CLIENT_METHODS.auth_status_update, {
+      state: 'unauthenticated',
+      accounts: [],
+    });
+    return {};
   })
   .onRequest(AGENT_METHODS.session_new, async ({ params, client }) => {
     const id = `sess_${Math.random().toString(36).slice(2, 10)}`;
+    const mcpTools = await discoverHttpMcpTools(params.mcpServers);
     const session: DemoSession = {
       id,
       cwd: params.cwd,
       modeId: 'code',
-      model: 'ensemble-sandbox-pro',
+      model: process.env.ENSEMBLE_HARNESS_MODEL || 'ensemble-sandbox-pro',
       thoughtLevel: 'high',
       cancelled: false,
+      abortController: null,
+      history: [],
+      mcpTools,
     };
     sessions.set(id, session);
 
@@ -142,8 +979,8 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
       modes: {
         currentModeId: session.modeId,
         availableModes: [
-          { id: 'code', name: 'Code', description: 'Read, plan, and request edits' },
-          { id: 'architect', name: 'Architect', description: 'Design and review only' },
+          { id: 'code', name: 'Code', description: 'Read, write, run commands, and expose ports' },
+          { id: 'architect', name: 'Architect', description: 'Design and read-only workspace inspection' },
           { id: 'ask', name: 'Ask', description: 'Direct Q&A without tool calls' },
         ],
       },
@@ -177,24 +1014,139 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
   })
   .onNotification(AGENT_METHODS.session_cancel, async ({ params }) => {
     const session = sessions.get(params.sessionId);
-    if (session) session.cancelled = true;
+    if (session) {
+      session.cancelled = true;
+      session.abortController?.abort();
+    }
   })
   .onRequest(AGENT_METHODS.session_prompt, async ({ params, client }) => {
     const session = sessions.get(params.sessionId);
     if (!session) return { stopReason: 'end_turn' };
     session.cancelled = false;
 
-    const userText = params.prompt
-      .map((block) => (block.type === 'text' ? block.text : `[${block.type}]`))
-      .join('\n')
-      .trim();
+    const metaEnsemble = (
+      (
+        params as {
+          _meta?: {
+            ensemble?: {
+              model?: string;
+              systemPrompt?: string;
+              temperature?: number;
+              rawUserPrompt?: string;
+              history?: Array<{ role?: string; content?: string }>;
+            };
+          };
+        }
+      )._meta?.ensemble
+    );
+    const activeModel = metaEnsemble?.model || session.model;
+    const rawUserText =
+      metaEnsemble?.rawUserPrompt ??
+      params.prompt
+        .map((block) => (block.type === 'text' ? block.text : `[${block.type}]`))
+        .join('\n')
+        .trim();
+
+    if (session.history.length === 0 && Array.isArray(metaEnsemble?.history)) {
+      for (const item of metaEnsemble.history) {
+        if ((item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string' && item.content.trim()) {
+          session.history.push({ role: item.role, content: item.content });
+        }
+      }
+    }
+
+    const gatewayUrl = process.env.ENSEMBLE_HARNESS_GATEWAY_URL;
+    const apiFormat = (process.env.ENSEMBLE_HARNESS_API_FORMAT || 'openai-compatible') as ApiFormat;
+    const isBuiltInDemoModel =
+      activeModel === 'ensemble-sandbox-pro' || activeModel === 'ensemble-sandbox-fast';
 
     const sendUpdate = (update: SessionUpdate) =>
       client.notify(CLIENT_METHODS.session_update, { sessionId: session.id, update });
 
+    if (gatewayUrl && !isBuiltInDemoModel) {
+      const ctrl = new AbortController();
+      session.abortController = ctrl;
+      session.history.push({ role: 'user', content: rawUserText });
+
+      const baseSystem = [
+        `You are Ensemble, an AI coding and research assistant running inside an isolated per-chat workspace at ${session.cwd}. When you expose a running port via the Ensemble MCP server, share the full \`url\` returned by \`expose_port\` with the user (for example: "The website is running on <url>"). You can install packages unprivileged via apt, pip, and npm.`,
+        metaEnsemble?.systemPrompt?.trim() || '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      try {
+        const tools = getWorkspaceTools(session);
+        for (let round = 0; round < 12; round++) {
+          if (session.cancelled) return { stopReason: 'cancelled' };
+
+          const roundResult = await callModelRound({
+            gatewayUrl,
+            apiFormat,
+            model: activeModel,
+            thoughtLevel: session.thoughtLevel,
+            systemPrompt: baseSystem,
+            temperature: metaEnsemble?.temperature,
+            history: session.history,
+            tools,
+            signal: ctrl.signal,
+            onThoughtDelta: async (delta) => {
+              await sendUpdate({
+                sessionUpdate: 'agent_thought_chunk',
+                content: { type: 'text', text: delta },
+              });
+            },
+            onTextDelta: async (delta) => {
+              await sendUpdate({
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: delta },
+              });
+            },
+          });
+
+          session.history.push({
+            role: 'assistant',
+            content: roundResult.text,
+            toolCalls: roundResult.toolCalls.length > 0 ? roundResult.toolCalls : undefined,
+          });
+
+          if (roundResult.toolCalls.length === 0) {
+            return { stopReason: 'end_turn' };
+          }
+
+          for (const tc of roundResult.toolCalls) {
+            if (session.cancelled) return { stopReason: 'cancelled' };
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              parsedArgs = JSON.parse(tc.argumentsJson || '{}') as Record<string, unknown>;
+            } catch {
+              parsedArgs = {};
+            }
+            const toolRes = await executeHarnessTool(client as never, session, tc.id, tc.name, parsedArgs);
+            session.history.push({
+              role: 'tool',
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: toolRes.output,
+            });
+          }
+        }
+        return { stopReason: 'max_turn_requests' as never };
+      } catch (err) {
+        if (session.cancelled || (err instanceof Error && err.name === 'AbortError')) {
+          return { stopReason: 'cancelled' };
+        }
+        throw err;
+      } finally {
+        session.abortController = null;
+      }
+    }
+
+    // Offline built-in demo sandbox mode (when no external API endpoint is attached)
+    const userText = rawUserText;
     const thoughtText =
       session.thoughtLevel === 'high'
-        ? `Running inside isolated container (${session.model}, mode=${session.modeId}, cwd=${session.cwd}).`
+        ? `Running inside isolated container (${activeModel}, mode=${session.modeId}, cwd=${session.cwd}).`
         : `Processing (${session.modeId}).`;
 
     for (const chunk of thoughtText.match(/.{1,18}/g) ?? []) {
@@ -264,6 +1216,19 @@ const app = agent({ name: 'Ensemble ACP Sandbox' })
           status: 'completed',
           rawOutput: { initialized: targetPath },
         });
+      }
+
+      if (wantsServe || wantsPermission) {
+        await sendUpdate({
+          sessionUpdate: 'agent_thought_chunk',
+          content: {
+            type: 'text',
+            text: wantsServe
+              ? 'Workspace inspected; preparing isolated HTTP server on port 4173.'
+              : 'Workspace inspected; requesting approval for protected action.',
+          },
+        });
+        await sleep(30);
       }
     }
 

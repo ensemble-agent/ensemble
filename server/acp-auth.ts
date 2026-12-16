@@ -1,0 +1,1564 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
+import {
+  AGENT_METHODS,
+  CLIENT_METHODS,
+  PROTOCOL_VERSION,
+  client,
+  ndJsonStream,
+} from '@agentclientprotocol/sdk';
+import type {
+  AcpAuthAccountInfo,
+  AcpAuthFlowState,
+  AcpAuthMethodInfo,
+  AcpAuthState,
+  ProviderAccount,
+  ProviderConfig,
+} from '../shared/types.js';
+import { installRegistryAgent, mapProviderToRegistryAgentId } from './acp-registry.js';
+import { nodeReadableToWeb, nodeWritableToWeb } from './stream-utils.js';
+import {
+  ACCOUNTS_DIR,
+  DATA_DIR,
+  defaultProjectRoot,
+  getProvider,
+  getProviderAccount,
+  upsertProviderAccount,
+} from './db.js';
+
+const AUTH_FLOW_TTL_MS = 5 * 60_000;
+const AUTH_URL_MARKER = '__ENSEMBLE_AUTH_URL__';
+const URL_REGEX = /https:\/\/[^\s"'<>]+/g;
+
+interface InternalFlow {
+  state: AcpAuthFlowState;
+  respond?: (payload: {
+    action: 'accept' | 'decline';
+    values?: Record<string, unknown>;
+    input?: string;
+    callbackUrl?: string;
+  }) => void;
+  cleanup?: () => void;
+}
+
+const activeFlows = new Map<string, InternalFlow>();
+
+const BROWSER_SHIM_NAMES = [
+  'xdg-open',
+  'x-www-browser',
+  'sensible-browser',
+  'gnome-open',
+  'kde-open',
+  'gio',
+  'google-chrome',
+  'chromium',
+  'chromium-browser',
+  'firefox',
+  'open',
+];
+
+function ensureAuthBrowserShims(): { binDir: string; helperPath: string } {
+  const binDir = resolve(DATA_DIR, 'auth-bin');
+  mkdirSync(binDir, { recursive: true });
+  const script = `#!/bin/sh
+url=""
+for arg in "$@"; do
+  case "$arg" in
+    http://*|https://*)
+      url="$arg"
+      break
+      ;;
+  esac
+done
+if [ -n "$url" ]; then
+  if [ -n "$ENSEMBLE_AUTH_URL_FILE" ]; then
+    printf '%s\\n' "$url" >> "$ENSEMBLE_AUTH_URL_FILE"
+  fi
+  printf '%s%s\\n' "${AUTH_URL_MARKER}" "$url" >&2
+fi
+exit 0
+`;
+  for (const name of BROWSER_SHIM_NAMES) {
+    const p = resolve(binDir, name);
+    writeFileSync(p, script, { mode: 0o755 });
+    try {
+      chmodSync(p, 0o755);
+    } catch {
+      // ignore
+    }
+  }
+  return { binDir, helperPath: resolve(binDir, 'xdg-open') };
+}
+
+export const ACP_CONTAINER_UID = 10001;
+
+function chownRecursiveBestEffort(targetDir: string, uid: number, gid: number, dirMode?: number): void {
+  try {
+    chownSync(targetDir, uid, gid);
+    if (dirMode !== undefined) chmodSync(targetDir, dirMode);
+    for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
+      const full = resolve(targetDir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        chownRecursiveBestEffort(full, uid, gid, dirMode);
+      } else {
+        try {
+          chownSync(full, uid, gid);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore in non-root dev environments
+  }
+}
+
+export function resolveAccountHomeDir(account: ProviderAccount): string {
+  const subdir = account.authSubdir || account.id;
+  const dir = resolve(ACCOUNTS_DIR, subdir);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function syncAccountHomePermissions(account: ProviderAccount): string {
+  const dir = resolveAccountHomeDir(account);
+  chownRecursiveBestEffort(dir, ACP_CONTAINER_UID, ACP_CONTAINER_UID, 0o700);
+  return dir;
+}
+
+export function resolveProviderCommandForHost(provider: ProviderConfig): {
+  command: string;
+  args: string[];
+} {
+  if (provider.id === 'ensemble-sandbox') {
+    return {
+      command: process.execPath,
+      args: [resolve(defaultProjectRoot, 'dist/server/demo-acp-agent.js')],
+    };
+  }
+  let command = provider.command || '';
+  if (provider.installedToolDir && command.startsWith('/opt/acp-tools/')) {
+    const parts = command.split('/').slice(4); // strip '', 'opt', 'acp-tools', '<agentId>'
+    command = resolve(provider.installedToolDir, parts.join('/'));
+  }
+  if (!command) {
+    throw new Error(`Provider "${provider.name}" has no command configured.`);
+  }
+  return { command, args: provider.args ?? [] };
+}
+
+function collectAccountBinPaths(provider: ProviderConfig | undefined, accountHome: string): string[] {
+  const extra: string[] = [];
+  if (provider?.installedToolDir && existsSync(provider.installedToolDir)) {
+    extra.push(provider.installedToolDir);
+    const binSub = resolve(provider.installedToolDir, 'bin');
+    if (existsSync(binSub)) extra.push(binSub);
+  }
+  const localBin = resolve(accountHome, '.local/bin');
+  if (existsSync(localBin)) extra.push(localBin);
+  const npxCache = resolve(accountHome, '.npm/_npx');
+  if (existsSync(npxCache)) {
+    try {
+      for (const entry of readdirSync(npxCache, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const binDir = resolve(npxCache, entry.name, 'node_modules/.bin');
+        if (existsSync(binDir)) extra.push(binDir);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return extra;
+}
+
+export function resolveAuthShellEnv(
+  provider: ProviderConfig,
+  account: ProviderAccount,
+  extraEnv?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const baseEnv = buildIsolatedAccountEnv(account, extraEnv);
+  const accountHome = resolveAccountHomeDir(account);
+  const extraBins = collectAccountBinPaths(provider, accountHome);
+  if (extraBins.length > 0) {
+    const existing = baseEnv.PATH ? baseEnv.PATH.split(':') : [];
+    baseEnv.PATH = [...extraBins.filter((p) => !existing.includes(p)), ...existing].join(':');
+  }
+  return baseEnv;
+}
+
+function formatSpawnError(err: unknown, command: string): Error {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'ENOENT') {
+    return new Error(
+      `ACP binary "${command}" is not installed. Install it from the ACP Registry tab or configure the command path.`
+    );
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+async function ensureProviderInstalledForAuth(provider: ProviderConfig): Promise<ProviderConfig> {
+  if (provider.id === 'ensemble-sandbox' || provider.installedToolDir) {
+    return provider;
+  }
+  const cmd = provider.command || '';
+  const looksUninstalledBuiltin =
+    (cmd === 'agy' || cmd === 'gemini' || cmd === 'opencode' || cmd === 'npx') &&
+    mapProviderToRegistryAgentId(provider) !== null;
+  if (looksUninstalledBuiltin) {
+    const regId = mapProviderToRegistryAgentId(provider);
+    if (regId && regId !== 'npx' && (cmd === 'agy' || cmd === 'opencode')) {
+      try {
+        return await installRegistryAgent(regId);
+      } catch {
+        // Fall through to spawn attempt with clean error handling
+      }
+    }
+  }
+  return provider;
+}
+
+const SAFE_HOST_ENV_KEYS = [
+  'PATH',
+  'LANG',
+  'LC_ALL',
+  'TERM',
+  'TZ',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+  'DISPLAY',
+  'WAYLAND_DISPLAY',
+  'DBUS_SESSION_BUS_ADDRESS',
+  'XDG_RUNTIME_DIR',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'NODE_ENV',
+];
+
+export function buildSafeBaseProcessEnv(): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const key of SAFE_HOST_ENV_KEYS) {
+    if (process.env[key] !== undefined) {
+      out[key] = process.env[key];
+    }
+  }
+  return out;
+}
+
+export function buildIsolatedAccountEnv(
+  account: ProviderAccount,
+  extraEnv?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const accountHome = resolveAccountHomeDir(account);
+  const configHome = resolve(accountHome, '.config');
+  const claudeDir = resolve(accountHome, '.claude');
+  const codexDir = resolve(accountHome, '.codex');
+  const geminiDir = resolve(accountHome, '.gemini');
+  mkdirSync(configHome, { recursive: true });
+  mkdirSync(claudeDir, { recursive: true });
+  mkdirSync(codexDir, { recursive: true });
+  mkdirSync(geminiDir, { recursive: true });
+
+  const { binDir, helperPath } = ensureAuthBrowserShims();
+  const basePath = extraEnv?.PATH ?? account.env?.PATH ?? process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
+  const mergedPath = basePath.split(':').includes(binDir) ? basePath : `${binDir}:${basePath}`;
+
+  const env: NodeJS.ProcessEnv = {
+    ...buildSafeBaseProcessEnv(),
+    HOME: accountHome,
+    XDG_CONFIG_HOME: configHome,
+    XDG_DATA_HOME: resolve(accountHome, '.local/share'),
+    CLAUDE_CONFIG_DIR: claudeDir,
+    CODEX_HOME: codexDir,
+    GEMINI_HOME: geminiDir,
+    BROWSER: helperPath,
+    ...(account.env ?? {}),
+    ...(extraEnv ?? {}),
+    PATH: mergedPath,
+  };
+
+  if (account.apiKey) {
+    env.ANTHROPIC_API_KEY = env.ANTHROPIC_API_KEY || account.apiKey;
+    env.OPENAI_API_KEY = env.OPENAI_API_KEY || account.apiKey;
+    env.GEMINI_API_KEY = env.GEMINI_API_KEY || account.apiKey;
+  }
+
+  return env;
+}
+
+function inferEnvVarNamesFromAuthMethod(
+  id: string,
+  name: string,
+  meta: Record<string, unknown> | undefined
+): string[] {
+  const apiKeyMeta =
+    meta && meta['api-key'] && typeof meta['api-key'] === 'object'
+      ? (meta['api-key'] as Record<string, unknown>)
+      : undefined;
+  const providerHint = String(apiKeyMeta?.provider || `${id} ${name}`).toLowerCase();
+  if (providerHint.includes('openai') || providerHint.includes('codex')) return ['OPENAI_API_KEY'];
+  if (providerHint.includes('anthropic') || providerHint.includes('claude')) return ['ANTHROPIC_API_KEY'];
+  if (providerHint.includes('gemini') || providerHint.includes('google')) return ['GEMINI_API_KEY'];
+  if (providerHint.includes('mistral')) return ['MISTRAL_API_KEY'];
+  if (providerHint.includes('openrouter')) return ['OPENROUTER_API_KEY'];
+  if (providerHint.includes('dashscope') || providerHint.includes('qwen')) return ['DASHSCOPE_API_KEY'];
+  if (providerHint.includes('github') || providerHint.includes('copilot')) return ['GH_TOKEN'];
+  return ['API_KEY'];
+}
+
+export function normalizeAuthMethods(raw: unknown): AcpAuthMethodInfo[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AcpAuthMethodInfo[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.id !== 'string' || typeof obj.name !== 'string') continue;
+    const meta = obj._meta && typeof obj._meta === 'object' ? (obj._meta as Record<string, unknown>) : undefined;
+    const terminalMeta =
+      meta && meta['terminal-auth'] && typeof meta['terminal-auth'] === 'object'
+        ? (meta['terminal-auth'] as Record<string, unknown>)
+        : undefined;
+    const apiKeyMeta =
+      meta && meta['api-key'] && typeof meta['api-key'] === 'object'
+        ? (meta['api-key'] as Record<string, unknown>)
+        : undefined;
+    const isApiKeyMethod = Boolean(apiKeyMeta) || /(^|[-_])api[-_]?key$/i.test(obj.id);
+
+    const type: AcpAuthMethodInfo['type'] =
+      obj.type === 'terminal' || (!obj.type && terminalMeta)
+        ? 'terminal'
+        : obj.type === 'env_var' || isApiKeyMethod
+          ? 'env_var'
+          : 'agent';
+
+    const rawVars = Array.isArray(obj.vars) ? obj.vars : [];
+    let envVarNames =
+      type === 'env_var'
+        ? rawVars
+            .map((v) =>
+              typeof v === 'string'
+                ? v
+                : v && typeof v === 'object'
+                  ? (v as { name?: unknown }).name
+                  : undefined
+            )
+            .filter((x): x is string => typeof x === 'string' && x.length > 0)
+        : undefined;
+    if (type === 'env_var' && (!envVarNames || envVarNames.length === 0)) {
+      envVarNames = inferEnvVarNamesFromAuthMethod(obj.id, obj.name, meta);
+    }
+
+    const rawArgs = Array.isArray(obj.args)
+      ? obj.args
+      : Array.isArray(terminalMeta?.args)
+        ? terminalMeta.args
+        : [];
+    const rawEnv =
+      obj.env && typeof obj.env === 'object'
+        ? (obj.env as Record<string, string>)
+        : terminalMeta?.env && typeof terminalMeta.env === 'object'
+          ? (terminalMeta.env as Record<string, string>)
+          : undefined;
+
+    const termCmd = typeof terminalMeta?.command === 'string' ? terminalMeta.command : null;
+    const termArgs = rawArgs.filter((x): x is string => typeof x === 'string');
+    const shellCommand = termCmd
+      ? [termCmd, ...termArgs].join(' ').trim()
+      : null;
+
+    out.push({
+      id: obj.id,
+      name: obj.name,
+      description: typeof obj.description === 'string' ? obj.description : null,
+      type,
+      args: termArgs,
+      env: rawEnv,
+      envVarNames: envVarNames && envVarNames.length > 0 ? envVarNames : undefined,
+      link: typeof obj.link === 'string' ? obj.link : null,
+      shellCommand,
+    });
+  }
+  return out;
+}
+
+export function deriveDefaultShellCommand(provider: ProviderConfig): string {
+  const regId = (provider.registryAgentId || mapProviderToRegistryAgentId(provider) || provider.id || '').toLowerCase();
+  const cmd = (provider.command || '').trim();
+  const args = provider.args ?? [];
+
+  if (regId.includes('antigravity') || cmd === 'agy' || cmd.endsWith('/antigravity')) {
+    return `${cmd || 'agy'} login`;
+  }
+  if (regId.includes('codex') || args.some((a) => a.includes('codex'))) {
+    return 'npx -y @openai/codex login --device-auth';
+  }
+  if (regId.includes('claude') || args.some((a) => a.includes('claude'))) {
+    return 'npx -y @anthropic-ai/claude-code auth login';
+  }
+  if (regId.includes('opencode') || cmd === 'opencode' || cmd.endsWith('/opencode')) {
+    return `${cmd || 'opencode'} auth login`;
+  }
+  if (regId.includes('gemini') || cmd === 'gemini' || cmd.endsWith('/gemini')) {
+    return `${cmd || 'gemini'}`;
+  }
+  if (regId.includes('qwen') || args.some((a) => a.includes('qwen'))) {
+    return 'npx -y @qwen-code/qwen-code';
+  }
+  if (regId.includes('copilot') || cmd.includes('copilot')) {
+    return 'gh auth login || copilot /login';
+  }
+  if (regId.includes('goose') || cmd.includes('goose')) {
+    return `${cmd || 'goose'} configure`;
+  }
+  if (regId.includes('vibe') || regId.includes('mistral')) {
+    return 'vibe --setup || vibe';
+  }
+  if (regId.includes('cline')) {
+    return 'npx -y cline auth';
+  }
+  if (regId.includes('auggie')) {
+    return 'npx -y @augmentcode/auggie login';
+  }
+  if (regId.includes('kiro')) {
+    return 'kiro-cli login || kiro login';
+  }
+  if (regId.includes('cursor')) {
+    return 'cursor-agent login || agent login';
+  }
+  if (cmd && cmd !== 'npx' && cmd !== 'uvx') {
+    return `${cmd} login`;
+  }
+  return cmd ? [cmd, ...args].join(' ').trim() : 'bash';
+}
+
+export function getServerAuthPresetMethods(provider: ProviderConfig): AcpAuthMethodInfo[] {
+  const regId = (provider.registryAgentId || mapProviderToRegistryAgentId(provider) || provider.id || '').toLowerCase();
+  const cmd = (provider.command || '').toLowerCase();
+  const argsStr = (provider.args ?? []).join(' ').toLowerCase();
+  const key = `${regId} ${cmd} ${argsStr}`;
+  const presets: AcpAuthMethodInfo[] = [];
+
+  if (key.includes('antigravity') || cmd === 'agy') {
+    presets.push(
+      {
+        id: 'oauth-personal',
+        name: 'Continue with Google (OAuth)',
+        description: 'Sign in using your Google account via Antigravity ACP.',
+        type: 'agent',
+      },
+      {
+        id: 'terminal-login',
+        name: 'Google OAuth (Headless CLI)',
+        description: 'Interactive terminal sign-in flow with copyable Google OAuth URL.',
+        type: 'terminal',
+        shellCommand: deriveDefaultShellCommand(provider),
+      },
+      {
+        id: 'gemini-api-key',
+        name: 'Gemini API Key',
+        description: 'Authenticate using a Gemini Developer API key.',
+        type: 'env_var',
+        envVarNames: ['GEMINI_API_KEY'],
+      }
+    );
+  } else if (key.includes('codex')) {
+    presets.push(
+      {
+        id: 'chat-gpt',
+        name: 'ChatGPT OAuth',
+        description: 'Use your ChatGPT Plus/Pro/Team subscription via ACP.',
+        type: 'agent',
+      },
+      {
+        id: 'codex-device-auth',
+        name: 'ChatGPT Device Code (CLI)',
+        description: 'Headless-friendly device-code login (`codex login --device-auth`) inside an isolated terminal.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'npx -y @openai/codex login --device-auth',
+      },
+      {
+        id: 'api-key',
+        name: 'OpenAI API Key',
+        description: 'Authenticate using an OpenAI API key.',
+        type: 'env_var',
+        envVarNames: ['OPENAI_API_KEY'],
+      }
+    );
+  } else if (key.includes('claude')) {
+    presets.push(
+      {
+        id: 'claude-cli-login',
+        name: 'Claude Account (CLI Login)',
+        description: 'Sign in to your Claude Pro/Max/Console account via the interactive Claude CLI.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'npx -y @anthropic-ai/claude-code auth login',
+      },
+      {
+        id: 'anthropic-api-key',
+        name: 'Anthropic API Key',
+        description: 'Authenticate using an Anthropic API key.',
+        type: 'env_var',
+        envVarNames: ['ANTHROPIC_API_KEY'],
+      }
+    );
+  } else if (key.includes('opencode')) {
+    presets.push(
+      {
+        id: 'opencode-cli-login',
+        name: 'OpenCode Auth Login (CLI)',
+        description: 'Configure provider OAuth or credentials interactively using `opencode auth login`.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: deriveDefaultShellCommand(provider),
+      },
+      {
+        id: 'opencode-api-keys',
+        name: 'Provider API Keys',
+        description: 'Set OpenAI, Anthropic, or OpenRouter API keys for OpenCode.',
+        type: 'env_var',
+        envVarNames: ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY'],
+      }
+    );
+  } else if (key.includes('gemini')) {
+    presets.push(
+      {
+        id: 'oauth-personal',
+        name: 'Google Account OAuth',
+        description: 'Sign in with your Google account via Gemini CLI ACP.',
+        type: 'agent',
+      },
+      {
+        id: 'gemini-api-key',
+        name: 'Gemini API Key',
+        description: 'Authenticate using GEMINI_API_KEY.',
+        type: 'env_var',
+        envVarNames: ['GEMINI_API_KEY'],
+      }
+    );
+  } else if (key.includes('qwen')) {
+    presets.push(
+      {
+        id: 'qwen-cli-login',
+        name: 'Qwen OAuth (CLI)',
+        description: 'Launch interactive Qwen Code CLI to authenticate via Qwen OAuth.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'npx -y @qwen-code/qwen-code',
+      },
+      {
+        id: 'qwen-api-key',
+        name: 'DashScope / OpenAI API Key',
+        description: 'Authenticate Qwen Code using OPENAI_API_KEY or DASHSCOPE_API_KEY.',
+        type: 'env_var',
+        envVarNames: ['OPENAI_API_KEY', 'DASHSCOPE_API_KEY'],
+      }
+    );
+  } else if (key.includes('copilot') || key.includes('github')) {
+    presets.push(
+      {
+        id: 'copilot-cli-login',
+        name: 'GitHub Device Auth (CLI)',
+        description: 'Authenticate GitHub Copilot CLI interactively.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'npx -y @github/copilot /login || gh auth login',
+      },
+      {
+        id: 'github-token',
+        name: 'GitHub Token (GH_TOKEN)',
+        description: 'Authenticate using a GitHub Personal Access Token with Copilot access.',
+        type: 'env_var',
+        envVarNames: ['GH_TOKEN'],
+      }
+    );
+  } else if (key.includes('goose')) {
+    presets.push({
+      id: 'goose-configure',
+      name: 'Goose Configure (CLI)',
+      description: 'Run `goose configure` in an interactive shell to connect your provider account.',
+      type: 'terminal',
+      isShellFallback: true,
+      shellCommand: 'goose configure',
+    });
+  } else if (key.includes('vibe') || key.includes('mistral')) {
+    presets.push(
+      {
+        id: 'vibe-cli-login',
+        name: 'Mistral Vibe Setup (CLI)',
+        description: 'Run Mistral Vibe setup in the interactive shell.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'vibe --setup || vibe',
+      },
+      {
+        id: 'mistral-api-key',
+        name: 'Mistral API Key',
+        description: 'Authenticate using MISTRAL_API_KEY.',
+        type: 'env_var',
+        envVarNames: ['MISTRAL_API_KEY'],
+      }
+    );
+  } else if (key.includes('cline')) {
+    presets.push(
+      {
+        id: 'cline-cli-auth',
+        name: 'Cline Auth (CLI)',
+        description: 'Run `cline auth` interactively inside the isolated account home.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'npx -y cline auth',
+      },
+      {
+        id: 'cline-api-key',
+        name: 'API Key (OpenAI / Anthropic)',
+        description: 'Supply OPENAI_API_KEY or ANTHROPIC_API_KEY.',
+        type: 'env_var',
+        envVarNames: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY'],
+      }
+    );
+  } else if (key.includes('auggie')) {
+    presets.push({
+      id: 'auggie-cli-login',
+      name: 'Auggie Login (CLI)',
+      description: 'Authenticate Augment Code (`auggie login`) inside the interactive terminal.',
+      type: 'terminal',
+      isShellFallback: true,
+      shellCommand: 'npx -y @augmentcode/auggie login',
+    });
+  } else if (key.includes('kiro')) {
+    presets.push({
+      id: 'kiro-cli-login',
+      name: 'Kiro Login (CLI)',
+      description: 'Authenticate Kiro CLI inside the interactive terminal.',
+      type: 'terminal',
+      isShellFallback: true,
+      shellCommand: 'kiro-cli login || kiro login',
+    });
+  } else if (key.includes('cursor')) {
+    presets.push({
+      id: 'cursor-cli-login',
+      name: 'Cursor Agent Login (CLI)',
+      description: 'Authenticate Cursor Agent CLI inside the interactive terminal.',
+      type: 'terminal',
+      isShellFallback: true,
+      shellCommand: 'cursor-agent login || agent login',
+    });
+  }
+
+  presets.push({
+    id: 'custom-cli-shell',
+    name: 'Interactive CLI Shell',
+    description:
+      'Open an in-browser terminal inside this account’s isolated home directory to run CLI login commands manually and save credentials.',
+    type: 'terminal',
+    isShellFallback: true,
+    shellCommand: deriveDefaultShellCommand(provider),
+  });
+
+  return presets;
+}
+
+export function mergeAuthMethods(
+  discovered: AcpAuthMethodInfo[],
+  provider: ProviderConfig
+): AcpAuthMethodInfo[] {
+  const presets = getServerAuthPresetMethods(provider);
+  const presetById = new Map(presets.map((p) => [p.id, p]));
+  const seen = new Set<string>();
+  const out: AcpAuthMethodInfo[] = [];
+
+  for (const m of discovered) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    const matchingPreset = presetById.get(m.id);
+    out.push({
+      ...matchingPreset,
+      ...m,
+      shellCommand: m.shellCommand ?? matchingPreset?.shellCommand ?? null,
+      envVarNames:
+        m.envVarNames && m.envVarNames.length > 0 ? m.envVarNames : matchingPreset?.envVarNames,
+    });
+  }
+
+  for (const preset of presets) {
+    if (seen.has(preset.id)) continue;
+    // Do not duplicate generic OAuth/agent preset if discovered methods already include an agent flow
+    if (preset.type === 'agent' && out.some((m) => m.type === 'agent')) continue;
+    seen.add(preset.id);
+    out.push(preset);
+  }
+
+  return out;
+}
+
+function destroyProc(child: ChildProcessWithoutNullStreams): void {
+  try {
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+  } catch {
+    // ignore
+  }
+  try {
+    if (!child.killed && child.exitCode === null) {
+      child.kill('SIGTERM');
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export async function discoverAccountAuth(accountId: string): Promise<{
+  account: ProviderAccount;
+  authState: AcpAuthState;
+  authMethods: AcpAuthMethodInfo[];
+  authAccounts: AcpAuthAccountInfo[];
+}> {
+  const account = getProviderAccount(accountId, true);
+  if (!account) throw new Error('Account not found');
+  const provider = getProvider(account.providerId);
+  if (!provider) throw new Error('Provider not found');
+
+  if (provider.kind !== 'acp') {
+    const state: AcpAuthState = account.apiKey ? 'authenticated' : 'unauthenticated';
+    const updated = upsertProviderAccount({
+      id: account.id,
+      providerId: account.providerId,
+      label: account.label,
+      authState: state,
+      authMethods: [],
+      authAccounts: account.apiKey ? [{ label: account.label, description: 'API key', active: true }] : [],
+    });
+    return {
+      account: updated,
+      authState: state,
+      authMethods: [],
+      authAccounts: updated.authAccounts ?? [],
+    };
+  }
+
+  const readyProvider = await ensureProviderInstalledForAuth(provider);
+  const { command, args } = resolveProviderCommandForHost(readyProvider);
+  const env = buildIsolatedAccountEnv(account);
+  const cwd = resolveAccountHomeDir(account);
+
+  const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let rejectSpawn!: (err: Error) => void;
+  const spawnErrorPromise = new Promise<never>((_res, rej) => {
+    rejectSpawn = rej;
+  });
+  child.on('error', (err) => rejectSpawn(formatSpawnError(err, command)));
+  child.stdin.on('error', () => {
+    // Ignore EPIPE when child fails to spawn
+  });
+  try {
+    const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
+    const app = client({ name: 'Ensemble Auth Probe' });
+
+    const probeResult = await Promise.race([
+      spawnErrorPromise,
+      app.connectWith(stream, async (ctx) => {
+        const initRes = await ctx.request(AGENT_METHODS.initialize, {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: 'ensemble', title: 'Ensemble Auth', version: '0.3.0' },
+          clientCapabilities: {
+            auth: { terminal: true },
+            elicitation: { form: {}, url: {} },
+          } as never,
+        });
+
+        let authState: AcpAuthState = 'unknown';
+        let authAccounts: AcpAuthAccountInfo[] = [];
+
+        try {
+          const st = await ctx.request(AGENT_METHODS.auth_status, {});
+          if (st && typeof st.state === 'string') {
+            authState = st.state as AcpAuthState;
+          }
+          if (Array.isArray(st?.accounts)) {
+            authAccounts = st.accounts.map((a) => ({
+              label: a.label,
+              description: a.description ?? null,
+              active: Boolean(a.active),
+            }));
+          }
+        } catch {
+          // Some ACP v1 servers do not implement auth/status; fall back to unknown/not_required
+          authState = initRes.authMethods?.length ? 'unknown' : 'not_required';
+        }
+
+        return {
+          authMethods: normalizeAuthMethods(initRes.authMethods),
+          authState,
+          authAccounts,
+        };
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Auth probe timed out after 20s')), 20_000)
+      ),
+    ]);
+
+    const mergedMethods = mergeAuthMethods(probeResult.authMethods, readyProvider);
+    const updated = upsertProviderAccount({
+      id: account.id,
+      providerId: account.providerId,
+      label: account.label,
+      authState: probeResult.authState,
+      authMethods: mergedMethods,
+      authAccounts: probeResult.authAccounts,
+      lastError: null,
+    });
+
+    return {
+      account: updated,
+      authState: probeResult.authState,
+      authMethods: mergedMethods,
+      authAccounts: probeResult.authAccounts,
+    };
+  } finally {
+    destroyProc(child);
+  }
+}
+
+export async function startAccountLoginFlow(
+  accountId: string,
+  methodId?: string
+): Promise<AcpAuthFlowState> {
+  const account = getProviderAccount(accountId, true);
+  if (!account) throw new Error('Account not found');
+  const provider = getProvider(account.providerId);
+  if (!provider || provider.kind !== 'acp') {
+    throw new Error('ACP login flow is only supported for ACP providers');
+  }
+
+  const readyProvider = await ensureProviderInstalledForAuth(provider);
+  let discoveredMethods = account.authMethods ?? [];
+  if (discoveredMethods.length === 0) {
+    try {
+      const discovered = await discoverAccountAuth(accountId);
+      discoveredMethods = discovered.authMethods;
+    } catch {
+      // Custom or login-gated binaries may fail headless init before interactive login; fall back to presets/CLI shell
+    }
+  }
+
+  const methods = mergeAuthMethods(discoveredMethods, readyProvider);
+  const preferCustomShell =
+    !readyProvider.builtIn &&
+    !methods.some((m) => !m.isShellFallback && m.id !== 'custom-cli-shell');
+
+  const chosenMethod: AcpAuthMethodInfo =
+    (methodId ? methods.find((m) => m.id === methodId) : undefined) ??
+    (preferCustomShell ? methods.find((m) => m.id === 'custom-cli-shell') : undefined) ??
+    methods.find((m) => m.type === 'agent') ??
+    methods[0] ?? {
+      id: 'custom-cli-shell',
+      name: 'Interactive CLI Shell',
+      type: 'terminal',
+      isShellFallback: true,
+      shellCommand: deriveDefaultShellCommand(readyProvider),
+    };
+
+  const defaultShellCommand = chosenMethod.shellCommand || deriveDefaultShellCommand(readyProvider);
+  const flowId = `flow_${Math.random().toString(36).slice(2, 10)}`;
+  const flowState: AcpAuthFlowState = {
+    flowId,
+    accountId: account.id,
+    providerId: provider.id,
+    methodId: chosenMethod.id,
+    phase: 'starting',
+    message: `Starting ${chosenMethod.name}...`,
+    authorizationUrl: null,
+    requiresBrowserConsent: false,
+    needsCallbackRelay: false,
+    needsCodeInput: false,
+    supportsShell: true,
+    defaultShellCommand,
+    availableMethods: methods,
+    terminalOutput: '',
+    elicitationForm: null,
+    error: null,
+    expiresAt: Date.now() + AUTH_FLOW_TTL_MS,
+  };
+
+  const entry: InternalFlow = { state: flowState };
+  activeFlows.set(flowId, entry);
+
+  // Clean up expired flows
+  setTimeout(() => {
+    const f = activeFlows.get(flowId);
+    if (f) {
+      f.cleanup?.();
+      activeFlows.delete(flowId);
+    }
+  }, AUTH_FLOW_TTL_MS).unref();
+
+  if (chosenMethod.type === 'env_var') {
+    runEnvVarLogin(entry, account, chosenMethod);
+  } else if (chosenMethod.isShellFallback || chosenMethod.id === 'custom-cli-shell') {
+    entry.state.phase = 'waiting_user';
+    entry.state.message =
+      chosenMethod.description ||
+      'Launch the CLI in the interactive shell below to authenticate, then save connection.';
+  } else if (chosenMethod.type === 'terminal') {
+    runTerminalLogin(entry, readyProvider, account, chosenMethod);
+  } else {
+    runAcpAuthenticateLogin(entry, readyProvider, account, chosenMethod, methods, true);
+  }
+
+  // Give the flow 450ms to surface initial elicitation/URL or fallback before returning
+  await new Promise((r) => setTimeout(r, 450));
+  return entry.state;
+}
+
+function runEnvVarLogin(
+  entry: InternalFlow,
+  account: ProviderAccount,
+  method: AcpAuthMethodInfo
+): void {
+  const vars = method.envVarNames && method.envVarNames.length > 0 ? method.envVarNames : ['API_KEY'];
+  entry.state.phase = 'waiting_user';
+  entry.state.authorizationUrl = method.link ?? null;
+  entry.state.message = method.description || `Enter credentials required by ${method.name}.`;
+  entry.state.elicitationForm = {
+    elicitationId: `env_${Date.now()}`,
+    message: `${method.name} Environment Credentials`,
+    fields: vars.map((name) => ({
+      name,
+      title: name,
+      type: 'string',
+      required: true,
+      secret: true,
+    })),
+  };
+
+  entry.respond = async (payload) => {
+    if (payload.action === 'decline') {
+      entry.state.phase = 'failed';
+      entry.state.error = 'Sign-in cancelled.';
+      return;
+    }
+    const nextEnv: Record<string, string> = { ...(account.env ?? {}) };
+    let primaryApiKey: string | undefined;
+    for (const key of vars) {
+      const val = payload.values?.[key];
+      if (typeof val === 'string' && val.trim()) {
+        nextEnv[key] = val.trim();
+        if (!primaryApiKey) primaryApiKey = val.trim();
+      }
+    }
+    entry.state.elicitationForm = null;
+    entry.state.phase = 'verifying';
+    entry.state.message = 'Saving credentials and verifying ACP status...';
+    const updated = upsertProviderAccount({
+      id: account.id,
+      providerId: account.providerId,
+      label: account.label,
+      apiKey: primaryApiKey ?? account.apiKey,
+      env: nextEnv,
+      authState: 'authenticated',
+      status: 'active',
+      lastError: null,
+    });
+    syncAccountHomePermissions(updated);
+    try {
+      await discoverAccountAuth(account.id);
+    } catch {
+      // keep authenticated state if agent has no auth/status endpoint
+    }
+    entry.state.phase = 'completed';
+    entry.state.message = 'Credentials saved and authenticated.';
+  };
+}
+
+function startUrlFileWatcher(entry: InternalFlow): {
+  urlFile: string;
+  stop: () => void;
+} {
+  const dir = resolve(DATA_DIR, 'auth-flows');
+  mkdirSync(dir, { recursive: true });
+  const urlFile = resolve(dir, `${entry.state.flowId}-${Date.now()}.urls`);
+  writeFileSync(urlFile, '');
+
+  const checkFile = () => {
+    try {
+      const content = readFileSync(urlFile, 'utf8');
+      const lines = content
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.startsWith('http://') || l.startsWith('https://'));
+      const latest = lines[lines.length - 1];
+      if (latest && latest !== entry.state.authorizationUrl) {
+        entry.state.authorizationUrl = latest;
+        entry.state.phase = 'waiting_user';
+        entry.state.needsCallbackRelay = true;
+        entry.state.needsCodeInput = true;
+        entry.state.message = 'Click "Open OAuth Sign-In Page" below to authorize in your browser.';
+      }
+    } catch {
+      // ignore if removed
+    }
+  };
+
+  const timer = setInterval(checkFile, 150);
+  timer.unref();
+
+  return {
+    urlFile,
+    stop: () => {
+      clearInterval(timer);
+      checkFile();
+      rmSync(urlFile, { force: true });
+    },
+  };
+}
+
+function captureAuthUrls(entry: InternalFlow, text: string): void {
+  const cleanChunk = stripVTControlCharacters(text);
+  const markerIdx = cleanChunk.indexOf(AUTH_URL_MARKER);
+  if (markerIdx >= 0) {
+    const raw = cleanChunk.slice(markerIdx + AUTH_URL_MARKER.length).split(/\s/)[0]?.trim();
+    if (raw && raw.startsWith('http')) {
+      entry.state.authorizationUrl = raw;
+      entry.state.phase = 'waiting_user';
+      entry.state.needsCallbackRelay = true;
+      entry.state.needsCodeInput = true;
+      entry.state.message = 'Click "Open OAuth Sign-In Page" below to authorize in your browser.';
+      return;
+    }
+  }
+  const fullClean = stripVTControlCharacters(entry.state.terminalOutput || cleanChunk);
+  const matches = fullClean.match(URL_REGEX);
+  if (matches && matches.length > 0) {
+    entry.state.authorizationUrl = matches[matches.length - 1];
+    entry.state.phase = 'waiting_user';
+    entry.state.needsCallbackRelay = true;
+    entry.state.needsCodeInput = true;
+    entry.state.message = 'Click "Open OAuth Sign-In Page" below to authorize in your browser.';
+  }
+}
+
+function runTerminalLogin(
+  entry: InternalFlow,
+  provider: ProviderConfig,
+  account: ProviderAccount,
+  method: AcpAuthMethodInfo
+): void {
+  const { command, args } = resolveProviderCommandForHost(provider);
+  const urlWatcher = startUrlFileWatcher(entry);
+  const env = resolveAuthShellEnv(provider, account, {
+    ...(method.env ?? {}),
+    ENSEMBLE_AUTH_URL_FILE: urlWatcher.urlFile,
+  });
+  const cwd = resolveAccountHomeDir(account);
+
+  const child = spawn(command, [...args, ...(method.args ?? [])], {
+    cwd,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  child.on('error', (err) => {
+    urlWatcher.stop();
+    entry.state.phase = 'failed';
+    entry.state.error = formatSpawnError(err, command).message;
+  });
+  child.stdin.on('error', () => {
+    // ignore broken pipe on failed spawn
+  });
+
+  entry.state.methodId = method.id;
+  entry.state.phase = 'waiting_user';
+  entry.state.needsCodeInput = true;
+  entry.state.message = `Interactive login running for ${method.name}`;
+
+  entry.cleanup = () => {
+    urlWatcher.stop();
+    destroyProc(child);
+  };
+  entry.respond = (payload) => {
+    if (payload.action === 'decline') {
+      entry.state.phase = 'failed';
+      entry.state.error = 'Sign-in cancelled by admin.';
+      urlWatcher.stop();
+      destroyProc(child);
+      return;
+    }
+    if (payload.input !== undefined && child.stdin.writable) {
+      child.stdin.write(`${payload.input}\n`);
+    }
+  };
+
+  const onChunk = (buf: Buffer) => {
+    const text = buf.toString('utf8');
+    entry.state.terminalOutput = ((entry.state.terminalOutput ?? '') + text).slice(-12_000);
+    captureAuthUrls(entry, text);
+  };
+
+  child.stdout.on('data', onChunk);
+  child.stderr.on('data', onChunk);
+
+  child.on('exit', async (code) => {
+    urlWatcher.stop();
+    if (entry.state.phase === 'failed') return;
+    if (code === 0) {
+      entry.state.phase = 'verifying';
+      entry.state.message = 'Verifying account authentication status...';
+      try {
+        syncAccountHomePermissions(account);
+        await discoverAccountAuth(account.id);
+        upsertProviderAccount({
+          id: account.id,
+          providerId: account.providerId,
+          label: account.label,
+          authState: 'authenticated',
+          status: 'active',
+        });
+        entry.state.phase = 'completed';
+        entry.state.message = 'Account signed in successfully.';
+      } catch (err) {
+        entry.state.phase = 'failed';
+        entry.state.error = err instanceof Error ? err.message : String(err);
+      }
+    } else {
+      entry.state.phase = 'failed';
+      entry.state.error = `Login process exited with code ${code}`;
+    }
+  });
+}
+
+function isNoBrowserError(msg: string): boolean {
+  return /no browser|no graphical display|display.*not.*available|failed to (open|launch) browser|unable to (open|launch) browser/i.test(
+    msg
+  );
+}
+
+function runAcpAuthenticateLogin(
+  entry: InternalFlow,
+  provider: ProviderConfig,
+  account: ProviderAccount,
+  method: AcpAuthMethodInfo,
+  allMethods: AcpAuthMethodInfo[] = [],
+  allowFallback = true,
+  extraEnv?: Record<string, string>
+): void {
+  const { command, args } = resolveProviderCommandForHost(provider);
+  const urlWatcher = startUrlFileWatcher(entry);
+  const env = buildIsolatedAccountEnv(account, {
+    ...(extraEnv ?? {}),
+    ENSEMBLE_AUTH_URL_FILE: urlWatcher.urlFile,
+  });
+  const cwd = resolveAccountHomeDir(account);
+
+  const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  entry.cleanup = () => {
+    urlWatcher.stop();
+    destroyProc(child);
+  };
+
+  let rejectSpawn: ((err: Error) => void) | null = null;
+  const spawnFailed = new Promise<never>((_res, rej) => {
+    rejectSpawn = rej;
+  });
+  child.on('error', (err) => {
+    const formatted = formatSpawnError(err, command);
+    entry.state.phase = 'failed';
+    entry.state.error = formatted.message;
+    rejectSpawn?.(formatted);
+  });
+  child.stdin.on('error', () => {
+    // ignore broken pipe on failed spawn
+  });
+
+  child.stderr.on('data', (buf: Buffer) => {
+    const text = buf.toString('utf8');
+    entry.state.terminalOutput = ((entry.state.terminalOutput ?? '') + text).slice(-8_000);
+    captureAuthUrls(entry, text);
+  });
+
+  (async () => {
+    try {
+      const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
+      const app = client({ name: 'Ensemble Auth Login' })
+        .onNotification(CLIENT_METHODS.auth_status_update, async ({ params }) => {
+          upsertProviderAccount({
+            id: account.id,
+            providerId: account.providerId,
+            label: account.label,
+            authState: params.state as AcpAuthState,
+            authAccounts: params.accounts?.map((a) => ({
+              label: a.label,
+              description: a.description ?? null,
+              active: Boolean(a.active),
+            })),
+          });
+        })
+        .onRequest(CLIENT_METHODS.elicitation_create, async ({ params }) => {
+          const req = params as unknown as {
+            elicitationId?: string;
+            mode?: 'url' | 'form';
+            url?: string;
+            message?: string;
+            requestedSchema?: {
+              properties?: Record<string, { title?: string; type?: string; format?: string }>;
+              required?: string[];
+            };
+          };
+
+          if (req.mode === 'url' && req.url) {
+            entry.state.authorizationUrl = req.url;
+            entry.state.requiresBrowserConsent = true;
+            entry.state.needsCallbackRelay = true;
+            entry.state.phase = 'waiting_user';
+            entry.state.message = req.message || 'Open the OAuth link in your browser to authorize this account.';
+          } else {
+            const props = req.requestedSchema?.properties ?? {};
+            const requiredSet = new Set(req.requestedSchema?.required ?? []);
+            const fields = Object.entries(props).map(([name, schema]) => ({
+              name,
+              title: schema.title || name,
+              type: schema.type || 'string',
+              required: requiredSet.has(name),
+              secret: schema.format === 'password',
+            }));
+            entry.state.elicitationForm = {
+              elicitationId: req.elicitationId || `elic_${Date.now()}`,
+              message: req.message || `Sign in (${method.name})`,
+              fields,
+            };
+            entry.state.phase = 'waiting_user';
+            entry.state.message = req.message || 'Fill in the requested sign-in details.';
+          }
+
+          return await new Promise((resolveElicit) => {
+            entry.respond = (payload) => {
+              entry.state.elicitationForm = null;
+              entry.state.requiresBrowserConsent = false;
+              if (payload.action === 'decline') {
+                resolveElicit({ action: 'decline' } as never);
+              } else {
+                resolveElicit({
+                  action: 'accept',
+                  content: payload.values ?? {},
+                } as never);
+              }
+            };
+          });
+        });
+
+      await Promise.race([
+        spawnFailed,
+        app.connectWith(stream, async (ctx) => {
+        await ctx.request(AGENT_METHODS.initialize, {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: 'ensemble', title: 'Ensemble Auth', version: '0.3.0' },
+          clientCapabilities: {
+            auth: { terminal: true },
+            elicitation: { form: {}, url: {} },
+          } as never,
+        });
+
+        await ctx.request(AGENT_METHODS.authenticate, {
+          methodId: method.id,
+        });
+
+        entry.state.phase = 'verifying';
+        entry.state.message = 'Confirming authenticated state...';
+        try {
+          const st = await ctx.request(AGENT_METHODS.auth_status, {});
+          upsertProviderAccount({
+            id: account.id,
+            providerId: account.providerId,
+            label: account.label,
+            authState: (st.state as AcpAuthState) || 'authenticated',
+            authAccounts: st.accounts?.map((a) => ({
+              label: a.label,
+              description: a.description ?? null,
+              active: Boolean(a.active),
+            })),
+            status: 'active',
+            lastError: null,
+          });
+        } catch {
+          upsertProviderAccount({
+            id: account.id,
+            providerId: account.providerId,
+            label: account.label,
+            authState: 'authenticated',
+            status: 'active',
+            lastError: null,
+          });
+        }
+      }),
+      ]);
+
+      syncAccountHomePermissions(account);
+      entry.state.phase = 'completed';
+      entry.state.message = 'Authenticated successfully.';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (allowFallback && isNoBrowserError(msg)) {
+        const terminalFallback = allMethods.find((m) => m.type === 'terminal' && !m.isShellFallback);
+        if (terminalFallback) {
+          urlWatcher.stop();
+          destroyProc(child);
+          entry.state.terminalOutput = '';
+          entry.state.error = null;
+          entry.state.message = `Switched to headless OAuth login (${terminalFallback.name})...`;
+          runTerminalLogin(entry, provider, account, terminalFallback);
+          return;
+        }
+        if (!extraEnv?.DISPLAY && !process.env.DISPLAY) {
+          urlWatcher.stop();
+          destroyProc(child);
+          entry.state.error = null;
+          entry.state.message = `Retrying OAuth with browser URL interceptor...`;
+          runAcpAuthenticateLogin(entry, provider, account, method, allMethods, false, {
+            DISPLAY: ':0',
+          });
+          return;
+        }
+      }
+      entry.state.phase = 'failed';
+      entry.state.error = msg;
+    } finally {
+      urlWatcher.stop();
+      destroyProc(child);
+    }
+  })();
+}
+
+export function getAuthFlow(flowId: string): AcpAuthFlowState | null {
+  return activeFlows.get(flowId)?.state ?? null;
+}
+
+export async function relayLoopbackOAuthCallback(rawUrl: string): Promise<string | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'localhost' && host !== '127.0.0.1') return null;
+
+  const target = new URL(parsed.pathname + parsed.search, `http://127.0.0.1:${parsed.port || '80'}`);
+  const res = await fetch(target, {
+    method: 'GET',
+    redirect: 'manual',
+    signal: AbortSignal.timeout(10_000),
+  });
+  return `Relayed OAuth callback to loopback listener (HTTP ${res.status}).`;
+}
+
+export async function respondToAuthFlow(
+  flowId: string,
+  payload: {
+    action: 'accept' | 'decline';
+    values?: Record<string, unknown>;
+    input?: string;
+    callbackUrl?: string;
+  }
+): Promise<AcpAuthFlowState | null> {
+  const entry = activeFlows.get(flowId);
+  if (!entry) return null;
+  if (payload.action === 'decline') {
+    entry.state.phase = 'failed';
+    entry.state.error = 'Sign-in cancelled.';
+    entry.respond?.(payload);
+    return entry.state;
+  }
+
+  const possibleCallback = payload.callbackUrl?.trim() || payload.input?.trim();
+  if (possibleCallback && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(possibleCallback)) {
+    try {
+      const msg = await relayLoopbackOAuthCallback(possibleCallback);
+      if (msg) {
+        entry.state.message = msg;
+        entry.state.phase = 'verifying';
+        entry.respond?.({ action: 'accept' });
+        return entry.state;
+      }
+    } catch (err) {
+      entry.state.error = err instanceof Error ? err.message : 'Failed to relay OAuth callback URL.';
+      return entry.state;
+    }
+  }
+
+  entry.respond?.(payload);
+  return entry.state;
+}
+
+export async function completeManualAccountAuth(accountId: string): Promise<ProviderAccount> {
+  const account = getProviderAccount(accountId, true);
+  if (!account) throw new Error('Account not found');
+  const provider = getProvider(account.providerId);
+  if (!provider) throw new Error('Provider not found');
+
+  syncAccountHomePermissions(account);
+
+  let discoveredMethods: AcpAuthMethodInfo[] | undefined;
+  let discoveredAccounts: AcpAuthAccountInfo[] | undefined;
+  try {
+    const probed = await discoverAccountAuth(account.id);
+    discoveredMethods = probed.authMethods;
+    discoveredAccounts = probed.authAccounts;
+  } catch {
+    // Custom or terminal-only binaries may not implement auth/status or headless probe
+  }
+
+  return upsertProviderAccount({
+    id: account.id,
+    providerId: account.providerId,
+    label: account.label,
+    authState: 'authenticated',
+    authMethods: discoveredMethods ?? mergeAuthMethods(account.authMethods ?? [], provider),
+    authAccounts: discoveredAccounts ?? account.authAccounts,
+    status: 'active',
+    lastError: null,
+  });
+}
+
+export async function logoutAccountAuth(accountId: string): Promise<ProviderAccount> {
+  const account = getProviderAccount(accountId, true);
+  if (!account) throw new Error('Account not found');
+  const provider = getProvider(account.providerId);
+
+  if (provider && provider.kind === 'acp') {
+    try {
+      const { command, args } = resolveProviderCommandForHost(provider);
+      const env = buildIsolatedAccountEnv(account);
+      const cwd = resolveAccountHomeDir(account);
+      const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+      child.on('error', () => {
+        // ignore missing binary on logout
+      });
+      child.stdin.on('error', () => {
+        // ignore broken pipe
+      });
+      try {
+        const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
+        const app = client({ name: 'Ensemble Logout' });
+        await Promise.race([
+          app.connectWith(stream, async (ctx) => {
+            await ctx.request(AGENT_METHODS.initialize, {
+              protocolVersion: PROTOCOL_VERSION,
+              clientInfo: { name: 'ensemble', title: 'Ensemble', version: '0.3.0' },
+            });
+            await ctx.request(AGENT_METHODS.logout, {});
+          }),
+          new Promise<void>((res) => setTimeout(res, 8000)),
+        ]);
+      } finally {
+        destroyProc(child);
+      }
+    } catch {
+      // ignore if server doesn't implement logout
+    }
+  }
+
+  return upsertProviderAccount({
+    id: account.id,
+    providerId: account.providerId,
+    label: account.label,
+    authState: 'unauthenticated',
+    authAccounts: [],
+    apiKey: '',
+  });
+}
+
+export const CONTAINER_ACP_HOME = '/var/lib/ensemble-acp';
+
+export interface ContainerAccountCreds {
+  hostDir: string;
+  env: Record<string, string>;
+  secretKeys: string[];
+  gatewayCreds: {
+    anthropicApiKey?: string;
+    openaiApiKey?: string;
+    geminiApiKey?: string;
+    anthropicBaseUrl?: string;
+    openaiBaseUrl?: string;
+    geminiBaseUrl?: string;
+  };
+}
+
+const GATEWAY_HANDLED_ENV_KEYS = new Set([
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'ANTHROPIC_BASE_URL',
+  'OPENAI_BASE_URL',
+  'GOOGLE_GEMINI_BASE_URL',
+  'GEMINI_API_BASE',
+]);
+
+export function getAccountCredentialEnvForContainer(account: ProviderAccount): ContainerAccountCreds {
+  const hostDir = resolveAccountHomeDir(account);
+  const customEnv = account.env ?? {};
+  const fmt = account.apiFormat;
+  const cleanBase = account.baseUrl?.trim() || undefined;
+
+  const anthropicApiKey =
+    customEnv.ANTHROPIC_API_KEY ||
+    (fmt === 'anthropic' || !fmt ? account.apiKey : undefined) ||
+    undefined;
+  const openaiApiKey =
+    customEnv.OPENAI_API_KEY ||
+    (fmt === 'openai-compatible' || !fmt ? account.apiKey : undefined) ||
+    undefined;
+  const geminiApiKey =
+    customEnv.GEMINI_API_KEY ||
+    (fmt === 'gemini' || !fmt ? account.apiKey : undefined) ||
+    undefined;
+
+  const env: Record<string, string> = {
+    HOME: CONTAINER_ACP_HOME,
+    XDG_CONFIG_HOME: `${CONTAINER_ACP_HOME}/.config`,
+    XDG_DATA_HOME: `${CONTAINER_ACP_HOME}/.local/share`,
+    CLAUDE_CONFIG_DIR: `${CONTAINER_ACP_HOME}/.claude`,
+    CODEX_HOME: `${CONTAINER_ACP_HOME}/.codex`,
+    GEMINI_HOME: `${CONTAINER_ACP_HOME}/.gemini`,
+  };
+
+  const secretKeys: string[] = [];
+  for (const [k, v] of Object.entries(customEnv)) {
+    if (GATEWAY_HANDLED_ENV_KEYS.has(k)) continue;
+    env[k] = v;
+    if (k !== 'PATH' && k !== 'LANG' && k !== 'LC_ALL' && k !== 'TERM' && k !== 'TZ') {
+      secretKeys.push(k);
+    }
+  }
+
+  return {
+    hostDir,
+    env,
+    secretKeys,
+    gatewayCreds: {
+      anthropicApiKey,
+      openaiApiKey,
+      geminiApiKey,
+      anthropicBaseUrl: (fmt === 'anthropic' ? cleanBase : undefined) || customEnv.ANTHROPIC_BASE_URL || undefined,
+      openaiBaseUrl:
+        (fmt === 'openai-compatible' || (!fmt && cleanBase) ? cleanBase : undefined) ||
+        customEnv.OPENAI_BASE_URL ||
+        undefined,
+      geminiBaseUrl:
+        (fmt === 'gemini' ? cleanBase : undefined) ||
+        customEnv.GOOGLE_GEMINI_BASE_URL ||
+        customEnv.GEMINI_API_BASE ||
+        undefined,
+    },
+  };
+}
+
+export function resolveRegistryToolHostDir(provider: ProviderConfig): string | null {
+  if (!provider.installedToolDir || !existsSync(provider.installedToolDir)) return null;
+  return dirname(provider.installedToolDir);
+}

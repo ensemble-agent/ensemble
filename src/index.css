@@ -46,6 +46,20 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+@layer base {
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  summary,
+  a[href] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [role="button"][aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+}
+
 code,
 pre {
   font-family: var(--font-mono);

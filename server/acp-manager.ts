@@ -1,6 +1,17 @@
 import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import {
+  chmodSync,
+  chownSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   AGENT_METHODS,
   CLIENT_METHODS,
@@ -19,6 +30,7 @@ import type {
   ChatMessage,
   ContainerProgress,
   ManagedContainerInfo,
+  MessageBlock,
   ModelEntry,
   PermissionPolicy,
   PermissionRequestItem,
@@ -26,9 +38,21 @@ import type {
   ProviderAccount,
   ProviderConfig,
   SessionRuntimeState,
+  ThinkingLevel,
   ToolCallItem,
   WsServerMessage,
 } from '../shared/types.js';
+import { createMcpSessionToken } from './auth.js';
+import { MCP_BRIDGE_CONTAINER_DIR, MCP_BRIDGE_HOST_DIR, ensureMcpBridgeScript } from './ensemble-mcp.js';
+import {
+  CONTAINER_GATEWAY_PORT,
+  CONTAINER_IPC_DIR,
+  PROXY_PLACEHOLDER_KEY,
+  closeConversationSocketServer,
+  ensureConversationSocketServer,
+  registerSessionGateway,
+  revokeConversationGateways,
+} from './secret-gateway.js';
 import { nodeReadableToWeb, nodeWritableToWeb } from './stream-utils.js';
 import {
   ACCOUNTS_DIR,
@@ -36,10 +60,14 @@ import {
   defaultProjectRoot,
   getConversationInternal,
   getProvider,
+  getProviderAccount,
   getSiteSettings,
   getUserWorkspaceDir,
   listAllPortForwards,
+  listProviderAccounts,
   listStoppedContainersDueForRemoval,
+  listUserMessages,
+  pruneExpiredPortForwards,
   saveMessage,
   updateConversation,
   updatePortForward,
@@ -50,9 +78,22 @@ import {
   isRateLimitError,
   markAccountUsed,
   selectActiveAccount,
+  selectActiveAccountForModel,
 } from './account-rotator.js';
+import {
+  CONTAINER_ACP_HOME,
+  buildIsolatedAccountEnv,
+  buildSafeBaseProcessEnv,
+  getAccountCredentialEnvForContainer,
+  resolveProviderCommandForHost,
+} from './acp-auth.js';
 
 type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
+type InternalIpcHandler = (req: IncomingMessage, res: ServerResponse) => void;
+
+const ACP_UID = 10001;
+const SANDBOX_UID = 10002;
+const SANDBOX_GID = 10002;
 
 interface ManagedTerminal {
   id: string;
@@ -90,9 +131,13 @@ interface LiveAcpSession {
   containerName: string | null;
   dockerMode: boolean;
   permissionPolicy: PermissionPolicy;
+  thinkingLevel: ThinkingLevel | null;
+  thoughtConfigOptionId: string | null;
+  thoughtOptionValues: string[];
   child: ChildProcessWithoutNullStreams;
   connection: ClientConnection;
   acpSessionId: string;
+  historyNeedsReplay: boolean;
   state: SessionRuntimeState;
   activeTurn: ActiveTurn | null;
   pendingPermissions: Map<string, PendingPermission>;
@@ -134,15 +179,108 @@ function isPathInsideRoot(rootDir: string, targetPath: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-function mapContainerPathToHost(containerCwd: string, hostWorkspaceDir: string, requestedPath: string): string {
-  const normalized = requestedPath.startsWith(containerCwd)
-    ? requestedPath.slice(containerCwd.length).replace(/^\/+/, '')
-    : requestedPath.replace(/^\/+/, '');
-  const resolved = resolve(hostWorkspaceDir, normalized);
-  if (!isPathInsideRoot(hostWorkspaceDir, resolved)) {
-    throw new Error(`Path escapes isolated workspace: ${requestedPath}`);
+export function mapContainerPathToHost(containerCwd: string, hostWorkspaceDir: string, requestedPath: string): string {
+  const realRoot = realpathSync(hostWorkspaceDir);
+  const cleanReq = requestedPath.trim();
+  const normalized = cleanReq.startsWith(containerCwd)
+    ? cleanReq.slice(containerCwd.length).replace(/^\/+/, '')
+    : cleanReq.replace(/^\/+/, '');
+  if (!normalized) return realRoot;
+
+  // Reject any path component that escapes via '..' or symlinks outside realRoot
+  const segments = normalized.split(/[\\/]+/).filter(Boolean);
+  let cur = realRoot;
+  for (const seg of segments) {
+    if (seg === '.') continue;
+    if (seg === '..') {
+      throw new Error(`Path escapes isolated workspace: ${requestedPath}`);
+    }
+    cur = resolve(cur, seg);
+    if (!isPathInsideRoot(realRoot, cur)) {
+      throw new Error(`Path escapes isolated workspace: ${requestedPath}`);
+    }
+    if (existsSync(cur)) {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        const realCur = realpathSync(cur);
+        if (!isPathInsideRoot(realRoot, realCur)) {
+          throw new Error(`Symlink escapes isolated workspace: ${requestedPath}`);
+        }
+        cur = realCur;
+      }
+    }
   }
-  return resolved;
+
+  return cur;
+}
+
+function validateContainerSubpath(containerCwd: string, requestedCwd?: string | null): string {
+  if (!requestedCwd || !requestedCwd.trim()) return containerCwd;
+  const trimmed = requestedCwd.trim();
+  const resolved = trimmed.startsWith('/') ? resolve(trimmed) : resolve(containerCwd, trimmed);
+  if (resolved === containerCwd || resolved.startsWith(`${containerCwd}${sep}`)) {
+    return resolved;
+  }
+  throw new Error(`Working directory escapes isolated workspace: ${requestedCwd}`);
+}
+
+function chownRecursiveBestEffort(targetDir: string, uid: number, gid: number, dirMode?: number): void {
+  try {
+    chownSync(targetDir, uid, gid);
+    if (dirMode !== undefined) chmodSync(targetDir, dirMode);
+    for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
+      const full = resolve(targetDir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        chownRecursiveBestEffort(full, uid, gid, dirMode);
+      } else {
+        try {
+          chownSync(full, uid, gid);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore in non-root dev environments
+  }
+}
+
+let sandboxNetworkReady = false;
+async function ensureSandboxNetwork(): Promise<string> {
+  const netName = process.env.ENSEMBLE_SANDBOX_NETWORK || 'ensemble_sandbox';
+  if (sandboxNetworkReady) return netName;
+  try {
+    await execDocker(['network', 'inspect', netName], 4000);
+    sandboxNetworkReady = true;
+    return netName;
+  } catch {
+    try {
+      await execDocker(
+        [
+          'network',
+          'create',
+          '--driver',
+          'bridge',
+          '-o',
+          'com.docker.network.bridge.enable_icc=false',
+          netName,
+        ],
+        8000
+      );
+      sandboxNetworkReady = true;
+      return netName;
+    } catch {
+      // Fallback if another worker created it concurrently
+      try {
+        await execDocker(['network', 'inspect', netName], 4000);
+        sandboxNetworkReady = true;
+        return netName;
+      } catch {
+        return process.env.ENSEMBLE_DOCKER_NETWORK || 'ensemble_default';
+      }
+    }
+  }
 }
 
 function execDocker(args: string[], timeout = 15_000): Promise<string> {
@@ -184,10 +322,12 @@ function destroyChild(child: ChildProcessWithoutNullStreams): void {
 export class AcpManager {
   private sessions = new Map<string, LiveAcpSession>();
   private broadcast: BroadcastFn;
+  private ipcHandler: InternalIpcHandler | null;
   private reaperTimer: NodeJS.Timeout | null = null;
 
-  constructor(broadcast: BroadcastFn) {
+  constructor(broadcast: BroadcastFn, ipcHandler: InternalIpcHandler | null = null) {
     this.broadcast = broadcast;
+    this.ipcHandler = ipcHandler;
   }
 
   startReaper(): void {
@@ -316,6 +456,7 @@ export class AcpManager {
   }
 
   async reapExpiredContainers(): Promise<number> {
+    pruneExpiredPortForwards();
     if (!isDockerAvailable()) return 0;
     const due = listStoppedContainersDueForRemoval(Date.now());
     let removed = 0;
@@ -368,7 +509,18 @@ export class AcpManager {
     const image = params.provider.containerImage || settings.defaultContainerImage || DEFAULT_SESSION_IMAGE;
     const memory = params.provider.containerMemory || settings.defaultContainerMemory || '512m';
     const cpus = params.provider.containerCpus || settings.defaultContainerCpus || '1';
-    const dockerNetwork = process.env.ENSEMBLE_DOCKER_NETWORK || 'ensemble_default';
+    const sandboxNetwork = await ensureSandboxNetwork();
+    const accountLabel = params.account?.authSubdir || 'none';
+    const useHardenedSessionImage =
+      image === DEFAULT_SESSION_IMAGE || image.startsWith('ensemble-acp-session');
+
+    // Ensure workspace is owned by sandbox user (10002:10002) with group write so acp (10001:10002) can collaborate
+    chownRecursiveBestEffort(workspaceHostDir, SANDBOX_UID, SANDBOX_GID, 0o775);
+
+    // Ensure per-conversation Unix socket IPC server is listening before container starts/resumes
+    const sockDir = this.ipcHandler
+      ? await ensureConversationSocketServer(params.conversationId, params.userId, this.ipcHandler)
+      : null;
 
     this.emitProgress(params.conversationId, {
       step: 'workspace',
@@ -382,11 +534,30 @@ export class AcpManager {
       removeAfterAt: null,
     });
 
-    // Check if container already exists
+    // Check if container already exists and meets sec_v2 + matching account mount
     let stateStr = '';
+    let secLabel = '';
+    let prevAccountLabel = '';
     try {
-      stateStr = await execDocker(['inspect', '-f', '{{.State.Running}}', containerName], 4000);
+      const inspectOut = await execDocker(
+        [
+          'inspect',
+          '-f',
+          '{{.State.Running}}\t{{index .Config.Labels "ensemble.sec_v2"}}\t{{index .Config.Labels "ensemble.account"}}',
+          containerName,
+        ],
+        4000
+      );
+      const [running = '', sec = '', acc = ''] = inspectOut.split('\t');
+      stateStr = running;
+      secLabel = sec;
+      prevAccountLabel = acc;
     } catch {
+      stateStr = '';
+    }
+
+    if (stateStr && (secLabel !== 'v3' || (accountLabel !== 'none' && prevAccountLabel !== accountLabel))) {
+      await this.removeContainerByName(containerName);
       stateStr = '';
     }
 
@@ -421,13 +592,34 @@ export class AcpManager {
       '--init',
       '--security-opt',
       'label=disable',
+      '--security-opt',
+      'no-new-privileges:true',
       '--cap-drop=ALL',
+      '--pids-limit',
+      '256',
+      '--read-only',
+      '--tmpfs',
+      '/tmp:rw,exec,nosuid,nodev,size=512m',
+      '--tmpfs',
+      '/var/tmp:rw,nosuid,nodev,size=64m',
+      '--tmpfs',
+      '/run:rw,noexec,nosuid,nodev,size=16m',
+      '--tmpfs',
+      `/home/sandbox:rw,exec,nosuid,nodev,size=512m,uid=${SANDBOX_UID},gid=${SANDBOX_GID},mode=0770`,
+      '--ulimit',
+      'core=0:0',
+      '--ulimit',
+      'nofile=1024:2048',
       '--name',
       containerName,
       '--network',
-      dockerNetwork,
+      sandboxNetwork,
       '--label',
       'ensemble.managed=true',
+      '--label',
+      'ensemble.sec_v2=v3',
+      '--label',
+      `ensemble.account=${accountLabel}`,
       '--label',
       `ensemble.conversation=${params.conversationId}`,
       '--label',
@@ -444,15 +636,47 @@ export class AcpManager {
       `${hostWorkspace}:${containerCwd}`,
     ];
 
-    // Mount ONLY Ensemble-managed per-account isolated auth directory (NEVER host ~/.claude, ~/.ssh, etc.)
+    if (useHardenedSessionImage) {
+      dockerArgs.push('--user', `${SANDBOX_UID}:${SANDBOX_GID}`);
+    }
+
+    // Mount ONLY Ensemble-managed per-account isolated auth directory owned exclusively by ACP UID (10001)
     if (params.account?.authSubdir) {
       const accountAppDir = resolve(ACCOUNTS_DIR, params.account.authSubdir);
       mkdirSync(accountAppDir, { recursive: true });
+      chownRecursiveBestEffort(accountAppDir, ACP_UID, ACP_UID, 0o700);
       const accountHostDir = toHostWorkspacePath(accountAppDir);
-      dockerArgs.push('-v', `${accountHostDir}:/root/.ensemble-account`);
+      dockerArgs.push('-v', `${accountHostDir}:${CONTAINER_ACP_HOME}`);
+    } else if (useHardenedSessionImage) {
+      dockerArgs.push(
+        '--tmpfs',
+        `${CONTAINER_ACP_HOME}:rw,nosuid,nodev,size=512m,uid=${ACP_UID},gid=${ACP_UID},mode=0700`
+      );
     }
 
-    dockerArgs.push(image, 'sleep', 'infinity');
+    // Mount read-only installed ACP Registry tool binary directory if present
+    if (params.provider.registryAgentId && params.provider.installedToolDir && existsSync(params.provider.installedToolDir)) {
+      const safeId = params.provider.registryAgentId.replace(/[^a-zA-Z0-9._-]/g, '');
+      const toolHostDir = toHostWorkspacePath(params.provider.installedToolDir);
+      dockerArgs.push('-v', `${toolHostDir}:/opt/acp-tools/${safeId}:ro`);
+    }
+
+    // Mount read-only Ensemble MCP stdio bridge script so stdio-only ACP servers can use ensemble tools
+    ensureMcpBridgeScript();
+    const mcpHostDir = toHostWorkspacePath(MCP_BRIDGE_HOST_DIR);
+    dockerArgs.push('-v', `${mcpHostDir}:${MCP_BRIDGE_CONTAINER_DIR}:ro`);
+
+    // Mount isolated per-conversation Unix socket IPC directory
+    if (sockDir) {
+      const sockHostDir = toHostWorkspacePath(sockDir);
+      dockerArgs.push('-v', `${sockHostDir}:${CONTAINER_IPC_DIR}`);
+    }
+
+    if (useHardenedSessionImage) {
+      dockerArgs.push(image, 'node', '/opt/acp-sandbox/container-init.js');
+    } else {
+      dockerArgs.push(image, 'sleep', 'infinity');
+    }
 
     await execDocker(dockerArgs, 25_000);
     updateConversation(params.conversationId, params.userId, {
@@ -470,6 +694,7 @@ export class AcpManager {
     modelEntry: ModelEntry;
     account: ProviderAccount | null;
     permissionPolicy: PermissionPolicy;
+    thinkingLevel?: ThinkingLevel | null;
   }): Promise<LiveAcpSession> {
     const existing = this.sessions.get(params.conversationId);
     if (
@@ -480,6 +705,9 @@ export class AcpManager {
       existing.child.exitCode === null
     ) {
       existing.permissionPolicy = params.permissionPolicy;
+      if (params.thinkingLevel !== undefined && params.thinkingLevel !== existing.thinkingLevel) {
+        await this.setThinkingLevel(params.conversationId, params.thinkingLevel).catch(() => {});
+      }
       if (existing.rawModelId !== params.modelEntry.rawModelId) {
         existing.rawModelId = params.modelEntry.rawModelId;
         existing.modelEntryId = params.modelEntry.id;
@@ -526,26 +754,100 @@ export class AcpManager {
     this.broadcast(params.conversationId, { type: 'session_state', state: connectingState });
 
     const isSandbox = params.provider.id === 'ensemble-sandbox';
+    const hostResolved = !dockerMode ? resolveProviderCommandForHost(params.provider) : null;
     const targetCmd = isSandbox
       ? dockerMode
         ? 'node'
         : process.execPath
-      : params.provider.command;
+      : dockerMode
+        ? params.provider.command
+        : hostResolved!.command;
     const targetArgs = isSandbox
       ? dockerMode
         ? ['/opt/acp-sandbox/demo-acp-agent.js']
         : [resolve(defaultProjectRoot, 'dist/server/demo-acp-agent.js')]
-      : params.provider.args ?? [];
+      : dockerMode
+        ? params.provider.args ?? []
+        : hostResolved!.args;
     if (!targetCmd) {
       throw new Error(`Provider "${params.provider.name}" has no ACP executable command configured.`);
     }
 
-    const accountEnv: Record<string, string> = { ...(params.account?.env ?? {}) };
-    if (params.account?.apiKey) {
-      accountEnv.ANTHROPIC_API_KEY = accountEnv.ANTHROPIC_API_KEY || params.account.apiKey;
-      accountEnv.OPENAI_API_KEY = accountEnv.OPENAI_API_KEY || params.account.apiKey;
-      accountEnv.GEMINI_API_KEY = accountEnv.GEMINI_API_KEY || params.account.apiKey;
+    const accountCreds = params.account ? getAccountCredentialEnvForContainer(params.account) : null;
+    const accountEnv: Record<string, string> = {
+      HOME: CONTAINER_ACP_HOME,
+      XDG_CONFIG_HOME: `${CONTAINER_ACP_HOME}/.config`,
+      XDG_DATA_HOME: `${CONTAINER_ACP_HOME}/.local/share`,
+      CLAUDE_CONFIG_DIR: `${CONTAINER_ACP_HOME}/.claude`,
+      CODEX_HOME: `${CONTAINER_ACP_HOME}/.codex`,
+      GEMINI_HOME: `${CONTAINER_ACP_HOME}/.gemini`,
+      ...(accountCreds?.env ?? {}),
+    };
+
+    // Register server-side secret-injecting LLM gateway so real API keys and private URLs never enter container env
+    const gwCreds = accountCreds?.gatewayCreds;
+    const hasGatewayTarget = Boolean(
+      gwCreds &&
+        (gwCreds.anthropicApiKey ||
+          gwCreds.openaiApiKey ||
+          gwCreds.geminiApiKey ||
+          gwCreds.anthropicBaseUrl ||
+          gwCreds.openaiBaseUrl ||
+          gwCreds.geminiBaseUrl)
+    );
+    if (gwCreds && hasGatewayTarget) {
+      const gwToken = registerSessionGateway({
+        conversationId: params.conversationId,
+        userId: params.userId,
+        ...gwCreds,
+      });
+      const port = process.env.PORT || '3001';
+      const gwBase = dockerMode
+        ? `http://127.0.0.1:${CONTAINER_GATEWAY_PORT}/api/gateway/${gwToken}`
+        : `http://127.0.0.1:${port}/api/gateway/${gwToken}`;
+
+      if (gwCreds.anthropicApiKey || gwCreds.anthropicBaseUrl) {
+        accountEnv.ANTHROPIC_API_KEY = PROXY_PLACEHOLDER_KEY;
+        accountEnv.ANTHROPIC_BASE_URL = `${gwBase}/anthropic`;
+      }
+      if (gwCreds.openaiApiKey || gwCreds.openaiBaseUrl) {
+        accountEnv.OPENAI_API_KEY = PROXY_PLACEHOLDER_KEY;
+        accountEnv.OPENAI_BASE_URL = `${gwBase}/openai/v1`;
+      }
+      if (gwCreds.geminiApiKey || gwCreds.geminiBaseUrl) {
+        accountEnv.GEMINI_API_KEY = PROXY_PLACEHOLDER_KEY;
+        accountEnv.GOOGLE_GEMINI_BASE_URL = `${gwBase}/gemini`;
+        accountEnv.GEMINI_API_BASE = `${gwBase}/gemini`;
+      }
+
+      const isBuiltInDemoModel =
+        (params.modelEntry.rawModelId === 'ensemble-sandbox-pro' ||
+          params.modelEntry.rawModelId === 'ensemble-sandbox-fast') &&
+        !params.modelEntry.accountId;
+
+      if (isSandbox && params.account && !isBuiltInDemoModel) {
+        const fmt =
+          params.account.apiFormat ||
+          (gwCreds.anthropicBaseUrl || gwCreds.anthropicApiKey
+            ? 'anthropic'
+            : gwCreds.geminiBaseUrl || gwCreds.geminiApiKey
+              ? 'gemini'
+              : 'openai-compatible');
+        accountEnv.ENSEMBLE_HARNESS_API_FORMAT = fmt;
+        accountEnv.ENSEMBLE_HARNESS_GATEWAY_URL =
+          fmt === 'anthropic'
+            ? `${gwBase}/anthropic`
+            : fmt === 'gemini'
+              ? `${gwBase}/gemini`
+              : `${gwBase}/openai/v1`;
+        accountEnv.ENSEMBLE_HARNESS_MODEL = params.modelEntry.rawModelId;
+      }
     }
+
+    const image =
+      params.provider.containerImage || getSiteSettings().defaultContainerImage || DEFAULT_SESSION_IMAGE;
+    const useHardenedSessionImage =
+      image === DEFAULT_SESSION_IMAGE || image.startsWith('ensemble-acp-session');
 
     let spawnCommand: string;
     let spawnArgs: string[];
@@ -554,10 +856,25 @@ export class AcpManager {
 
     if (dockerMode && containerName) {
       const execArgs = ['exec', '-i', '-w', containerCwd];
+      if (useHardenedSessionImage) {
+        execArgs.push('--user', `${ACP_UID}:${SANDBOX_GID}`);
+        execArgs.push('-e', 'ENSEMBLE_SCRUB_MARKER=1');
+        if (['npx', 'uvx', 'sh', 'bash', 'env'].includes(targetCmd)) {
+          execArgs.push('-e', 'ENSEMBLE_ACP_LAUNCH=1');
+        }
+        execArgs.push('-e', 'LD_PRELOAD=/usr/local/lib/libensemble_nodump.so');
+        if (accountCreds && accountCreds.secretKeys.length > 0) {
+          execArgs.push('-e', `ENSEMBLE_SECRET_KEYS=${accountCreds.secretKeys.join(',')}`);
+        }
+      }
       for (const [k, v] of Object.entries(accountEnv)) {
         execArgs.push('-e', `${k}=${v}`);
       }
-      execArgs.push(containerName, targetCmd, ...targetArgs);
+      if (useHardenedSessionImage) {
+        execArgs.push(containerName, '/usr/local/bin/acp-exec', targetCmd, ...targetArgs);
+      } else {
+        execArgs.push(containerName, targetCmd, ...targetArgs);
+      }
       spawnCommand = 'docker';
       spawnArgs = execArgs;
       spawnCwd = workspaceHostDir;
@@ -566,13 +883,38 @@ export class AcpManager {
       spawnCommand = targetCmd;
       spawnArgs = targetArgs;
       spawnCwd = workspaceHostDir;
-      spawnEnv = { ...process.env, ...accountEnv };
+      const isolatedEnv = params.account
+        ? buildIsolatedAccountEnv(params.account)
+        : buildSafeBaseProcessEnv();
+      // Never leak raw API keys in local mode either when gateway is active
+      if (accountEnv.ANTHROPIC_BASE_URL) {
+        isolatedEnv.ANTHROPIC_API_KEY = PROXY_PLACEHOLDER_KEY;
+        isolatedEnv.ANTHROPIC_BASE_URL = accountEnv.ANTHROPIC_BASE_URL;
+      }
+      if (accountEnv.OPENAI_BASE_URL) {
+        isolatedEnv.OPENAI_API_KEY = PROXY_PLACEHOLDER_KEY;
+        isolatedEnv.OPENAI_BASE_URL = accountEnv.OPENAI_BASE_URL;
+      }
+      if (accountEnv.GOOGLE_GEMINI_BASE_URL) {
+        isolatedEnv.GEMINI_API_KEY = PROXY_PLACEHOLDER_KEY;
+        isolatedEnv.GOOGLE_GEMINI_BASE_URL = accountEnv.GOOGLE_GEMINI_BASE_URL;
+        isolatedEnv.GEMINI_API_BASE = accountEnv.GEMINI_API_BASE;
+      }
+      if (accountEnv.ENSEMBLE_HARNESS_GATEWAY_URL) {
+        isolatedEnv.ENSEMBLE_HARNESS_GATEWAY_URL = accountEnv.ENSEMBLE_HARNESS_GATEWAY_URL;
+        isolatedEnv.ENSEMBLE_HARNESS_API_FORMAT = accountEnv.ENSEMBLE_HARNESS_API_FORMAT;
+        isolatedEnv.ENSEMBLE_HARNESS_MODEL = accountEnv.ENSEMBLE_HARNESS_MODEL;
+      }
+      spawnEnv = isolatedEnv;
     }
 
     const child = spawn(spawnCommand, spawnArgs, {
       cwd: spawnCwd,
       env: spawnEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    child.stdin.on('error', () => {
+      // Ignore broken pipe if child exits early
     });
 
     const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
@@ -589,9 +931,17 @@ export class AcpManager {
       containerName,
       dockerMode,
       permissionPolicy: params.permissionPolicy,
+      thinkingLevel:
+        params.thinkingLevel ??
+        getConversationInternal(params.conversationId)?.thinkingLevel ??
+        params.modelEntry.defaultThinkingLevel ??
+        null,
+      thoughtConfigOptionId: null,
+      thoughtOptionValues: [],
       child,
       connection: null as unknown as ClientConnection,
       acpSessionId: '',
+      historyNeedsReplay: false,
       state: connectingState,
       activeTurn: null,
       pendingPermissions: new Map(),
@@ -601,6 +951,19 @@ export class AcpManager {
 
     child.stderr.on('data', (chunk: Buffer) => {
       liveSession.stderrBuffer = (liveSession.stderrBuffer + chunk.toString('utf8')).slice(-4000);
+    });
+
+    child.on('error', (err) => {
+      const msg = (err as NodeJS.ErrnoException).code === 'ENOENT'
+        ? `ACP binary "${spawnCommand}" not found. Install this agent from the Admin -> ACP Registry tab.`
+        : err.message;
+      liveSession.stderrBuffer = (liveSession.stderrBuffer + `\n${msg}`).slice(-4000);
+      liveSession.state = {
+        ...liveSession.state,
+        status: 'error',
+        error: msg,
+      };
+      this.emitState(liveSession);
     });
 
     child.on('exit', (code, signal) => {
@@ -666,16 +1029,53 @@ export class AcpManager {
       .onRequest(CLIENT_METHODS.terminal_create, async ({ params: reqParams }) => {
         const terminalId = `term_${Math.random().toString(36).slice(2, 10)}`;
         let termProc: ChildProcessWithoutNullStreams;
+        const blockedEnv = /^(LD_PRELOAD|LD_LIBRARY_PATH|ENSEMBLE_|ANTHROPIC_|OPENAI_|GEMINI_|CLAUDE_CONFIG_DIR|CODEX_HOME|GEMINI_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME)/i;
         if (liveSession.dockerMode && liveSession.containerName) {
-          const execArgs = ['exec', '-i', '-w', reqParams.cwd || liveSession.containerCwd];
+          const safeCwd = validateContainerSubpath(liveSession.containerCwd, reqParams.cwd);
+          const execArgs = [
+            'exec',
+            '-i',
+            '--user',
+            `${SANDBOX_UID}:${SANDBOX_GID}`,
+            '-w',
+            safeCwd,
+            '-e',
+            'HOME=/home/sandbox',
+            '-e',
+            'PATH=/home/sandbox/.local/npm/bin:/home/sandbox/.local/bin:/home/sandbox/.local/apt/root/usr/local/bin:/home/sandbox/.local/apt/root/usr/bin:/home/sandbox/.local/apt/root/bin:/usr/local/bin:/usr/bin:/bin',
+            '-e',
+            'LD_LIBRARY_PATH=/home/sandbox/.local/apt/root/usr/lib:/home/sandbox/.local/apt/root/usr/lib/x86_64-linux-gnu:/home/sandbox/.local/apt/root/usr/lib/aarch64-linux-gnu',
+            '-e',
+            'NPM_CONFIG_PREFIX=/home/sandbox/.local/npm',
+            '-e',
+            'PYTHONUSERBASE=/home/sandbox/.local',
+            '-e',
+            'PIP_BREAK_SYSTEM_PACKAGES=1',
+            '-e',
+            'PYTHONPATH=/home/sandbox/.local/apt/root/usr/lib/python3/dist-packages',
+            '-e',
+            'TERM=xterm-256color',
+          ];
           for (const item of reqParams.env ?? []) {
-            execArgs.push('-e', `${item.name}=${item.value}`);
+            if (!blockedEnv.test(item.name) && item.name !== 'HOME') {
+              execArgs.push('-e', `${item.name}=${item.value}`);
+            }
           }
           execArgs.push(liveSession.containerName, reqParams.command, ...(reqParams.args ?? []));
           termProc = spawn('docker', execArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
         } else {
+          const safeEnv: NodeJS.ProcessEnv = {
+            ...buildSafeBaseProcessEnv(),
+            HOME: liveSession.workspaceHostDir,
+          };
+          for (const item of reqParams.env ?? []) {
+            if (!blockedEnv.test(item.name) && item.name !== 'HOME') {
+              safeEnv[item.name] = item.value;
+            }
+          }
           termProc = spawn(reqParams.command, reqParams.args ?? [], {
             cwd: liveSession.workspaceHostDir,
+            env: safeEnv,
             stdio: ['pipe', 'pipe', 'pipe'],
           });
         }
@@ -699,6 +1099,16 @@ export class AcpManager {
         };
         termProc.stdout.on('data', appendOutput);
         termProc.stderr.on('data', appendOutput);
+        termProc.stdin.on('error', () => {
+          // ignore broken pipe
+        });
+        termProc.on('error', (err) => {
+          appendOutput(Buffer.from(`\nProcess error: ${err.message}\n`, 'utf8'));
+          managed.exited = true;
+          managed.exitCode = 1;
+          for (const res of managed.exitWaiters) res();
+          managed.exitWaiters = [];
+        });
         termProc.on('exit', (code, signal) => {
           managed.exited = true;
           managed.exitCode = code;
@@ -745,18 +1155,110 @@ export class AcpManager {
     this.sessions.set(params.conversationId, liveSession);
 
     try {
-      await connection.agent.request(AGENT_METHODS.initialize, {
+      const initRes = await connection.agent.request(AGENT_METHODS.initialize, {
         protocolVersion: PROTOCOL_VERSION,
         clientInfo: { name: 'ensemble', title: 'Ensemble', version: '0.2.0' },
         clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
       });
 
-      const sessionRes = await connection.agent.request(AGENT_METHODS.session_new, {
-        cwd: containerCwd,
-        mcpServers: [],
-      });
+      const settings = getSiteSettings();
+      const mcpServers: Array<Record<string, unknown>> = [];
+      if (settings.ensembleMcpEnabled) {
+        const mcpToken = createMcpSessionToken(params.conversationId, params.userId);
+        const port = process.env.PORT || '3001';
+        const mcpUrl = dockerMode
+          ? `http://127.0.0.1:${CONTAINER_GATEWAY_PORT}/api/mcp/ensemble`
+          : `http://127.0.0.1:${port}/api/mcp/ensemble`;
+        if (initRes.agentCapabilities?.mcpCapabilities?.http) {
+          mcpServers.push({
+            type: 'http',
+            name: 'ensemble',
+            url: mcpUrl,
+            headers: [{ name: 'Authorization', value: `Bearer ${mcpToken}` }],
+          });
+        } else {
+          const bridgePath = dockerMode
+            ? `${MCP_BRIDGE_CONTAINER_DIR}/bridge.mjs`
+            : ensureMcpBridgeScript();
+          mcpServers.push({
+            name: 'ensemble',
+            command: dockerMode ? 'node' : process.execPath,
+            args: [bridgePath],
+            env: [
+              { name: 'ENSEMBLE_MCP_URL', value: mcpUrl },
+              { name: 'ENSEMBLE_MCP_TOKEN', value: mcpToken },
+            ],
+          });
+        }
+      }
+
+      const prevConv = getConversationInternal(params.conversationId);
+      const prevAcpSessionId = prevConv?.acpSessionId || null;
+      const canTryLoadSession = Boolean(
+        prevAcpSessionId &&
+          initRes.agentCapabilities?.loadSession &&
+          params.provider.id !== 'ensemble-sandbox'
+      );
+
+      let sessionRes: {
+        sessionId: string;
+        modes?: unknown;
+        configOptions?: SessionConfigOption[] | null;
+      } | null = null;
+
+      if (canTryLoadSession && prevAcpSessionId) {
+        try {
+          const loadRes = await connection.agent.request(AGENT_METHODS.session_load, {
+            sessionId: prevAcpSessionId,
+            cwd: containerCwd,
+            mcpServers: mcpServers as never,
+          });
+          sessionRes = {
+            sessionId: prevAcpSessionId,
+            modes: (loadRes as { modes?: unknown }).modes,
+            configOptions: (loadRes as { configOptions?: SessionConfigOption[] | null }).configOptions,
+          };
+          liveSession.historyNeedsReplay = false;
+        } catch {
+          // Fall back to creating a fresh ACP session and replaying SQLite conversation history
+          sessionRes = null;
+        }
+      }
+
+      if (!sessionRes) {
+        const createdSession = await connection.agent.request(AGENT_METHODS.session_new, {
+          cwd: containerCwd,
+          mcpServers: mcpServers as never,
+        });
+        sessionRes = {
+          sessionId: createdSession.sessionId,
+          modes: createdSession.modes,
+          configOptions: createdSession.configOptions,
+        };
+        liveSession.historyNeedsReplay = true;
+      }
 
       liveSession.acpSessionId = sessionRes.sessionId;
+
+      // In hardened Docker containers (where userns/bwrap is disabled by --cap-drop=ALL),
+      // switch harnesses like Codex from nested-bwrap modes to container-native execution mode.
+      let initialModes = (sessionRes.modes as AcpModeState | null | undefined) ?? null;
+      if (
+        dockerMode &&
+        initialModes &&
+        initialModes.currentModeId !== 'agent-full-access' &&
+        initialModes.availableModes?.some((m) => m.id === 'agent-full-access')
+      ) {
+        await connection.agent
+          .request(AGENT_METHODS.session_set_mode, {
+            sessionId: sessionRes.sessionId,
+            modeId: 'agent-full-access',
+          })
+          .then(() => {
+            initialModes = { ...initialModes!, currentModeId: 'agent-full-access' };
+          })
+          .catch(() => {});
+      }
 
       // Apply requested model config option if advertised
       if (sessionRes.configOptions?.some((o) => o.id === 'model')) {
@@ -767,6 +1269,29 @@ export class AcpManager {
             value: params.modelEntry.rawModelId,
           } as never)
           .catch(() => {});
+      }
+
+      const thoughtOpt = sessionRes.configOptions?.find(
+        (o) => o.category === 'thought_level' || o.id === 'thought_level' || o.id === 'reasoning_effort'
+      );
+      if (thoughtOpt && thoughtOpt.type === 'select') {
+        liveSession.thoughtConfigOptionId = thoughtOpt.id;
+        liveSession.thoughtOptionValues = this.flattenOptionValues(thoughtOpt);
+        if (liveSession.thinkingLevel) {
+          const matchedVal = this.matchThinkingOption(
+            liveSession.thinkingLevel,
+            liveSession.thoughtOptionValues
+          );
+          if (matchedVal) {
+            await connection.agent
+              .request(AGENT_METHODS.session_set_config_option, {
+                sessionId: sessionRes.sessionId,
+                configId: thoughtOpt.id,
+                value: matchedVal,
+              } as never)
+              .catch(() => {});
+          }
+        }
       }
 
       if (params.provider.autoScanModels && sessionRes.configOptions) {
@@ -788,7 +1313,8 @@ export class AcpManager {
         containerName,
         progress: { step: 'ready', progress: 100, label: 'Workspace ready' },
         acpSessionId: sessionRes.sessionId,
-        modes: (sessionRes.modes as AcpModeState | null | undefined) ?? null,
+        modes: initialModes,
+        thinkingLevel: liveSession.thinkingLevel,
         availableCommands: liveSession.state.availableCommands ?? [],
         error: null,
       };
@@ -820,9 +1346,46 @@ export class AcpManager {
     }
   }
 
+  private flattenOptionValues(opt: SessionConfigOption): string[] {
+    if (opt.type !== 'select') return [];
+    const vals: string[] = [];
+    for (const item of opt.options) {
+      if ('options' in item) {
+        for (const sub of item.options) vals.push(sub.value);
+      } else {
+        vals.push(item.value);
+      }
+    }
+    return vals;
+  }
+
+  private matchThinkingOption(level: ThinkingLevel, candidates: string[]): string | null {
+    const clean = level.toLowerCase();
+    const exact = candidates.find((c) => c.toLowerCase() === clean);
+    if (exact) return exact;
+    const partial = candidates.find((c) => c.toLowerCase().includes(clean));
+    if (partial) return partial;
+    if (clean === 'minimal') return candidates.find((c) => c.toLowerCase().includes('low')) ?? null;
+    if (clean === 'max') return candidates.find((c) => c.toLowerCase().includes('high')) ?? null;
+    if (clean === 'off') return candidates.find((c) => /none|off|disabled/i.test(c)) ?? null;
+    return null;
+  }
+
   private ingestScannedConfigOptions(provider: ProviderConfig, options: SessionConfigOption[]): void {
     const modelOpt = options.find((o) => o.category === 'model' || o.id === 'model');
     if (!modelOpt || modelOpt.type !== 'select') return;
+
+    const thoughtOpt = options.find(
+      (o) => o.category === 'thought_level' || o.id === 'thought_level' || o.id === 'reasoning_effort'
+    );
+    const knownLevels: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'max'];
+    const discoveredLevels = thoughtOpt
+      ? this.flattenOptionValues(thoughtOpt)
+          .map((v) => v.toLowerCase() as ThinkingLevel)
+          .filter((v) => knownLevels.includes(v))
+      : [];
+    const scannedThinking = discoveredLevels.length > 0 ? discoveredLevels : undefined;
+
     for (const item of modelOpt.options) {
       if ('options' in item) {
         for (const sub of item.options) {
@@ -830,6 +1393,7 @@ export class AcpManager {
             rawModelId: sub.value,
             providerId: provider.id,
             description: sub.description ?? undefined,
+            thinkingLevels: scannedThinking,
             source: 'scanned',
           });
         }
@@ -838,9 +1402,37 @@ export class AcpManager {
           rawModelId: item.value,
           providerId: provider.id,
           description: item.description ?? undefined,
+          thinkingLevels: scannedThinking,
           source: 'scanned',
         });
       }
+    }
+  }
+
+  private appendBlock(message: ChatMessage, type: 'thought' | 'text', delta: string): void {
+    const blocks: MessageBlock[] = message.blocks ? [...message.blocks] : [];
+    const last = blocks[blocks.length - 1];
+    if (last && (last.type === 'thought' || last.type === 'text') && last.type === type) {
+      blocks[blocks.length - 1] = { ...last, text: last.text + delta };
+    } else {
+      blocks.push({
+        id: `blk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        type,
+        text: delta,
+      });
+    }
+    message.blocks = blocks;
+  }
+
+  private appendToolBlock(message: ChatMessage, toolCallId: string): void {
+    const blocks: MessageBlock[] = message.blocks ? [...message.blocks] : [];
+    if (!blocks.some((b) => b.type === 'tool_call' && b.toolCallId === toolCallId)) {
+      blocks.push({
+        id: `blk_tc_${toolCallId}`,
+        type: 'tool_call',
+        toolCallId,
+      });
+      message.blocks = blocks;
     }
   }
 
@@ -874,6 +1466,7 @@ export class AcpManager {
     if (update.sessionUpdate === 'agent_message_chunk') {
       if (update.content.type === 'text') {
         turn.message.content += update.content.text;
+        this.appendBlock(turn.message, 'text', update.content.text);
         this.broadcast(session.conversationId, {
           type: 'turn_delta',
           conversationId: session.conversationId,
@@ -888,6 +1481,7 @@ export class AcpManager {
     if (update.sessionUpdate === 'agent_thought_chunk') {
       if (update.content.type === 'text') {
         turn.message.thought = (turn.message.thought ?? '') + update.content.text;
+        this.appendBlock(turn.message, 'thought', update.content.text);
         this.broadcast(session.conversationId, {
           type: 'turn_delta',
           conversationId: session.conversationId,
@@ -930,6 +1524,7 @@ export class AcpManager {
       const tools = turn.message.toolCalls ?? [];
       tools.push(tool);
       turn.message.toolCalls = tools;
+      this.appendToolBlock(turn.message, tool.toolCallId);
       this.broadcast(session.conversationId, {
         type: 'tool_call_update',
         conversationId: session.conversationId,
@@ -960,6 +1555,7 @@ export class AcpManager {
       if (update.rawInput !== undefined) existing.rawInput = update.rawInput;
       if (update.rawOutput !== undefined) existing.rawOutput = update.rawOutput;
       turn.message.toolCalls = tools;
+      this.appendToolBlock(turn.message, existing.toolCallId);
       this.broadcast(session.conversationId, {
         type: 'tool_call_update',
         conversationId: session.conversationId,
@@ -1080,10 +1676,11 @@ export class AcpManager {
     provider: ProviderConfig;
     modelEntry: ModelEntry;
     permissionPolicy: PermissionPolicy;
+    thinkingLevel?: ThinkingLevel | null;
     promptText: string;
     assistantMessage: ChatMessage;
   }): Promise<void> {
-    let account = selectActiveAccount(params.provider.id);
+    let account = selectActiveAccountForModel(params.provider.id, params.modelEntry);
 
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
@@ -1094,6 +1691,7 @@ export class AcpManager {
           modelEntry: params.modelEntry,
           account,
           permissionPolicy: params.permissionPolicy,
+          thinkingLevel: params.thinkingLevel,
         });
 
         session.activeTurn = {
@@ -1105,10 +1703,55 @@ export class AcpManager {
         session.state = { ...session.state, status: 'streaming', notice: null, error: null };
         this.emitState(session);
 
+        const priorHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+        if (session.historyNeedsReplay) {
+          const pastMsgs = listUserMessages(params.conversationId, params.userId).filter(
+            (m) =>
+              m.id !== params.assistantMessage.id &&
+              !m.isStreaming &&
+              m.createdAt < params.assistantMessage.createdAt - 1 &&
+              m.content.trim().length > 0
+          );
+          let totalChars = 0;
+          const selectedReversed: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+          for (let i = pastMsgs.length - 1; i >= 0 && selectedReversed.length < 30; i -= 1) {
+            const m = pastMsgs[i];
+            const clipped = m.content.trim().slice(0, 6000);
+            if (totalChars + clipped.length > 28_000 && selectedReversed.length > 0) break;
+            totalChars += clipped.length;
+            selectedReversed.push({ role: m.role, content: clipped });
+          }
+          priorHistory.push(...selectedReversed.reverse());
+          session.historyNeedsReplay = false;
+        }
+
+        const isSandbox = params.provider.id === 'ensemble-sandbox';
+        let userTurnText = params.promptText;
+        if (!isSandbox && priorHistory.length > 0) {
+          const transcript = priorHistory
+            .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+            .join('\n\n');
+          userTurnText = `[Restored conversation history from earlier in this chat]\n${transcript}\n\n[Current user message]\n${params.promptText}`;
+        }
+
+        const finalPrompt =
+          params.modelEntry.systemPrompt?.trim()
+            ? `[System instructions]\n${params.modelEntry.systemPrompt.trim()}\n\n[User message]\n${userTurnText}`
+            : userTurnText;
+
         const res = await session.connection.agent.request(AGENT_METHODS.session_prompt, {
           sessionId: session.acpSessionId,
-          prompt: [{ type: 'text', text: params.promptText }],
-        });
+          prompt: [{ type: 'text', text: finalPrompt }],
+          _meta: {
+            ensemble: {
+              model: params.modelEntry.rawModelId,
+              systemPrompt: params.modelEntry.systemPrompt ?? undefined,
+              temperature: params.modelEntry.temperature ?? undefined,
+              rawUserPrompt: params.promptText,
+              history: isSandbox && priorHistory.length > 0 ? priorHistory : undefined,
+            },
+          },
+        } as never);
 
         params.assistantMessage.stopReason = res.stopReason;
         params.assistantMessage.isStreaming = false;
@@ -1199,7 +1842,27 @@ export class AcpManager {
     }
   }
 
+  async setThinkingLevel(conversationId: string, thinkingLevel: ThinkingLevel | null): Promise<void> {
+    const session = this.sessions.get(conversationId);
+    if (!session) return;
+    session.thinkingLevel = thinkingLevel;
+    session.state = { ...session.state, thinkingLevel };
+    this.emitState(session);
+    if (thinkingLevel && session.thoughtConfigOptionId) {
+      const matched =
+        this.matchThinkingOption(thinkingLevel, session.thoughtOptionValues) ?? thinkingLevel;
+      await session.connection.agent
+        .request(AGENT_METHODS.session_set_config_option, {
+          sessionId: session.acpSessionId,
+          configId: session.thoughtConfigOptionId,
+          value: matched,
+        } as never)
+        .catch(() => {});
+    }
+  }
+
   async closeActiveAcpProcess(conversationId: string): Promise<void> {
+    revokeConversationGateways(conversationId);
     const session = this.sessions.get(conversationId);
     if (!session) return;
     this.sessions.delete(conversationId);
@@ -1218,6 +1881,7 @@ export class AcpManager {
   /** Stops the chat's container and schedules removal after admin retention TTL (default 6h). */
   async endChatSession(conversationId: string, userId: string): Promise<void> {
     await this.closeActiveAcpProcess(conversationId);
+    await closeConversationSocketServer(conversationId);
     const conv = getConversationInternal(conversationId);
     if (!conv || conv.userId !== userId) return;
 
@@ -1258,6 +1922,7 @@ export class AcpManager {
   /** Immediately removes container when deleting a conversation permanently. */
   async destroyConversationContainer(conversationId: string): Promise<void> {
     await this.closeActiveAcpProcess(conversationId);
+    await closeConversationSocketServer(conversationId);
     const conv = getConversationInternal(conversationId);
     if (conv?.containerName && isDockerAvailable()) {
       await this.removeContainerByName(conv.containerName);
@@ -1269,10 +1934,116 @@ export class AcpManager {
     await Promise.all(ids.map((id) => this.closeActiveAcpProcess(id)));
   }
 
-  /** Scans a provider (ACP or OpenAI-compatible) for available models and adds formatted entries. */
+  /** Scans a single API endpoint/account (OpenAI-compatible, Anthropic, or Gemini) for models. */
+  async scanAccountModels(accountId: string): Promise<{ added: ModelEntry[]; error?: string }> {
+    const account = getProviderAccount(accountId, true);
+    if (!account) return { added: [], error: 'API account not found' };
+    const provider = getProvider(account.providerId);
+    if (!provider) return { added: [], error: 'Provider not found' };
+
+    const fmt = account.apiFormat || 'openai-compatible';
+    const rawBase = (account.baseUrl || provider.baseUrl || '').trim().replace(/\/+$/, '');
+    const defaultBase =
+      fmt === 'anthropic'
+        ? 'https://api.anthropic.com'
+        : fmt === 'gemini'
+          ? 'https://generativelanguage.googleapis.com'
+          : 'https://api.openai.com/v1';
+    const base = rawBase || defaultBase;
+
+    try {
+      if (fmt === 'anthropic') {
+        const url = base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`;
+        const headers: Record<string, string> = { 'anthropic-version': '2023-06-01' };
+        if (account.apiKey) headers['x-api-key'] = account.apiKey;
+        const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
+        if (!res.ok) return { added: [], error: `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}` };
+        const json = (await res.json()) as { data?: Array<{ id: string; display_name?: string }> };
+        const added = (json.data ?? []).map((item) =>
+          upsertModelEntry({
+            rawModelId: item.id,
+            providerId: provider.id,
+            accountId: account.id,
+            displayName: item.display_name || undefined,
+            thinkingLevels: ['off', 'low', 'medium', 'high'],
+            defaultThinkingLevel: 'medium',
+            source: 'scanned',
+          })
+        );
+        return { added };
+      }
+
+      if (fmt === 'gemini') {
+        const url = base.includes('/v1') ? `${base}/models` : `${base}/v1beta/models`;
+        const headers: Record<string, string> = {};
+        if (account.apiKey) headers['x-goog-api-key'] = account.apiKey;
+        const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
+        if (!res.ok) return { added: [], error: `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}` };
+        const json = (await res.json()) as {
+          models?: Array<{ name: string; displayName?: string; description?: string }>;
+        };
+        const added = (json.models ?? [])
+          .filter((m) => m.name)
+          .map((item) => {
+            const rawId = item.name.replace(/^models\//, '');
+            return upsertModelEntry({
+              rawModelId: rawId,
+              providerId: provider.id,
+              accountId: account.id,
+              displayName: item.displayName || undefined,
+              description: item.description ? item.description.slice(0, 180) : undefined,
+              thinkingLevels: ['low', 'medium', 'high'],
+              defaultThinkingLevel: 'medium',
+              source: 'scanned',
+            });
+          });
+        return { added };
+      }
+
+      // OpenAI-compatible (/v1/models or /models)
+      const url = base.endsWith('/models') ? base : `${base}/models`;
+      const headers: Record<string, string> = {};
+      if (account.apiKey) headers.Authorization = `Bearer ${account.apiKey}`;
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
+      if (!res.ok) return { added: [], error: `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}` };
+      const json = (await res.json()) as { data?: Array<{ id: string }> };
+      const added = (json.data ?? []).map((item) =>
+        upsertModelEntry({
+          rawModelId: item.id,
+          providerId: provider.id,
+          accountId: account.id,
+          source: 'scanned',
+        })
+      );
+      return { added };
+    } catch (err) {
+      return { added: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** Scans a provider (Ensemble multi-API endpoints, ACP, or HTTP) for available models. */
   async scanProviderModels(providerId: string): Promise<{ added: ModelEntry[]; error?: string }> {
     const provider = getProvider(providerId);
     if (!provider) return { added: [], error: 'Provider not found' };
+
+    if (provider.id === 'ensemble-sandbox') {
+      const apiAccounts = listProviderAccounts(provider.id, true).filter(
+        (a) => a.status === 'active' && Boolean(a.baseUrl || a.apiKey)
+      );
+      if (apiAccounts.length > 0) {
+        const allAdded: ModelEntry[] = [];
+        const errors: string[] = [];
+        for (const acc of apiAccounts) {
+          const r = await this.scanAccountModels(acc.id);
+          allAdded.push(...r.added);
+          if (r.error) errors.push(`${acc.label}: ${r.error}`);
+        }
+        return {
+          added: allAdded,
+          error: allAdded.length === 0 && errors.length > 0 ? errors.join('; ') : undefined,
+        };
+      }
+    }
 
     const account = selectActiveAccount(provider.id);
 
@@ -1302,12 +2073,21 @@ export class AcpManager {
     // ACP scan in a temporary disposable container (or local if Docker disabled)
     const dockerOk = isDockerAvailable();
     const isSandbox = provider.id === 'ensemble-sandbox';
-    const cmd = isSandbox ? (dockerOk ? 'node' : process.execPath) : provider.command;
+    const hostResolved = !dockerOk ? resolveProviderCommandForHost(provider) : null;
+    const cmd = isSandbox
+      ? dockerOk
+        ? 'node'
+        : process.execPath
+      : dockerOk
+        ? provider.command
+        : hostResolved!.command;
     const args = isSandbox
       ? dockerOk
         ? ['/opt/acp-sandbox/demo-acp-agent.js']
         : [resolve(defaultProjectRoot, 'dist/server/demo-acp-agent.js')]
-      : provider.args ?? [];
+      : dockerOk
+        ? provider.args ?? []
+        : hostResolved!.args;
     if (!cmd) return { added: [], error: 'No command configured' };
 
     const probeName = `ensemble-scan-${Math.random().toString(36).slice(2, 8)}`;
@@ -1315,33 +2095,102 @@ export class AcpManager {
 
     let spawnCmd = cmd;
     let spawnArgs = args;
+    let spawnEnv: NodeJS.ProcessEnv = account ? buildIsolatedAccountEnv(account) : buildSafeBaseProcessEnv();
     if (dockerOk) {
+      const sandboxNetwork = await ensureSandboxNetwork();
+      const useHardenedSessionImage =
+        image === DEFAULT_SESSION_IMAGE || image.startsWith('ensemble-acp-session');
       spawnCmd = 'docker';
-      spawnArgs = [
+      const dArgs = [
         'run',
         '--rm',
         '-i',
         '--init',
         '--security-opt',
         'label=disable',
+        '--security-opt',
+        'no-new-privileges:true',
         '--cap-drop=ALL',
+        '--pids-limit',
+        '128',
+        '--read-only',
+        '--tmpfs',
+        '/tmp:rw,nosuid,nodev,size=512m',
+        '--tmpfs',
+        '/var/tmp:rw,nosuid,nodev,size=32m',
+        '--tmpfs',
+        '/run:rw,noexec,nosuid,nodev,size=16m',
+        '--ulimit',
+        'core=0:0',
+        '--network',
+        sandboxNetwork,
         '--name',
         probeName,
         '--memory',
         '384m',
         '--cpus',
         '0.5',
-        image,
-        cmd,
-        ...args,
       ];
+      if (useHardenedSessionImage) {
+        dArgs.push('--user', `${ACP_UID}:${SANDBOX_GID}`);
+        dArgs.push('-e', 'ENSEMBLE_SCRUB_MARKER=1');
+        if (['npx', 'uvx', 'sh', 'bash', 'env'].includes(cmd)) {
+          dArgs.push('-e', 'ENSEMBLE_ACP_LAUNCH=1');
+        }
+        dArgs.push('-e', 'LD_PRELOAD=/usr/local/lib/libensemble_nodump.so');
+      }
+      if (account?.authSubdir) {
+        const creds = getAccountCredentialEnvForContainer(account);
+        chownRecursiveBestEffort(creds.hostDir, ACP_UID, ACP_UID, 0o700);
+        dArgs.push('-v', `${toHostWorkspacePath(creds.hostDir)}:${CONTAINER_ACP_HOME}`);
+        for (const [k, v] of Object.entries(creds.env)) {
+          dArgs.push('-e', `${k}=${v}`);
+        }
+      } else if (useHardenedSessionImage) {
+        dArgs.push(
+          '--tmpfs',
+          `${CONTAINER_ACP_HOME}:rw,nosuid,nodev,size=512m,uid=${ACP_UID},gid=${ACP_UID},mode=0700`
+        );
+        dArgs.push('-e', `HOME=${CONTAINER_ACP_HOME}`);
+        dArgs.push('-e', `CODEX_HOME=${CONTAINER_ACP_HOME}/.codex`);
+        dArgs.push('-e', `CLAUDE_CONFIG_DIR=${CONTAINER_ACP_HOME}/.claude`);
+        dArgs.push('-e', `GEMINI_HOME=${CONTAINER_ACP_HOME}/.gemini`);
+      }
+      if (provider.registryAgentId && provider.installedToolDir && existsSync(provider.installedToolDir)) {
+        const safeId = provider.registryAgentId.replace(/[^a-zA-Z0-9._-]/g, '');
+        dArgs.push('-v', `${toHostWorkspacePath(provider.installedToolDir)}:/opt/acp-tools/${safeId}:ro`);
+      }
+      if (useHardenedSessionImage) {
+        dArgs.push(image, '/usr/local/bin/acp-exec', cmd, ...args);
+      } else {
+        dArgs.push(image, cmd, ...args);
+      }
+      spawnArgs = dArgs;
+      spawnEnv = { ...process.env };
     }
 
-    const child = spawn(spawnCmd, spawnArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(spawnCmd, spawnArgs, { env: spawnEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    let rejectScanSpawn!: (err: Error) => void;
+    const scanSpawnErr = new Promise<never>((_res, rej) => {
+      rejectScanSpawn = rej;
+    });
+    child.on('error', (err) => {
+      rejectScanSpawn(
+        new Error(
+          (err as NodeJS.ErrnoException).code === 'ENOENT'
+            ? `ACP binary "${spawnCmd}" is not installed yet.`
+            : err.message
+        )
+      );
+    });
+    child.stdin.on('error', () => {
+      // ignore broken pipe
+    });
     try {
       const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
       const app = client({ name: 'Ensemble Scanner' });
       const configOpts = await Promise.race([
+        scanSpawnErr,
         app.connectWith(stream, async (ctx) => {
           await ctx.request(AGENT_METHODS.initialize, {
             protocolVersion: PROTOCOL_VERSION,

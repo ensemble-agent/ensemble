@@ -1,6 +1,12 @@
 import type {
+  AcpAuthAccountInfo,
+  AcpAuthFlowState,
+  AcpAuthMethodInfo,
+  AcpAuthState,
+  AcpRegistryAgent,
   ChatMessage,
   Conversation,
+  DetectedContainerPort,
   ManagedContainerInfo,
   ModelEntry,
   ModelIconKey,
@@ -10,6 +16,7 @@ import type {
   ProviderConfig,
   SessionRuntimeState,
   SiteSettings,
+  ThinkingLevel,
   UserModelOption,
   UserPublic,
   UserRole,
@@ -80,6 +87,7 @@ export async function fetchConversations(): Promise<Conversation[]> {
 export async function createConversation(input?: {
   modelEntryId?: string;
   permissionPolicy?: PermissionPolicy;
+  thinkingLevel?: ThinkingLevel | null;
 }): Promise<Conversation> {
   const data = await apiFetch<{ conversation: Conversation }>('/api/conversations', {
     method: 'POST',
@@ -99,7 +107,7 @@ export function fetchConversationDetail(id: string): Promise<{
 
 export async function patchConversation(
   id: string,
-  patch: Partial<Pick<Conversation, 'title' | 'modelEntryId' | 'permissionPolicy' | 'pinned'>>
+  patch: Partial<Pick<Conversation, 'title' | 'modelEntryId' | 'permissionPolicy' | 'thinkingLevel' | 'pinned'>>
 ): Promise<Conversation> {
   const data = await apiFetch<{ conversation: Conversation }>(`/api/conversations/${id}`, {
     method: 'PATCH',
@@ -131,6 +139,13 @@ export async function truncateConversationMessages(
 }
 
 // ---- Port Forwarding ----
+export async function scanConversationPorts(conversationId: string): Promise<DetectedContainerPort[]> {
+  const data = await apiFetch<{ ports: DetectedContainerPort[] }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/ports/scan`
+  );
+  return data.ports;
+}
+
 export async function createPortForward(
   conversationId: string,
   input: { port: number; label?: string; publicAccess?: boolean }
@@ -236,6 +251,14 @@ export function adminDeleteAccount(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/admin/accounts/${id}`, { method: 'DELETE' });
 }
 
+export function adminScanAccountModels(
+  accountId: string
+): Promise<{ added: ModelEntry[]; error?: string }> {
+  return apiFetch(`/api/admin/accounts/${encodeURIComponent(accountId)}/scan`, {
+    method: 'POST',
+  });
+}
+
 export async function adminFetchModels(): Promise<ModelEntry[]> {
   const data = await apiFetch<{ models: ModelEntry[] }>('/api/admin/models');
   return data.models;
@@ -294,6 +317,106 @@ export async function adminUpdateUserRole(id: string, role: UserRole): Promise<U
   return data.user;
 }
 
+// ---- Admin ACP Registry & Account Auth ----
+export async function adminFetchRegistry(query = ''): Promise<AcpRegistryAgent[]> {
+  const url = query
+    ? `/api/admin/registry?q=${encodeURIComponent(query)}`
+    : '/api/admin/registry';
+  const data = await apiFetch<{ agents: AcpRegistryAgent[] }>(url);
+  return data.agents;
+}
+
+export function adminInstallRegistryAgent(
+  agentId: string
+): Promise<{ provider: ProviderConfig; scannedModels: number; account?: ProviderAccount }> {
+  return apiFetch(`/api/admin/registry/${encodeURIComponent(agentId)}/install`, {
+    method: 'POST',
+  });
+}
+
+export function adminUninstallRegistryAgent(providerId: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/registry/${encodeURIComponent(providerId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function adminDiscoverAccountAuth(accountId: string): Promise<{
+  account: ProviderAccount;
+  authState: AcpAuthState;
+  authMethods: AcpAuthMethodInfo[];
+  authAccounts: AcpAuthAccountInfo[];
+}> {
+  return apiFetch(`/api/admin/accounts/${encodeURIComponent(accountId)}/auth/discover`, {
+    method: 'POST',
+  });
+}
+
+export async function adminStartAccountLogin(
+  accountId: string,
+  methodId?: string
+): Promise<AcpAuthFlowState> {
+  const data = await apiFetch<{ flow: AcpAuthFlowState }>(
+    `/api/admin/accounts/${encodeURIComponent(accountId)}/auth/login`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ methodId }),
+    }
+  );
+  return data.flow;
+}
+
+export async function adminPollAuthFlow(flowId: string): Promise<AcpAuthFlowState> {
+  const data = await apiFetch<{ flow: AcpAuthFlowState }>(
+    `/api/admin/auth/flows/${encodeURIComponent(flowId)}`
+  );
+  return data.flow;
+}
+
+export async function adminRespondAuthFlow(
+  flowId: string,
+  payload: {
+    action: 'accept' | 'decline';
+    values?: Record<string, unknown>;
+    input?: string;
+    callbackUrl?: string;
+  }
+): Promise<AcpAuthFlowState> {
+  const data = await apiFetch<{ flow: AcpAuthFlowState }>(
+    `/api/admin/auth/flows/${encodeURIComponent(flowId)}/respond`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.flow;
+}
+
+export async function adminLogoutAccount(accountId: string): Promise<ProviderAccount> {
+  const data = await apiFetch<{ account: ProviderAccount }>(
+    `/api/admin/accounts/${encodeURIComponent(accountId)}/auth/logout`,
+    { method: 'POST' }
+  );
+  return data.account;
+}
+
+export async function adminCompleteManualAccountAuth(accountId: string): Promise<ProviderAccount> {
+  const data = await apiFetch<{ account: ProviderAccount }>(
+    `/api/admin/accounts/${encodeURIComponent(accountId)}/auth/complete-manual`,
+    { method: 'POST' }
+  );
+  return data.account;
+}
+
+export async function adminRelayAccountOAuthCallback(
+  accountId: string,
+  callbackUrl: string
+): Promise<{ ok: boolean; message: string }> {
+  return apiFetch(`/api/admin/accounts/${encodeURIComponent(accountId)}/auth/relay`, {
+    method: 'POST',
+    body: JSON.stringify({ callbackUrl }),
+  });
+}
+
 // Client preview helper mirroring server model-utils
 export function previewFormattedModelName(rawModelId: string): string {
   const cleaned = rawModelId.trim().replace(/^[^/]+\//, '').replace(/:/g, ' ');
@@ -316,6 +439,6 @@ export function previewModelIcon(rawModelId: string): ModelIconKey {
   if (s.includes('qwen')) return 'qwen';
   if (s.includes('llama')) return 'llama';
   if (s.includes('mistral')) return 'mistral';
-  if (s.includes('sandbox')) return 'sandbox';
+  if (s.includes('ensemble') || s.includes('sandbox')) return 'sandbox';
   return 'spark';
 }

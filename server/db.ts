@@ -5,6 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AccountStatus,
+  AcpAuthAccountInfo,
+  AcpAuthMethodInfo,
+  AcpAuthState,
+  ApiFormat,
   ChatMessage,
   ContainerLifecycleStatus,
   Conversation,
@@ -15,11 +19,13 @@ import type {
   ProviderAccount,
   ProviderConfig,
   SiteSettings,
+  ThinkingLevel,
   UserModelOption,
   UserPublic,
   UserRole,
 } from '../shared/types.js';
 import { formatModelDisplayName, inferModelIcon } from './model-utils.js';
+import { decryptSecret, encryptSecret } from './auth.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const oneUp = resolve(__dirname, '..');
@@ -28,11 +34,13 @@ export const defaultProjectRoot = process.env.ENSEMBLE_PROJECT_ROOT || repoRoot;
 export const DATA_DIR = resolve(process.env.ENSEMBLE_DATA_DIR || resolve(defaultProjectRoot, 'data'));
 export const WORKSPACES_DIR = resolve(DATA_DIR, 'workspaces');
 export const ACCOUNTS_DIR = resolve(DATA_DIR, 'accounts');
+export const TOOLS_DIR = resolve(DATA_DIR, 'tools');
 export const DEFAULT_SESSION_IMAGE = process.env.ENSEMBLE_SESSION_IMAGE || 'ensemble-acp-session:latest';
 
 mkdirSync(DATA_DIR, { recursive: true });
 mkdirSync(WORKSPACES_DIR, { recursive: true });
 mkdirSync(ACCOUNTS_DIR, { recursive: true });
+mkdirSync(TOOLS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(resolve(DATA_DIR, 'ensemble.db'));
 
@@ -165,6 +173,7 @@ db.exec(`
     public_access INTEGER NOT NULL DEFAULT 0,
     share_token TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
+    expires_at INTEGER,
     created_at INTEGER NOT NULL
   );
 `);
@@ -228,6 +237,35 @@ ensureColumn('conversations', 'remove_after_at', 'INTEGER');
 ensureColumn('messages', 'user_id', "TEXT NOT NULL DEFAULT 'legacy'");
 ensureColumn('messages', 'model_entry_id', 'TEXT');
 ensureColumn('messages', 'model_display_name', 'TEXT');
+ensureColumn('providers', 'registry_agent_id', 'TEXT');
+ensureColumn('providers', 'registry_version', 'TEXT');
+ensureColumn('providers', 'installed_tool_dir', 'TEXT');
+ensureColumn('provider_accounts', 'auth_state', "TEXT DEFAULT 'unknown'");
+ensureColumn('provider_accounts', 'auth_methods_json', 'TEXT');
+ensureColumn('provider_accounts', 'auth_accounts_json', 'TEXT');
+ensureColumn('models', 'system_prompt', 'TEXT');
+ensureColumn('models', 'temperature', 'REAL');
+ensureColumn('models', 'thinking_levels_json', 'TEXT');
+ensureColumn('models', 'default_thinking_level', 'TEXT');
+ensureColumn('conversations', 'thinking_level', 'TEXT');
+ensureColumn('messages', 'blocks_json', 'TEXT');
+ensureColumn('site_settings', 'ensemble_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'port_forward_retention_hours', 'REAL NOT NULL DEFAULT 6');
+ensureColumn('site_settings', 'public_base_url', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('site_settings', 'title_generation_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'title_generation_model_id', 'TEXT');
+ensureColumn('port_forwards', 'expires_at', 'INTEGER');
+ensureColumn('provider_accounts', 'api_format', 'TEXT');
+ensureColumn('provider_accounts', 'base_url', 'TEXT');
+ensureColumn('models', 'account_id', 'TEXT');
+
+// Clean up legacy untouched OpenAI-compatible provider row and modernize Ensemble provider name
+db.prepare(
+  `DELETE FROM providers WHERE id = 'openai-api' AND built_in = 1 AND enabled = 0 AND NOT EXISTS (SELECT 1 FROM models WHERE provider_id = 'openai-api')`
+).run();
+db.prepare(
+  `UPDATE providers SET name = 'Ensemble', description = 'Built-in Ensemble ACP harness supporting multiple API endpoints, URLs, keys, container workspace tools, and port previews.' WHERE id = 'ensemble-sandbox' AND name = 'Ensemble ACP Sandbox'`
+).run();
 
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
@@ -256,9 +294,9 @@ function seedDefaults(): void {
   }> = [
     {
       id: 'ensemble-sandbox',
-      name: 'Ensemble ACP Sandbox',
+      name: 'Ensemble',
       kind: 'acp',
-      description: 'Built-in isolated ACP container sandbox for workspace files, plans, permissions, and local server previews.',
+      description: 'Built-in Ensemble ACP harness supporting multiple API endpoints, URLs, keys, container workspace tools, and port previews.',
       command: 'node',
       args: ['/opt/acp-sandbox/demo-acp-agent.js'],
       autoScan: true,
@@ -326,17 +364,6 @@ function seedDefaults(): void {
       memory: '768m',
       cpus: '1',
     },
-    {
-      id: 'openai-api',
-      name: 'OpenAI-Compatible Endpoint',
-      kind: 'openai-compatible',
-      description: 'Connect OpenAI, OpenRouter, LiteLLM, or Ollama endpoints with automatic /v1/models scanning.',
-      baseUrl: 'http://localhost:11434/v1',
-      autoScan: true,
-      enabled: false,
-      memory: '256m',
-      cpus: '0.5',
-    },
   ];
 
   const insertProvider = db.prepare(`
@@ -367,13 +394,23 @@ function seedDefaults(): void {
     );
   }
 
-  const seedModels: Array<{ id: string; rawId: string; providerId: string; desc: string; enabled: boolean }> = [
+  const seedModels: Array<{
+    id: string;
+    rawId: string;
+    providerId: string;
+    desc: string;
+    enabled: boolean;
+    thinkingLevels?: ThinkingLevel[];
+    defaultThinkingLevel?: ThinkingLevel;
+  }> = [
     {
       id: 'model-ensemble-sandbox-pro',
       rawId: 'ensemble-sandbox-pro',
       providerId: 'ensemble-sandbox',
       desc: 'Full ACP reasoning, planning, file inspection, and web preview sandbox.',
       enabled: true,
+      thinkingLevels: ['low', 'high'],
+      defaultThinkingLevel: 'high',
     },
     {
       id: 'model-ensemble-sandbox-fast',
@@ -381,6 +418,8 @@ function seedDefaults(): void {
       providerId: 'ensemble-sandbox',
       desc: 'Low-latency ACP sandbox profile.',
       enabled: true,
+      thinkingLevels: ['low'],
+      defaultThinkingLevel: 'low',
     },
     {
       id: 'model-gemini-4-hydrogen',
@@ -388,6 +427,8 @@ function seedDefaults(): void {
       providerId: 'antigravity-acp',
       desc: 'Next-gen Gemini coding and reasoning model.',
       enabled: true,
+      thinkingLevels: ['low', 'medium', 'high'],
+      defaultThinkingLevel: 'medium',
     },
     {
       id: 'model-claude-sonnet-4-5',
@@ -395,13 +436,15 @@ function seedDefaults(): void {
       providerId: 'claude-code-acp',
       desc: 'Claude Sonnet 4.5 via official ACP harness.',
       enabled: true,
+      thinkingLevels: ['off', 'low', 'medium', 'high'],
+      defaultThinkingLevel: 'medium',
     },
   ];
 
   const insertModel = db.prepare(`
     INSERT OR IGNORE INTO models (
-      id, raw_model_id, provider_id, display_name, icon_key, description, source, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?)
+      id, raw_model_id, provider_id, display_name, icon_key, description, thinking_levels_json, default_thinking_level, source, enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?)
   `);
 
   for (const m of seedModels) {
@@ -412,10 +455,41 @@ function seedDefaults(): void {
       formatModelDisplayName(m.rawId),
       inferModelIcon(m.rawId, m.providerId),
       m.desc,
+      m.thinkingLevels ? JSON.stringify(m.thinkingLevels) : null,
+      m.defaultThinkingLevel ?? null,
       m.enabled ? 1 : 0,
       now,
       now
     );
+    if (m.thinkingLevels) {
+      db.prepare(
+        `UPDATE models SET thinking_levels_json = COALESCE(thinking_levels_json, ?), default_thinking_level = COALESCE(default_thinking_level, ?) WHERE id = ?`
+      ).run(JSON.stringify(m.thinkingLevels), m.defaultThinkingLevel ?? null, m.id);
+    }
+  }
+
+  // Seed default accounts for built-in ACP harnesses so OAuth / ACP login is ready immediately
+  mkdirSync(resolve(ACCOUNTS_DIR, 'acc-sandbox-primary'), { recursive: true });
+  db.prepare(
+    `INSERT OR IGNORE INTO provider_accounts (
+      id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
+    ) VALUES ('acc-sandbox-primary', 'ensemble-sandbox', 'Sandbox Account 1', 1, 'acc-sandbox-primary', 'active', 'authenticated', ?, ?)`
+  ).run(now, now);
+
+  const acpDefaultAccounts: Array<[string, string, string]> = [
+    ['acc-antigravity-primary', 'antigravity-acp', 'Primary OAuth Account'],
+    ['acc-claude-primary', 'claude-code-acp', 'Primary OAuth Account'],
+    ['acc-opencode-primary', 'opencode-acp', 'Primary OAuth Account'],
+    ['acc-codex-primary', 'codex-acp', 'Primary OAuth Account'],
+    ['acc-gemini-primary', 'gemini-acp', 'Primary OAuth Account'],
+  ];
+  for (const [accId, provId, label] of acpDefaultAccounts) {
+    mkdirSync(resolve(ACCOUNTS_DIR, accId), { recursive: true });
+    db.prepare(
+      `INSERT OR IGNORE INTO provider_accounts (
+        id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, ?, 'active', 'unauthenticated', ?, ?)`
+    ).run(accId, provId, label, accId, now, now);
   }
 }
 
@@ -536,6 +610,17 @@ export function getSiteSettings(): SiteSettings {
     autoScanIntervalMinutes: Number(row.auto_scan_interval_minutes),
     portForwardingEnabled: Boolean(row.port_forwarding_enabled),
     maxPortForwardsPerUser: Number(row.max_port_forwards_per_user),
+    portForwardRetentionHours:
+      row.port_forward_retention_hours === undefined || row.port_forward_retention_hours === null
+        ? 6
+        : Number(row.port_forward_retention_hours),
+    publicBaseUrl: row.public_base_url ? String(row.public_base_url) : '',
+    ensembleMcpEnabled: row.ensemble_mcp_enabled === undefined ? true : Boolean(row.ensemble_mcp_enabled),
+    titleGenerationEnabled:
+      row.title_generation_enabled === undefined ? true : Boolean(row.title_generation_enabled),
+    titleGenerationModelId: row.title_generation_model_id
+      ? String(row.title_generation_model_id)
+      : null,
     rateLimitSwitchDelaySeconds: Number(row.rate_limit_switch_delay_seconds),
     accountResetCheckMinutes: Number(row.account_reset_check_minutes),
   };
@@ -544,6 +629,10 @@ export function getSiteSettings(): SiteSettings {
 export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
   const cur = getSiteSettings();
   const next: SiteSettings = { ...cur, ...patch };
+  const cleanRetention =
+    Number.isFinite(Number(next.portForwardRetentionHours)) && Number(next.portForwardRetentionHours) >= 0
+      ? Number(next.portForwardRetentionHours)
+      : 6;
   db.prepare(
     `UPDATE site_settings SET
       allow_registration = ?,
@@ -554,6 +643,11 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       auto_scan_interval_minutes = ?,
       port_forwarding_enabled = ?,
       max_port_forwards_per_user = ?,
+      port_forward_retention_hours = ?,
+      public_base_url = ?,
+      ensemble_mcp_enabled = ?,
+      title_generation_enabled = ?,
+      title_generation_model_id = ?,
       rate_limit_switch_delay_seconds = ?,
       account_reset_check_minutes = ?
     WHERE id = 1`
@@ -566,6 +660,11 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.autoScanIntervalMinutes,
     next.portForwardingEnabled ? 1 : 0,
     next.maxPortForwardsPerUser,
+    cleanRetention,
+    (next.publicBaseUrl || '').trim().replace(/\/+$/, ''),
+    next.ensembleMcpEnabled ? 1 : 0,
+    next.titleGenerationEnabled ? 1 : 0,
+    next.titleGenerationModelId ? next.titleGenerationModelId.trim() : null,
     next.rateLimitSwitchDelaySeconds,
     next.accountResetCheckMinutes
   );
@@ -582,6 +681,9 @@ function mapProvider(r: Record<string, unknown>): ProviderConfig {
     command: r.command ? String(r.command) : undefined,
     args: r.args_json ? (JSON.parse(String(r.args_json)) as string[]) : undefined,
     baseUrl: r.base_url ? String(r.base_url) : undefined,
+    registryAgentId: r.registry_agent_id ? String(r.registry_agent_id) : null,
+    registryVersion: r.registry_version ? String(r.registry_version) : null,
+    installedToolDir: r.installed_tool_dir ? String(r.installed_tool_dir) : null,
     autoScanModels: Boolean(r.auto_scan_models),
     lastScannedAt: r.last_scanned_at ? Number(r.last_scanned_at) : null,
     rateLimitSwitchDelaySeconds: Number(r.rate_limit_switch_delay_seconds),
@@ -616,6 +718,9 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
     command: input.command !== undefined ? input.command : existing?.command,
     args: input.args !== undefined ? input.args : existing?.args,
     baseUrl: input.baseUrl !== undefined ? input.baseUrl : existing?.baseUrl,
+    registryAgentId: input.registryAgentId !== undefined ? input.registryAgentId : existing?.registryAgentId ?? null,
+    registryVersion: input.registryVersion !== undefined ? input.registryVersion : existing?.registryVersion ?? null,
+    installedToolDir: input.installedToolDir !== undefined ? input.installedToolDir : existing?.installedToolDir ?? null,
     autoScanModels: input.autoScanModels ?? existing?.autoScanModels ?? false,
     lastScannedAt: input.lastScannedAt !== undefined ? input.lastScannedAt : existing?.lastScannedAt ?? null,
     rateLimitSwitchDelaySeconds:
@@ -632,10 +737,11 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
   db.prepare(
     `INSERT INTO providers (
       id, name, kind, description, command, args_json, base_url,
+      registry_agent_id, registry_version, installed_tool_dir,
       auto_scan_models, last_scanned_at, rate_limit_switch_delay_seconds,
       container_image, container_memory, container_cpus,
       enabled, built_in, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       kind = excluded.kind,
@@ -643,6 +749,9 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
       command = excluded.command,
       args_json = excluded.args_json,
       base_url = excluded.base_url,
+      registry_agent_id = excluded.registry_agent_id,
+      registry_version = excluded.registry_version,
+      installed_tool_dir = excluded.installed_tool_dir,
       auto_scan_models = excluded.auto_scan_models,
       last_scanned_at = excluded.last_scanned_at,
       rate_limit_switch_delay_seconds = excluded.rate_limit_switch_delay_seconds,
@@ -659,6 +768,9 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
     merged.command ?? null,
     merged.args ? JSON.stringify(merged.args) : null,
     merged.baseUrl ?? null,
+    merged.registryAgentId ?? null,
+    merged.registryVersion ?? null,
+    merged.installedToolDir ?? null,
     merged.autoScanModels ? 1 : 0,
     merged.lastScannedAt ?? null,
     merged.rateLimitSwitchDelaySeconds,
@@ -687,18 +799,28 @@ function maskKey(val: string | null): string | undefined {
 }
 
 function mapAccount(r: Record<string, unknown>, includeSecrets: boolean): ProviderAccount {
-  const rawKey = r.api_key ? String(r.api_key) : undefined;
+  const rawKey = decryptSecret(r.api_key ? String(r.api_key) : null);
+  const rawEnvStr = decryptSecret(r.env_json ? String(r.env_json) : null);
   return {
     id: String(r.id),
     providerId: String(r.provider_id),
     label: String(r.label),
     priority: Number(r.priority),
+    apiFormat: r.api_format ? (String(r.api_format) as ApiFormat) : null,
+    baseUrl: r.base_url ? String(r.base_url) : null,
     hasApiKey: Boolean(rawKey),
     apiKeyMasked: maskKey(rawKey ?? null),
     apiKey: includeSecrets ? rawKey : undefined,
-    env: r.env_json ? (JSON.parse(String(r.env_json)) as Record<string, string>) : undefined,
+    env: includeSecrets && rawEnvStr ? (JSON.parse(rawEnvStr) as Record<string, string>) : undefined,
     authSubdir: r.auth_subdir ? String(r.auth_subdir) : undefined,
     status: r.status as AccountStatus,
+    authState: (r.auth_state as AcpAuthState) || 'unknown',
+    authMethods: r.auth_methods_json
+      ? (JSON.parse(String(r.auth_methods_json)) as AcpAuthMethodInfo[])
+      : undefined,
+    authAccounts: r.auth_accounts_json
+      ? (JSON.parse(String(r.auth_accounts_json)) as AcpAuthAccountInfo[])
+      : undefined,
     rateLimitedUntil: r.rate_limited_until ? Number(r.rate_limited_until) : null,
     lastUsedAt: r.last_used_at ? Number(r.last_used_at) : null,
     lastError: r.last_error ? String(r.last_error) : null,
@@ -734,10 +856,15 @@ export function upsertProviderAccount(
     providerId: input.providerId,
     label: input.label,
     priority: input.priority ?? existing?.priority ?? 1,
+    apiFormat: input.apiFormat !== undefined ? input.apiFormat : existing?.apiFormat ?? null,
+    baseUrl: input.baseUrl !== undefined ? (input.baseUrl?.trim() || null) : existing?.baseUrl ?? null,
     apiKey: input.apiKey !== undefined ? (input.apiKey || undefined) : existing?.apiKey,
     env: input.env !== undefined ? input.env : existing?.env,
     authSubdir,
     status: input.status ?? existing?.status ?? ('active' as AccountStatus),
+    authState: input.authState ?? existing?.authState ?? ('unknown' as AcpAuthState),
+    authMethods: input.authMethods !== undefined ? input.authMethods : existing?.authMethods,
+    authAccounts: input.authAccounts !== undefined ? input.authAccounts : existing?.authAccounts,
     rateLimitedUntil: input.rateLimitedUntil !== undefined ? input.rateLimitedUntil : existing?.rateLimitedUntil ?? null,
     lastUsedAt: input.lastUsedAt !== undefined ? input.lastUsedAt : existing?.lastUsedAt ?? null,
     lastError: input.lastError !== undefined ? input.lastError : existing?.lastError ?? null,
@@ -747,16 +874,22 @@ export function upsertProviderAccount(
 
   db.prepare(
     `INSERT INTO provider_accounts (
-      id, provider_id, label, priority, api_key, env_json, auth_subdir,
-      status, rate_limited_until, last_used_at, last_error, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, provider_id, label, priority, api_format, base_url, api_key, env_json, auth_subdir,
+      status, auth_state, auth_methods_json, auth_accounts_json,
+      rate_limited_until, last_used_at, last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       label = excluded.label,
       priority = excluded.priority,
+      api_format = excluded.api_format,
+      base_url = excluded.base_url,
       api_key = excluded.api_key,
       env_json = excluded.env_json,
       auth_subdir = excluded.auth_subdir,
       status = excluded.status,
+      auth_state = excluded.auth_state,
+      auth_methods_json = excluded.auth_methods_json,
+      auth_accounts_json = excluded.auth_accounts_json,
       rate_limited_until = excluded.rate_limited_until,
       last_used_at = excluded.last_used_at,
       last_error = excluded.last_error,
@@ -766,10 +899,15 @@ export function upsertProviderAccount(
     merged.providerId,
     merged.label,
     merged.priority,
-    merged.apiKey ?? null,
-    merged.env ? JSON.stringify(merged.env) : null,
+    merged.apiFormat,
+    merged.baseUrl,
+    merged.apiKey ? encryptSecret(merged.apiKey) : null,
+    merged.env ? encryptSecret(JSON.stringify(merged.env)) : null,
     merged.authSubdir,
     merged.status,
+    merged.authState,
+    merged.authMethods ? JSON.stringify(merged.authMethods) : null,
+    merged.authAccounts ? JSON.stringify(merged.authAccounts) : null,
     merged.rateLimitedUntil,
     merged.lastUsedAt,
     merged.lastError,
@@ -791,9 +929,14 @@ function mapModel(r: Record<string, unknown>): ModelEntry {
     id: String(r.id),
     rawModelId: String(r.raw_model_id),
     providerId: String(r.provider_id),
+    accountId: r.account_id ? String(r.account_id) : null,
     displayName: String(r.display_name),
     iconKey: r.icon_key as ModelIconKey,
     description: r.description ? String(r.description) : undefined,
+    systemPrompt: r.system_prompt ? String(r.system_prompt) : null,
+    temperature: r.temperature !== null && r.temperature !== undefined ? Number(r.temperature) : null,
+    thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
+    defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
     source: r.source as 'manual' | 'scanned',
     enabled: Boolean(r.enabled),
     createdAt: Number(r.created_at),
@@ -810,7 +953,7 @@ export function listAllModels(): ModelEntry[] {
 export function listUserModels(): UserModelOption[] {
   const rows = db
     .prepare(
-      `SELECT m.id, m.display_name, m.icon_key, m.description
+      `SELECT m.id, m.display_name, m.icon_key, m.description, m.thinking_levels_json, m.default_thinking_level
        FROM models m
        JOIN providers p ON p.id = m.provider_id
        WHERE m.enabled = 1 AND p.enabled = 1
@@ -822,6 +965,8 @@ export function listUserModels(): UserModelOption[] {
     displayName: String(r.display_name),
     iconKey: r.icon_key as ModelIconKey,
     description: r.description ? String(r.description) : undefined,
+    thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
+    defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
   }));
 }
 
@@ -834,9 +979,14 @@ export function upsertModelEntry(input: {
   id?: string;
   rawModelId: string;
   providerId: string;
+  accountId?: string | null;
   displayName?: string;
   iconKey?: ModelIconKey;
   description?: string;
+  systemPrompt?: string | null;
+  temperature?: number | null;
+  thinkingLevels?: ThinkingLevel[] | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
   source?: 'manual' | 'scanned';
   enabled?: boolean;
 }): ModelEntry {
@@ -857,25 +1007,42 @@ export function upsertModelEntry(input: {
   const iconKey =
     input.iconKey ?? existing?.iconKey ?? inferModelIcon(input.rawModelId, provider?.name ?? input.providerId);
 
+  const thinkingLevels =
+    input.thinkingLevels !== undefined ? input.thinkingLevels : existing?.thinkingLevels ?? null;
+  const defaultThinkingLevel =
+    input.defaultThinkingLevel !== undefined
+      ? input.defaultThinkingLevel
+      : existing?.defaultThinkingLevel ?? null;
+
   db.prepare(
     `INSERT INTO models (
-      id, raw_model_id, provider_id, display_name, icon_key, description, source, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, raw_model_id, provider_id, account_id, display_name, icon_key, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, source, enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       raw_model_id = excluded.raw_model_id,
       provider_id = excluded.provider_id,
+      account_id = excluded.account_id,
       display_name = excluded.display_name,
       icon_key = excluded.icon_key,
       description = excluded.description,
+      system_prompt = excluded.system_prompt,
+      temperature = excluded.temperature,
+      thinking_levels_json = excluded.thinking_levels_json,
+      default_thinking_level = excluded.default_thinking_level,
       enabled = excluded.enabled,
       updated_at = excluded.updated_at`
   ).run(
     id,
     input.rawModelId.trim(),
     input.providerId,
+    input.accountId !== undefined ? input.accountId : existing?.accountId ?? null,
     displayName,
     iconKey,
     input.description ?? existing?.description ?? null,
+    input.systemPrompt !== undefined ? input.systemPrompt : existing?.systemPrompt ?? null,
+    input.temperature !== undefined ? input.temperature : existing?.temperature ?? null,
+    thinkingLevels ? JSON.stringify(thinkingLevels) : null,
+    defaultThinkingLevel,
     input.source ?? existing?.source ?? 'manual',
     (input.enabled ?? existing?.enabled ?? true) ? 1 : 0,
     existing?.createdAt ?? now,
@@ -898,6 +1065,7 @@ function mapConversation(r: Record<string, unknown>): Conversation {
     title: String(r.title),
     modelEntryId: String(r.model_entry_id),
     permissionPolicy: (r.permission_policy as PermissionPolicy) || 'ask',
+    thinkingLevel: r.thinking_level ? (String(r.thinking_level) as ThinkingLevel) : null,
     acpSessionId: r.acp_session_id ? String(r.acp_session_id) : null,
     containerName: r.container_name ? String(r.container_name) : null,
     containerStatus: (r.container_status as ContainerLifecycleStatus) || 'none',
@@ -947,19 +1115,21 @@ export function createConversation(input: {
   title?: string;
   modelEntryId?: string;
   permissionPolicy?: PermissionPolicy;
+  thinkingLevel?: ThinkingLevel | null;
 }): Conversation {
   const now = Date.now();
   const modelEntryId = input.modelEntryId || 'model-ensemble-sandbox-pro';
   db.prepare(
     `INSERT INTO conversations (
-      id, user_id, title, model_entry_id, permission_policy, container_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 'none', ?, ?)`
+      id, user_id, title, model_entry_id, permission_policy, thinking_level, container_status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'none', ?, ?)`
   ).run(
     input.id,
     input.userId,
     input.title ?? 'New chat',
     modelEntryId,
     input.permissionPolicy ?? 'ask',
+    input.thinkingLevel ?? null,
     now,
     now
   );
@@ -975,6 +1145,7 @@ export function updateConversation(
       | 'title'
       | 'modelEntryId'
       | 'permissionPolicy'
+      | 'thinkingLevel'
       | 'acpSessionId'
       | 'containerName'
       | 'containerStatus'
@@ -992,6 +1163,7 @@ export function updateConversation(
       title = ?,
       model_entry_id = ?,
       permission_policy = ?,
+      thinking_level = ?,
       acp_session_id = ?,
       container_name = ?,
       container_status = ?,
@@ -1004,6 +1176,7 @@ export function updateConversation(
     patch.title ?? existing.title,
     patch.modelEntryId ?? existing.modelEntryId,
     patch.permissionPolicy ?? existing.permissionPolicy,
+    patch.thinkingLevel !== undefined ? patch.thinkingLevel : existing.thinkingLevel ?? null,
     patch.acpSessionId !== undefined ? patch.acpSessionId : existing.acpSessionId ?? null,
     patch.containerName !== undefined ? patch.containerName : existing.containerName ?? null,
     patch.containerStatus ?? existing.containerStatus,
@@ -1031,6 +1204,7 @@ function mapMessage(r: Record<string, unknown>): ChatMessage {
     role: r.role as ChatMessage['role'],
     content: String(r.content),
     thought: r.thought ? String(r.thought) : undefined,
+    blocks: r.blocks_json ? (JSON.parse(String(r.blocks_json)) as ChatMessage['blocks']) : undefined,
     toolCalls: r.tool_calls_json ? JSON.parse(String(r.tool_calls_json)) : undefined,
     plan: r.plan_json ? JSON.parse(String(r.plan_json)) : undefined,
     permissions: r.permissions_json ? JSON.parse(String(r.permissions_json)) : undefined,
@@ -1053,12 +1227,13 @@ export function listUserMessages(conversationId: string, userId: string): ChatMe
 export function saveMessage(msg: ChatMessage): ChatMessage {
   db.prepare(
     `INSERT INTO messages (
-      id, conversation_id, user_id, role, content, thought, tool_calls_json, plan_json,
+      id, conversation_id, user_id, role, content, thought, blocks_json, tool_calls_json, plan_json,
       permissions_json, trace_json, model_entry_id, model_display_name, stop_reason, error, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       content = excluded.content,
       thought = excluded.thought,
+      blocks_json = excluded.blocks_json,
       tool_calls_json = excluded.tool_calls_json,
       plan_json = excluded.plan_json,
       permissions_json = excluded.permissions_json,
@@ -1074,6 +1249,7 @@ export function saveMessage(msg: ChatMessage): ChatMessage {
     msg.role,
     msg.content,
     msg.thought ?? null,
+    msg.blocks ? JSON.stringify(msg.blocks) : null,
     msg.toolCalls ? JSON.stringify(msg.toolCalls) : null,
     msg.plan ? JSON.stringify(msg.plan) : null,
     msg.permissions ? JSON.stringify(msg.permissions) : null,
@@ -1107,11 +1283,20 @@ function mapPortForward(r: Record<string, unknown>): PortForward {
     publicAccess: Boolean(r.public_access),
     shareToken: String(r.share_token),
     status: r.status as 'active' | 'stopped',
+    expiresAt: r.expires_at === null || r.expires_at === undefined ? null : Number(r.expires_at),
     createdAt: Number(r.created_at),
   };
 }
 
+export function pruneExpiredPortForwards(now = Date.now()): number {
+  const res = db
+    .prepare('DELETE FROM port_forwards WHERE expires_at IS NOT NULL AND expires_at <= ?')
+    .run(now);
+  return Number(res.changes);
+}
+
 export function listUserPortForwards(userId: string, conversationId?: string): PortForward[] {
+  pruneExpiredPortForwards();
   const rows = (
     conversationId
       ? db
@@ -1123,11 +1308,13 @@ export function listUserPortForwards(userId: string, conversationId?: string): P
 }
 
 export function listAllPortForwards(): PortForward[] {
+  pruneExpiredPortForwards();
   const rows = db.prepare('SELECT * FROM port_forwards ORDER BY created_at DESC').all() as Array<Record<string, unknown>>;
   return rows.map(mapPortForward);
 }
 
 export function getPortForwardById(id: string): PortForward | null {
+  pruneExpiredPortForwards();
   const row = db.prepare('SELECT * FROM port_forwards WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   return row ? mapPortForward(row) : null;
 }
@@ -1140,13 +1327,17 @@ export function createPortForward(input: {
   label?: string;
   publicAccess?: boolean;
 }): PortForward {
+  pruneExpiredPortForwards();
   const id = `pf_${randomBytes(4).toString('hex')}`;
   const shareToken = randomBytes(12).toString('hex');
   const now = Date.now();
+  const settings = getSiteSettings();
+  const hours = Number(settings.portForwardRetentionHours ?? 6);
+  const expiresAt = hours > 0 ? now + Math.round(hours * 3_600_000) : null;
   db.prepare(
     `INSERT INTO port_forwards (
-      id, user_id, conversation_id, container_name, container_port, label, public_access, share_token, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`
+      id, user_id, conversation_id, container_name, container_port, label, public_access, share_token, status, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`
   ).run(
     id,
     input.userId,
@@ -1156,6 +1347,7 @@ export function createPortForward(input: {
     input.label?.trim() || `Port ${input.containerPort}`,
     input.publicAccess ? 1 : 0,
     shareToken,
+    expiresAt,
     now
   );
   return getPortForwardById(id)!;
