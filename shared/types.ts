@@ -47,6 +47,7 @@ export interface SiteSettings {
   artifactsEnabled: boolean;
   titleGenerationEnabled: boolean;
   titleGenerationModelId: string | null;
+  modelPickerSplitByProvider: boolean;
   rateLimitSwitchDelaySeconds: number;
   accountResetCheckMinutes: number;
 }
@@ -166,6 +167,7 @@ export interface ModelEntry {
   accountId?: string | null;
   displayName: string;
   iconKey: ModelIconKey;
+  providerGroup?: string | null;
   description?: string;
   systemPrompt?: string | null;
   temperature?: number | null;
@@ -182,6 +184,7 @@ export interface UserModelOption {
   id: string;
   displayName: string;
   iconKey: ModelIconKey;
+  providerGroup?: string | null;
   description?: string;
   thinkingLevels?: ThinkingLevel[] | null;
   defaultThinkingLevel?: ThinkingLevel | null;

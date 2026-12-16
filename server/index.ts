@@ -261,6 +261,7 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     workspaceExplorerEnabled: settings.workspaceExplorerEnabled,
     artifactsEnabled: settings.artifactsEnabled,
     maxUploadSizeMb: settings.maxUploadSizeMb,
+    modelPickerSplitByProvider: settings.modelPickerSplitByProvider,
   });
 });
 

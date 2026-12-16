@@ -1,6 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Brain, Check, ChevronDown } from 'lucide-react';
+import { Brain, Check, ChevronDown, Search, X } from 'lucide-react';
+import {
+  groupModelsByProvider,
+  resolveModelProviderGroup,
+} from '../../shared/model-providers';
 import type { ThinkingLevel, UserModelOption } from '../../shared/types';
 import { ModelIcon } from './ModelIcon';
 
@@ -17,6 +21,7 @@ interface ModelPickerProps {
   models: UserModelOption[];
   selectedModelId: string;
   thinkingLevel: ThinkingLevel | null;
+  splitByProvider?: boolean;
   onSelectModel: (model: UserModelOption) => void;
   onSelectThinkingLevel: (level: ThinkingLevel) => void;
 }
@@ -25,11 +30,14 @@ export function ModelPicker({
   models,
   selectedModelId,
   thinkingLevel,
+  splitByProvider = true,
   onSelectModel,
   onSelectThinkingLevel,
 }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState('');
   const rootRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const selected = models.find((m) => m.id === selectedModelId) ?? models[0];
   const supportedLevels = selected?.thinkingLevels ?? [];
@@ -40,8 +48,21 @@ export function ModelPicker({
         ? selected.defaultThinkingLevel
         : supportedLevels[0] ?? null;
 
+  const groups = useMemo(() => groupModelsByProvider(models), [models]);
+  const selectedGroupKey = selected ? resolveModelProviderGroup(selected).key : groups[0]?.key ?? '';
+  const [activeGroupKey, setActiveGroupKey] = useState<string>(selectedGroupKey);
+
+  useEffect(() => {
+    if (selectedGroupKey) {
+      setActiveGroupKey(selectedGroupKey);
+    }
+  }, [selectedGroupKey]);
+
   useEffect(() => {
     if (!open) return;
+    setSearch('');
+    setActiveGroupKey(selectedGroupKey || groups[0]?.key || '');
+
     const onMouseDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
@@ -56,7 +77,116 @@ export function ModelPicker({
       window.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open]);
+  }, [open, selectedGroupKey, groups]);
+
+  const isSplitMode = splitByProvider && groups.length > 1;
+  const activeGroup = groups.find((g) => g.key === activeGroupKey) ?? groups[0] ?? null;
+
+  const trimmedSearch = search.trim().toLowerCase();
+  const filteredModels = useMemo(() => {
+    if (!trimmedSearch) return [];
+    return models.filter((m) => {
+      const groupLabel = resolveModelProviderGroup(m).label.toLowerCase();
+      return (
+        m.displayName.toLowerCase().includes(trimmedSearch) ||
+        (m.description?.toLowerCase().includes(trimmedSearch) ?? false) ||
+        groupLabel.includes(trimmedSearch)
+      );
+    });
+  }, [models, trimmedSearch]);
+
+  const renderModelItem = (model: UserModelOption, showProviderBadge = false) => {
+    const active = model.id === selected?.id;
+    const modelLevels = model.thinkingLevels ?? [];
+    const groupLabel = showProviderBadge ? resolveModelProviderGroup(model).label : null;
+
+    return (
+      <div
+        key={model.id}
+        className={`rounded-xl transition-colors duration-150 ${
+          active ? 'bg-[var(--cgpt-surface-hover)]/75' : 'hover:bg-[var(--cgpt-surface-hover)]/45'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            onSelectModel(model);
+          }}
+          className="flex w-full items-center justify-between gap-2.5 px-3 py-2 text-left"
+        >
+          <div className="flex min-w-0 items-start gap-2.5">
+            <ModelIcon iconKey={model.iconKey} className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-[13.5px] font-medium text-[var(--cgpt-text)]">
+                  {model.displayName}
+                </span>
+                {groupLabel && (
+                  <span className="shrink-0 rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cgpt-text-muted)]">
+                    {groupLabel}
+                  </span>
+                )}
+              </div>
+              {model.description && (
+                <p className="mt-0.5 line-clamp-1 text-[11.5px] text-[var(--cgpt-text-muted)]">
+                  {model.description}
+                </p>
+              )}
+            </div>
+          </div>
+          {active && <Check className="h-4 w-4 shrink-0 text-[var(--cgpt-text)]" />}
+        </button>
+
+        <AnimatePresence initial={false}>
+          {active && modelLevels.length > 0 && (
+            <motion.div
+              key={`thinking-drawer-${model.id}`}
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+              className="overflow-hidden"
+            >
+              <div className="border-t border-[var(--cgpt-border)]/70 px-3 pb-2.5 pt-2">
+                <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--cgpt-text-muted)]">
+                  <Brain className="h-3 w-3" />
+                  <span>Thinking level</span>
+                </div>
+                <div className="flex flex-wrap gap-1 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/70 p-0.5">
+                  {modelLevels.map((lvl) => {
+                    const selectedLvl = effectiveThinking === lvl;
+                    return (
+                      <button
+                        key={lvl}
+                        type="button"
+                        onClick={() => {
+                          onSelectThinkingLevel(lvl);
+                        }}
+                        className={`relative flex-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors duration-150 ${
+                          selectedLvl
+                            ? 'text-[var(--cgpt-bg)]'
+                            : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
+                        }`}
+                      >
+                        {selectedLvl && (
+                          <motion.span
+                            layoutId={`modelThinkingPill-${model.id}`}
+                            transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                            className="absolute inset-0 rounded-lg bg-[var(--cgpt-text)]"
+                          />
+                        )}
+                        <span className="relative z-10">{THINKING_LABELS[lvl]}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    );
+  };
 
   return (
     <div ref={rootRef} className="relative z-30 min-w-0">
@@ -98,104 +228,175 @@ export function ModelPicker({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -4, scale: 0.97 }}
             transition={{ type: 'spring', stiffness: 460, damping: 34 }}
-            className="fixed inset-x-3 top-14 z-50 origin-top overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-2xl shadow-black/25 sm:absolute sm:inset-x-auto sm:left-0 sm:top-auto sm:mt-1.5 sm:w-[310px] sm:origin-top-left"
+            className={`fixed inset-x-3 top-14 z-50 origin-top overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] shadow-2xl shadow-black/25 sm:absolute sm:inset-x-auto sm:left-0 sm:top-auto sm:mt-1.5 sm:max-w-[calc(100vw-24px)] sm:origin-top-left ${
+              isSplitMode && !trimmedSearch ? 'sm:w-[500px]' : 'sm:w-[320px]'
+            }`}
           >
-            <div className="px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
-              Models
-            </div>
-            <div className="max-h-[55vh] space-y-0.5 overflow-y-auto">
-              {models.length === 0 ? (
-                <div className="px-3 py-4 text-xs text-[var(--cgpt-text-muted)]">
-                  No models enabled yet. Ask an admin to enable models in the Admin Panel.
-                </div>
-              ) : (
-                models.map((model) => {
-                  const active = model.id === selected?.id;
-                  const modelLevels = model.thinkingLevels ?? [];
-                  return (
-                    <div
-                      key={model.id}
-                      className={`rounded-xl transition-colors duration-150 ${
-                        active
-                          ? 'bg-[var(--cgpt-surface-hover)]/75'
-                          : 'hover:bg-[var(--cgpt-surface-hover)]/45'
-                      }`}
+            {models.length > 4 && (
+              <div className="border-b border-[var(--cgpt-border)] px-2.5 py-2">
+                <div className="relative flex items-center">
+                  <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--cgpt-text-muted)]" />
+                  <input
+                    ref={searchInputRef}
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Search models or providers..."
+                    className="w-full rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/70 py-1.5 pl-8 pr-7 text-xs text-[var(--cgpt-text)] outline-none placeholder:text-[var(--cgpt-text-muted)] focus:border-[var(--cgpt-text-muted)]"
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearch('');
+                        searchInputRef.current?.focus();
+                      }}
+                      aria-label="Clear search"
+                      className="absolute right-2 rounded p-0.5 text-[var(--cgpt-text-muted)] hover:text-[var(--cgpt-text)]"
                     >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSelectModel(model);
-                        }}
-                        className="flex w-full items-center justify-between gap-3 px-3 py-2.5 text-left"
-                      >
-                        <div className="flex min-w-0 items-start gap-2.5">
-                          <ModelIcon iconKey={model.iconKey} className="mt-0.5 h-4 w-4 shrink-0" />
-                          <div className="min-w-0">
-                            <div className="truncate text-[13.5px] font-medium text-[var(--cgpt-text)]">
-                              {model.displayName}
-                            </div>
-                            {model.description && (
-                              <p className="mt-0.5 line-clamp-1 text-[11.5px] text-[var(--cgpt-text-muted)]">
-                                {model.description}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-                        {active && <Check className="h-4 w-4 shrink-0 text-[var(--cgpt-text)]" />}
-                      </button>
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
-                      <AnimatePresence initial={false}>
-                        {active && modelLevels.length > 0 && (
-                          <motion.div
-                            key={`thinking-drawer-${model.id}`}
-                            initial={{ height: 0, opacity: 0 }}
-                            animate={{ height: 'auto', opacity: 1 }}
-                            exit={{ height: 0, opacity: 0 }}
-                            transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                            className="overflow-hidden"
-                          >
-                            <div className="border-t border-[var(--cgpt-border)]/70 px-3 pb-2.5 pt-2">
-                              <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--cgpt-text-muted)]">
-                                <Brain className="h-3 w-3" />
-                                <span>Thinking level</span>
-                              </div>
-                              <div className="flex flex-wrap gap-1 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/70 p-0.5">
-                                {modelLevels.map((lvl) => {
-                                  const selectedLvl = effectiveThinking === lvl;
-                                  return (
-                                    <button
-                                      key={lvl}
-                                      type="button"
-                                      onClick={() => {
-                                        onSelectThinkingLevel(lvl);
-                                      }}
-                                      className={`relative flex-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors duration-150 ${
-                                        selectedLvl
-                                          ? 'text-[var(--cgpt-bg)]'
-                                          : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
-                                      }`}
-                                    >
-                                      {selectedLvl && (
-                                        <motion.span
-                                          layoutId={`modelThinkingPill-${model.id}`}
-                                          transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                                          className="absolute inset-0 rounded-lg bg-[var(--cgpt-text)]"
-                                        />
-                                      )}
-                                      <span className="relative z-10">{THINKING_LABELS[lvl]}</span>
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
+            {models.length === 0 ? (
+              <div className="px-4 py-5 text-xs text-[var(--cgpt-text-muted)]">
+                No models enabled yet. Ask an admin to enable models in the Admin Panel.
+              </div>
+            ) : trimmedSearch ? (
+              <div className="p-1.5">
+                <div className="px-3 py-1 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+                  Matching models ({filteredModels.length})
+                </div>
+                <div className="max-h-[55vh] space-y-0.5 overflow-y-auto">
+                  {filteredModels.length === 0 ? (
+                    <div className="px-3 py-5 text-center text-xs text-[var(--cgpt-text-muted)]">
+                      No models match &ldquo;{search.trim()}&rdquo;.
                     </div>
-                  );
-                })
-              )}
-            </div>
+                  ) : (
+                    filteredModels.map((m) => renderModelItem(m, true))
+                  )}
+                </div>
+              </div>
+            ) : isSplitMode && activeGroup ? (
+              <>
+                {/* Mobile: compact wrapped provider pills */}
+                <div className="border-b border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/30 px-2 py-2 sm:hidden">
+                  <div className="mb-1.5 px-1 text-[10.5px] font-medium uppercase tracking-wider text-[var(--cgpt-text-muted)]">
+                    Providers
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {groups.map((group) => {
+                      const isActiveGroup = group.key === activeGroup.key;
+                      const containsSelected = group.key === selectedGroupKey;
+                      return (
+                        <button
+                          key={group.key}
+                          type="button"
+                          onClick={() => setActiveGroupKey(group.key)}
+                          className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+                            isActiveGroup
+                              ? 'text-[var(--cgpt-text)]'
+                              : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)]/45 hover:text-[var(--cgpt-text)]'
+                          }`}
+                        >
+                          {isActiveGroup && (
+                            <motion.span
+                              layoutId="modelPickerMobileProviderPill"
+                              transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                              className="absolute inset-0 rounded-lg bg-[var(--cgpt-surface-hover)]"
+                            />
+                          )}
+                          <ModelIcon iconKey={group.iconKey} className="relative z-10 h-3.5 w-3.5 shrink-0" />
+                          <span className="relative z-10">{group.label}</span>
+                          <span className="relative z-10 text-[10.5px] text-[var(--cgpt-text-muted)]">
+                            {group.models.length}
+                          </span>
+                          {containsSelected && !isActiveGroup && (
+                            <span className="relative z-10 h-1.5 w-1.5 rounded-full bg-[var(--cgpt-text)]" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex">
+                  {/* Desktop: left provider rail */}
+                  <div className="hidden w-[172px] shrink-0 border-r border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/30 p-1.5 sm:block">
+                    <div className="px-2.5 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+                      Providers
+                    </div>
+                    <div className="max-h-[55vh] space-y-0.5 overflow-y-auto">
+                      {groups.map((group) => {
+                        const isActiveGroup = group.key === activeGroup.key;
+                        const containsSelected = group.key === selectedGroupKey;
+                        return (
+                          <button
+                            key={group.key}
+                            type="button"
+                            onClick={() => setActiveGroupKey(group.key)}
+                            className={`relative flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium transition-colors ${
+                              isActiveGroup
+                                ? 'text-[var(--cgpt-text)]'
+                                : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)]/45 hover:text-[var(--cgpt-text)]'
+                            }`}
+                          >
+                            {isActiveGroup && (
+                              <motion.span
+                                layoutId="modelPickerProviderPill"
+                                transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                                className="absolute inset-0 rounded-xl bg-[var(--cgpt-surface-hover)]"
+                              />
+                            )}
+                            <span className="relative z-10 flex min-w-0 items-center gap-2">
+                              <ModelIcon iconKey={group.iconKey} className="h-4 w-4 shrink-0" />
+                              <span className="truncate">{group.label}</span>
+                            </span>
+                            <span className="relative z-10 flex shrink-0 items-center gap-1.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                              {containsSelected && !isActiveGroup && (
+                                <span
+                                  className="h-1.5 w-1.5 rounded-full bg-[var(--cgpt-text)]"
+                                  title="Current model"
+                                />
+                              )}
+                              <span>{group.models.length}</span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Right pane: models for selected provider */}
+                  <div className="min-w-0 flex-1 p-1.5">
+                    <div className="flex items-center justify-between px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+                      <span className="flex items-center gap-1.5">
+                        <ModelIcon iconKey={activeGroup.iconKey} className="h-3.5 w-3.5" />
+                        <span>{activeGroup.label}</span>
+                      </span>
+                      <span>
+                        {activeGroup.models.length}{' '}
+                        {activeGroup.models.length === 1 ? 'model' : 'models'}
+                      </span>
+                    </div>
+                    <div className="max-h-[46vh] space-y-0.5 overflow-y-auto sm:max-h-[55vh]">
+                      {activeGroup.models.map((m) => renderModelItem(m, false))}
+                    </div>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="p-1.5">
+                <div className="px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+                  {groups.length === 1 ? groups[0].label : 'Models'}
+                </div>
+                <div className="max-h-[55vh] space-y-0.5 overflow-y-auto">
+                  {models.map((m) => renderModelItem(m, !splitByProvider))}
+                </div>
+              </div>
+            )}
           </motion.div>
         )}
       </AnimatePresence>

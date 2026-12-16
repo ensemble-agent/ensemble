@@ -15,6 +15,7 @@ import {
   LogOut,
   Network,
   Package,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -27,6 +28,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { resolveModelProviderGroup } from '../../shared/model-providers';
 import type {
   AcpAuthFlowState,
   AcpRegistryAgent,
@@ -140,6 +142,13 @@ export function AdminPanel({
   const [rawModelId, setRawModelId] = useState('');
   const [customDisplayName, setCustomDisplayName] = useState('');
   const [customIconKey, setCustomIconKey] = useState<ModelIconKey | 'auto'>('auto');
+  const [modelProviderGroup, setModelProviderGroup] = useState('');
+  const [editingModel, setEditingModel] = useState<{
+    id: string;
+    displayName: string;
+    iconKey: ModelIconKey;
+    providerGroup: string;
+  } | null>(null);
   const [modelSystemPrompt, setModelSystemPrompt] = useState('');
   const [modelTemperature, setModelTemperature] = useState('');
   const [modelThinkingLevels, setModelThinkingLevels] = useState<ThinkingLevel[]>(['low', 'medium', 'high']);
@@ -285,6 +294,7 @@ export function AdminPanel({
       accountId: currentProvider.id === 'ensemble-sandbox' ? modelAccountId || null : undefined,
       displayName: customDisplayName.trim() || undefined,
       iconKey: customIconKey === 'auto' ? undefined : customIconKey,
+      providerGroup: modelProviderGroup.trim() || null,
       systemPrompt: modelSystemPrompt.trim() || undefined,
       temperature: Number.isFinite(parsedTemp) ? parsedTemp : undefined,
       thinkingLevels: modelThinkingLevels.length > 0 ? modelThinkingLevels : null,
@@ -298,6 +308,7 @@ export function AdminPanel({
     setRawModelId('');
     setCustomDisplayName('');
     setCustomIconKey('auto');
+    setModelProviderGroup('');
     setModelSystemPrompt('');
     setModelTemperature('');
     setModelAccountId('');
@@ -510,6 +521,12 @@ export function AdminPanel({
 
   const previewName = customDisplayName.trim() || previewFormattedModelName(rawModelId);
   const previewIcon = customIconKey === 'auto' ? previewModelIcon(rawModelId) : customIconKey;
+  const previewGroup = resolveModelProviderGroup({
+    displayName: previewName || rawModelId,
+    rawModelId,
+    iconKey: previewIcon,
+    providerGroup: modelProviderGroup.trim() || null,
+  });
 
   const providerModels = models.filter((m) => m.providerId === currentProvider?.id);
   const providerAccounts = accounts.filter((a) => a.providerId === currentProvider?.id);
@@ -853,7 +870,13 @@ export function AdminPanel({
                             value={modelSystemPrompt}
                             onChange={(e) => setModelSystemPrompt(e.target.value)}
                             placeholder="Optional system prompt (LibreChat modelSpec)"
-                            className="sm:col-span-2 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
+                            className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
+                          />
+                          <input
+                            value={modelProviderGroup}
+                            onChange={(e) => setModelProviderGroup(e.target.value)}
+                            placeholder={`Provider group (auto: ${previewGroup.label})`}
+                            className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
                           />
                           <input
                             type="number"
@@ -932,88 +955,192 @@ export function AdminPanel({
                           )}
                         </div>
                         {rawModelId.trim() && (
-                          <div className="mt-2 flex items-center gap-2 text-xs text-[var(--cgpt-text-secondary)]">
+                          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[var(--cgpt-text-secondary)]">
                             <span>User Preview:</span>
                             <ModelIcon iconKey={previewIcon} className="h-3.5 w-3.5" />
                             <span className="font-medium text-[var(--cgpt-text)]">{previewName}</span>
+                            <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
+                              Group: {previewGroup.label}
+                            </span>
                           </div>
                         )}
                       </div>
 
                       <div className="space-y-1.5">
-                        {providerModels.map((m) => (
+                        {providerModels.map((m) => {
+                          const resolvedGroup = resolveModelProviderGroup(m);
+                          const isEditing = editingModel?.id === m.id;
+                          return (
                           <div
                             key={m.id}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--cgpt-border)] px-3 py-2.5 text-xs"
+                            className="rounded-xl border border-[var(--cgpt-border)] px-3 py-2.5 text-xs"
                           >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <ModelIcon iconKey={m.iconKey} className="h-4 w-4 shrink-0" />
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--cgpt-text)]">
-                                  <span>{m.displayName}</span>
-                                  {typeof m.temperature === 'number' && (
-                                    <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--cgpt-text-muted)]">
-                                      temp {m.temperature}
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <ModelIcon iconKey={m.iconKey} className="h-4 w-4 shrink-0" />
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--cgpt-text)]">
+                                    <span>{m.displayName}</span>
+                                    <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-secondary)]">
+                                      {resolvedGroup.label}
                                     </span>
-                                  )}
-                                  {m.systemPrompt && (
-                                    <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
-                                      systemPrompt
-                                    </span>
-                                  )}
-                                  {m.thinkingLevels && m.thinkingLevels.length > 0 && (
-                                    <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
-                                      thinking: {m.thinkingLevels.join('/')}
-                                    </span>
-                                  )}
-                                  {m.accountId && (
-                                    <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-400">
-                                      {accounts.find((a) => a.id === m.accountId)?.label || 'API Endpoint'}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="font-mono text-[11px] text-[var(--cgpt-text-muted)]">
-                                  {m.rawModelId} • {m.source}
+                                    {typeof m.temperature === 'number' && (
+                                      <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--cgpt-text-muted)]">
+                                        temp {m.temperature}
+                                      </span>
+                                    )}
+                                    {m.systemPrompt && (
+                                      <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
+                                        systemPrompt
+                                      </span>
+                                    )}
+                                    {m.thinkingLevels && m.thinkingLevels.length > 0 && (
+                                      <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
+                                        thinking: {m.thinkingLevels.join('/')}
+                                      </span>
+                                    )}
+                                    {m.accountId && (
+                                      <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-400">
+                                        {accounts.find((a) => a.id === m.accountId)?.label || 'API Endpoint'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="font-mono text-[11px] text-[var(--cgpt-text-muted)]">
+                                    {m.rawModelId} • {m.source}
+                                  </div>
                                 </div>
                               </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditingModel(
+                                      isEditing
+                                        ? null
+                                        : {
+                                            id: m.id,
+                                            displayName: m.displayName,
+                                            iconKey: m.iconKey,
+                                            providerGroup: m.providerGroup ?? '',
+                                          }
+                                    )
+                                  }
+                                  title="Edit display name, icon, or provider group"
+                                  className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await adminSaveModel({ ...m, enabled: !m.enabled });
+                                    await loadAll();
+                                    await onModelsUpdated();
+                                  }}
+                                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                                    m.enabled
+                                      ? 'bg-emerald-500/15 text-emerald-400'
+                                      : 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text-muted)]'
+                                  }`}
+                                >
+                                  {m.enabled ? 'Enabled' : 'Hidden'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmAction({
+                                      title: 'Remove model?',
+                                      description: `Remove "${m.displayName}" from user model selection?`,
+                                      label: 'Remove',
+                                      run: async () => {
+                                        await adminDeleteModel(m.id);
+                                        await loadAll();
+                                        await onModelsUpdated();
+                                      },
+                                    })
+                                  }
+                                  className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] hover:text-rose-400"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
                             </div>
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await adminSaveModel({ ...m, enabled: !m.enabled });
-                                  await loadAll();
-                                  await onModelsUpdated();
-                                }}
-                                className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
-                                  m.enabled
-                                    ? 'bg-emerald-500/15 text-emerald-400'
-                                    : 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text-muted)]'
-                                }`}
-                              >
-                                {m.enabled ? 'Enabled' : 'Hidden'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setConfirmAction({
-                                    title: 'Remove model?',
-                                    description: `Remove "${m.displayName}" from user model selection?`,
-                                    label: 'Remove',
-                                    run: async () => {
-                                      await adminDeleteModel(m.id);
-                                      await loadAll();
-                                      await onModelsUpdated();
-                                    },
-                                  })
-                                }
-                                className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] hover:text-rose-400"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
+
+                            {isEditing && editingModel && (
+                              <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-[var(--cgpt-border)]/70 pt-2.5">
+                                <input
+                                  value={editingModel.displayName}
+                                  onChange={(e) =>
+                                    setEditingModel({ ...editingModel, displayName: e.target.value })
+                                  }
+                                  placeholder="Display name"
+                                  className="min-w-[160px] flex-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1.5 text-xs outline-none"
+                                />
+                                <div className="w-36">
+                                  <ThemedSelect
+                                    value={editingModel.iconKey}
+                                    onChange={(v) =>
+                                      setEditingModel({
+                                        ...editingModel,
+                                        iconKey: v as ModelIconKey,
+                                      })
+                                    }
+                                    options={[
+                                      { value: 'gemini', label: 'Gemini' },
+                                      { value: 'openai', label: 'OpenAI' },
+                                      { value: 'claude', label: 'Claude' },
+                                      { value: 'deepseek', label: 'DeepSeek' },
+                                      { value: 'qwen', label: 'Qwen' },
+                                      { value: 'codex', label: 'Codex' },
+                                      { value: 'opencode', label: 'OpenCode' },
+                                      { value: 'llama', label: 'Llama' },
+                                      { value: 'mistral', label: 'Mistral' },
+                                      { value: 'sandbox', label: 'Ensemble' },
+                                      { value: 'spark', label: 'Other' },
+                                    ]}
+                                  />
+                                </div>
+                                <input
+                                  value={editingModel.providerGroup}
+                                  onChange={(e) =>
+                                    setEditingModel({
+                                      ...editingModel,
+                                      providerGroup: e.target.value,
+                                    })
+                                  }
+                                  placeholder="Auto group (override optional)"
+                                  className="min-w-[160px] flex-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1.5 text-xs outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await adminSaveModel({
+                                      ...m,
+                                      displayName: editingModel.displayName.trim() || m.displayName,
+                                      iconKey: editingModel.iconKey,
+                                      providerGroup: editingModel.providerGroup.trim() || null,
+                                      source: 'manual',
+                                    });
+                                    setEditingModel(null);
+                                    await loadAll();
+                                    await onModelsUpdated();
+                                  }}
+                                  className="rounded-full bg-[var(--cgpt-text)] px-3 py-1.5 text-[11px] font-semibold text-[var(--cgpt-bg)]"
+                                >
+                                  Save
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingModel(null)}
+                                  className="rounded-full border border-[var(--cgpt-border)] px-3 py-1.5 text-[11px] hover:bg-[var(--cgpt-surface)]"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            )}
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -1872,6 +1999,17 @@ export function AdminPanel({
                           className="h-4 w-4 rounded"
                         />
                         <span>Allow New User Registration</span>
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={settings.modelPickerSplitByProvider}
+                          onChange={(e) =>
+                            handleSaveSettings({ modelPickerSplitByProvider: e.target.checked })
+                          }
+                          className="h-4 w-4 rounded"
+                        />
+                        <span>Split Model Selector by Provider (Gemini, DeepSeek, Qwen, GPT, etc.)</span>
                       </label>
                       <div className="flex items-center gap-2">
                         <span>Auto-scan interval (minutes):</span>

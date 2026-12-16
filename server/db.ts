@@ -259,10 +259,12 @@ ensureColumn('site_settings', 'port_forward_retention_hours', 'REAL NOT NULL DEF
 ensureColumn('site_settings', 'public_base_url', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('site_settings', 'title_generation_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'title_generation_model_id', 'TEXT');
+ensureColumn('site_settings', 'model_picker_split_by_provider', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('port_forwards', 'expires_at', 'INTEGER');
 ensureColumn('provider_accounts', 'api_format', 'TEXT');
 ensureColumn('provider_accounts', 'base_url', 'TEXT');
 ensureColumn('models', 'account_id', 'TEXT');
+ensureColumn('models', 'provider_group', 'TEXT');
 
 // Clean up legacy untouched OpenAI-compatible provider row and modernize Ensemble provider name
 db.prepare(
@@ -292,6 +294,16 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_forwards_conv ON port_forwards(conversation_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id, user_id, updated_at DESC);
 `);
+
+// Normalize any scanned models whose icon_key predates raw-model-first inference
+for (const row of db
+  .prepare("SELECT id, raw_model_id, icon_key FROM models WHERE source = 'scanned'")
+  .all() as Array<{ id: string; raw_model_id: string; icon_key: string }>) {
+  const inferred = inferModelIcon(row.raw_model_id);
+  if (inferred !== 'spark' && inferred !== row.icon_key) {
+    db.prepare('UPDATE models SET icon_key = ? WHERE id = ?').run(inferred, row.id);
+  }
+}
 
 function seedDefaults(): void {
   const now = Date.now();
@@ -649,6 +661,10 @@ export function getSiteSettings(): SiteSettings {
     titleGenerationModelId: row.title_generation_model_id
       ? String(row.title_generation_model_id)
       : null,
+    modelPickerSplitByProvider:
+      row.model_picker_split_by_provider === undefined
+        ? true
+        : Boolean(row.model_picker_split_by_provider),
     rateLimitSwitchDelaySeconds: Number(row.rate_limit_switch_delay_seconds),
     accountResetCheckMinutes: Number(row.account_reset_check_minutes),
   };
@@ -680,6 +696,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       artifacts_enabled = ?,
       title_generation_enabled = ?,
       title_generation_model_id = ?,
+      model_picker_split_by_provider = ?,
       rate_limit_switch_delay_seconds = ?,
       account_reset_check_minutes = ?
     WHERE id = 1`
@@ -700,6 +717,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.artifactsEnabled ? 1 : 0,
     next.titleGenerationEnabled ? 1 : 0,
     next.titleGenerationModelId ? next.titleGenerationModelId.trim() : null,
+    next.modelPickerSplitByProvider ? 1 : 0,
     next.rateLimitSwitchDelaySeconds,
     next.accountResetCheckMinutes
   );
@@ -967,6 +985,7 @@ function mapModel(r: Record<string, unknown>): ModelEntry {
     accountId: r.account_id ? String(r.account_id) : null,
     displayName: String(r.display_name),
     iconKey: r.icon_key as ModelIconKey,
+    providerGroup: r.provider_group ? String(r.provider_group) : null,
     description: r.description ? String(r.description) : undefined,
     systemPrompt: r.system_prompt ? String(r.system_prompt) : null,
     temperature: r.temperature !== null && r.temperature !== undefined ? Number(r.temperature) : null,
@@ -988,7 +1007,7 @@ export function listAllModels(): ModelEntry[] {
 export function listUserModels(): UserModelOption[] {
   const rows = db
     .prepare(
-      `SELECT m.id, m.display_name, m.icon_key, m.description, m.thinking_levels_json, m.default_thinking_level
+      `SELECT m.id, m.display_name, m.icon_key, m.provider_group, m.description, m.thinking_levels_json, m.default_thinking_level
        FROM models m
        JOIN providers p ON p.id = m.provider_id
        WHERE m.enabled = 1 AND p.enabled = 1
@@ -999,6 +1018,7 @@ export function listUserModels(): UserModelOption[] {
     id: String(r.id),
     displayName: String(r.display_name),
     iconKey: r.icon_key as ModelIconKey,
+    providerGroup: r.provider_group ? String(r.provider_group) : null,
     description: r.description ? String(r.description) : undefined,
     thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
     defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
@@ -1017,6 +1037,7 @@ export function upsertModelEntry(input: {
   accountId?: string | null;
   displayName?: string;
   iconKey?: ModelIconKey;
+  providerGroup?: string | null;
   description?: string;
   systemPrompt?: string | null;
   temperature?: number | null;
@@ -1040,7 +1061,10 @@ export function upsertModelEntry(input: {
   const displayName =
     input.displayName?.trim() || existing?.displayName || formatModelDisplayName(input.rawModelId);
   const iconKey =
-    input.iconKey ?? existing?.iconKey ?? inferModelIcon(input.rawModelId, provider?.name ?? input.providerId);
+    input.iconKey ??
+    (input.source === 'scanned'
+      ? inferModelIcon(input.rawModelId, provider?.name ?? input.providerId)
+      : existing?.iconKey ?? inferModelIcon(input.rawModelId, provider?.name ?? input.providerId));
 
   const thinkingLevels =
     input.thinkingLevels !== undefined ? input.thinkingLevels : existing?.thinkingLevels ?? null;
@@ -1048,17 +1072,22 @@ export function upsertModelEntry(input: {
     input.defaultThinkingLevel !== undefined
       ? input.defaultThinkingLevel
       : existing?.defaultThinkingLevel ?? null;
+  const providerGroup =
+    input.providerGroup !== undefined
+      ? input.providerGroup?.trim() || null
+      : existing?.providerGroup ?? null;
 
   db.prepare(
     `INSERT INTO models (
-      id, raw_model_id, provider_id, account_id, display_name, icon_key, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, source, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, raw_model_id, provider_id, account_id, display_name, icon_key, provider_group, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, source, enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       raw_model_id = excluded.raw_model_id,
       provider_id = excluded.provider_id,
       account_id = excluded.account_id,
       display_name = excluded.display_name,
       icon_key = excluded.icon_key,
+      provider_group = excluded.provider_group,
       description = excluded.description,
       system_prompt = excluded.system_prompt,
       temperature = excluded.temperature,
@@ -1073,6 +1102,7 @@ export function upsertModelEntry(input: {
     input.accountId !== undefined ? input.accountId : existing?.accountId ?? null,
     displayName,
     iconKey,
+    providerGroup,
     input.description ?? existing?.description ?? null,
     input.systemPrompt !== undefined ? input.systemPrompt : existing?.systemPrompt ?? null,
     input.temperature !== undefined ? input.temperature : existing?.temperature ?? null,

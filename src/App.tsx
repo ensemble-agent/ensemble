@@ -140,6 +140,7 @@ export function App() {
   const [workspaceExplorerEnabled, setWorkspaceExplorerEnabled] = useState(true);
   const [artifactsEnabled, setArtifactsEnabled] = useState(true);
   const [maxUploadSizeMb, setMaxUploadSizeMb] = useState(25);
+  const [modelPickerSplitByProvider, setModelPickerSplitByProvider] = useState(true);
 
   const [mainTab, setMainTab] = useState<'chat' | 'workspace'>('chat');
   const [requestedWorkspaceFile, setRequestedWorkspaceFile] = useState<{
@@ -216,6 +217,7 @@ export function App() {
     setWorkspaceExplorerEnabled(st.workspaceExplorerEnabled);
     setArtifactsEnabled(st.artifactsEnabled);
     setMaxUploadSizeMb(st.maxUploadSizeMb);
+    setModelPickerSplitByProvider(st.modelPickerSplitByProvider);
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
     setAuthChecked(true);
@@ -1093,6 +1095,7 @@ export function App() {
               models={models}
               selectedModelId={selectedModelId}
               thinkingLevel={thinkingLevel}
+              splitByProvider={modelPickerSplitByProvider}
               onSelectModel={handleSelectModel}
               onSelectThinkingLevel={handleSelectThinkingLevel}
             />

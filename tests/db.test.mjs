@@ -26,12 +26,14 @@ const {
   listUserModels,
   saveMessage,
   updateConversation,
+  updateSiteSettings,
   upsertModelEntry,
   upsertProvider,
   upsertProviderAccount,
 } = await import('../dist/server/db.js');
 const { decryptSecret, encryptSecret, hashPassword, verifyPassword } = await import('../dist/server/auth.js');
 const { formatModelDisplayName, inferModelIcon } = await import('../dist/server/model-utils.js');
+const { groupModelsByProvider, resolveModelProviderGroup } = await import('../dist/shared/model-providers.js');
 const { handleRateLimitAndRotate, refreshExpiredRateLimits, selectActiveAccount } = await import('../dist/server/account-rotator.js');
 
 after(() => {
@@ -46,6 +48,24 @@ test('Model formatting and icon inference transform raw IDs cleanly', () => {
   assert.equal(inferModelIcon('gemini-4-hydrogen'), 'gemini');
   assert.equal(inferModelIcon('claude-sonnet-4-5'), 'claude');
   assert.equal(inferModelIcon('gpt-4o-mini'), 'openai');
+  // Raw model brand takes precedence over harness hint
+  assert.equal(inferModelIcon('deepseek-r1', 'OpenCode (Official ACP)'), 'deepseek');
+  assert.equal(inferModelIcon('claude-sonnet-4-5', 'antigravity-acp'), 'claude');
+  assert.equal(inferModelIcon('qwq-32b', 'Ensemble'), 'qwen');
+
+  const grouped = groupModelsByProvider([
+    { id: '1', displayName: 'Qwen 2.5 Coder', iconKey: 'qwen' },
+    { id: '2', displayName: 'DeepSeek R1', iconKey: 'deepseek' },
+    { id: '3', displayName: 'Gemini 2.5 Pro', iconKey: 'gemini' },
+    { id: '4', displayName: 'GPT-4o', iconKey: 'openai' },
+    { id: '5', displayName: 'Grok 3', iconKey: 'spark' },
+    { id: '6', displayName: 'Custom Model', iconKey: 'spark', providerGroup: 'Internal Lab' },
+  ]);
+  assert.deepEqual(
+    grouped.map((g) => g.label),
+    ['Gemini', 'GPT / OpenAI', 'DeepSeek', 'Qwen', 'Grok', 'Internal Lab']
+  );
+  assert.equal(resolveModelProviderGroup({ displayName: 'GPT-4.1', iconKey: 'openai' }).key, 'openai');
 });
 
 test('Multi-user data separation isolates conversations, messages, and port forwards', () => {
@@ -194,6 +214,7 @@ test('Encrypted credentials and model specs persist safely in SQLite', () => {
   const model = upsertModelEntry({
     rawModelId: 'gpt-4o-mini',
     providerId: pid,
+    providerGroup: 'OpenAI Custom',
     systemPrompt: 'Always respond concisely.',
     temperature: 0.4,
     thinkingLevels: ['low', 'medium', 'high'],
@@ -201,6 +222,7 @@ test('Encrypted credentials and model specs persist safely in SQLite', () => {
     enabled: true,
   });
   const loadedModel = getModelEntry(model.id);
+  assert.equal(loadedModel?.providerGroup, 'OpenAI Custom');
   assert.equal(loadedModel?.systemPrompt, 'Always respond concisely.');
   assert.equal(loadedModel?.temperature, 0.4);
   assert.deepEqual(loadedModel?.thinkingLevels, ['low', 'medium', 'high']);
@@ -208,8 +230,13 @@ test('Encrypted credentials and model specs persist safely in SQLite', () => {
 
   const userModels = listUserModels();
   assert.ok(userModels.some((m) => m.id === 'model-ensemble-sandbox-pro' && Array.isArray(m.thinkingLevels)));
+  assert.ok(userModels.some((m) => m.id === model.id && m.providerGroup === 'OpenAI Custom'));
 
   assert.equal(getSiteSettings().ensembleMcpEnabled, true);
+  assert.equal(getSiteSettings().modelPickerSplitByProvider, true);
+  const updatedSettings = updateSiteSettings({ modelPickerSplitByProvider: false });
+  assert.equal(updatedSettings.modelPickerSplitByProvider, false);
+  updateSiteSettings({ modelPickerSplitByProvider: true });
 
   deleteProviderAccount(acc.id);
   deleteProvider(pid);

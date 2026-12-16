@@ -1,3 +1,7 @@
+import {
+  formatModelDisplayName,
+  inferModelIcon,
+} from '../../shared/model-providers';
 import type {
   AcpAuthAccountInfo,
   AcpAuthFlowState,
@@ -50,6 +54,7 @@ export function fetchAuthStatus(): Promise<{
   workspaceExplorerEnabled: boolean;
   artifactsEnabled: boolean;
   maxUploadSizeMb: number;
+  modelPickerSplitByProvider: boolean;
 }> {
   return apiFetch('/api/auth/status');
 }
@@ -546,28 +551,12 @@ export async function adminRelayAccountOAuthCallback(
   });
 }
 
-// Client preview helper mirroring server model-utils
+// Client preview helper mirroring shared model-providers
 export function previewFormattedModelName(rawModelId: string): string {
-  const cleaned = rawModelId.trim().replace(/^[^/]+\//, '').replace(/:/g, ' ');
-  if (!cleaned) return '';
-  return cleaned
-    .split(/[-_\s]+/)
-    .filter(Boolean)
-    .map((t) => t.charAt(0).toUpperCase() + t.slice(1))
-    .join(' ');
+  if (!rawModelId.trim()) return '';
+  return formatModelDisplayName(rawModelId);
 }
 
 export function previewModelIcon(rawModelId: string): ModelIconKey {
-  const s = rawModelId.toLowerCase();
-  if (s.includes('gemini') || s.includes('hydrogen') || s.includes('agy')) return 'gemini';
-  if (s.includes('claude') || s.includes('sonnet') || s.includes('opus') || s.includes('haiku')) return 'claude';
-  if (s.includes('codex')) return 'codex';
-  if (s.includes('gpt') || /\bo[134]\b/.test(s)) return 'openai';
-  if (s.includes('opencode')) return 'opencode';
-  if (s.includes('deepseek')) return 'deepseek';
-  if (s.includes('qwen')) return 'qwen';
-  if (s.includes('llama')) return 'llama';
-  if (s.includes('mistral')) return 'mistral';
-  if (s.includes('ensemble') || s.includes('sandbox')) return 'sandbox';
-  return 'spark';
+  return inferModelIcon(rawModelId);
 }
