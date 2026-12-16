@@ -111,7 +111,9 @@ import {
   CONTAINER_ACP_HOME,
   buildIsolatedAccountEnv,
   buildSafeBaseProcessEnv,
+  ensureCopilotPlaintextConfig,
   getAccountCredentialEnvForContainer,
+  isCopilotProvider,
   resolveProviderCommandForHost,
 } from './acp-auth.js';
 
@@ -1238,6 +1240,9 @@ export class AcpManager {
     if (params.account?.authSubdir) {
       const accountAppDir = resolve(ACCOUNTS_DIR, params.account.authSubdir);
       mkdirSync(accountAppDir, { recursive: true });
+      if (isCopilotProvider(params.provider)) {
+        ensureCopilotPlaintextConfig(accountAppDir);
+      }
       chownRecursiveBestEffort(accountAppDir, ACP_UID, ACP_UID, 0o700);
       const accountHostDir = toHostWorkspacePath(accountAppDir);
       dockerArgs.push('-v', `${accountHostDir}:${CONTAINER_ACP_HOME}`);
@@ -3377,6 +3382,9 @@ export class AcpManager {
       }
       if (account?.authSubdir) {
         const creds = getAccountCredentialEnvForContainer(account);
+        if (isCopilotProvider(provider)) {
+          ensureCopilotPlaintextConfig(creds.hostDir);
+        }
         chownRecursiveBestEffort(creds.hostDir, ACP_UID, ACP_UID, 0o700);
         dArgs.push('-v', `${toHostWorkspacePath(creds.hostDir)}:${CONTAINER_ACP_HOME}`);
         for (const [k, v] of Object.entries(creds.env)) {
