@@ -86,10 +86,13 @@ export function AuthShellTerminal({
     }
     termRef.current = term;
 
+    const initCols = term.cols >= 40 ? term.cols : 96;
+    const initRows = term.rows >= 10 ? term.rows : 24;
+
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws/admin/auth-shell?accountId=${encodeURIComponent(
       accountId
-    )}&command=${encodeURIComponent(launchedCommand)}`;
+    )}&command=${encodeURIComponent(launchedCommand)}&cols=${initCols}&rows=${initRows}`;
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
