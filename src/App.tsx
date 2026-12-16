@@ -64,6 +64,49 @@ import { WorkspacePanel } from './components/WorkspacePanel';
 import { ModelIcon } from './components/ModelIcon';
 import { copyToClipboard } from './lib/clipboard';
 
+function messageCompletenessScore(m: ChatMessage): number {
+  return (
+    m.content.length +
+    (m.thought?.length ?? 0) +
+    (m.blocks?.length ?? 0) * 16 +
+    (m.toolCalls?.length ?? 0) * 32 +
+    (m.plan?.length ?? 0) * 16 +
+    (m.permissions?.length ?? 0) * 16
+  );
+}
+
+function mergeMessagesWithLive(
+  prev: ChatMessage[],
+  incoming: ChatMessage[],
+  conversationId: string
+): ChatMessage[] {
+  const prevSameConv = new Map<string, ChatMessage>();
+  for (const m of prev) {
+    if (m.conversationId === conversationId) {
+      prevSameConv.set(m.id, m);
+    }
+  }
+  const merged = incoming.map((m) => {
+    const existing = prevSameConv.get(m.id);
+    if (
+      existing &&
+      existing.isStreaming &&
+      m.isStreaming &&
+      messageCompletenessScore(existing) > messageCompletenessScore(m)
+    ) {
+      return existing;
+    }
+    return m;
+  });
+  const seenIds = new Set(merged.map((m) => m.id));
+  for (const m of prev) {
+    if (m.conversationId === conversationId && m.isStreaming && !seenIds.has(m.id)) {
+      merged.push(m);
+    }
+  }
+  return merged;
+}
+
 const STARTER_CHIPS = [
   {
     label: 'Inspect workspace',
@@ -134,10 +177,14 @@ export function App() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeIdRef = useRef<string>('');
+  const userIdRef = useRef<string | null>(null);
+  const openSeqRef = useRef<number>(0);
+  const progressClearTimerRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   activeIdRef.current = activeId;
+  userIdRef.current = user?.id ?? null;
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -197,16 +244,47 @@ export function App() {
 
   const openConversation = useCallback(
     async (convId: string) => {
+      const seq = ++openSeqRef.current;
+      const switching = activeIdRef.current !== convId;
+      activeIdRef.current = convId;
       setActiveId(convId);
+      if (userIdRef.current) {
+        try {
+          window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, convId);
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+      if (progressClearTimerRef.current) {
+        window.clearTimeout(progressClearTimerRef.current);
+        progressClearTimerRef.current = null;
+      }
+      if (switching) {
+        setMessages([]);
+        setRuntimeState(null);
+      }
       setContainerProgress(null);
       setPortNotification(null);
       setActiveArtifactId(null);
       sendWs({ type: 'subscribe', conversationId: convId });
       const detail = await fetchConversationDetail(convId);
-      setMessages(detail.messages);
+      if (openSeqRef.current !== seq) return;
+      setMessages((prev) => mergeMessagesWithLive(prev, detail.messages, convId));
       setArtifacts(detail.artifacts ?? []);
       syncForwardsWithNotification(detail.forwards, false);
       setRuntimeState(detail.runtimeState);
+      if (
+        detail.runtimeState?.progress &&
+        detail.runtimeState.progress.step !== 'ready' &&
+        detail.runtimeState.progress.step !== 'error'
+      ) {
+        setContainerProgress(detail.runtimeState.progress);
+      } else {
+        setContainerProgress(null);
+      }
+      setConversations((prev) =>
+        prev.map((c) => (c.id === detail.conversation.id ? detail.conversation : c))
+      );
       setSelectedModelId(detail.conversation.modelEntryId);
       setPermissionPolicy(detail.conversation.permissionPolicy);
       setThinkingLevel(detail.conversation.thinkingLevel ?? null);
@@ -229,7 +307,14 @@ export function App() {
 
       if (convList.length > 0) {
         setConversations(convList);
-        await openConversation(convList[0].id);
+        let savedId: string | null = null;
+        try {
+          savedId = window.localStorage.getItem(`ensemble.activeConversation.${user.id}`);
+        } catch {
+          savedId = null;
+        }
+        const targetId = savedId && convList.some((c) => c.id === savedId) ? savedId : convList[0].id;
+        await openConversation(targetId);
       } else {
         const created = await createConversation({ modelEntryId: fallbackModel });
         if (!mounted) return;
@@ -271,7 +356,14 @@ export function App() {
           setConversations((prev) => {
             const exists = prev.some((c) => c.id === msg.conversation.id);
             const next = exists
-              ? prev.map((c) => (c.id === msg.conversation.id ? msg.conversation : c))
+              ? prev.map((c) =>
+                  c.id === msg.conversation.id
+                    ? {
+                        ...msg.conversation,
+                        isRunning: msg.conversation.isRunning ?? c.isRunning,
+                      }
+                    : c
+                )
               : [msg.conversation, ...prev];
             return [...next].sort(
               (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
@@ -280,11 +372,45 @@ export function App() {
           return;
         }
 
+        if (msg.type === 'conversation_running') {
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === msg.conversationId ? { ...c, isRunning: msg.running } : c
+            )
+          );
+          return;
+        }
+
+        if (msg.type === 'message_snapshot') {
+          if (msg.message.conversationId !== activeIdRef.current) return;
+          setMessages((prev) => {
+            const idx = prev.findIndex((m) => m.id === msg.message.id);
+            if (idx < 0) return [...prev, msg.message];
+            const existing = prev[idx];
+            if (
+              existing.isStreaming &&
+              msg.message.isStreaming &&
+              messageCompletenessScore(existing) > messageCompletenessScore(msg.message)
+            ) {
+              return prev;
+            }
+            const next = [...prev];
+            next[idx] = msg.message;
+            return next;
+          });
+          return;
+        }
+
         if (msg.type === 'container_progress') {
           if (msg.conversationId === activeIdRef.current) {
+            if (progressClearTimerRef.current) {
+              window.clearTimeout(progressClearTimerRef.current);
+              progressClearTimerRef.current = null;
+            }
             setContainerProgress(msg.progress);
             if (msg.progress.step === 'ready') {
-              setTimeout(() => {
+              progressClearTimerRef.current = window.setTimeout(() => {
+                progressClearTimerRef.current = null;
                 setContainerProgress((cur) => (cur?.step === 'ready' ? null : cur));
               }, 1100);
             }
@@ -302,6 +428,15 @@ export function App() {
         if (msg.type === 'session_state') {
           if (msg.state.conversationId === activeIdRef.current) {
             setRuntimeState(msg.state);
+            if (
+              msg.state.progress &&
+              msg.state.progress.step !== 'ready' &&
+              msg.state.progress.step !== 'error'
+            ) {
+              setContainerProgress(msg.state.progress);
+            } else if (msg.state.status === 'ready' || msg.state.status === 'streaming') {
+              setContainerProgress((cur) => (cur && cur.step !== 'ready' ? null : cur));
+            }
           }
           return;
         }
@@ -503,6 +638,17 @@ export function App() {
     () => messages.some((m) => m.isStreaming) || runtimeState?.status === 'streaming',
     [messages, runtimeState?.status]
   );
+
+  const runningConversationIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const c of conversations) {
+      if (c.isRunning) ids.add(c.id);
+    }
+    if (activeId && (isStreaming || runtimeState?.status === 'connecting')) {
+      ids.add(activeId);
+    }
+    return ids;
+  }, [conversations, activeId, isStreaming, runtimeState?.status]);
 
   const modelMap = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
@@ -853,6 +999,7 @@ export function App() {
         models={models}
         conversations={conversations}
         activeConversationId={activeId}
+        runningConversationIds={runningConversationIds}
         activeMainTab={mainTab}
         workspaceExplorerEnabled={workspaceExplorerEnabled}
         darkMode={darkMode}

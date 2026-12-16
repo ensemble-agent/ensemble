@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ChevronUp,
+  Loader2,
   LogOut,
   Moon,
   PanelLeftClose,
@@ -23,6 +24,7 @@ interface SidebarProps {
   models: UserModelOption[];
   conversations: Conversation[];
   activeConversationId: string;
+  runningConversationIds?: Set<string>;
   activeMainTab: 'chat' | 'workspace';
   workspaceExplorerEnabled: boolean;
   darkMode: boolean;
@@ -73,6 +75,7 @@ export function Sidebar({
   models,
   conversations,
   activeConversationId,
+  runningConversationIds,
   activeMainTab,
   workspaceExplorerEnabled,
   darkMode,
@@ -290,6 +293,7 @@ export function Sidebar({
               <div className="space-y-0.5">
                 {group.items.map((conv) => {
                   const isActive = activeMainTab === 'chat' && conv.id === activeConversationId;
+                  const isRunning = Boolean(conv.isRunning || runningConversationIds?.has(conv.id));
                   return (
                     <div
                       key={conv.id}
@@ -308,7 +312,13 @@ export function Sidebar({
                           iconKey={modelIconMap.get(conv.modelEntryId) ?? 'ensemble'}
                           className="h-4 w-4 shrink-0"
                         />
-                        <span className="truncate">{conv.title}</span>
+                        <span className="min-w-0 flex-1 truncate">{conv.title}</span>
+                        {isRunning && (
+                          <Loader2
+                            className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text-secondary)]"
+                            aria-label="Running"
+                          />
+                        )}
                       </button>
 
                       <div

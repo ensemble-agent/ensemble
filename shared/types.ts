@@ -362,6 +362,7 @@ export interface Conversation {
   removeAfterAt?: number | null;
   pinned?: boolean;
   messageCount?: number;
+  isRunning?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -464,6 +465,8 @@ export type WsServerMessage =
       error?: string;
     }
   | { type: 'conversation_updated'; conversation: Conversation }
+  | { type: 'conversation_running'; conversationId: string; running: boolean }
+  | { type: 'message_snapshot'; message: ChatMessage }
   | { type: 'forwards_updated'; conversationId: string; forwards: PortForward[] }
   | {
       type: 'artifact_updated';

@@ -117,6 +117,7 @@ interface ActiveTurn {
   messageId: string;
   message: ChatMessage;
   cancelled: boolean;
+  saveTimer?: NodeJS.Timeout | null;
 }
 
 interface LiveAcpSession {
@@ -319,15 +320,26 @@ function destroyChild(child: ChildProcessWithoutNullStreams): void {
   }
 }
 
+type UserBroadcastFn = (userId: string, msg: WsServerMessage) => void;
+
 export class AcpManager {
   private sessions = new Map<string, LiveAcpSession>();
   private broadcast: BroadcastFn;
+  private userBroadcast: UserBroadcastFn | null;
   private ipcHandler: InternalIpcHandler | null;
   private reaperTimer: NodeJS.Timeout | null = null;
+  private activeProgress = new Map<string, ContainerProgress>();
+  private activePromptRuns = new Set<string>();
+  private lastRunningState = new Map<string, boolean>();
 
-  constructor(broadcast: BroadcastFn, ipcHandler: InternalIpcHandler | null = null) {
+  constructor(
+    broadcast: BroadcastFn,
+    ipcHandler: InternalIpcHandler | null = null,
+    userBroadcast: UserBroadcastFn | null = null
+  ) {
     this.broadcast = broadcast;
     this.ipcHandler = ipcHandler;
+    this.userBroadcast = userBroadcast;
   }
 
   startReaper(): void {
@@ -346,10 +358,102 @@ export class AcpManager {
   }
 
   getRuntimeState(conversationId: string): SessionRuntimeState | null {
-    return this.sessions.get(conversationId)?.state ?? null;
+    const progress = this.activeProgress.get(conversationId) ?? null;
+    const session = this.sessions.get(conversationId);
+    if (session) {
+      return { ...session.state, progress };
+    }
+    if (progress) {
+      return {
+        conversationId,
+        status: 'connecting',
+        containerStatus: 'starting',
+        progress,
+      };
+    }
+    return null;
+  }
+
+  isConversationRunning(conversationId: string): boolean {
+    if (this.activePromptRuns.has(conversationId)) return true;
+    const session = this.sessions.get(conversationId);
+    if (!session) return false;
+    if (session.activeTurn) return true;
+    return session.state.status === 'connecting' || session.state.status === 'streaming';
+  }
+
+  listRunningConversationIdsForUser(userId: string): string[] {
+    const ids = new Set<string>();
+    for (const [convId, session] of this.sessions.entries()) {
+      if (session.userId === userId && this.isConversationRunning(convId)) {
+        ids.add(convId);
+      }
+    }
+    for (const convId of this.activePromptRuns) {
+      const conv = getConversationInternal(convId);
+      if (conv?.userId === userId && this.isConversationRunning(convId)) {
+        ids.add(convId);
+      }
+    }
+    return Array.from(ids);
+  }
+
+  getActiveTurnMessage(conversationId: string): ChatMessage | null {
+    const turn = this.sessions.get(conversationId)?.activeTurn;
+    if (!turn) return null;
+    return {
+      ...(JSON.parse(JSON.stringify(turn.message)) as ChatMessage),
+      isStreaming: true,
+    };
+  }
+
+  private syncRunningStatus(conversationId: string, userId?: string): void {
+    const running = this.isConversationRunning(conversationId);
+    if (this.lastRunningState.get(conversationId) === running) return;
+    this.lastRunningState.set(conversationId, running);
+    const uid =
+      userId ??
+      this.sessions.get(conversationId)?.userId ??
+      getConversationInternal(conversationId)?.userId;
+    if (uid && this.userBroadcast) {
+      this.userBroadcast(uid, {
+        type: 'conversation_running',
+        conversationId,
+        running,
+      });
+    }
+  }
+
+  private scheduleTurnSave(turn: ActiveTurn, immediate = false): void {
+    if (immediate) {
+      if (turn.saveTimer) {
+        clearTimeout(turn.saveTimer);
+        turn.saveTimer = null;
+      }
+      saveMessage(turn.message);
+      return;
+    }
+    if (turn.saveTimer) return;
+    turn.saveTimer = setTimeout(() => {
+      turn.saveTimer = null;
+      saveMessage(turn.message);
+    }, 300);
+    turn.saveTimer.unref();
   }
 
   private emitProgress(conversationId: string, progress: ContainerProgress): void {
+    if (progress.step === 'ready' || progress.step === 'error') {
+      this.activeProgress.delete(conversationId);
+    } else {
+      this.activeProgress.set(conversationId, progress);
+    }
+    const session = this.sessions.get(conversationId);
+    if (session) {
+      session.state = {
+        ...session.state,
+        progress: progress.step === 'ready' || progress.step === 'error' ? null : progress,
+      };
+    }
     this.broadcast(conversationId, {
       type: 'container_progress',
       conversationId,
@@ -362,6 +466,7 @@ export class AcpManager {
       type: 'session_state',
       state: session.state,
     });
+    this.syncRunningStatus(session.conversationId, session.userId);
   }
 
   private addTrace(
@@ -483,16 +588,19 @@ export class AcpManager {
     userId: string;
     provider: ProviderConfig;
     account: ProviderAccount | null;
+    standalone?: boolean;
   }): Promise<{ containerName: string | null; workspaceHostDir: string; containerCwd: string; dockerMode: boolean }> {
     const workspaceHostDir = getUserWorkspaceDir(params.userId, params.conversationId);
     const dockerOk = isDockerAvailable();
 
     if (!dockerOk) {
-      this.emitProgress(params.conversationId, {
-        step: 'workspace',
-        progress: 40,
-        label: 'Preparing isolated workspace...',
-      });
+      if (!params.standalone) {
+        this.emitProgress(params.conversationId, {
+          step: 'workspace',
+          progress: 40,
+          label: 'Preparing isolated workspace...',
+        });
+      }
       return {
         containerName: null,
         workspaceHostDir,
@@ -522,19 +630,7 @@ export class AcpManager {
       ? await ensureConversationSocketServer(params.conversationId, params.userId, this.ipcHandler)
       : null;
 
-    this.emitProgress(params.conversationId, {
-      step: 'workspace',
-      progress: 25,
-      label: 'Mounting persistent chat workspace...',
-    });
-    updateConversation(params.conversationId, params.userId, {
-      containerName,
-      containerStatus: 'provisioning',
-      endedAt: null,
-      removeAfterAt: null,
-    });
-
-    // Check if container already exists and meets sec_v2 + matching account mount
+    // Inspect existing container BEFORE emitting mounting progress so already-running containers never get stuck
     let stateStr = '';
     let secLabel = '';
     let prevAccountLabel = '';
@@ -562,28 +658,62 @@ export class AcpManager {
     }
 
     if (stateStr === 'true') {
-      updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
-      return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
-    }
-
-    if (stateStr === 'false') {
-      this.emitProgress(params.conversationId, {
-        step: 'container',
-        progress: 60,
-        label: 'Resuming your chat container...',
-      });
-      updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
-      await execDocker(['start', containerName], 15_000);
-      updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
+      if (conv?.containerStatus !== 'ready' || conv?.containerName !== containerName) {
+        updateConversation(params.conversationId, params.userId, {
+          containerName,
+          containerStatus: 'ready',
+          endedAt: null,
+          removeAfterAt: null,
+        });
+      }
+      if (params.standalone && this.activeProgress.has(params.conversationId)) {
+        this.emitProgress(params.conversationId, {
+          step: 'ready',
+          progress: 100,
+          label: 'Workspace ready',
+        });
+      }
       return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
     }
 
     this.emitProgress(params.conversationId, {
-      step: 'container',
-      progress: 55,
-      label: 'Spinning up isolated Docker container...',
+      step: 'workspace',
+      progress: 25,
+      label: 'Mounting persistent chat workspace...',
     });
-    updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
+    updateConversation(params.conversationId, params.userId, {
+      containerName,
+      containerStatus: 'provisioning',
+      endedAt: null,
+      removeAfterAt: null,
+    });
+
+    try {
+      if (stateStr === 'false') {
+        this.emitProgress(params.conversationId, {
+          step: 'container',
+          progress: 60,
+          label: 'Resuming your chat container...',
+        });
+        updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
+        await execDocker(['start', containerName], 15_000);
+        updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
+        if (params.standalone) {
+          this.emitProgress(params.conversationId, {
+            step: 'ready',
+            progress: 100,
+            label: 'Workspace ready',
+          });
+        }
+        return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
+      }
+
+      this.emitProgress(params.conversationId, {
+        step: 'container',
+        progress: 55,
+        label: 'Spinning up isolated Docker container...',
+      });
+      updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
 
     const hostWorkspace = toHostWorkspacePath(workspaceHostDir);
     const dockerArgs: string[] = [
@@ -678,13 +808,30 @@ export class AcpManager {
       dockerArgs.push(image, 'sleep', 'infinity');
     }
 
-    await execDocker(dockerArgs, 25_000);
-    updateConversation(params.conversationId, params.userId, {
-      containerName,
-      containerStatus: 'initializing',
-    });
+      await execDocker(dockerArgs, 25_000);
+      updateConversation(params.conversationId, params.userId, {
+        containerName,
+        containerStatus: params.standalone ? 'ready' : 'initializing',
+      });
+      if (params.standalone) {
+        this.emitProgress(params.conversationId, {
+          step: 'ready',
+          progress: 100,
+          label: 'Workspace ready',
+        });
+      }
 
-    return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
+      return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
+    } catch (err) {
+      if (params.standalone) {
+        this.emitProgress(params.conversationId, {
+          step: 'error',
+          progress: 100,
+          label: err instanceof Error ? err.message : String(err),
+        });
+      }
+      throw err;
+    }
   }
 
   async ensureSession(params: {
@@ -981,6 +1128,12 @@ export class AcpManager {
       liveSession.terminals.clear();
 
       if (this.sessions.get(params.conversationId) === liveSession) {
+        if (liveSession.activeTurn?.saveTimer) {
+          clearTimeout(liveSession.activeTurn.saveTimer);
+          liveSession.activeTurn.saveTimer = null;
+          saveMessage(liveSession.activeTurn.message);
+        }
+        liveSession.activeTurn = null;
         liveSession.state = {
           ...liveSession.state,
           status: code === 0 || signal === 'SIGTERM' ? 'idle' : 'error',
@@ -991,6 +1144,7 @@ export class AcpManager {
         };
         this.emitState(liveSession);
         this.sessions.delete(params.conversationId);
+        this.syncRunningStatus(params.conversationId, liveSession.userId);
       }
     });
 
@@ -1467,6 +1621,7 @@ export class AcpManager {
       if (update.content.type === 'text') {
         turn.message.content += update.content.text;
         this.appendBlock(turn.message, 'text', update.content.text);
+        this.scheduleTurnSave(turn, false);
         this.broadcast(session.conversationId, {
           type: 'turn_delta',
           conversationId: session.conversationId,
@@ -1482,6 +1637,7 @@ export class AcpManager {
       if (update.content.type === 'text') {
         turn.message.thought = (turn.message.thought ?? '') + update.content.text;
         this.appendBlock(turn.message, 'thought', update.content.text);
+        this.scheduleTurnSave(turn, false);
         this.broadcast(session.conversationId, {
           type: 'turn_delta',
           conversationId: session.conversationId,
@@ -1500,6 +1656,7 @@ export class AcpManager {
         status: e.status,
       }));
       turn.message.plan = entries;
+      this.scheduleTurnSave(turn, true);
       this.broadcast(session.conversationId, {
         type: 'plan_update',
         conversationId: session.conversationId,
@@ -1525,6 +1682,7 @@ export class AcpManager {
       tools.push(tool);
       turn.message.toolCalls = tools;
       this.appendToolBlock(turn.message, tool.toolCallId);
+      this.scheduleTurnSave(turn, true);
       this.broadcast(session.conversationId, {
         type: 'tool_call_update',
         conversationId: session.conversationId,
@@ -1556,6 +1714,7 @@ export class AcpManager {
       if (update.rawOutput !== undefined) existing.rawOutput = update.rawOutput;
       turn.message.toolCalls = tools;
       this.appendToolBlock(turn.message, existing.toolCallId);
+      this.scheduleTurnSave(turn, true);
       this.broadcast(session.conversationId, {
         type: 'tool_call_update',
         conversationId: session.conversationId,
@@ -1612,6 +1771,7 @@ export class AcpManager {
       const perms = session.activeTurn.message.permissions ?? [];
       perms.push(permItem);
       session.activeTurn.message.permissions = perms;
+      this.scheduleTurnSave(session.activeTurn, true);
     }
 
     const decisionPromise = new Promise<RequestPermissionResponse>((resolvePromise) => {
@@ -1651,6 +1811,7 @@ export class AcpManager {
         target.status = status;
         target.selectedOptionId = optionId;
       }
+      this.scheduleTurnSave(session.activeTurn, true);
     }
 
     this.broadcast(conversationId, {
@@ -1697,131 +1858,154 @@ export class AcpManager {
     assistantMessage: ChatMessage;
   }): Promise<void> {
     let account = selectActiveAccountForModel(params.provider.id, params.modelEntry);
+    this.activePromptRuns.add(params.conversationId);
+    this.syncRunningStatus(params.conversationId, params.userId);
 
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const session = await this.ensureSession({
-          conversationId: params.conversationId,
-          userId: params.userId,
-          provider: params.provider,
-          modelEntry: params.modelEntry,
-          account,
-          permissionPolicy: params.permissionPolicy,
-          thinkingLevel: params.thinkingLevel,
-        });
-
-        session.activeTurn = {
-          messageId: params.assistantMessage.id,
-          message: params.assistantMessage,
-          cancelled: false,
-        };
-
-        session.state = { ...session.state, status: 'streaming', notice: null, error: null };
-        this.emitState(session);
-
-        const priorHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-        if (session.historyNeedsReplay) {
-          const pastMsgs = listUserMessages(params.conversationId, params.userId).filter(
-            (m) =>
-              m.id !== params.assistantMessage.id &&
-              !m.isStreaming &&
-              m.createdAt < params.assistantMessage.createdAt - 1 &&
-              m.content.trim().length > 0
-          );
-          let totalChars = 0;
-          const selectedReversed: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-          for (let i = pastMsgs.length - 1; i >= 0 && selectedReversed.length < 30; i -= 1) {
-            const m = pastMsgs[i];
-            const clipped = m.content.trim().slice(0, 6000);
-            if (totalChars + clipped.length > 28_000 && selectedReversed.length > 0) break;
-            totalChars += clipped.length;
-            selectedReversed.push({ role: m.role, content: clipped });
-          }
-          priorHistory.push(...selectedReversed.reverse());
-          session.historyNeedsReplay = false;
-        }
-
-        const isSandbox = params.provider.id === 'ensemble-sandbox';
-        let userTurnText = params.promptText;
-        if (!isSandbox && priorHistory.length > 0) {
-          const transcript = priorHistory
-            .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
-            .join('\n\n');
-          userTurnText = `[Restored conversation history from earlier in this chat]\n${transcript}\n\n[Current user message]\n${params.promptText}`;
-        }
-
-        const finalPrompt =
-          params.modelEntry.systemPrompt?.trim()
-            ? `[System instructions]\n${params.modelEntry.systemPrompt.trim()}\n\n[User message]\n${userTurnText}`
-            : userTurnText;
-
-        const res = await session.connection.agent.request(AGENT_METHODS.session_prompt, {
-          sessionId: session.acpSessionId,
-          prompt: [{ type: 'text', text: finalPrompt }],
-          _meta: {
-            ensemble: {
-              model: params.modelEntry.rawModelId,
-              systemPrompt: params.modelEntry.systemPrompt ?? undefined,
-              temperature: params.modelEntry.temperature ?? undefined,
-              rawUserPrompt: params.promptText,
-              history: isSandbox && priorHistory.length > 0 ? priorHistory : undefined,
-            },
-          },
-        } as never);
-
-        params.assistantMessage.stopReason = res.stopReason;
-        params.assistantMessage.isStreaming = false;
-        saveMessage(params.assistantMessage);
-
-        session.activeTurn = null;
-        session.state = { ...session.state, status: 'ready' };
-        this.emitState(session);
-
-        this.broadcast(params.conversationId, {
-          type: 'turn_complete',
-          conversationId: params.conversationId,
-          messageId: params.assistantMessage.id,
-          stopReason: res.stopReason,
-        });
-        return;
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        if (account && isRateLimitError(errMsg)) {
-          await this.closeActiveAcpProcess(params.conversationId);
-          const nextAcc = await handleRateLimitAndRotate(
-            params.provider,
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const session = await this.ensureSession({
+            conversationId: params.conversationId,
+            userId: params.userId,
+            provider: params.provider,
+            modelEntry: params.modelEntry,
             account,
-            errMsg,
-            (notice) => {
-              this.broadcast(params.conversationId, {
-                type: 'session_state',
-                state: {
-                  conversationId: params.conversationId,
-                  status: 'connecting',
-                  containerStatus: 'ready',
-                  notice,
-                },
-              });
+            permissionPolicy: params.permissionPolicy,
+            thinkingLevel: params.thinkingLevel,
+          });
+
+          session.activeTurn = {
+            messageId: params.assistantMessage.id,
+            message: params.assistantMessage,
+            cancelled: false,
+            saveTimer: null,
+          };
+
+          session.state = { ...session.state, status: 'streaming', notice: null, error: null };
+          this.emitState(session);
+
+          const priorHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+          if (session.historyNeedsReplay) {
+            const pastMsgs = listUserMessages(params.conversationId, params.userId).filter(
+              (m) =>
+                m.id !== params.assistantMessage.id &&
+                !m.isStreaming &&
+                m.createdAt < params.assistantMessage.createdAt - 1 &&
+                m.content.trim().length > 0
+            );
+            let totalChars = 0;
+            const selectedReversed: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+            for (let i = pastMsgs.length - 1; i >= 0 && selectedReversed.length < 30; i -= 1) {
+              const m = pastMsgs[i];
+              const clipped = m.content.trim().slice(0, 6000);
+              if (totalChars + clipped.length > 28_000 && selectedReversed.length > 0) break;
+              totalChars += clipped.length;
+              selectedReversed.push({ role: m.role, content: clipped });
             }
-          );
-          if (nextAcc) {
-            account = nextAcc;
-            continue;
+            priorHistory.push(...selectedReversed.reverse());
+            session.historyNeedsReplay = false;
           }
+
+          const isSandbox = params.provider.id === 'ensemble-sandbox';
+          let userTurnText = params.promptText;
+          if (!isSandbox && priorHistory.length > 0) {
+            const transcript = priorHistory
+              .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+              .join('\n\n');
+            userTurnText = `[Restored conversation history from earlier in this chat]\n${transcript}\n\n[Current user message]\n${params.promptText}`;
+          }
+
+          const finalPrompt =
+            params.modelEntry.systemPrompt?.trim()
+              ? `[System instructions]\n${params.modelEntry.systemPrompt.trim()}\n\n[User message]\n${userTurnText}`
+              : userTurnText;
+
+          const res = await session.connection.agent.request(AGENT_METHODS.session_prompt, {
+            sessionId: session.acpSessionId,
+            prompt: [{ type: 'text', text: finalPrompt }],
+            _meta: {
+              ensemble: {
+                model: params.modelEntry.rawModelId,
+                systemPrompt: params.modelEntry.systemPrompt ?? undefined,
+                temperature: params.modelEntry.temperature ?? undefined,
+                rawUserPrompt: params.promptText,
+                history: isSandbox && priorHistory.length > 0 ? priorHistory : undefined,
+              },
+            },
+          } as never);
+
+          params.assistantMessage.stopReason = res.stopReason;
+          params.assistantMessage.isStreaming = false;
+          if (session.activeTurn?.saveTimer) {
+            clearTimeout(session.activeTurn.saveTimer);
+            session.activeTurn.saveTimer = null;
+          }
+          saveMessage(params.assistantMessage);
+
+          session.activeTurn = null;
+          session.state = { ...session.state, status: 'ready' };
+          this.emitState(session);
+
+          this.broadcast(params.conversationId, {
+            type: 'turn_complete',
+            conversationId: params.conversationId,
+            messageId: params.assistantMessage.id,
+            stopReason: res.stopReason,
+          });
+          return;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (account && isRateLimitError(errMsg)) {
+            await this.closeActiveAcpProcess(params.conversationId);
+            const nextAcc = await handleRateLimitAndRotate(
+              params.provider,
+              account,
+              errMsg,
+              (notice) => {
+                this.broadcast(params.conversationId, {
+                  type: 'session_state',
+                  state: {
+                    conversationId: params.conversationId,
+                    status: 'connecting',
+                    containerStatus: 'ready',
+                    notice,
+                  },
+                });
+              }
+            );
+            if (nextAcc) {
+              account = nextAcc;
+              continue;
+            }
+          }
+
+          const activeSession = this.sessions.get(params.conversationId);
+          if (activeSession?.activeTurn?.saveTimer) {
+            clearTimeout(activeSession.activeTurn.saveTimer);
+            activeSession.activeTurn.saveTimer = null;
+          }
+          if (activeSession) {
+            activeSession.activeTurn = null;
+            activeSession.state = { ...activeSession.state, status: 'error', error: errMsg };
+            this.emitState(activeSession);
+          }
+
+          params.assistantMessage.error = errMsg;
+          params.assistantMessage.isStreaming = false;
+          saveMessage(params.assistantMessage);
+
+          this.broadcast(params.conversationId, {
+            type: 'turn_complete',
+            conversationId: params.conversationId,
+            messageId: params.assistantMessage.id,
+            error: errMsg,
+          });
+          return;
         }
-
-        params.assistantMessage.error = errMsg;
-        params.assistantMessage.isStreaming = false;
-        saveMessage(params.assistantMessage);
-
-        this.broadcast(params.conversationId, {
-          type: 'turn_complete',
-          conversationId: params.conversationId,
-          messageId: params.assistantMessage.id,
-          error: errMsg,
-        });
-        return;
       }
+    } finally {
+      this.activePromptRuns.delete(params.conversationId);
+      this.syncRunningStatus(params.conversationId, params.userId);
     }
   }
 
@@ -1881,7 +2065,13 @@ export class AcpManager {
     revokeConversationGateways(conversationId);
     const session = this.sessions.get(conversationId);
     if (!session) return;
+    if (session.activeTurn?.saveTimer) {
+      clearTimeout(session.activeTurn.saveTimer);
+      session.activeTurn.saveTimer = null;
+      saveMessage(session.activeTurn.message);
+    }
     this.sessions.delete(conversationId);
+    this.syncRunningStatus(conversationId, session.userId);
     for (const perm of session.pendingPermissions.values()) {
       perm.resolve({ outcome: { outcome: 'cancelled' } });
     }
