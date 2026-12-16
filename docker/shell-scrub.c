@@ -42,6 +42,12 @@ static int args_mention_mcp_bridge(int argc, char *argv[]) {
 }
 
 static void scrub_acp_env(int argc, char *argv[]) {
+  const char *launch = getenv("ENSEMBLE_ACP_LAUNCH");
+  if (launch && strcmp(launch, "1") == 0) {
+    unsetenv("ENSEMBLE_ACP_LAUNCH");
+    return;
+  }
+
   const char *marker = getenv("ENSEMBLE_SCRUB_MARKER");
   if (!marker || strcmp(marker, "1") != 0) {
     return;

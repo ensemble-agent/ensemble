@@ -592,7 +592,7 @@ export class AcpManager {
       '256',
       '--read-only',
       '--tmpfs',
-      '/tmp:rw,nosuid,nodev,size=256m',
+      '/tmp:rw,nosuid,nodev,size=512m',
       '--tmpfs',
       '/var/tmp:rw,nosuid,nodev,size=64m',
       '--tmpfs',
@@ -640,6 +640,11 @@ export class AcpManager {
       chownRecursiveBestEffort(accountAppDir, ACP_UID, ACP_UID, 0o700);
       const accountHostDir = toHostWorkspacePath(accountAppDir);
       dockerArgs.push('-v', `${accountHostDir}:${CONTAINER_ACP_HOME}`);
+    } else if (useHardenedSessionImage) {
+      dockerArgs.push(
+        '--tmpfs',
+        `${CONTAINER_ACP_HOME}:rw,nosuid,nodev,size=512m,uid=${ACP_UID},gid=${ACP_UID},mode=0700`
+      );
     }
 
     // Mount read-only installed ACP Registry tool binary directory if present
@@ -762,7 +767,15 @@ export class AcpManager {
     }
 
     const accountCreds = params.account ? getAccountCredentialEnvForContainer(params.account) : null;
-    const accountEnv: Record<string, string> = { ...(accountCreds?.env ?? {}) };
+    const accountEnv: Record<string, string> = {
+      HOME: CONTAINER_ACP_HOME,
+      XDG_CONFIG_HOME: `${CONTAINER_ACP_HOME}/.config`,
+      XDG_DATA_HOME: `${CONTAINER_ACP_HOME}/.local/share`,
+      CLAUDE_CONFIG_DIR: `${CONTAINER_ACP_HOME}/.claude`,
+      CODEX_HOME: `${CONTAINER_ACP_HOME}/.codex`,
+      GEMINI_HOME: `${CONTAINER_ACP_HOME}/.gemini`,
+      ...(accountCreds?.env ?? {}),
+    };
 
     // Register server-side secret-injecting LLM gateway so real API keys never enter container env
     const gwCreds = accountCreds?.gatewayCreds;
@@ -807,6 +820,9 @@ export class AcpManager {
       if (useHardenedSessionImage) {
         execArgs.push('--user', `${ACP_UID}:${SANDBOX_GID}`);
         execArgs.push('-e', 'ENSEMBLE_SCRUB_MARKER=1');
+        if (['npx', 'uvx', 'sh', 'bash', 'env'].includes(targetCmd)) {
+          execArgs.push('-e', 'ENSEMBLE_ACP_LAUNCH=1');
+        }
         execArgs.push('-e', 'LD_PRELOAD=/usr/local/lib/libensemble_nodump.so');
         if (accountCreds && accountCreds.secretKeys.length > 0) {
           execArgs.push('-e', `ENSEMBLE_SECRET_KEYS=${accountCreds.secretKeys.join(',')}`);
@@ -1837,7 +1853,7 @@ export class AcpManager {
         '128',
         '--read-only',
         '--tmpfs',
-        '/tmp:rw,nosuid,nodev,size=128m',
+        '/tmp:rw,nosuid,nodev,size=512m',
         '--tmpfs',
         '/var/tmp:rw,nosuid,nodev,size=32m',
         '--tmpfs',
@@ -1855,6 +1871,11 @@ export class AcpManager {
       ];
       if (useHardenedSessionImage) {
         dArgs.push('--user', `${ACP_UID}:${SANDBOX_GID}`);
+        dArgs.push('-e', 'ENSEMBLE_SCRUB_MARKER=1');
+        if (['npx', 'uvx', 'sh', 'bash', 'env'].includes(cmd)) {
+          dArgs.push('-e', 'ENSEMBLE_ACP_LAUNCH=1');
+        }
+        dArgs.push('-e', 'LD_PRELOAD=/usr/local/lib/libensemble_nodump.so');
       }
       if (account?.authSubdir) {
         const creds = getAccountCredentialEnvForContainer(account);
@@ -1863,6 +1884,15 @@ export class AcpManager {
         for (const [k, v] of Object.entries(creds.env)) {
           dArgs.push('-e', `${k}=${v}`);
         }
+      } else if (useHardenedSessionImage) {
+        dArgs.push(
+          '--tmpfs',
+          `${CONTAINER_ACP_HOME}:rw,nosuid,nodev,size=512m,uid=${ACP_UID},gid=${ACP_UID},mode=0700`
+        );
+        dArgs.push('-e', `HOME=${CONTAINER_ACP_HOME}`);
+        dArgs.push('-e', `CODEX_HOME=${CONTAINER_ACP_HOME}/.codex`);
+        dArgs.push('-e', `CLAUDE_CONFIG_DIR=${CONTAINER_ACP_HOME}/.claude`);
+        dArgs.push('-e', `GEMINI_HOME=${CONTAINER_ACP_HOME}/.gemini`);
       }
       if (provider.registryAgentId && provider.installedToolDir && existsSync(provider.installedToolDir)) {
         const safeId = provider.registryAgentId.replace(/[^a-zA-Z0-9._-]/g, '');

@@ -87,6 +87,22 @@ interface AdminPanelProps {
   onSettingsUpdated: () => Promise<void>;
 }
 
+const SEEDED_ACP_PLACEHOLDER_IDS = new Set([
+  'antigravity-acp',
+  'claude-code-acp',
+  'opencode-acp',
+  'codex-acp',
+  'gemini-acp',
+]);
+
+function isProviderInstalledOrCustom(p: ProviderConfig): boolean {
+  if (p.kind !== 'acp') return true;
+  if (p.id === 'ensemble-sandbox') return true;
+  if (p.registryAgentId || p.registryVersion || p.installedToolDir) return true;
+  if (p.enabled) return true;
+  return !SEEDED_ACP_PLACEHOLDER_IDS.has(p.id);
+}
+
 export function AdminPanel({
   open,
   onClose,
@@ -183,9 +199,10 @@ export function AdminPanel({
     if (open) loadAll().catch(() => {});
   }, [open, loadAll]);
 
+  const visibleProviders = providers.filter(isProviderInstalledOrCustom);
   const currentProvider = creatingProvider
     ? null
-    : providers.find((p) => p.id === selectedProviderId) ?? providers[0];
+    : visibleProviders.find((p) => p.id === selectedProviderId) ?? visibleProviders[0];
 
   useEffect(() => {
     if (!creatingProvider && currentProvider) {
@@ -549,7 +566,7 @@ export function AdminPanel({
                           }
                         }}
                         options={[
-                          ...providers.map((p) => ({
+                          ...visibleProviders.map((p) => ({
                             value: p.id,
                             label: `${p.name}${p.enabled ? '' : ' (Disabled)'}`,
                             description: p.kind === 'acp' ? `${p.command ?? ''} ${(p.args ?? []).join(' ')}` : p.baseUrl,

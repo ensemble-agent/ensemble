@@ -31,7 +31,11 @@ const {
   respondToAuthFlow,
   startAccountLoginFlow,
 } = await import('../dist/server/acp-auth.js');
-const { getColoredRegistryIconSvg, listRegistryCatalog } = await import('../dist/server/acp-registry.js');
+const {
+  getColoredRegistryIconSvg,
+  isProviderInstalledOrCustom,
+  listRegistryCatalog,
+} = await import('../dist/server/acp-registry.js');
 const { createMcpSessionToken, hashPassword, verifyMcpSessionToken } = await import('../dist/server/auth.js');
 const { handleEnsembleMcpHttp } = await import('../dist/server/ensemble-mcp.js');
 const { scanConversationListeningPorts } = await import('../dist/server/port-scanner.js');
@@ -513,4 +517,21 @@ test('mapContainerPathToHost blocks symlinks and path traversals escaping worksp
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
+});
+
+test('isProviderInstalledOrCustom hides uninstalled built-in ACP placeholders', () => {
+  const claude = getProvider('claude-code-acp');
+  const sandbox = getProvider('ensemble-sandbox');
+  assert.ok(claude);
+  assert.ok(sandbox);
+  assert.equal(isProviderInstalledOrCustom(sandbox), true);
+  assert.equal(isProviderInstalledOrCustom(claude), false);
+  assert.equal(
+    isProviderInstalledOrCustom({ ...claude, registryAgentId: 'claude-acp', registryVersion: '1.0.0' }),
+    true
+  );
+  assert.equal(
+    isProviderInstalledOrCustom({ ...claude, id: 'custom-acp-agent', enabled: false }),
+    true
+  );
 });

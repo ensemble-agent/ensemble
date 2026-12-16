@@ -67,6 +67,7 @@ import { scanConversationListeningPorts } from './port-scanner.js';
 import {
   getColoredRegistryIconSvg,
   installRegistryAgent,
+  isProviderInstalledOrCustom,
   listRegistryCatalog,
   uninstallRegistryAgent,
 } from './acp-registry.js';
@@ -461,7 +462,7 @@ app.patch('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
 });
 
 app.get('/api/admin/providers', requireAuth, requireAdmin, (_req, res) => {
-  res.json({ providers: listProviders() });
+  res.json({ providers: listProviders().filter(isProviderInstalledOrCustom) });
 });
 
 app.post('/api/admin/providers', requireAuth, requireAdmin, (req, res) => {
@@ -523,7 +524,13 @@ app.post('/api/admin/providers/:id/scan', requireAuth, requireAdmin, async (req,
 app.get('/api/admin/accounts', requireAuth, requireAdmin, (req, res) => {
   const providerId = typeof req.query.providerId === 'string' ? req.query.providerId : undefined;
   refreshExpiredRateLimits(providerId);
-  res.json({ accounts: listProviderAccounts(providerId, false) });
+  const installedIds = new Set(
+    listProviders().filter(isProviderInstalledOrCustom).map((p) => p.id)
+  );
+  const accounts = listProviderAccounts(providerId, false).filter((a) =>
+    installedIds.has(a.providerId)
+  );
+  res.json({ accounts });
 });
 
 app.post('/api/admin/accounts', requireAuth, requireAdmin, (req, res) => {

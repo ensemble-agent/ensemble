@@ -5,7 +5,23 @@ import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import { resolve } from 'node:path';
 import type { AcpRegistryAgent, ProviderConfig } from '../shared/types.js';
-import { TOOLS_DIR, listProviders, upsertProvider } from './db.js';
+import { TOOLS_DIR, deleteProvider, listProviders, upsertProvider } from './db.js';
+
+const SEEDED_ACP_PLACEHOLDER_IDS = new Set([
+  'antigravity-acp',
+  'claude-code-acp',
+  'opencode-acp',
+  'codex-acp',
+  'gemini-acp',
+]);
+
+export function isProviderInstalledOrCustom(p: ProviderConfig): boolean {
+  if (p.kind !== 'acp') return true;
+  if (p.id === 'ensemble-sandbox') return true;
+  if (p.registryAgentId || p.registryVersion || p.installedToolDir) return true;
+  if (p.enabled) return true;
+  return !SEEDED_ACP_PLACEHOLDER_IDS.has(p.id);
+}
 
 const ACP_REGISTRY_URL = 'https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json';
 const CACHE_TTL_MS = 5 * 60_000;
@@ -346,11 +362,16 @@ export function uninstallRegistryAgent(providerId: string): void {
       rmSync(agentToolsRoot, { recursive: true, force: true });
     }
   }
+  if (target.id.startsWith('reg-') && deleteProvider(target.id)) {
+    return;
+  }
   upsertProvider({
     id: target.id,
     name: target.name,
     kind: target.kind,
+    registryAgentId: null,
     registryVersion: null,
     installedToolDir: null,
+    enabled: false,
   });
 }
