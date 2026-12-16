@@ -19,6 +19,7 @@ import {
   adminRelayAccountOAuthCallback,
 } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
+import { notifySaved } from '../lib/toast';
 
 interface AuthShellTerminalProps {
   accountId: string;
@@ -34,6 +35,8 @@ export function AuthShellTerminal({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const termRef = useRef<XTerm | null>(null);
+  const onSavedRef = useRef(onSaved);
+  onSavedRef.current = onSaved;
 
   const [commandInput, setCommandInput] = useState(initialCommand);
   const [launchCount, setLaunchCount] = useState(0);
@@ -84,10 +87,13 @@ export function AuthShellTerminal({
     }
     termRef.current = term;
 
+    const initCols = term.cols >= 40 ? term.cols : 96;
+    const initRows = term.rows >= 10 ? term.rows : 24;
+
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws/admin/auth-shell?accountId=${encodeURIComponent(
       accountId
-    )}&command=${encodeURIComponent(launchedCommand)}`;
+    )}&command=${encodeURIComponent(launchedCommand)}&cols=${initCols}&rows=${initRows}`;
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
@@ -114,7 +120,8 @@ export function AuthShellTerminal({
         } else if (msg.type === 'cli_exited') {
           setCliExitCode(typeof msg.exitCode === 'number' ? msg.exitCode : 0);
         } else if (msg.type === 'auth_saved' && msg.account) {
-          onSaved(msg.account);
+          notifySaved('Account connection saved');
+          onSavedRef.current(msg.account);
         } else if (msg.type === 'error' && msg.message) {
           setError(msg.message);
           term.writeln(`\r\n\x1b[31mError: ${msg.message}\x1b[0m`);
@@ -160,7 +167,7 @@ export function AuthShellTerminal({
       wsRef.current = null;
       termRef.current = null;
     };
-  }, [accountId, launchedCommand, launchCount, onSaved]);
+  }, [accountId, launchedCommand, launchCount]);
 
   const handleRelaunch = useCallback((cmd: string) => {
     setDetectedUrl(null);
@@ -176,6 +183,7 @@ export function AuthShellTerminal({
     setError(null);
     try {
       const updated = await adminCompleteManualAccountAuth(accountId);
+      notifySaved('Account connection saved');
       onSaved(updated);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save connection.');

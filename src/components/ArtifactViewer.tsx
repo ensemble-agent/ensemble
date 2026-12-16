@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { transform as transformSucrase } from 'sucrase';
 import {
@@ -174,6 +174,36 @@ function buildMermaidHtml(diagram: string): string {
 </html>`;
 }
 
+const DEFAULT_ARTIFACT_WIDTH_PCT = 48;
+const MIN_ARTIFACT_WIDTH_PCT = 24;
+const MAX_ARTIFACT_WIDTH_PCT = 78;
+const ARTIFACT_WIDTH_STORAGE_KEY = 'ensemble_artifact_width_pct';
+
+function clampArtifactWidth(value: number): number {
+  return Math.min(MAX_ARTIFACT_WIDTH_PCT, Math.max(MIN_ARTIFACT_WIDTH_PCT, value));
+}
+
+function readStoredArtifactWidth(): number {
+  if (typeof window === 'undefined') return DEFAULT_ARTIFACT_WIDTH_PCT;
+  try {
+    const raw = window.localStorage.getItem(ARTIFACT_WIDTH_STORAGE_KEY);
+    if (!raw) return DEFAULT_ARTIFACT_WIDTH_PCT;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampArtifactWidth(parsed) : DEFAULT_ARTIFACT_WIDTH_PCT;
+  } catch {
+    return DEFAULT_ARTIFACT_WIDTH_PCT;
+  }
+}
+
+function saveArtifactWidth(value: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(ARTIFACT_WIDTH_STORAGE_KEY, String(Math.round(value * 10) / 10));
+  } catch {
+    // ignore storage failures
+  }
+}
+
 export function ArtifactViewer({
   artifact,
   artifacts,
@@ -186,6 +216,20 @@ export function ArtifactViewer({
   const [viewMode, setViewMode] = useState<'preview' | 'code'>(canPreview ? 'preview' : 'code');
   const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [artifactWidthPct, setArtifactWidthPct] = useState<number>(readStoredArtifactWidth);
+  const [draggingWidth, setDraggingWidth] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 768px)').matches : true
+  );
+  const asideRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 768px)');
+    const update = () => setIsDesktop(mq.matches);
+    update();
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
+  }, []);
 
   const effectiveMode = canPreview ? viewMode : 'code';
   const Icon = artifactIcon(artifact.type);
@@ -233,14 +277,81 @@ export function ArtifactViewer({
     }
   };
 
+  const startResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || !isDesktop) return;
+      const parentEl = asideRef.current?.parentElement;
+      if (!parentEl) return;
+      e.preventDefault();
+
+      setDraggingWidth(true);
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      let latestPct = artifactWidthPct;
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        const rect = parentEl.getBoundingClientRect();
+        const widthPct = ((rect.right - moveEvent.clientX) / Math.max(1, rect.width)) * 100;
+        latestPct = clampArtifactWidth(widthPct);
+        setArtifactWidthPct(latestPct);
+      };
+
+      const onPointerUp = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerUp);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        setDraggingWidth(false);
+        saveArtifactWidth(latestPct);
+      };
+
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerUp);
+    },
+    [artifactWidthPct, isDesktop]
+  );
+
   return (
     <motion.aside
-      initial={{ opacity: 0, x: 24 }}
-      animate={{ opacity: 1, x: 0 }}
-      exit={{ opacity: 0, x: 24 }}
-      transition={{ type: 'spring', stiffness: 360, damping: 34 }}
-      className="fixed inset-0 z-40 flex flex-col border-l border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] md:static md:z-auto md:h-full md:w-[48%] md:max-w-[760px] md:shrink-0 lg:w-[50%]"
+      ref={asideRef}
+      initial={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
+      animate={isDesktop ? { width: `${artifactWidthPct}%`, opacity: 1 } : { opacity: 1, x: 0 }}
+      exit={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
+      transition={
+        draggingWidth
+          ? { duration: 0 }
+          : { type: 'spring', stiffness: 360, damping: 34 }
+      }
+      className="fixed inset-0 z-40 flex flex-row overflow-hidden border-l border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] md:static md:z-auto md:h-full md:min-w-[300px] md:shrink-0"
     >
+      {/* Left-edge desktop resize handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Artifact viewer"
+        title="Drag to resize Artifact viewer (double-click to reset)"
+        onPointerDown={startResize}
+        onDoubleClick={() => {
+          setArtifactWidthPct(DEFAULT_ARTIFACT_WIDTH_PCT);
+          saveArtifactWidth(DEFAULT_ARTIFACT_WIDTH_PCT);
+        }}
+        className="group hidden w-2.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-[var(--cgpt-bg)]/50 transition-colors hover:bg-[var(--cgpt-surface)]/70 md:flex"
+      >
+        <div
+          className={`rounded-full transition-all duration-150 ${
+            draggingWidth
+              ? 'h-14 w-1.5 bg-[var(--cgpt-text)]'
+              : 'h-10 w-1 bg-[var(--cgpt-border)] group-hover:h-12 group-hover:bg-[var(--cgpt-text-secondary)]'
+          }`}
+        />
+      </div>
+
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
       {/* Artifact Panel Header */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <div className="flex items-center justify-between gap-2">
@@ -383,7 +494,11 @@ export function ArtifactViewer({
       </div>
 
       {/* Artifact Content Area */}
-      <div className="min-h-0 flex-1 overflow-auto bg-[var(--cgpt-bg)]">
+      <div
+        className={`min-h-0 flex-1 overflow-auto bg-[var(--cgpt-bg)] ${
+          draggingWidth ? 'pointer-events-none select-none' : ''
+        }`}
+      >
         {effectiveMode === 'preview' && artifact.type === 'html' && (
           <iframe
             title={artifact.title}
@@ -481,6 +596,7 @@ export function ArtifactViewer({
             />
           </div>
         )}
+      </div>
       </div>
     </motion.aside>
   );

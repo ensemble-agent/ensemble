@@ -27,6 +27,8 @@ import type {
   AcpCommandInfo,
   AcpModeState,
   AcpTraceEntry,
+  AgentConfig,
+  AgentToolsConfig,
   ChatMessage,
   ContainerProgress,
   ManagedContainerInfo,
@@ -39,11 +41,15 @@ import type {
   ProviderConfig,
   SessionRuntimeState,
   ThinkingLevel,
+  ToolCallContentPart,
   ToolCallItem,
+  UserRole,
   WsServerMessage,
 } from '../shared/types.js';
 import { createMcpSessionToken } from './auth.js';
 import { MCP_BRIDGE_CONTAINER_DIR, MCP_BRIDGE_HOST_DIR, ensureMcpBridgeScript } from './ensemble-mcp.js';
+import { buildAgentContextAddon, syncAgentFilesToWorkspace } from './agent-runtime.js';
+import { closeConversationMcpTransports, resolveActiveCustomMcpServerIds } from './custom-mcp.js';
 import {
   CONTAINER_GATEWAY_PORT,
   CONTAINER_IPC_DIR,
@@ -51,6 +57,7 @@ import {
   closeConversationSocketServer,
   ensureConversationSocketServer,
   registerSessionGateway,
+  removeConversationSocketDir,
   revokeConversationGateways,
 } from './secret-gateway.js';
 import { nodeReadableToWeb, nodeWritableToWeb } from './stream-utils.js';
@@ -76,6 +83,7 @@ import {
 import {
   handleRateLimitAndRotate,
   isRateLimitError,
+  isRateLimitResponseText,
   markAccountUsed,
   selectActiveAccount,
   selectActiveAccountForModel,
@@ -123,9 +131,12 @@ interface ActiveTurn {
 interface LiveAcpSession {
   conversationId: string;
   userId: string;
+  userRole: UserRole;
   providerId: string;
   modelEntryId: string;
   rawModelId: string;
+  agentId: string | null;
+  agentTools: AgentToolsConfig | null;
   accountId: string | null;
   workspaceHostDir: string;
   containerCwd: string;
@@ -139,10 +150,12 @@ interface LiveAcpSession {
   connection: ClientConnection;
   acpSessionId: string;
   historyNeedsReplay: boolean;
+  workspaceGuidanceSent: boolean;
   state: SessionRuntimeState;
   activeTurn: ActiveTurn | null;
   pendingPermissions: Map<string, PendingPermission>;
   terminals: Map<string, ManagedTerminal>;
+  releasedTerminalOutputs: Map<string, string>;
   stderrBuffer: string;
 }
 
@@ -657,23 +670,37 @@ export class AcpManager {
       stateStr = '';
     }
 
+    const verifyContainerSocketMount = async (): Promise<boolean> => {
+      if (!sockDir) return true;
+      try {
+        await execDocker(['exec', containerName, 'test', '-S', `${CONTAINER_IPC_DIR}/gateway.sock`], 4000);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     if (stateStr === 'true') {
-      if (conv?.containerStatus !== 'ready' || conv?.containerName !== containerName) {
-        updateConversation(params.conversationId, params.userId, {
-          containerName,
-          containerStatus: 'ready',
-          endedAt: null,
-          removeAfterAt: null,
-        });
+      if (await verifyContainerSocketMount()) {
+        if (conv?.containerStatus !== 'ready' || conv?.containerName !== containerName) {
+          updateConversation(params.conversationId, params.userId, {
+            containerName,
+            containerStatus: 'ready',
+            endedAt: null,
+            removeAfterAt: null,
+          });
+        }
+        if (params.standalone && this.activeProgress.has(params.conversationId)) {
+          this.emitProgress(params.conversationId, {
+            step: 'ready',
+            progress: 100,
+            label: 'Workspace ready',
+          });
+        }
+        return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
       }
-      if (params.standalone && this.activeProgress.has(params.conversationId)) {
-        this.emitProgress(params.conversationId, {
-          step: 'ready',
-          progress: 100,
-          label: 'Workspace ready',
-        });
-      }
-      return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
+      await this.removeContainerByName(containerName);
+      stateStr = '';
     }
 
     this.emitProgress(params.conversationId, {
@@ -697,15 +724,18 @@ export class AcpManager {
         });
         updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
         await execDocker(['start', containerName], 15_000);
-        updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
-        if (params.standalone) {
-          this.emitProgress(params.conversationId, {
-            step: 'ready',
-            progress: 100,
-            label: 'Workspace ready',
-          });
+        if (await verifyContainerSocketMount()) {
+          updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
+          if (params.standalone) {
+            this.emitProgress(params.conversationId, {
+              step: 'ready',
+              progress: 100,
+              label: 'Workspace ready',
+            });
+          }
+          return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
         }
-        return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
+        await this.removeContainerByName(containerName);
       }
 
       this.emitProgress(params.conversationId, {
@@ -837,17 +867,22 @@ export class AcpManager {
   async ensureSession(params: {
     conversationId: string;
     userId: string;
+    userRole?: UserRole;
     provider: ProviderConfig;
     modelEntry: ModelEntry;
+    agent?: AgentConfig | null;
     account: ProviderAccount | null;
     permissionPolicy: PermissionPolicy;
     thinkingLevel?: ThinkingLevel | null;
+    skipSessionLoad?: boolean;
   }): Promise<LiveAcpSession> {
+    const requestedAgentId = params.agent?.id ?? null;
     const existing = this.sessions.get(params.conversationId);
     if (
       existing &&
       existing.providerId === params.provider.id &&
       existing.accountId === (params.account?.id ?? null) &&
+      existing.agentId === requestedAgentId &&
       !existing.child.killed &&
       existing.child.exitCode === null
     ) {
@@ -925,6 +960,8 @@ export class AcpManager {
       HOME: CONTAINER_ACP_HOME,
       XDG_CONFIG_HOME: `${CONTAINER_ACP_HOME}/.config`,
       XDG_DATA_HOME: `${CONTAINER_ACP_HOME}/.local/share`,
+      XDG_STATE_HOME: `${CONTAINER_ACP_HOME}/.local/state`,
+      XDG_CACHE_HOME: `${CONTAINER_ACP_HOME}/.cache`,
       CLAUDE_CONFIG_DIR: `${CONTAINER_ACP_HOME}/.claude`,
       CODEX_HOME: `${CONTAINER_ACP_HOME}/.codex`,
       GEMINI_HOME: `${CONTAINER_ACP_HOME}/.gemini`,
@@ -1069,9 +1106,12 @@ export class AcpManager {
     const liveSession: LiveAcpSession = {
       conversationId: params.conversationId,
       userId: params.userId,
+      userRole: params.userRole ?? 'user',
       providerId: params.provider.id,
       modelEntryId: params.modelEntry.id,
       rawModelId: params.modelEntry.rawModelId,
+      agentId: requestedAgentId,
+      agentTools: params.agent?.enabledTools ?? null,
       accountId: params.account?.id ?? null,
       workspaceHostDir,
       containerCwd,
@@ -1089,10 +1129,12 @@ export class AcpManager {
       connection: null as unknown as ClientConnection,
       acpSessionId: '',
       historyNeedsReplay: false,
+      workspaceGuidanceSent: false,
       state: connectingState,
       activeTurn: null,
       pendingPermissions: new Map(),
       terminals: new Map(),
+      releasedTerminalOutputs: new Map(),
       stderrBuffer: '',
     };
 
@@ -1156,6 +1198,9 @@ export class AcpManager {
         return this.handlePermissionRequest(liveSession, reqParams);
       })
       .onRequest(CLIENT_METHODS.fs_read_text_file, async ({ params: reqParams }) => {
+        if (liveSession.agentTools?.workspaceRead === false) {
+          throw new Error('Workspace file read tool is disabled for this agent.');
+        }
         const hostTarget = mapContainerPathToHost(
           liveSession.containerCwd,
           liveSession.workspaceHostDir,
@@ -1170,6 +1215,9 @@ export class AcpManager {
         return { content: sliced };
       })
       .onRequest(CLIENT_METHODS.fs_write_text_file, async ({ params: reqParams }) => {
+        if (liveSession.agentTools?.workspaceWrite === false) {
+          throw new Error('Workspace file write tool is disabled for this agent.');
+        }
         const hostTarget = mapContainerPathToHost(
           liveSession.containerCwd,
           liveSession.workspaceHostDir,
@@ -1181,9 +1229,12 @@ export class AcpManager {
         return {};
       })
       .onRequest(CLIENT_METHODS.terminal_create, async ({ params: reqParams }) => {
+        if (liveSession.agentTools?.terminal === false) {
+          throw new Error('Terminal execution is disabled for this agent.');
+        }
         const terminalId = `term_${Math.random().toString(36).slice(2, 10)}`;
         let termProc: ChildProcessWithoutNullStreams;
-        const blockedEnv = /^(LD_PRELOAD|LD_LIBRARY_PATH|ENSEMBLE_|ANTHROPIC_|OPENAI_|GEMINI_|CLAUDE_CONFIG_DIR|CODEX_HOME|GEMINI_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME)/i;
+        const blockedEnv = /^(LD_PRELOAD|LD_LIBRARY_PATH|ENSEMBLE_|ANTHROPIC_|OPENAI_|GEMINI_|OPENCODE_|CLAUDE_CONFIG_DIR|CODEX_HOME|GEMINI_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_STATE_HOME|XDG_CACHE_HOME)/i;
         if (liveSession.dockerMode && liveSession.containerName) {
           const safeCwd = validateContainerSubpath(liveSession.containerCwd, reqParams.cwd);
           const execArgs = [
@@ -1298,6 +1349,13 @@ export class AcpManager {
       .onRequest(CLIENT_METHODS.terminal_release, async ({ params: reqParams }) => {
         const term = liveSession.terminals.get(reqParams.terminalId);
         if (term) {
+          if (term.output) {
+            liveSession.releasedTerminalOutputs.set(reqParams.terminalId, term.output);
+            if (liveSession.releasedTerminalOutputs.size > 60) {
+              const oldest = liveSession.releasedTerminalOutputs.keys().next().value;
+              if (oldest) liveSession.releasedTerminalOutputs.delete(oldest);
+            }
+          }
           if (!term.exited) term.proc.kill('SIGKILL');
           liveSession.terminals.delete(reqParams.terminalId);
         }
@@ -1317,16 +1375,18 @@ export class AcpManager {
 
       const settings = getSiteSettings();
       const mcpServers: Array<Record<string, unknown>> = [];
-      if (settings.ensembleMcpEnabled) {
-        const mcpToken = createMcpSessionToken(params.conversationId, params.userId);
-        const port = process.env.PORT || '3001';
-        const mcpUrl = dockerMode
-          ? `http://127.0.0.1:${CONTAINER_GATEWAY_PORT}/api/mcp/ensemble`
-          : `http://127.0.0.1:${port}/api/mcp/ensemble`;
-        if (initRes.agentCapabilities?.mcpCapabilities?.http) {
+      const supportsHttpMcp = Boolean(initRes.agentCapabilities?.mcpCapabilities?.http);
+      const port = process.env.PORT || '3001';
+      const mcpBaseOrigin = dockerMode
+        ? `http://127.0.0.1:${CONTAINER_GATEWAY_PORT}`
+        : `http://127.0.0.1:${port}`;
+      const mcpToken = createMcpSessionToken(params.conversationId, params.userId);
+      const pushMcpEntry = (serverName: string, urlPath: string) => {
+        const mcpUrl = `${mcpBaseOrigin}${urlPath}`;
+        if (supportsHttpMcp) {
           mcpServers.push({
             type: 'http',
-            name: 'ensemble',
+            name: serverName,
             url: mcpUrl,
             headers: [{ name: 'Authorization', value: `Bearer ${mcpToken}` }],
           });
@@ -1335,7 +1395,7 @@ export class AcpManager {
             ? `${MCP_BRIDGE_CONTAINER_DIR}/bridge.mjs`
             : ensureMcpBridgeScript();
           mcpServers.push({
-            name: 'ensemble',
+            name: serverName,
             command: dockerMode ? 'node' : process.execPath,
             args: [bridgePath],
             env: [
@@ -1344,12 +1404,30 @@ export class AcpManager {
             ],
           });
         }
+      };
+
+      const allowBuiltInEnsembleMcp =
+        !params.agent ||
+        params.agent.enabledTools.ports ||
+        params.agent.enabledTools.artifacts;
+      if (settings.ensembleMcpEnabled && allowBuiltInEnsembleMcp) {
+        pushMcpEntry('ensemble', '/api/mcp/ensemble');
+      }
+
+      const customMcpIds = resolveActiveCustomMcpServerIds({
+        userId: params.userId,
+        userRole: liveSession.userRole,
+        explicitAgentServerIds: params.agent?.enabledTools.mcpServerIds ?? null,
+      });
+      for (const srvId of customMcpIds) {
+        pushMcpEntry(srvId, `/api/mcp/custom/${encodeURIComponent(srvId)}`);
       }
 
       const prevConv = getConversationInternal(params.conversationId);
       const prevAcpSessionId = prevConv?.acpSessionId || null;
       const canTryLoadSession = Boolean(
-        prevAcpSessionId &&
+        !params.skipSessionLoad &&
+          prevAcpSessionId &&
           initRes.agentCapabilities?.loadSession &&
           params.provider.id !== 'ensemble-sandbox'
       );
@@ -1426,7 +1504,11 @@ export class AcpManager {
       }
 
       const thoughtOpt = sessionRes.configOptions?.find(
-        (o) => o.category === 'thought_level' || o.id === 'thought_level' || o.id === 'reasoning_effort'
+        (o) =>
+          o.category === 'thought_level' ||
+          o.id === 'thought_level' ||
+          o.id === 'reasoning_effort' ||
+          o.id === 'effort'
       );
       if (thoughtOpt && thoughtOpt.type === 'select') {
         liveSession.thoughtConfigOptionId = thoughtOpt.id;
@@ -1517,28 +1599,82 @@ export class AcpManager {
     const clean = level.toLowerCase();
     const exact = candidates.find((c) => c.toLowerCase() === clean);
     if (exact) return exact;
+    if (clean === 'xhigh') {
+      const extraMatch = candidates.find((c) => /^(x[-_]?high|extra([-_\s]?high)?)$/i.test(c));
+      if (extraMatch) return extraMatch;
+      return (
+        candidates.find((c) => /max/i.test(c)) ??
+        candidates.find((c) => c.toLowerCase().includes('high')) ??
+        null
+      );
+    }
     const partial = candidates.find((c) => c.toLowerCase().includes(clean));
     if (partial) return partial;
     if (clean === 'minimal') return candidates.find((c) => c.toLowerCase().includes('low')) ?? null;
-    if (clean === 'max') return candidates.find((c) => c.toLowerCase().includes('high')) ?? null;
+    if (clean === 'max') {
+      return (
+        candidates.find((c) => /^(x[-_]?high|extra)/i.test(c)) ??
+        candidates.find((c) => c.toLowerCase().includes('high')) ??
+        null
+      );
+    }
     if (clean === 'off') return candidates.find((c) => /none|off|disabled/i.test(c)) ?? null;
     return null;
+  }
+
+  private normalizeThinkingToken(raw: string): ThinkingLevel | null {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'none' || lower === 'off' || lower === 'disabled') return 'off';
+    if (lower === 'minimal' || lower === 'min') return 'minimal';
+    if (lower === 'low') return 'low';
+    if (lower === 'medium' || lower === 'med') return 'medium';
+    if (lower === 'high') return 'high';
+    if (
+      lower === 'xhigh' ||
+      lower === 'x-high' ||
+      lower === 'x_high' ||
+      lower === 'extra' ||
+      lower === 'extra-high' ||
+      lower === 'extra_high' ||
+      lower === 'extra high'
+    ) {
+      return 'xhigh';
+    }
+    if (lower === 'max') return 'max';
+    return null;
+  }
+
+  private extractThinkingLevelsFromConfig(options: SessionConfigOption[]): ThinkingLevel[] | undefined {
+    const thoughtOpt = options.find(
+      (o) =>
+        o.category === 'thought_level' ||
+        o.id === 'thought_level' ||
+        o.id === 'reasoning_effort' ||
+        o.id === 'effort'
+    );
+    if (!thoughtOpt) return undefined;
+    const mapped = this.flattenOptionValues(thoughtOpt)
+      .map((v) => this.normalizeThinkingToken(v))
+      .filter((v): v is ThinkingLevel => v !== null);
+    const deduped = Array.from(new Set(mapped));
+    return deduped.length > 0 ? deduped : undefined;
+  }
+
+  private normalizeReasoningEffort(efforts: unknown): ThinkingLevel[] | undefined {
+    if (!Array.isArray(efforts)) return undefined;
+    const mapped = efforts
+      .filter((x): x is string => typeof x === 'string')
+      .map((x) => this.normalizeThinkingToken(x))
+      .filter((v): v is ThinkingLevel => v !== null);
+    const deduped = Array.from(new Set(mapped));
+    return deduped.length > 0 ? deduped : undefined;
   }
 
   private ingestScannedConfigOptions(provider: ProviderConfig, options: SessionConfigOption[]): void {
     const modelOpt = options.find((o) => o.category === 'model' || o.id === 'model');
     if (!modelOpt || modelOpt.type !== 'select') return;
 
-    const thoughtOpt = options.find(
-      (o) => o.category === 'thought_level' || o.id === 'thought_level' || o.id === 'reasoning_effort'
-    );
-    const knownLevels: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'max'];
-    const discoveredLevels = thoughtOpt
-      ? this.flattenOptionValues(thoughtOpt)
-          .map((v) => v.toLowerCase() as ThinkingLevel)
-          .filter((v) => knownLevels.includes(v))
-      : [];
-    const scannedThinking = discoveredLevels.length > 0 ? discoveredLevels : undefined;
+    const scannedThinking = this.extractThinkingLevelsFromConfig(options);
 
     for (const item of modelOpt.options) {
       if ('options' in item) {
@@ -1588,6 +1724,66 @@ export class AcpManager {
       });
       message.blocks = blocks;
     }
+  }
+
+  private extractToolCallContent(
+    session: LiveAcpSession,
+    rawContent: unknown
+  ): ToolCallContentPart[] | undefined {
+    if (!Array.isArray(rawContent) || rawContent.length === 0) return undefined;
+    const parts: ToolCallContentPart[] = [];
+    for (const item of rawContent) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as Record<string, unknown>;
+      if (entry.type === 'content' && entry.content && typeof entry.content === 'object') {
+        const block = entry.content as Record<string, unknown>;
+        if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+          parts.push({ type: 'text', text: block.text.slice(0, 24_000) });
+        } else if (block.type === 'image' && typeof block.mimeType === 'string') {
+          parts.push({
+            type: 'image',
+            mimeType: block.mimeType,
+            text:
+              typeof block.data === 'string' && block.data.length <= 200_000
+                ? `data:${block.mimeType};base64,${block.data}`
+                : undefined,
+          });
+        } else if (block.type === 'resource' && block.resource && typeof block.resource === 'object') {
+          const res = block.resource as Record<string, unknown>;
+          const uri = typeof res.uri === 'string' ? res.uri : '';
+          const txt = typeof res.text === 'string' ? res.text : uri;
+          if (txt) parts.push({ type: 'text', text: txt.slice(0, 24_000) });
+        } else if (block.type === 'resource_link') {
+          const label =
+            typeof block.name === 'string'
+              ? `${block.name}${typeof block.uri === 'string' ? ` (${block.uri})` : ''}`
+              : typeof block.uri === 'string'
+                ? block.uri
+                : '';
+          if (label) parts.push({ type: 'text', text: label });
+        }
+      } else if (entry.type === 'diff' && typeof entry.path === 'string') {
+        parts.push({
+          type: 'diff',
+          path: entry.path,
+          oldText: typeof entry.oldText === 'string' ? entry.oldText.slice(0, 16_000) : null,
+          newText: typeof entry.newText === 'string' ? entry.newText.slice(0, 16_000) : '',
+        });
+      } else if (entry.type === 'terminal' && typeof entry.terminalId === 'string') {
+        const output =
+          session.terminals.get(entry.terminalId)?.output ??
+          session.releasedTerminalOutputs.get(entry.terminalId) ??
+          '';
+        parts.push({
+          type: 'terminal',
+          terminalId: entry.terminalId,
+          text: output.slice(0, 24_000),
+        });
+      } else if (typeof entry.text === 'string' && entry.text.length > 0) {
+        parts.push({ type: 'text', text: entry.text.slice(0, 24_000) });
+      }
+    }
+    return parts.length > 0 ? parts : undefined;
   }
 
   private handleSessionUpdate(session: LiveAcpSession, update: SessionUpdate): void {
@@ -1668,6 +1864,7 @@ export class AcpManager {
     }
 
     if (update.sessionUpdate === 'tool_call') {
+      const content = this.extractToolCallContent(session, update.content);
       const tool: ToolCallItem = {
         toolCallId: update.toolCallId,
         title: update.title,
@@ -1676,6 +1873,7 @@ export class AcpManager {
         status: (update.status as ToolCallItem['status']) ?? 'in_progress',
         rawInput: update.rawInput,
         rawOutput: update.rawOutput,
+        ...(content ? { content } : {}),
         locations: update.locations?.map((l) => ({ path: l.path, line: l.line })),
       };
       const tools = turn.message.toolCalls ?? [];
@@ -1712,6 +1910,11 @@ export class AcpManager {
       if (update.status) existing.status = update.status as ToolCallItem['status'];
       if (update.rawInput !== undefined) existing.rawInput = update.rawInput;
       if (update.rawOutput !== undefined) existing.rawOutput = update.rawOutput;
+      const content = this.extractToolCallContent(session, update.content);
+      if (content) existing.content = content;
+      if (Array.isArray(update.locations) && update.locations.length > 0) {
+        existing.locations = update.locations.map((l) => ({ path: l.path, line: l.line }));
+      }
       turn.message.toolCalls = tools;
       this.appendToolBlock(turn.message, existing.toolCallId);
       this.scheduleTurnSave(turn, true);
@@ -1847,32 +2050,112 @@ export class AcpManager {
     return turn.messageId;
   }
 
-  async runPrompt(params: {
+  private async rotateAccountForRateLimit(params: {
     conversationId: string;
     userId: string;
     provider: ProviderConfig;
     modelEntry: ModelEntry;
+    failedAccount: ProviderAccount;
+    errorText: string;
+    assistantMessage: ChatMessage;
+  }): Promise<ProviderAccount | null> {
+    await this.closeActiveAcpProcess(params.conversationId);
+    const nextAcc = await handleRateLimitAndRotate(
+      params.provider,
+      params.failedAccount,
+      params.errorText,
+      (notice, progressPct) => {
+        this.broadcast(params.conversationId, {
+          type: 'session_state',
+          state: {
+            conversationId: params.conversationId,
+            status: 'connecting',
+            containerStatus: 'ready',
+            progress: {
+              step: 'harness',
+              progress: progressPct,
+              label: notice,
+            },
+            notice,
+          },
+        });
+      },
+      params.modelEntry
+    );
+    if (!nextAcc) return null;
+
+    updateConversation(params.conversationId, params.userId, { acpSessionId: null });
+    params.assistantMessage.content = '';
+    params.assistantMessage.thought = '';
+    params.assistantMessage.blocks = [];
+    params.assistantMessage.toolCalls = [];
+    params.assistantMessage.plan = [];
+    params.assistantMessage.stopReason = undefined;
+    params.assistantMessage.error = undefined;
+    params.assistantMessage.isStreaming = true;
+    saveMessage(params.assistantMessage);
+    this.broadcast(params.conversationId, {
+      type: 'message_snapshot',
+      message: params.assistantMessage,
+      replace: true,
+    });
+    return nextAcc;
+  }
+
+  async runPrompt(params: {
+    conversationId: string;
+    userId: string;
+    userRole?: UserRole;
+    provider: ProviderConfig;
+    modelEntry: ModelEntry;
+    agent?: AgentConfig | null;
     permissionPolicy: PermissionPolicy;
     thinkingLevel?: ThinkingLevel | null;
     promptText: string;
     assistantMessage: ChatMessage;
   }): Promise<void> {
     let account = selectActiveAccountForModel(params.provider.id, params.modelEntry);
+    let skipSessionLoad = false;
+    const maxAttempts = Math.min(
+      8,
+      Math.max(
+        3,
+        listProviderAccounts(params.provider.id, true).filter((a) => a.status === 'active').length + 1
+      )
+    );
     this.activePromptRuns.add(params.conversationId);
     this.syncRunningStatus(params.conversationId, params.userId);
 
     try {
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
         try {
+          if (params.agent) {
+            const syncedPaths = syncAgentFilesToWorkspace({
+              agentId: params.agent.id,
+              userId: params.userId,
+              conversationId: params.conversationId,
+            });
+            if (syncedPaths.length > 0) {
+              const wsAgentDir = resolve(
+                getUserWorkspaceDir(params.userId, params.conversationId),
+                'agent-files'
+              );
+              chownRecursiveBestEffort(wsAgentDir, SANDBOX_UID, SANDBOX_GID, 0o775);
+            }
+          }
           const session = await this.ensureSession({
             conversationId: params.conversationId,
             userId: params.userId,
+            userRole: params.userRole,
             provider: params.provider,
             modelEntry: params.modelEntry,
+            agent: params.agent,
             account,
             permissionPolicy: params.permissionPolicy,
             thinkingLevel: params.thinkingLevel,
+            skipSessionLoad,
           });
+          skipSessionLoad = false;
 
           session.activeTurn = {
             messageId: params.assistantMessage.id,
@@ -1915,10 +2198,27 @@ export class AcpManager {
             userTurnText = `[Restored conversation history from earlier in this chat]\n${transcript}\n\n[Current user message]\n${params.promptText}`;
           }
 
-          const finalPrompt =
-            params.modelEntry.systemPrompt?.trim()
-              ? `[System instructions]\n${params.modelEntry.systemPrompt.trim()}\n\n[User message]\n${userTurnText}`
-              : userTurnText;
+          const workspaceGuidance =
+            !isSandbox && !session.workspaceGuidanceSent
+              ? `Important workspace rule: The only files the user can access, preview, open, or see embedded in chat are inside the workspace directory (${session.containerCwd}). If you create or save any file or image outside ${session.containerCwd} (for example in /tmp), move or copy it into ${session.containerCwd} first before linking or embedding it.`
+              : '';
+          const agentContext =
+            !session.workspaceGuidanceSent && params.agent
+              ? buildAgentContextAddon({ agent: params.agent, workspaceCwd: session.containerCwd })
+              : '';
+          session.workspaceGuidanceSent = true;
+
+          const combinedSystem = [
+            params.modelEntry.systemPrompt?.trim() || '',
+            workspaceGuidance,
+            agentContext,
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+
+          const finalPrompt = combinedSystem
+            ? `[System instructions]\n${combinedSystem}\n\n[User message]\n${userTurnText}`
+            : userTurnText;
 
           const res = await session.connection.agent.request(AGENT_METHODS.session_prompt, {
             sessionId: session.acpSessionId,
@@ -1926,20 +2226,46 @@ export class AcpManager {
             _meta: {
               ensemble: {
                 model: params.modelEntry.rawModelId,
-                systemPrompt: params.modelEntry.systemPrompt ?? undefined,
+                systemPrompt: [params.modelEntry.systemPrompt?.trim() || '', agentContext].filter(Boolean).join('\n\n') || undefined,
                 temperature: params.modelEntry.temperature ?? undefined,
                 rawUserPrompt: params.promptText,
                 history: isSandbox && priorHistory.length > 0 ? priorHistory : undefined,
+                agentTools: params.agent?.enabledTools,
               },
             },
           } as never);
 
-          params.assistantMessage.stopReason = res.stopReason;
-          params.assistantMessage.isStreaming = false;
           if (session.activeTurn?.saveTimer) {
             clearTimeout(session.activeTurn.saveTimer);
             session.activeTurn.saveTimer = null;
           }
+
+          if (
+            account &&
+            !session.activeTurn?.cancelled &&
+            isRateLimitResponseText(
+              params.assistantMessage.content,
+              params.assistantMessage.toolCalls?.length ?? 0
+            )
+          ) {
+            const nextAcc = await this.rotateAccountForRateLimit({
+              conversationId: params.conversationId,
+              userId: params.userId,
+              provider: params.provider,
+              modelEntry: params.modelEntry,
+              failedAccount: account,
+              errorText: params.assistantMessage.content,
+              assistantMessage: params.assistantMessage,
+            });
+            if (nextAcc) {
+              account = nextAcc;
+              skipSessionLoad = true;
+              continue;
+            }
+          }
+
+          params.assistantMessage.stopReason = res.stopReason;
+          params.assistantMessage.isStreaming = false;
           saveMessage(params.assistantMessage);
 
           session.activeTurn = null;
@@ -1954,43 +2280,47 @@ export class AcpManager {
           });
           return;
         } catch (err) {
+          const activeSession = this.sessions.get(params.conversationId);
           const errMsg = err instanceof Error ? err.message : String(err);
-          if (account && isRateLimitError(errMsg)) {
-            await this.closeActiveAcpProcess(params.conversationId);
-            const nextAcc = await handleRateLimitAndRotate(
-              params.provider,
-              account,
-              errMsg,
-              (notice) => {
-                this.broadcast(params.conversationId, {
-                  type: 'session_state',
-                  state: {
-                    conversationId: params.conversationId,
-                    status: 'connecting',
-                    containerStatus: 'ready',
-                    notice,
-                  },
-                });
-              }
-            );
+          const combinedRateLimitText = [
+            errMsg,
+            activeSession?.stderrBuffer ?? '',
+            params.assistantMessage.content,
+          ]
+            .filter(Boolean)
+            .join('\n');
+          if (account && isRateLimitError(combinedRateLimitText)) {
+            const nextAcc = await this.rotateAccountForRateLimit({
+              conversationId: params.conversationId,
+              userId: params.userId,
+              provider: params.provider,
+              modelEntry: params.modelEntry,
+              failedAccount: account,
+              errorText: combinedRateLimitText,
+              assistantMessage: params.assistantMessage,
+            });
             if (nextAcc) {
               account = nextAcc;
+              skipSessionLoad = true;
               continue;
             }
           }
 
-          const activeSession = this.sessions.get(params.conversationId);
+          const wasCancelled = Boolean(activeSession?.activeTurn?.cancelled);
           if (activeSession?.activeTurn?.saveTimer) {
             clearTimeout(activeSession.activeTurn.saveTimer);
             activeSession.activeTurn.saveTimer = null;
           }
           if (activeSession) {
             activeSession.activeTurn = null;
-            activeSession.state = { ...activeSession.state, status: 'error', error: errMsg };
+            activeSession.state = wasCancelled
+              ? { ...activeSession.state, status: 'ready', error: null }
+              : { ...activeSession.state, status: 'error', error: errMsg };
             this.emitState(activeSession);
           }
 
-          params.assistantMessage.error = errMsg;
+          params.assistantMessage.stopReason = wasCancelled ? 'cancelled' : undefined;
+          params.assistantMessage.error = wasCancelled ? undefined : errMsg;
           params.assistantMessage.isStreaming = false;
           saveMessage(params.assistantMessage);
 
@@ -1998,7 +2328,8 @@ export class AcpManager {
             type: 'turn_complete',
             conversationId: params.conversationId,
             messageId: params.assistantMessage.id,
-            error: errMsg,
+            stopReason: params.assistantMessage.stopReason,
+            error: params.assistantMessage.error,
           });
           return;
         }
@@ -2063,6 +2394,7 @@ export class AcpManager {
 
   async closeActiveAcpProcess(conversationId: string): Promise<void> {
     revokeConversationGateways(conversationId);
+    closeConversationMcpTransports(conversationId);
     const session = this.sessions.get(conversationId);
     if (!session) return;
     if (session.activeTurn?.saveTimer) {
@@ -2145,6 +2477,7 @@ export class AcpManager {
     if (conv?.containerName && isDockerAvailable()) {
       await this.removeContainerByName(conv.containerName);
     }
+    removeConversationSocketDir(conversationId);
   }
 
   async closeAll(): Promise<void> {
@@ -2169,6 +2502,12 @@ export class AcpManager {
           : 'https://api.openai.com/v1';
     const base = rawBase || defaultBase;
 
+    const openCodeGroup = /opencode\.ai\/(zen|inference)\/go\b/i.test(base)
+      ? 'OpenCode Go'
+      : /opencode\.ai\/zen\b/i.test(base)
+        ? 'OpenCode Zen'
+        : undefined;
+
     try {
       if (fmt === 'anthropic') {
         const url = base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`;
@@ -2176,18 +2515,38 @@ export class AcpManager {
         if (account.apiKey) headers['x-api-key'] = account.apiKey;
         const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
         if (!res.ok) return { added: [], error: `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}` };
-        const json = (await res.json()) as { data?: Array<{ id: string; display_name?: string }> };
-        const added = (json.data ?? []).map((item) =>
-          upsertModelEntry({
-            rawModelId: item.id,
-            providerId: provider.id,
-            accountId: account.id,
-            displayName: item.display_name || undefined,
-            thinkingLevels: ['off', 'low', 'medium', 'high'],
-            defaultThinkingLevel: 'medium',
-            source: 'scanned',
+        const json = (await res.json()) as {
+          data?: Array<{
+            id: string;
+            name?: string;
+            display_name?: string;
+            description?: string;
+            type?: string;
+            capabilities?: { reasoning?: { effort?: unknown } };
+            api?: Record<string, unknown>;
+          }>;
+        };
+        const added = (json.data ?? [])
+          .filter((item) => {
+            if (item.type === 'embedding') return false;
+            if (item.api && !item.api.messages) return false;
+            return true;
           })
-        );
+          .map((item) =>
+            upsertModelEntry({
+              rawModelId: item.id,
+              providerId: provider.id,
+              accountId: account.id,
+              displayName: item.display_name || item.name || undefined,
+              description: item.description ? item.description.slice(0, 180) : undefined,
+              providerGroup: openCodeGroup,
+              thinkingLevels:
+                this.normalizeReasoningEffort(item.capabilities?.reasoning?.effort) ??
+                ['off', 'low', 'medium', 'high', 'xhigh'],
+              defaultThinkingLevel: 'medium',
+              source: 'scanned',
+            })
+          );
         return { added };
       }
 
@@ -2210,6 +2569,7 @@ export class AcpManager {
               accountId: account.id,
               displayName: item.displayName || undefined,
               description: item.description ? item.description.slice(0, 180) : undefined,
+              providerGroup: openCodeGroup,
               thinkingLevels: ['low', 'medium', 'high'],
               defaultThinkingLevel: 'medium',
               source: 'scanned',
@@ -2224,15 +2584,42 @@ export class AcpManager {
       if (account.apiKey) headers.Authorization = `Bearer ${account.apiKey}`;
       const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
       if (!res.ok) return { added: [], error: `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}` };
-      const json = (await res.json()) as { data?: Array<{ id: string }> };
-      const added = (json.data ?? []).map((item) =>
-        upsertModelEntry({
-          rawModelId: item.id,
-          providerId: provider.id,
-          accountId: account.id,
-          source: 'scanned',
+      const json = (await res.json()) as {
+        data?: Array<{
+          id: string;
+          name?: string;
+          description?: string;
+          type?: string;
+          capabilities?: { reasoning?: { effort?: unknown } };
+          api?: Record<string, unknown>;
+        }>;
+      };
+      const added = (json.data ?? [])
+        .filter((item) => {
+          if (item.type === 'embedding') return false;
+          if (item.api && !item.api['chat-completions']) return false;
+          return true;
         })
-      );
+        .map((item) => {
+          const inferredEfforts =
+            this.normalizeReasoningEffort(item.capabilities?.reasoning?.effort) ??
+            (/\b(gpt-5|o[134]|codex|claude)\b/i.test(item.id)
+              ? (['off', 'low', 'medium', 'high', 'xhigh'] as ThinkingLevel[])
+              : undefined);
+          return upsertModelEntry({
+            rawModelId: item.id,
+            providerId: provider.id,
+            accountId: account.id,
+            displayName: item.name || undefined,
+            description: item.description ? item.description.slice(0, 180) : undefined,
+            providerGroup: openCodeGroup,
+            thinkingLevels: inferredEfforts,
+            defaultThinkingLevel: inferredEfforts?.includes('medium')
+              ? 'medium'
+              : inferredEfforts?.[0],
+            source: 'scanned',
+          });
+        });
       return { added };
     } catch (err) {
       return { added: [], error: err instanceof Error ? err.message : String(err) };
@@ -2370,6 +2757,10 @@ export class AcpManager {
           `${CONTAINER_ACP_HOME}:rw,nosuid,nodev,size=512m,uid=${ACP_UID},gid=${ACP_UID},mode=0700`
         );
         dArgs.push('-e', `HOME=${CONTAINER_ACP_HOME}`);
+        dArgs.push('-e', `XDG_CONFIG_HOME=${CONTAINER_ACP_HOME}/.config`);
+        dArgs.push('-e', `XDG_DATA_HOME=${CONTAINER_ACP_HOME}/.local/share`);
+        dArgs.push('-e', `XDG_STATE_HOME=${CONTAINER_ACP_HOME}/.local/state`);
+        dArgs.push('-e', `XDG_CACHE_HOME=${CONTAINER_ACP_HOME}/.cache`);
         dArgs.push('-e', `CODEX_HOME=${CONTAINER_ACP_HOME}/.codex`);
         dArgs.push('-e', `CLAUDE_CONFIG_DIR=${CONTAINER_ACP_HOME}/.claude`);
         dArgs.push('-e', `GEMINI_HOME=${CONTAINER_ACP_HOME}/.gemini`);
@@ -2421,10 +2812,11 @@ export class AcpManager {
           return sess.configOptions ?? [];
         }),
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Scan timed out after 15s')), 15_000)
+          setTimeout(() => reject(new Error('Scan timed out after 25s')), 25_000)
         ),
       ]);
 
+      const scannedThinking = this.extractThinkingLevelsFromConfig(configOpts);
       const modelOpt = configOpts.find((o) => o.category === 'model' || o.id === 'model');
       const added: ModelEntry[] = [];
       if (modelOpt && modelOpt.type === 'select') {
@@ -2436,6 +2828,7 @@ export class AcpManager {
                   rawModelId: sub.value,
                   providerId: provider.id,
                   description: sub.description ?? undefined,
+                  thinkingLevels: scannedThinking,
                   source: 'scanned',
                 })
               );
@@ -2446,6 +2839,7 @@ export class AcpManager {
                 rawModelId: item.value,
                 providerId: provider.id,
                 description: item.description ?? undefined,
+                thinkingLevels: scannedThinking,
                 source: 'scanned',
               })
             );

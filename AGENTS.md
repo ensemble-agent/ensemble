@@ -38,3 +38,20 @@ Ensemble pairs ChatGPT's layout simplicity with fluid Apple-inspired spring tran
 - **Mobile Touch Gestures & Themed Popups:**
   - Support native mobile touch gestures (`drag="x"` with `dragDirectionLock` on the mobile sidebar drawer and `touch-pan-y` swipe-to-open/close on `<main>`).
   - Never use browser-native `<select>`, `alert()`, `confirm()`, or `prompt()`; always use animated themed components (`ThemedSelect`, `ConfirmDialog`).
+
+## 5. Admin Panel Design System & Control Normalization
+Every Admin Panel view under `src/components/AdminPanel.tsx` and `src/components/admin/*` must share a unified design language:
+
+- **Control & Geometry Normalization (`src/components/admin/adminUi.tsx`):**
+  - Use a uniform **`h-8` (`32px`) height** and **`rounded-lg` radius** across all Admin buttons (`ADMIN_BTN.primary`, `ADMIN_BTN.secondary`, `ADMIN_BTN.danger`, `ADMIN_BTN.icon`, `ADMIN_BTN.iconDanger`), inputs (`ADMIN_INPUT`), and dropdowns (`<ThemedSelect size="sm" />`).
+  - Never mix `rounded-full`, arbitrary vertical padding (`py-1` vs `py-2`), or ad-hoc color classes (`bg-emerald-500`, `bg-indigo-500`, `text-amber-400`) inside toolbars or rows.
+  - Use `<AdminSwitch />` and `<AdminCheckbox />` instead of raw HTML `<input type="checkbox">` so toggles never inherit OS orange/browser-default accent styling. Keep `::selection` crisp slate/blue and `accent-color` neutral in `src/index.css`.
+- **Clean Account & Dropdown Rows:**
+  - Keep account cards on a predictable two-column responsive layout (metadata on the left, fixed `h-8` action cluster on the right) regardless of provider type.
+  - Never leak raw internal enum identifiers (`env_var`, `terminal`) in visible `<ThemedSelect>` option descriptions when user-friendly labels are expected (`formatAuthMethodTypeLabel`).
+- **Model Management, Permissions & Bulk Operations (`src/components/admin/ModelsTab.tsx`):**
+  - Group models by provider/lab (`groupModelsByProvider`) with vector brand icons (`ModelIcon`) and an explicit manual Icon override menu.
+  - Enforce 3-tier visibility/access control server-side (`accessScope`: `'all'` | `'admin_only'` | `'hidden'`), ensuring `'hidden'` stays hidden even from admin user pickers while `'admin_only'` restricts a model exclusively to admins.
+  - Any per-model configuration added in the future (icons, permissions, groups, temperature, system prompts, thinking levels) must also support multi-select bulk updates (`adminBulkUpdateModels` / `adminBulkDeleteModels`).
+- **User Management & Tenant Security (`src/components/admin/UsersTab.tsx`):**
+  - Expose per-user account metadata, chat/message counts, running/stopped container counts, workspace disk usage, email updates, role changes, password resets (write-only hashing; never expose or look up passwords/hashes), and read-only inspection/cleanup of user chats and workspace files.

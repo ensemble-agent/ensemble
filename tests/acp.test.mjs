@@ -1,7 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -10,32 +10,61 @@ process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 
 const { AcpManager, mapContainerPathToHost } = await import('../dist/server/acp-manager.js');
 const {
+  bulkDeleteModels,
+  bulkUpdateModels,
+  canUserAccessMcpServer,
+  canUserAccessModel,
   createConversation,
   createPortForward,
   createUser,
   db,
+  deleteAgent,
+  deleteAgentFile,
+  deleteMcpServer,
   deleteModelEntry,
   deleteProvider,
   deleteProviderAccount,
   deleteUserConversation,
+  deleteUserMcpCredential,
   deleteUserMessagesFrom,
   findEmptyUserConversation,
+  getMcpServer,
   getModelEntry,
   getPortForwardById,
   getProvider,
   getProviderAccount,
   getSiteSettings,
+  getUserByEmailOrUsername,
   getUserConversation,
   getUserWorkspaceDir,
+  listAdminUsers,
+  listAgentFiles,
   listConversationArtifacts,
+  listUserMcpServers,
   listUserMessages,
+  listUserModels,
+  listUserModelsAndAgents,
   pruneExpiredPortForwards,
+  resolveModelOrAgentForUser,
+  saveAgentFile,
   saveMessage,
+  setUserHiddenModelIds,
+  setUserModelHidden,
+  updateConversation,
   updateSiteSettings,
+  updateUserEmail,
+  updateUserPassword,
+  upsertAgent,
+  upsertMcpServer,
   upsertModelEntry,
   upsertProvider,
   upsertProviderAccount,
+  upsertUserMcpCredential,
 } = await import('../dist/server/db.js');
+const {
+  buildAgentContextAddon,
+  syncAgentFilesToWorkspace,
+} = await import('../dist/server/agent-runtime.js');
 const {
   createWorkspaceDirectory,
   deleteWorkspaceEntry,
@@ -63,7 +92,8 @@ const {
   isProviderInstalledOrCustom,
   listRegistryCatalog,
 } = await import('../dist/server/acp-registry.js');
-const { createMcpSessionToken, hashPassword, verifyMcpSessionToken } = await import('../dist/server/auth.js');
+const { createMcpSessionToken, hashPassword, verifyMcpSessionToken, verifyPassword } = await import('../dist/server/auth.js');
+const { inferModelIcon, resolveModelProviderGroup } = await import('../dist/shared/model-providers.js');
 const { handleEnsembleMcpHttp } = await import('../dist/server/ensemble-mcp.js');
 const {
   isSystemOrHarnessPort,
@@ -216,6 +246,91 @@ test('ACP account discovery, elicitation login flow, and logout work end-to-end'
   const antigravityAcc = getProviderAccount('acc-antigravity-primary');
   assert.ok(antigravityAcc, 'Default OAuth account should exist for antigravity-acp');
   assert.equal(antigravityAcc?.apiKeyMasked, undefined);
+});
+
+test('discoverAccountAuth probes session/new when auth/status is unsupported and maskKey never leaks characters', async () => {
+  const scriptDir = mkdtempSync(join(tmpdir(), 'ensemble-mock-probe-'));
+  const agentScript = join(scriptDir, 'agent.mjs');
+  writeFileSync(
+    agentScript,
+    `
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    return send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {},
+        authMethods: [{ id: 'oauth', name: 'OAuth Login', type: 'agent' }]
+      }
+    });
+  }
+  if (msg.method === 'auth/status') {
+    return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
+  }
+  if (msg.method === 'session/new') {
+    if (process.env.MOCK_AUTHED === '1') {
+      return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_probe_1' } });
+    }
+    return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } });
+  }
+});
+`,
+    'utf8'
+  );
+
+  const provId = `prov_probe_${Date.now()}`;
+  const accAuthedId = `acc_probe_ok_${Date.now()}`;
+  const accUnauthedId = `acc_probe_no_${Date.now()}`;
+
+  try {
+    upsertProvider({
+      id: provId,
+      name: 'Mock Probe Provider',
+      kind: 'acp',
+      command: process.execPath,
+      args: [agentScript],
+      enabled: true,
+    });
+    upsertProviderAccount({
+      id: accAuthedId,
+      providerId: provId,
+      label: 'Authed Acc',
+      priority: 1,
+      apiKey: '9charPass',
+      env: { MOCK_AUTHED: '1' },
+      authState: 'unknown',
+    });
+    upsertProviderAccount({
+      id: accUnauthedId,
+      providerId: provId,
+      label: 'Unauthed Acc',
+      priority: 2,
+      env: { MOCK_AUTHED: '0' },
+      authState: 'unknown',
+    });
+
+    // maskKey must never leak prefix/suffix characters of a 9-char secret
+    const pubAcc = getProviderAccount(accAuthedId, false);
+    assert.equal(pubAcc?.apiKeyMasked, '••••••••');
+
+    const resOk = await discoverAccountAuth(accAuthedId);
+    assert.equal(resOk.authState, 'authenticated');
+
+    const resNo = await discoverAccountAuth(accUnauthedId);
+    assert.equal(resNo.authState, 'unauthenticated');
+  } finally {
+    deleteProviderAccount(accAuthedId);
+    deleteProviderAccount(accUnauthedId);
+    deleteProvider(provId);
+    rmSync(scriptDir, { recursive: true, force: true });
+  }
 });
 
 test('listRegistryCatalog filters official ACP agents and detects supported platform binaries', async () => {
@@ -1201,7 +1316,7 @@ test('AcpManager restores prior conversation history when resuming an ended chat
   }
 });
 
-test('findEmptyUserConversation detects un-written New chat and stops reusing after first message', () => {
+test('findEmptyUserConversation detects un-written New chat and stops reusing after first message, workspace activity, or newer chat', () => {
   const user = createUser({
     username: `newchat_${Date.now()}`,
     email: `newchat_${Date.now()}@example.com`,
@@ -1209,23 +1324,37 @@ test('findEmptyUserConversation detects un-written New chat and stops reusing af
     role: 'user',
   });
   const convId = `conv_empty_${Date.now()}`;
+  const convOlderEmptyId = `conv_older_empty_${Date.now()}`;
+  const convNewerActiveId = `conv_newer_active_${Date.now()}`;
   try {
     const conv = createConversation({ id: convId, userId: user.id, title: 'New chat' });
     assert.equal(conv.messageCount, 0);
     assert.equal(findEmptyUserConversation(user.id)?.id, convId);
 
+    // If a file is placed in /workspace (even with 0 chat messages), it is no longer empty
+    writeWorkspaceTextFile(user.id, convId, 'notes.txt', 'workspace draft');
+    assert.equal(findEmptyUserConversation(user.id), null);
+
+    // A newer active chat above an older abandoned 'New chat' does not jump back to the older 'New chat'
+    const baseTime = Date.now();
+    createConversation({ id: convOlderEmptyId, userId: user.id, title: 'New chat' });
+    db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(baseTime + 100, convOlderEmptyId);
+    createConversation({ id: convNewerActiveId, userId: user.id, title: 'Active thread' });
+    db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(baseTime + 200, convNewerActiveId);
     saveMessage({
       id: `msg_u_${Date.now()}`,
-      conversationId: convId,
+      conversationId: convNewerActiveId,
       userId: user.id,
       role: 'user',
       content: 'Hello world',
-      createdAt: Date.now(),
+      createdAt: baseTime + 201,
     });
-    assert.equal(getUserConversation(convId, user.id)?.messageCount, 1);
+    assert.equal(getUserConversation(convNewerActiveId, user.id)?.messageCount, 1);
     assert.equal(findEmptyUserConversation(user.id), null);
   } finally {
     deleteUserConversation(convId, user.id);
+    deleteUserConversation(convOlderEmptyId, user.id);
+    deleteUserConversation(convNewerActiveId, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
   }
 });
@@ -1348,6 +1477,28 @@ test('workspace-files enforces sandboxed paths, upload limits, edit/read/delete,
     assert.equal(parsed2.artifact.version, 2);
     assert.equal(listConversationArtifacts(convId, user.id).length, 1);
 
+    // Direct content presentation writes to /workspace and focuses Artifact without pre-creating file
+    const presentDirect = await callMcp({
+      jsonrpc: '2.0',
+      id: 21,
+      method: 'tools/call',
+      params: {
+        name: 'present_artifact',
+        arguments: {
+          title: 'Direct Card',
+          type: 'html',
+          content: '<section>Direct Artifact Content</section>',
+        },
+      },
+    });
+    assert.ok(!presentDirect.payload.result.isError);
+    const parsedDirect = JSON.parse(presentDirect.payload.result.content[0].text);
+    assert.equal(parsedDirect.artifact.type, 'html');
+    assert.equal(parsedDirect.artifact.filePath, '/workspace/direct-card.html');
+    const savedDirectFile = readWorkspaceFileContent(user.id, convId, 'direct-card.html');
+    assert.match(savedDirectFile.content, /Direct Artifact Content/);
+    assert.equal(listConversationArtifacts(convId, user.id).length, 2);
+
     // Admin toggle disables present_artifact
     updateSiteSettings({ artifactsEnabled: false });
     const disabledRes = await callMcp({
@@ -1362,6 +1513,7 @@ test('workspace-files enforces sandboxed paths, upload limits, edit/read/delete,
     assert.equal(disabledRes.payload.result.isError, true);
 
     // Delete file and folder cleanly
+    deleteWorkspaceEntry(user.id, convId, 'direct-card.html');
     deleteWorkspaceEntry(user.id, convId, 'charts/data.csv');
     deleteWorkspaceEntry(user.id, convId, 'charts');
     assert.equal(listWorkspaceDirectory(user.id, convId, '').entries.length, 0);
@@ -1526,5 +1678,986 @@ test('AcpManager exposes mid-turn snapshots, running status events, and non-stuc
     else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
     deleteUserConversation(convId, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('OpenCode auth normalization, OPENCODE_API_KEY isolation, and OpenCode Go gateway x-opencode-session header work end-to-end', async () => {
+  const ocProvider = getProvider('opencode-acp');
+  assert.ok(ocProvider);
+
+  // opencode-login advertised by OpenCode ACP without type must resolve to terminal shell, not no-op agent RPC
+  const normalized = normalizeAuthMethods([
+    {
+      id: 'opencode-login',
+      name: 'Login with opencode',
+      description: 'Run `opencode auth login` in the terminal',
+    },
+  ]);
+  assert.equal(normalized.length, 1);
+  assert.equal(normalized[0].type, 'terminal');
+  assert.equal(normalized[0].isShellFallback, true);
+  assert.equal(normalized[0].shellCommand, 'opencode auth login');
+
+  // Merged methods expose OpenCode Go / Zen API Key first without duplicating terminal login
+  const merged = mergeAuthMethods(normalized, ocProvider);
+  assert.equal(merged[0].id, 'opencode-api-key');
+  assert.deepEqual(merged[0].envVarNames, ['OPENCODE_API_KEY']);
+  assert.equal(merged.filter((m) => m.id === 'opencode-cli-login').length, 0);
+  assert.ok(merged.some((m) => m.id === 'opencode-login' && m.type === 'terminal'));
+
+  // Stale cached opencode-login (type: 'agent') + /opt/acp-tools/ container path resolves to host installedToolDir
+  const installedOcProvider = {
+    ...ocProvider,
+    command: '/opt/acp-tools/opencode/opencode',
+    installedToolDir: '/app/data/tools/opencode/2.5.1',
+  };
+  const upgradedStale = mergeAuthMethods(
+    [
+      {
+        id: 'opencode-login',
+        name: 'Login with opencode',
+        description: 'Run `opencode auth login` in the terminal',
+        type: 'agent',
+        shellCommand: '/opt/acp-tools/opencode/opencode auth login',
+      },
+    ],
+    installedOcProvider
+  );
+  const loginMethod = upgradedStale.find((m) => m.id === 'opencode-login');
+  assert.equal(loginMethod?.type, 'terminal');
+  assert.equal(loginMethod?.isShellFallback, true);
+  assert.equal(loginMethod?.shellCommand, '/app/data/tools/opencode/2.5.1/opencode auth login');
+
+  const acc = upsertProviderAccount({
+    id: `acc_oc_go_${Date.now()}`,
+    providerId: ocProvider.id,
+    label: 'OpenCode Go Test Account',
+    priority: 1,
+  });
+
+  try {
+    const flow = await startAccountLoginFlow(acc.id, 'opencode-api-key');
+    assert.equal(flow.phase, 'waiting_user');
+    assert.equal(flow.elicitationForm?.fields[0]?.name, 'OPENCODE_API_KEY');
+
+    const completed = await respondToAuthFlow(flow.flowId, {
+      action: 'accept',
+      values: { OPENCODE_API_KEY: 'oc-go-secret-key-123' },
+    });
+    assert.equal(completed?.phase, 'completed');
+
+    const saved = getProviderAccount(acc.id, true);
+    assert.equal(saved?.env?.OPENCODE_API_KEY, 'oc-go-secret-key-123');
+    assert.ok(!saved?.apiKey, 'OPENCODE_API_KEY must not be copied into generic OpenAI/Anthropic apiKey');
+
+    const creds = getAccountCredentialEnvForContainer(saved);
+    assert.ok(creds.env.XDG_STATE_HOME?.endsWith('/.local/state'));
+    assert.ok(creds.env.XDG_CACHE_HOME?.endsWith('/.cache'));
+    assert.equal(creds.env.OPENCODE_API_KEY, 'oc-go-secret-key-123');
+    assert.ok(creds.secretKeys.includes('OPENCODE_API_KEY'));
+    assert.equal(creds.gatewayCreds.openaiApiKey, undefined);
+    assert.equal(creds.gatewayCreds.anthropicApiKey, undefined);
+    assert.equal(creds.gatewayCreds.geminiApiKey, undefined);
+
+    const isoEnv = buildIsolatedAccountEnv(saved);
+    assert.ok(isoEnv.XDG_STATE_HOME);
+    assert.ok(isoEnv.XDG_CACHE_HOME);
+
+    // Logout clears OPENCODE_API_KEY cleanly
+    const loggedOut = await logoutAccountAuth(acc.id);
+    assert.equal(loggedOut.authState, 'unauthenticated');
+    const afterLogout = getProviderAccount(acc.id, true);
+    assert.equal(afterLogout?.env?.OPENCODE_API_KEY, undefined);
+
+    // Gateway injects x-opencode-session header for opencode.ai endpoints
+    const { createServer } = await import('node:http');
+    let seenSessionHeader = null;
+    let seenAuthHeader = null;
+    const mockOpenCode = createServer((req, res) => {
+      seenSessionHeader = req.headers['x-opencode-session'] ?? null;
+      seenAuthHeader = req.headers.authorization ?? null;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((r) => mockOpenCode.listen(0, '127.0.0.1', r));
+    const mockPort = mockOpenCode.address().port;
+
+    const gwMod = await import('../dist/server/secret-gateway.js');
+    const convId = `conv_oc_go_${Date.now()}`;
+    const tok = gwMod.registerSessionGateway({
+      conversationId: convId,
+      userId: 'u_test',
+      openaiApiKey: 'oc-go-direct-key',
+      openaiBaseUrl: 'https://opencode.ai/zen/go/v1',
+    });
+    const origFetch = globalThis.fetch;
+    let capturedUrl = '';
+    globalThis.fetch = async (url, init) => {
+      capturedUrl = String(url);
+      return origFetch(`http://127.0.0.1:${mockPort}/chat/completions`, {
+        method: init?.method,
+        headers: init?.headers,
+        body: init?.body,
+      });
+    };
+    try {
+      const gwServer = createServer((req, res) => {
+        void gwMod.handleGatewayHttp(req, res);
+      });
+      await new Promise((r) => gwServer.listen(0, '127.0.0.1', r));
+      const gwPort = gwServer.address().port;
+      try {
+        const res = await origFetch(`http://127.0.0.1:${gwPort}/api/gateway/${tok}/openai/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [] }),
+        });
+        assert.equal(res.status, 200);
+        assert.equal(capturedUrl, 'https://opencode.ai/zen/go/v1/chat/completions');
+        assert.equal(seenSessionHeader, convId);
+        assert.equal(seenAuthHeader, 'Bearer oc-go-direct-key');
+      } finally {
+        gwServer.close();
+        gwMod.revokeConversationGateways(convId);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      mockOpenCode.close();
+    }
+  } finally {
+    deleteProviderAccount(acc.id);
+  }
+});
+
+test('closeConversationSocketServer preserves socket directory inode across restarts', async () => {
+  const gwMod = await import('../dist/server/secret-gateway.js');
+  const convId = `conv_sock_inode_${Date.now()}`;
+  const sockDir1 = await gwMod.ensureConversationSocketServer(convId, 'u_sock', (_req, res) => {
+    res.end('ok');
+  });
+  const firstInode = statSync(sockDir1).ino;
+  assert.equal(existsSync(join(sockDir1, 'gateway.sock')), true);
+
+  await gwMod.closeConversationSocketServer(convId);
+  assert.equal(existsSync(join(sockDir1, 'gateway.sock')), false);
+  // Host directory must stay intact so existing Docker container /run/ensemble-ipc bind mounts keep working
+  assert.equal(existsSync(sockDir1), true);
+  assert.equal(statSync(sockDir1).ino, firstInode);
+
+  const sockDir2 = await gwMod.ensureConversationSocketServer(convId, 'u_sock', (_req, res) => {
+    res.end('ok');
+  });
+  assert.equal(sockDir2, sockDir1);
+  assert.equal(statSync(sockDir2).ino, firstInode);
+  assert.equal(existsSync(join(sockDir2, 'gateway.sock')), true);
+
+  await gwMod.closeConversationSocketServer(convId);
+  gwMod.removeConversationSocketDir(convId);
+  assert.equal(existsSync(sockDir1), false);
+});
+
+test('PromptQueueCoordinator handles FIFO queuing, default steering, and explicit Stop', async () => {
+  const { PromptQueueCoordinator } = await import('../dist/server/prompt-queue.js');
+  const convId = `conv_q_${Date.now()}`;
+  const executed = [];
+  const cancellations = [];
+  const queueSnapshots = [];
+  let releaseCurrent = null;
+
+  const coord = new PromptQueueCoordinator({
+    steerTimeoutMs: 250,
+    runTurn: async (item) => {
+      executed.push({ phase: 'start', content: item.content });
+      await new Promise((resolve) => {
+        releaseCurrent = resolve;
+      });
+      executed.push({ phase: 'end', content: item.content });
+    },
+    cancelActiveTurn: async (cId, forceReset) => {
+      cancellations.push({ cId, forceReset });
+      if (releaseCurrent) {
+        const done = releaseCurrent;
+        releaseCurrent = null;
+        done();
+      }
+    },
+    onQueueUpdated: (_cId, queue) => {
+      queueSnapshots.push(queue.map((q) => q.content));
+    },
+  });
+
+  // Start Turn A, then Queue B, then Steer C -> C interrupts A and runs before queued B
+  const r1 = await coord.submit(
+    { conversationId: convId, userId: 'u1', content: 'Turn A', modelEntryId: 'm1' },
+    'steer'
+  );
+  assert.equal(r1.action, 'started');
+
+  const r2 = await coord.submit(
+    { conversationId: convId, userId: 'u1', content: 'Queued B', modelEntryId: 'm1' },
+    'queue'
+  );
+  assert.equal(r2.action, 'queued');
+  assert.deepEqual(coord.getQueue(convId).map((q) => q.content), ['Queued B']);
+
+  const r3 = await coord.submit(
+    { conversationId: convId, userId: 'u1', content: 'Steer C', modelEntryId: 'm1' },
+    'steer'
+  );
+  assert.equal(r3.action, 'steered');
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(cancellations.length, 1);
+  // Turn A finished, Steer C is now active, Queued B waits cleanly
+  assert.deepEqual(
+    executed.map((e) => `${e.phase}:${e.content}`),
+    ['start:Turn A', 'end:Turn A', 'start:Steer C']
+  );
+
+  // Finish Steer C normally -> Queued B starts automatically
+  releaseCurrent();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(
+    executed.map((e) => `${e.phase}:${e.content}`),
+    ['start:Turn A', 'end:Turn A', 'start:Steer C', 'end:Steer C', 'start:Queued B']
+  );
+
+  // Queue D while B is active, then Stop -> B stops and Queued D stays paused until steered manually
+  const r4 = await coord.submit(
+    { conversationId: convId, userId: 'u1', content: 'Queued D', modelEntryId: 'm1' },
+    'queue'
+  );
+  assert.equal(r4.action, 'queued');
+  await coord.stop(convId);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(coord.isRunning(convId), false);
+  assert.deepEqual(coord.getQueue(convId).map((q) => q.content), ['Queued D']);
+
+  await coord.runQueuedNow(convId, r4.item.id, 'steer');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(coord.isRunning(convId), true);
+  releaseCurrent();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(queueSnapshots.length >= 3);
+});
+
+test('AcpManager preserves tool_call_update content text and diffs alongside rawOutput', async () => {
+  const user = createUser({
+    username: `tcc_${Date.now()}`,
+    email: `tcc_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const convId = `conv_tcc_${Date.now()}`;
+  createConversation({ id: convId, userId: user.id, title: 'Tool Content Test' });
+
+  const scriptDir = mkdtempSync(join(tmpdir(), 'ensemble-mock-toolcontent-'));
+  const agentScript = join(scriptDir, 'agent.mjs');
+  writeFileSync(
+    agentScript,
+    `
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    return send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  }
+  if (msg.method === 'session/new') {
+    return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_tcc_1' } });
+  }
+  if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess_tcc_1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc_ls_1',
+          title: 'List workspace files',
+          name: 'exec_command',
+          kind: 'read',
+          status: 'in_progress',
+          rawInput: { cmd: 'ls -1' }
+        }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess_tcc_1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc_ls_1',
+          status: 'completed',
+          rawOutput: { exit_code: 0 },
+          content: [
+            { type: 'content', content: { type: 'text', text: 'hello_world.py\\nindex.html\\n' } },
+            { type: 'diff', path: '/workspace/hello_world.py', oldText: 'x = 1', newText: 'x = 2' }
+          ],
+          locations: [{ path: '/workspace/hello_world.py', line: 1 }]
+        }
+      }
+    });
+    return send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+    'utf8'
+  );
+
+  const provId = `prov_tcc_${Date.now()}`;
+  const modelId = `model_tcc_${Date.now()}`;
+  const provider = upsertProvider({
+    id: provId,
+    name: 'Mock Tool Content Provider',
+    kind: 'acp',
+    command: process.execPath,
+    args: [agentScript],
+    enabled: true,
+  });
+  const modelEntry = upsertModelEntry({
+    id: modelId,
+    providerId: provId,
+    rawModelId: 'mock-tool',
+    displayName: 'Mock Tool Model',
+    icon: 'acp',
+    enabled: true,
+  });
+
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+  const events = [];
+  const manager = new AcpManager((cId, msg) => events.push({ cId, msg }));
+
+  try {
+    const assistantMsg = {
+      id: `msg_tcc_a_${Date.now()}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      modelEntryId: modelId,
+      modelDisplayName: 'Mock Tool Model',
+      isStreaming: true,
+      createdAt: Date.now(),
+    };
+    saveMessage(assistantMsg);
+
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider,
+      modelEntry,
+      permissionPolicy: 'auto-all',
+      promptText: 'List files',
+      assistantMessage: assistantMsg,
+    });
+
+    const saved = listUserMessages(convId, user.id).find((m) => m.id === assistantMsg.id);
+    assert.ok(saved);
+    assert.equal(saved.toolCalls?.length, 1);
+    const tc = saved.toolCalls[0];
+    assert.deepEqual(tc.rawOutput, { exit_code: 0 });
+    assert.equal(tc.locations?.[0]?.path, '/workspace/hello_world.py');
+    assert.equal(tc.content?.length, 2);
+    assert.equal(tc.content[0].type, 'text');
+    assert.match(tc.content[0].text, /hello_world\.py/);
+    assert.equal(tc.content[1].type, 'diff');
+    assert.equal(tc.content[1].newText, 'x = 2');
+  } finally {
+    await manager.closeActiveAcpProcess(convId);
+    if (prevDisableDocker === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    deleteModelEntry(modelId);
+    deleteProvider(provId);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    rmSync(scriptDir, { recursive: true, force: true });
+  }
+});
+
+test('inferModelIcon and resolveModelProviderGroup detect popular AI lab logos and groups', () => {
+  const cases = [
+    ['claude-sonnet-4-5', 'claude', 'claude'],
+    ['gpt-5.2-pro', 'openai', 'openai'],
+    ['gemini-2.5-flash', 'gemini', 'gemini'],
+    ['deepseek-r1', 'deepseek', 'deepseek'],
+    ['qwen3-coder-plus', 'qwen', 'qwen'],
+    ['glm-4.7-plus', 'glm', 'glm'],
+    ['grok-3-mini', 'grok', 'grok'],
+    ['kimi-k2-thinking', 'kimi', 'kimi'],
+    ['minimax-m2', 'minimax', 'minimax'],
+    ['command-r-plus', 'cohere', 'cohere'],
+    ['sonar-reasoning-pro', 'perplexity', 'perplexity'],
+    ['llama-3.3-70b', 'llama', 'llama'],
+    ['mistral-large-latest', 'mistral', 'mistral'],
+    ['nemotron-70b', 'nvidia', 'nvidia'],
+    ['phi-4', 'phi', 'phi'],
+    ['amazon-nova-pro', 'nova', 'nova'],
+  ];
+
+  for (const [modelId, expectedIcon, expectedGroupKey] of cases) {
+    const icon = inferModelIcon(modelId);
+    assert.equal(icon, expectedIcon, `expected icon ${expectedIcon} for ${modelId}`);
+    const group = resolveModelProviderGroup({ rawModelId: modelId, iconKey: icon });
+    assert.equal(group.key, expectedGroupKey, `expected group ${expectedGroupKey} for ${modelId}`);
+  }
+});
+
+test('model accessScope enforces user vs admin_only vs hidden visibility and bulk edits', () => {
+  const provId = `prov_perm_${Date.now()}`;
+  upsertProvider({ id: provId, name: 'Perm Test Provider', kind: 'openai-compatible', enabled: true });
+
+  const idAll = `mdl_all_${Date.now()}`;
+  const idAdmin = `mdl_admin_${Date.now()}`;
+  const idHidden = `mdl_hidden_${Date.now()}`;
+
+  try {
+    upsertModelEntry({
+      id: idAll,
+      providerId: provId,
+      rawModelId: 'gpt-4o',
+      accessScope: 'all',
+      enabled: true,
+    });
+    upsertModelEntry({
+      id: idAdmin,
+      providerId: provId,
+      rawModelId: 'claude-opus-4-1',
+      accessScope: 'admin_only',
+      enabled: true,
+    });
+    upsertModelEntry({
+      id: idHidden,
+      providerId: provId,
+      rawModelId: 'glm-4.7',
+      accessScope: 'hidden',
+      enabled: false,
+    });
+
+    const userVisibleIds = new Set(listUserModels('user').map((m) => m.id));
+    assert.equal(userVisibleIds.has(idAll), true);
+    assert.equal(userVisibleIds.has(idAdmin), false);
+    assert.equal(userVisibleIds.has(idHidden), false);
+
+    const adminVisibleIds = new Set(listUserModels('admin').map((m) => m.id));
+    assert.equal(adminVisibleIds.has(idAll), true);
+    assert.equal(adminVisibleIds.has(idAdmin), true);
+    assert.equal(adminVisibleIds.has(idHidden), false);
+
+    const prov = getProvider(provId);
+    const mAdmin = getModelEntry(idAdmin);
+    const mHidden = getModelEntry(idHidden);
+    assert.equal(canUserAccessModel('user', mAdmin, prov), false);
+    assert.equal(canUserAccessModel('admin', mAdmin, prov), true);
+    assert.equal(canUserAccessModel('admin', mHidden, prov), false);
+
+    // Bulk update icon, permission, group, and temperature together
+    const updated = bulkUpdateModels([idAll, idHidden], {
+      iconKey: 'glm',
+      providerGroup: 'Zhipu AI',
+      accessScope: 'admin_only',
+      temperature: 0.4,
+      systemPrompt: 'Bulk prompt active',
+    });
+    assert.equal(updated.length, 2);
+    for (const m of updated) {
+      assert.equal(m.iconKey, 'glm');
+      assert.equal(m.providerGroup, 'Zhipu AI');
+      assert.equal(m.accessScope, 'admin_only');
+      assert.equal(m.enabled, true);
+      assert.equal(m.temperature, 0.4);
+      assert.equal(m.systemPrompt, 'Bulk prompt active');
+    }
+
+    const adminAfterBulk = new Set(listUserModels('admin').map((m) => m.id));
+    assert.equal(adminAfterBulk.has(idAll), true);
+    assert.equal(adminAfterBulk.has(idHidden), true);
+
+    const deletedCount = bulkDeleteModels([idAll, idAdmin, idHidden]);
+    assert.equal(deletedCount, 3);
+    assert.equal(getModelEntry(idAll), null);
+  } finally {
+    deleteModelEntry(idAll);
+    deleteModelEntry(idAdmin);
+    deleteModelEntry(idHidden);
+    deleteProvider(provId);
+  }
+});
+
+test('admin user management summarizes disk/container stats and supports email & password reset without exposing hashes', () => {
+  const uname = `adm_user_${Date.now()}`;
+  const created = createUser({
+    username: uname,
+    email: `${uname}@example.com`,
+    passwordHash: hashPassword('InitialPass123!'),
+    role: 'user',
+  });
+  const convRunningId = `conv_run_${Date.now()}`;
+  const convStoppedId = `conv_stop_${Date.now()}`;
+
+  try {
+    createConversation({
+      id: convRunningId,
+      userId: created.id,
+      title: 'Running Chat',
+      modelEntryId: 'gpt-4o',
+    });
+    updateConversation(convRunningId, created.id, { containerStatus: 'ready' });
+
+    createConversation({
+      id: convStoppedId,
+      userId: created.id,
+      title: 'Stopped Chat',
+      modelEntryId: 'gpt-4o',
+    });
+    updateConversation(convStoppedId, created.id, { containerStatus: 'stopped' });
+
+    saveMessage({
+      id: `msg_stat_${Date.now()}`,
+      conversationId: convRunningId,
+      userId: created.id,
+      role: 'user',
+      content: 'hello stats',
+      createdAt: Date.now(),
+    });
+
+    const wsDir = getUserWorkspaceDir(created.id, convRunningId);
+    writeFileSync(join(wsDir, 'artifact.txt'), '0123456789abcdef', 'utf8');
+
+    const summaries = listAdminUsers();
+    const summary = summaries.find((u) => u.id === created.id);
+    assert.ok(summary);
+    assert.equal(summary.conversationCount, 2);
+    assert.equal(summary.messageCount, 1);
+    assert.equal(summary.containersRunning, 1);
+    assert.equal(summary.containersStopped, 1);
+    assert.ok(summary.diskUsageBytes >= 16);
+    assert.equal('passwordHash' in summary, false);
+    assert.equal('password_hash' in summary, false);
+
+    const updatedEmailUser = updateUserEmail(created.id, `updated_${uname}@example.com`);
+    assert.equal(updatedEmailUser?.email, `updated_${uname}@example.com`);
+
+    const resetOk = updateUserPassword(created.id, hashPassword('BrandNewSecret99!'));
+    assert.equal(resetOk, true);
+
+    const authRow = getUserByEmailOrUsername(`updated_${uname}@example.com`);
+    assert.ok(authRow);
+    assert.equal(verifyPassword('BrandNewSecret99!', authRow.passwordHash), true);
+    assert.equal(verifyPassword('InitialPass123!', authRow.passwordHash), false);
+  } finally {
+    deleteUserConversation(convRunningId, created.id);
+    deleteUserConversation(convStoppedId, created.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(created.id);
+  }
+});
+
+test('custom MCP servers support pre_authenticated and per-user credentials with access scopes', () => {
+  const userA = createUser({
+    username: `mcp_uA_${Date.now()}`,
+    email: `mcp_uA_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const adminU = createUser({
+    username: `mcp_adm_${Date.now()}`,
+    email: `mcp_adm_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'admin',
+  });
+
+  const sharedSrv = upsertMcpServer({
+    name: 'Playwright Shared',
+    description: 'Headless browser',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@playwright/mcp@latest'],
+    authMode: 'pre_authenticated',
+    sharedSecret: { bearerToken: 'super-secret-shared-token' },
+    accessScope: 'all',
+    enabled: true,
+    defaultEnabled: true,
+  });
+
+  const userCredSrv = upsertMcpServer({
+    name: 'GitHub User MCP',
+    description: 'User PAT server',
+    transport: 'http',
+    url: 'https://api.example.com/mcp',
+    authMode: 'user_credentials',
+    credentialFields: [
+      { key: 'bearerToken', label: 'Personal Token', target: 'bearer', secret: true, required: true },
+    ],
+    accessScope: 'all',
+    enabled: true,
+    defaultEnabled: true,
+  });
+
+  const adminOnlySrv = upsertMcpServer({
+    name: 'Admin Ops MCP',
+    transport: 'http',
+    url: 'https://ops.example.com/mcp',
+    authMode: 'none',
+    accessScope: 'admin_only',
+    enabled: true,
+    defaultEnabled: true,
+  });
+
+  try {
+    // Public view strips shared secrets while keeping hasSecret flag
+    const pubShared = getMcpServer(sharedSrv.id, false);
+    assert.ok(pubShared);
+    assert.equal(pubShared.sharedSecret?.hasSecret, true);
+    assert.equal(pubShared.sharedSecret?.bearerToken, undefined);
+
+    // Internal view decrypts shared secret
+    const privShared = getMcpServer(sharedSrv.id, true);
+    assert.equal(privShared?._decryptedSharedSecret?.bearerToken, 'super-secret-shared-token');
+
+    // User A sees shared & user-cred servers, NOT admin_only
+    const listA1 = listUserMcpServers(userA.id, 'user');
+    assert.equal(listA1.some((s) => s.id === sharedSrv.id && s.userStatus === 'ready_shared'), true);
+    assert.equal(listA1.some((s) => s.id === userCredSrv.id && s.userStatus === 'needs_setup'), true);
+    assert.equal(listA1.some((s) => s.id === adminOnlySrv.id), false);
+    assert.equal(canUserAccessMcpServer('user', adminOnlySrv), false);
+    assert.equal(canUserAccessMcpServer('admin', adminOnlySrv), true);
+
+    // User A sets up per-user credentials; Admin still sees needs_setup for their own account
+    upsertUserMcpCredential({
+      userId: userA.id,
+      serverId: userCredSrv.id,
+      creds: { values: { bearerToken: 'user-a-pat' } },
+      status: 'connected',
+      accountLabel: 'userA-pat',
+    });
+
+    const listA2 = listUserMcpServers(userA.id, 'user');
+    const aUserSrv = listA2.find((s) => s.id === userCredSrv.id);
+    assert.equal(aUserSrv?.userStatus, 'connected');
+    assert.equal(aUserSrv?.accountLabel, 'userA-pat');
+
+    const listAdm = listUserMcpServers(adminU.id, 'admin');
+    const admUserSrv = listAdm.find((s) => s.id === userCredSrv.id);
+    assert.equal(admUserSrv?.userStatus, 'needs_setup');
+    assert.equal(listAdm.some((s) => s.id === adminOnlySrv.id), true);
+
+    deleteUserMcpCredential(userA.id, userCredSrv.id);
+    const listA3 = listUserMcpServers(userA.id, 'user');
+    assert.equal(listA3.find((s) => s.id === userCredSrv.id)?.userStatus, 'needs_setup');
+  } finally {
+    deleteMcpServer(sharedSrv.id);
+    deleteMcpServer(userCredSrv.id);
+    deleteMcpServer(adminOnlySrv.id);
+    db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(userA.id, adminU.id);
+  }
+});
+
+test('personal and global agents, knowledge files, xhigh thinking, and per-user hidden models', () => {
+  const user1 = createUser({
+    username: `ag_u1_${Date.now()}`,
+    email: `ag_u1_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const user2 = createUser({
+    username: `ag_u2_${Date.now()}`,
+    email: `ag_u2_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const adminU = createUser({
+    username: `ag_adm_${Date.now()}`,
+    email: `ag_adm_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'admin',
+  });
+
+  const provId = `prov_ag_${Date.now()}`;
+  const baseModelId = `mdl_ag_base_${Date.now()}`;
+  upsertProvider({ id: provId, name: 'Agent Base Provider', kind: 'anthropic', enabled: true });
+  upsertModelEntry({
+    id: baseModelId,
+    providerId: provId,
+    rawModelId: 'claude-opus-4-6',
+    thinkingLevels: ['off', 'low', 'medium', 'high', 'xhigh'],
+    defaultThinkingLevel: 'xhigh',
+    accessScope: 'all',
+    enabled: true,
+  });
+
+  const personalAgent = upsertAgent({
+    ownerUserId: user1.id,
+    isGlobal: false,
+    name: 'My Code Reviewer',
+    description: 'Reviews diffs carefully',
+    iconKey: 'agent',
+    baseModelId,
+    systemPrompt: 'Focus on security bugs.',
+    temperature: 0.2,
+    defaultThinkingLevel: 'xhigh',
+    enabledTools: {
+      workspaceRead: true,
+      workspaceWrite: false,
+      terminal: false,
+      ports: false,
+      artifacts: true,
+      mcpServerIds: null,
+    },
+    enabled: true,
+  });
+
+  const globalAllAgent = upsertAgent({
+    ownerUserId: adminU.id,
+    isGlobal: true,
+    accessScope: 'all',
+    name: 'Shared Architect',
+    baseModelId,
+    systemPrompt: 'Design scalable systems.',
+    defaultThinkingLevel: 'high',
+    enabled: true,
+  });
+
+  const globalAdminAgent = upsertAgent({
+    ownerUserId: adminU.id,
+    isGlobal: true,
+    accessScope: 'admin_only',
+    name: 'Admin Auditor',
+    baseModelId,
+    systemPrompt: 'Audit host operations.',
+    enabled: true,
+  });
+
+  const convId = `conv_ag_${Date.now()}`;
+  createConversation({ id: convId, userId: user1.id, title: 'Agent Files Test', modelEntryId: personalAgent.id });
+
+  try {
+    const savedFile = saveAgentFile({
+      agentId: personalAgent.id,
+      filename: 'checklist.md',
+      mimeType: 'text/markdown',
+      data: Buffer.from('# Security Checklist\n- Check tenant isolation\n', 'utf8'),
+    });
+    assert.equal(listAgentFiles(personalAgent.id).length, 1);
+
+    const copiedPaths = syncAgentFilesToWorkspace({
+      agentId: personalAgent.id,
+      userId: user1.id,
+      conversationId: convId,
+    });
+    assert.deepEqual(copiedPaths, ['/workspace/agent-files/checklist.md']);
+
+    const addon = buildAgentContextAddon({ agent: personalAgent, workspaceCwd: '/workspace' });
+    assert.match(addon, /workspace file writing\/editing, terminal\/shell execution, port forwarding/);
+    assert.match(addon, /Security Checklist/);
+
+    // User 1 sees base model + personal agent ("Your Agents") + globalAllAgent ("Shared Agents"), not globalAdminAgent
+    const u1Models = listUserModelsAndAgents(user1.id, 'user', false);
+    const u1Personal = u1Models.find((m) => m.id === personalAgent.id);
+    assert.equal(u1Personal?.providerGroup, 'Your Agents');
+    assert.equal(u1Personal?.defaultThinkingLevel, 'xhigh');
+    assert.equal(u1Personal?.thinkingLevels?.includes('xhigh'), true);
+    assert.equal(u1Models.some((m) => m.id === globalAllAgent.id && m.providerGroup === 'Shared Agents'), true);
+    assert.equal(u1Models.some((m) => m.id === globalAdminAgent.id), false);
+
+    // User 2 cannot see User 1's personal agent
+    const u2Models = listUserModelsAndAgents(user2.id, 'user', false);
+    assert.equal(u2Models.some((m) => m.id === personalAgent.id), false);
+    assert.equal(resolveModelOrAgentForUser(personalAgent.id, user2.id, 'user'), null);
+
+    // Admin sees globalAdminAgent
+    const admModels = listUserModelsAndAgents(adminU.id, 'admin', false);
+    assert.equal(admModels.some((m) => m.id === globalAdminAgent.id), true);
+
+    // Per-user model hiding affects only User 1
+    setUserModelHidden(user1.id, baseModelId, true);
+    setUserModelHidden(user1.id, personalAgent.id, true);
+    const u1Filtered = listUserModelsAndAgents(user1.id, 'user', false);
+    assert.equal(u1Filtered.some((m) => m.id === baseModelId), false);
+    assert.equal(u1Filtered.some((m) => m.id === personalAgent.id), false);
+    assert.equal(u1Filtered.some((m) => m.id === globalAllAgent.id), true);
+
+    const u1WithHidden = listUserModelsAndAgents(user1.id, 'user', true);
+    assert.equal(u1WithHidden.find((m) => m.id === baseModelId)?.isHidden, true);
+    assert.equal(u1WithHidden.find((m) => m.id === personalAgent.id)?.isHidden, true);
+
+    // User 2 still sees baseModelId
+    assert.equal(listUserModelsAndAgents(user2.id, 'user', false).some((m) => m.id === baseModelId), true);
+
+    setUserHiddenModelIds(user1.id, []);
+    assert.equal(listUserModelsAndAgents(user1.id, 'user', false).some((m) => m.id === baseModelId), true);
+
+    assert.equal(deleteAgentFile(savedFile.id, personalAgent.id), true);
+  } finally {
+    deleteAgent(personalAgent.id);
+    deleteAgent(globalAllAgent.id);
+    deleteAgent(globalAdminAgent.id);
+    deleteUserConversation(convId, user1.id);
+    deleteModelEntry(baseModelId);
+    deleteProvider(provId);
+    db.prepare('DELETE FROM users WHERE id IN (?, ?, ?)').run(user1.id, user2.id, adminU.id);
+  }
+});
+
+test('AcpManager rotates to backup account when ACP streams quota message as end_turn text', async () => {
+  const { isRateLimitResponseText, parseResetTimeMs } = await import('../dist/server/account-rotator.js');
+  assert.equal(
+    isRateLimitResponseText(
+      '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h41m53s.',
+      0
+    ),
+    true
+  );
+  assert.equal(
+    isRateLimitResponseText(
+      'Here is how you handle individual quota reached errors in your app...',
+      0
+    ),
+    false
+  );
+  const resetAt = parseResetTimeMs('Resets in 2h41m53s.', 60);
+  const deltaSec = Math.round((resetAt - Date.now()) / 1000);
+  assert.ok(deltaSec >= 9700 && deltaSec <= 9730, `expected ~9713s, got ${deltaSec}s`);
+
+  const user = createUser({
+    username: `rot_${Date.now()}`,
+    email: `rot_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+
+  const scriptDir = mkdtempSync(join(tmpdir(), 'ensemble-mock-quota-'));
+  const agentScript = join(scriptDir, 'agent.mjs');
+  writeFileSync(
+    agentScript,
+    `
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    return send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  }
+  if (msg.method === 'session/new') {
+    return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_rot_' + (process.env.MOCK_ACC || 'none') } });
+  }
+  if (msg.method === 'session/prompt') {
+    const accTag = process.env.MOCK_ACC || 'unknown';
+    const text = accTag === 'acc1'
+      ? '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h41m53s.'
+      : 'Success from ' + accTag;
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess_rot_' + accTag,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }
+      }
+    });
+    return send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+    'utf8'
+  );
+
+  const provId = `prov_rot_${Date.now()}`;
+  const modelId = `mdl_rot_${Date.now()}`;
+  const acc1Id = `acc_rot_1_${Date.now()}`;
+  const acc2Id = `acc_rot_2_${Date.now()}`;
+  const convId = `conv_rot_${Date.now()}`;
+
+  const provider = upsertProvider({
+    id: provId,
+    name: 'Mock Quota ACP',
+    kind: 'acp',
+    command: process.execPath,
+    args: [agentScript],
+    rateLimitSwitchDelaySeconds: 0,
+    enabled: true,
+  });
+  const modelEntry = upsertModelEntry({
+    id: modelId,
+    providerId: provId,
+    rawModelId: 'mock-quota-model',
+    enabled: true,
+  });
+  upsertProviderAccount({
+    id: acc1Id,
+    providerId: provId,
+    label: 'Antigravity 1',
+    priority: 1,
+    env: { MOCK_ACC: 'acc1' },
+    status: 'active',
+  });
+  upsertProviderAccount({
+    id: acc2Id,
+    providerId: provId,
+    label: 'Antigravity 2',
+    priority: 2,
+    env: { MOCK_ACC: 'acc2' },
+    status: 'active',
+  });
+  createConversation({ id: convId, userId: user.id, title: 'Quota Failover', modelEntryId: modelId });
+
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+  const events = [];
+  const manager = new AcpManager((cId, msg) => events.push({ cId, msg }));
+
+  try {
+    const assistantMsg = {
+      id: `msg_rot_a_${Date.now()}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      modelEntryId: modelId,
+      modelDisplayName: 'Mock Quota Model',
+      isStreaming: true,
+      createdAt: Date.now(),
+    };
+    saveMessage(assistantMsg);
+
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider,
+      modelEntry,
+      permissionPolicy: 'auto-all',
+      promptText: 'Hello?',
+      assistantMessage: assistantMsg,
+    });
+
+    const saved = listUserMessages(convId, user.id).find((m) => m.id === assistantMsg.id);
+    assert.equal(saved?.content, 'Success from acc2');
+    assert.equal(getProviderAccount(acc1Id)?.status, 'rate_limited');
+    assert.equal(getProviderAccount(acc2Id)?.status, 'active');
+    assert.equal(
+      events.some((e) => e.msg.type === 'message_snapshot' && e.msg.replace === true),
+      true
+    );
+  } finally {
+    await manager.closeActiveAcpProcess(convId);
+    if (prevDisableDocker === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    deleteProviderAccount(acc1Id);
+    deleteProviderAccount(acc2Id);
+    deleteModelEntry(modelId);
+    deleteProvider(provId);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    rmSync(scriptDir, { recursive: true, force: true });
   }
 });

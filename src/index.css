@@ -5,6 +5,7 @@
 :root {
   --font-sans: 'Inter', ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  accent-color: #18181b;
 
   /* ChatGPT Light Mode Tokens */
   --cgpt-bg: #ffffff;
@@ -21,6 +22,7 @@
 }
 
 .dark {
+  accent-color: #e4e4e7;
   /* ChatGPT Dark Mode Tokens */
   --cgpt-bg: #212121;
   --cgpt-sidebar: #171717;
@@ -44,6 +46,16 @@ body,
   background: var(--cgpt-bg);
   color: var(--cgpt-text);
   -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: rgba(59, 130, 246, 0.22);
+  color: inherit;
+}
+
+.dark ::selection {
+  background: rgba(96, 165, 250, 0.26);
+  color: inherit;
 }
 
 @layer base {

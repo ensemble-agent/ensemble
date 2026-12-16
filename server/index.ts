@@ -7,48 +7,76 @@ import cors from 'cors';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { ChatMessage, Conversation, WsClientMessage, WsServerMessage } from '../shared/types.js';
 import {
+  bulkDeleteModels,
+  bulkUpdateModels,
+  calculateDirBytesSafe,
+  canUserAccessMcpServer,
+  canUserAccessModel,
+  countAdmins,
   countUsers,
   createConversation,
   createPortForward,
   createSessionToken,
   createUser,
   defaultProjectRoot,
+  deleteAgent,
+  deleteAgentFile,
   deleteConversationArtifact,
+  deleteMcpServer,
   deleteModelEntry,
   deletePortForward,
   deleteProvider,
   deleteProviderAccount,
   deleteUserConversation,
+  deleteUserMcpCredential,
   deleteUserMessagesFrom,
   findEmptyUserConversation,
+  getAgentById,
   getConversationArtifact,
   getConversationInternal,
+  getMcpServer,
   getModelEntry,
   getPortForwardById,
   getProvider,
   getProviderAccount,
   getSiteSettings,
   getUserByEmailOrUsername,
+  getUserById,
   getUserConversation,
+  getUserWorkspaceDir,
+  listAdminUsers,
+  listAllMcpServers,
   listAllModels,
   listAllPortForwards,
   listConversationArtifacts,
+  listGlobalAgents,
   listProviderAccounts,
   listProviders,
   listUserConversations,
+  listUserHiddenModelIds,
+  listUserMcpServers,
   listUserMessages,
-  listUserModels,
+  listUserModelsAndAgents,
+  listUserOwnedAgents,
   listUserPortForwards,
-  listUsers,
+  resolveModelOrAgentForUser,
+  saveAgentFile,
   saveMessage,
+  setUserHiddenModelIds,
+  setUserModelHidden,
   updateConversation,
   updatePortForward,
   updateSiteSettings,
+  updateUserEmail,
+  updateUserPassword,
   updateUserRole,
+  upsertAgent,
   upsertConversationArtifact,
+  upsertMcpServer,
   upsertModelEntry,
   upsertProvider,
   upsertProviderAccount,
+  upsertUserMcpCredential,
 } from './db.js';
 import {
   authenticateCookieHeader,
@@ -74,8 +102,16 @@ import { refreshExpiredRateLimits } from './account-rotator.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
 import { handleEnsembleMcpHttp, inferArtifactTypeAndLanguage } from './ensemble-mcp.js';
 import {
+  completeMcpOAuthFlow,
+  getMcpOAuthFlowForUser,
+  handleCustomMcpHttp,
+  probeMcpServer,
+  startMcpOAuthFlow,
+} from './custom-mcp.js';
+import {
   createWorkspaceDirectory,
   deleteWorkspaceEntry,
+  detectMimeType,
   listWorkspaceDirectory,
   readWorkspaceFileContent,
   resolveWorkspaceDownloadFile,
@@ -86,6 +122,7 @@ import { handleWorkspaceTerminalWs } from './workspace-terminal.js';
 import { recordExternalOrigin, setConversationOrigin } from './public-url.js';
 import { maybeGenerateConversationTitle } from './title-generator.js';
 import { closeAllSocketServers, handleGatewayExpress } from './secret-gateway.js';
+import { PromptQueueCoordinator, type QueuedPromptRequest } from './prompt-queue.js';
 import { scanConversationListeningPorts } from './port-scanner.js';
 import {
   getColoredRegistryIconSvg,
@@ -144,6 +181,9 @@ internalIpcApp.all('/api/mcp/ensemble', (req, res) => {
   void handleEnsembleMcpHttp(req, res, broadcast, (convId, artifactId) =>
     acpManager.attachArtifactToActiveTurn(convId, artifactId)
   );
+});
+internalIpcApp.all('/api/mcp/custom/:serverId', (req, res) => {
+  void handleCustomMcpHttp(req, res);
 });
 internalIpcApp.use((_req, res) => {
   res.status(404).json({ error: 'Not exposed on container IPC' });
@@ -261,6 +301,9 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     workspaceExplorerEnabled: settings.workspaceExplorerEnabled,
     artifactsEnabled: settings.artifactsEnabled,
     maxUploadSizeMb: settings.maxUploadSizeMb,
+    modelPickerSplitByProvider: settings.modelPickerSplitByProvider,
+    customAgentsEnabled: settings.customAgentsEnabled,
+    customMcpEnabled: settings.customMcpEnabled,
   });
 });
 
@@ -322,8 +365,32 @@ app.post('/api/auth/logout', (req, res) => {
 });
 
 // ---- User Routes (authenticated & strictly scoped to req.user.id) ----
-app.get('/api/models', requireAuth, (_req, res) => {
-  res.json({ models: listUserModels() });
+app.get('/api/models', requireAuth, (req: AuthedRequest, res) => {
+  const includeHidden = req.query.includeHidden === '1' || req.query.includeHidden === 'true';
+  const models = listUserModelsAndAgents(req.user!.id, req.user!.role, includeHidden);
+  const hiddenIds = listUserHiddenModelIds(req.user!.id);
+  res.json({ models, hiddenIds });
+});
+
+app.get('/api/user/hidden-models', requireAuth, (req: AuthedRequest, res) => {
+  res.json({ hiddenIds: listUserHiddenModelIds(req.user!.id) });
+});
+
+app.put('/api/user/hidden-models', requireAuth, (req: AuthedRequest, res) => {
+  const raw = Array.isArray(req.body?.hiddenIds) ? req.body.hiddenIds : [];
+  const hiddenIds = setUserHiddenModelIds(req.user!.id, raw);
+  res.json({ hiddenIds });
+});
+
+app.post('/api/user/hidden-models/toggle', requireAuth, (req: AuthedRequest, res) => {
+  const entryId = typeof req.body?.entryId === 'string' ? req.body.entryId.trim() : '';
+  if (!entryId) {
+    res.status(400).json({ error: 'entryId is required' });
+    return;
+  }
+  const hidden = Boolean(req.body?.hidden);
+  const hiddenIds = setUserModelHidden(req.user!.id, entryId, hidden);
+  res.json({ hiddenIds });
 });
 
 app.get('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
@@ -335,10 +402,21 @@ app.get('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
 });
 
 app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
-  const models = listUserModels();
+  const models = listUserModelsAndAgents(req.user!.id, req.user!.role, false);
   const defaultModelId = models[0]?.id || 'model-ensemble-sandbox-pro';
-  const requestedModel =
-    typeof req.body?.modelEntryId === 'string' ? req.body.modelEntryId : defaultModelId;
+  let requestedModel = defaultModelId;
+  if (typeof req.body?.modelEntryId === 'string' && req.body.modelEntryId.trim()) {
+    const resolved = resolveModelOrAgentForUser(
+      req.body.modelEntryId,
+      req.user!.id,
+      req.user!.role
+    );
+    if (!resolved) {
+      res.status(403).json({ error: 'Selected model is not accessible to your account.' });
+      return;
+    }
+    requestedModel = req.body.modelEntryId.trim();
+  }
   const requestedPolicy = req.body?.permissionPolicy || 'ask';
 
   if (req.body?.reuseEmpty === true) {
@@ -404,9 +482,22 @@ app.get('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
 
 app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
   const convId = String(req.params.id);
+  let nextModelId: string | undefined;
+  if (typeof req.body?.modelEntryId === 'string') {
+    const resolved = resolveModelOrAgentForUser(
+      req.body.modelEntryId,
+      req.user!.id,
+      req.user!.role
+    );
+    if (!resolved) {
+      res.status(403).json({ error: 'Selected model is not accessible to your account.' });
+      return;
+    }
+    nextModelId = req.body.modelEntryId.trim();
+  }
   const updated = updateConversation(convId, req.user!.id, {
     title: typeof req.body?.title === 'string' ? req.body.title : undefined,
-    modelEntryId: typeof req.body?.modelEntryId === 'string' ? req.body.modelEntryId : undefined,
+    modelEntryId: nextModelId,
     permissionPolicy: req.body?.permissionPolicy,
     thinkingLevel:
       req.body?.thinkingLevel !== undefined ? req.body.thinkingLevel : undefined,
@@ -427,6 +518,8 @@ app.post('/api/conversations/:id/end', requireAuth, async (req: AuthedRequest, r
     res.status(404).json({ error: 'Conversation not found' });
     return;
   }
+  await promptQueue.stop(conv.id);
+  promptQueue.clearConversation(conv.id);
   await acpManager.endChatSession(conv.id, req.user!.id);
   const updated = getUserConversation(conv.id, req.user!.id);
   res.json({ conversation: updated });
@@ -439,6 +532,8 @@ app.delete('/api/conversations/:id', requireAuth, async (req: AuthedRequest, res
     res.status(404).json({ error: 'Conversation not found' });
     return;
   }
+  await promptQueue.stop(conv.id);
+  promptQueue.clearConversation(conv.id);
   await acpManager.destroyConversationContainer(conv.id);
   cancelApiTurn(conv.id);
   deleteUserConversation(conv.id, req.user!.id);
@@ -457,6 +552,8 @@ app.post('/api/conversations/:id/truncate', requireAuth, async (req: AuthedReque
     res.status(400).json({ error: 'createdAt is required' });
     return;
   }
+  await promptQueue.stop(conv.id);
+  promptQueue.clearConversation(conv.id);
   cancelApiTurn(conv.id);
   deleteUserMessagesFrom(conv.id, req.user!.id, createdAt);
   await acpManager.resetConversationSession(conv.id, req.user!.id);
@@ -511,8 +608,8 @@ app.post('/api/conversations/:id/forwards', requireAuth, async (req: AuthedReque
 
   let containerName = conv.containerName || '';
   if (!containerName && isDockerAvailable()) {
-    const modelEntry = getModelEntry(conv.modelEntryId);
-    const provider = modelEntry ? getProvider(modelEntry.providerId) : getProvider('ensemble-sandbox');
+    const resolved = resolveModelOrAgentForUser(conv.modelEntryId, req.user!.id, req.user!.role);
+    const provider = resolved?.provider ?? getProvider('ensemble-sandbox');
     if (provider) {
       const ensured = await acpManager.ensureChatContainer({
         conversationId: conv.id,
@@ -824,6 +921,278 @@ app.delete('/api/conversations/:id/artifacts/:artifactId', requireAuth, (req: Au
   res.json({ ok });
 });
 
+// ---- User Agents ("Your Agents" scoped to ownerUserId) ----
+app.get('/api/agents', requireAuth, (req: AuthedRequest, res) => {
+  res.json({
+    agents: listUserOwnedAgents(req.user!.id),
+    customAgentsEnabled: getSiteSettings().customAgentsEnabled,
+  });
+});
+
+app.post('/api/agents', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().customAgentsEnabled && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Custom agents are disabled by administrator.' });
+    return;
+  }
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const baseModelId = typeof body.baseModelId === 'string' ? body.baseModelId.trim() : '';
+  if (!name || !baseModelId) {
+    res.status(400).json({ error: 'name and baseModelId are required' });
+    return;
+  }
+  const baseModel = getModelEntry(baseModelId);
+  const provider = baseModel ? getProvider(baseModel.providerId) : null;
+  if (!canUserAccessModel(req.user!.role, baseModel, provider)) {
+    res.status(403).json({ error: 'Selected base model is not accessible to your account.' });
+    return;
+  }
+  const agent = upsertAgent({
+    ownerUserId: req.user!.id,
+    isGlobal: false,
+    accessScope: 'all',
+    name,
+    description: typeof body.description === 'string' ? body.description : '',
+    iconKey: body.iconKey || 'agent',
+    baseModelId,
+    systemPrompt: typeof body.systemPrompt === 'string' ? body.systemPrompt : '',
+    temperature:
+      typeof body.temperature === 'number' && Number.isFinite(body.temperature)
+        ? body.temperature
+        : null,
+    defaultThinkingLevel: body.defaultThinkingLevel || null,
+    enabledTools: body.enabledTools,
+    enabled: body.enabled !== false,
+  });
+  res.json({ agent });
+});
+
+app.put('/api/agents/:id', requireAuth, (req: AuthedRequest, res) => {
+  const agentId = String(req.params.id);
+  const existing = getAgentById(agentId);
+  if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+    res.status(404).json({ error: 'Agent not found' });
+    return;
+  }
+  const body = req.body ?? {};
+  const nextBaseId = typeof body.baseModelId === 'string' ? body.baseModelId.trim() : existing.baseModelId;
+  const baseModel = getModelEntry(nextBaseId);
+  const provider = baseModel ? getProvider(baseModel.providerId) : null;
+  if (!canUserAccessModel(req.user!.role, baseModel, provider)) {
+    res.status(403).json({ error: 'Selected base model is not accessible to your account.' });
+    return;
+  }
+  const agent = upsertAgent({
+    id: existing.id,
+    ownerUserId: req.user!.id,
+    isGlobal: false,
+    accessScope: 'all',
+    name: typeof body.name === 'string' ? body.name.trim() || existing.name : existing.name,
+    description: typeof body.description === 'string' ? body.description : existing.description,
+    iconKey: body.iconKey ?? existing.iconKey,
+    baseModelId: nextBaseId,
+    systemPrompt: typeof body.systemPrompt === 'string' ? body.systemPrompt : existing.systemPrompt,
+    temperature:
+      body.temperature !== undefined
+        ? typeof body.temperature === 'number' && Number.isFinite(body.temperature)
+          ? body.temperature
+          : null
+        : existing.temperature,
+    defaultThinkingLevel:
+      body.defaultThinkingLevel !== undefined
+        ? body.defaultThinkingLevel
+        : existing.defaultThinkingLevel,
+    enabledTools: body.enabledTools ?? existing.enabledTools,
+    enabled: body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled,
+  });
+  res.json({ agent });
+});
+
+app.delete('/api/agents/:id', requireAuth, (req: AuthedRequest, res) => {
+  const existing = getAgentById(String(req.params.id));
+  if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+    res.status(404).json({ error: 'Agent not found' });
+    return;
+  }
+  res.json({ ok: deleteAgent(existing.id) });
+});
+
+app.post(
+  '/api/agents/:id/files',
+  requireAuth,
+  express.raw({ type: ['application/octet-stream', '*/*'], limit: '205mb' }),
+  (req: AuthedRequest, res) => {
+    const existing = getAgentById(String(req.params.id));
+    if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+      res.status(404).json({ error: 'Agent not found' });
+      return;
+    }
+    const maxBytes = getSiteSettings().maxUploadSizeMb * 1024 * 1024;
+    const payload = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (payload.length > maxBytes) {
+      res.status(413).json({ error: `File exceeds maximum upload limit (${getSiteSettings().maxUploadSizeMb} MB)` });
+      return;
+    }
+    const filename = typeof req.query.filename === 'string' ? req.query.filename : 'file.txt';
+    try {
+      const file = saveAgentFile({
+        agentId: existing.id,
+        filename,
+        mimeType: detectMimeType(filename),
+        data: payload,
+      });
+      res.json({ file });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to upload agent file' });
+    }
+  }
+);
+
+app.delete('/api/agents/:id/files/:fileId', requireAuth, (req: AuthedRequest, res) => {
+  const existing = getAgentById(String(req.params.id));
+  if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+    res.status(404).json({ error: 'Agent not found' });
+    return;
+  }
+  res.json({ ok: deleteAgentFile(String(req.params.fileId), existing.id) });
+});
+
+// ---- User Custom MCP Servers, Credentials & OAuth ----
+app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
+  res.json({
+    servers: listUserMcpServers(req.user!.id, req.user!.role),
+    customMcpEnabled: getSiteSettings().customMcpEnabled,
+  });
+});
+
+app.put('/api/mcp/servers/:id/toggle', requireAuth, (req: AuthedRequest, res) => {
+  const serverId = String(req.params.id);
+  const server = getMcpServer(serverId, false);
+  if (!canUserAccessMcpServer(req.user!.role, server)) {
+    res.status(404).json({ error: 'MCP server not found' });
+    return;
+  }
+  const enabled = Boolean(req.body?.enabled);
+  upsertUserMcpCredential({
+    userId: req.user!.id,
+    serverId,
+    disabled: !enabled,
+  });
+  res.json({ ok: true, servers: listUserMcpServers(req.user!.id, req.user!.role) });
+});
+
+app.post('/api/mcp/servers/:id/credentials', requireAuth, (req: AuthedRequest, res) => {
+  const serverId = String(req.params.id);
+  const server = getMcpServer(serverId, false);
+  if (!canUserAccessMcpServer(req.user!.role, server)) {
+    res.status(404).json({ error: 'MCP server not found' });
+    return;
+  }
+  if (server!.authMode !== 'user_credentials') {
+    res.status(400).json({ error: 'This MCP server does not use per-user credential setup.' });
+    return;
+  }
+  const values =
+    req.body?.values && typeof req.body.values === 'object'
+      ? Object.fromEntries(
+          Object.entries(req.body.values as Record<string, unknown>)
+            .filter(([, v]) => typeof v === 'string' && v.trim().length > 0)
+            .map(([k, v]) => [k, String(v).trim()])
+        )
+      : {};
+  if (Object.keys(values).length === 0) {
+    res.status(400).json({ error: 'At least one credential value is required.' });
+    return;
+  }
+  const label =
+    typeof req.body?.accountLabel === 'string' && req.body.accountLabel.trim()
+      ? req.body.accountLabel.trim()
+      : 'Configured';
+  upsertUserMcpCredential({
+    userId: req.user!.id,
+    serverId,
+    creds: { values, accountLabel: label },
+    status: 'connected',
+    accountLabel: label,
+    disabled: false,
+  });
+  res.json({ ok: true, servers: listUserMcpServers(req.user!.id, req.user!.role) });
+});
+
+app.delete('/api/mcp/servers/:id/credentials', requireAuth, (req: AuthedRequest, res) => {
+  const serverId = String(req.params.id);
+  deleteUserMcpCredential(req.user!.id, serverId);
+  res.json({ ok: true, servers: listUserMcpServers(req.user!.id, req.user!.role) });
+});
+
+app.post('/api/mcp/servers/:id/oauth/start', requireAuth, async (req: AuthedRequest, res) => {
+  const serverId = String(req.params.id);
+  const settings = getSiteSettings();
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${PORT}`;
+  const fallbackOrigin = `${Array.isArray(proto) ? proto[0] : String(proto).split(',')[0].trim()}://${Array.isArray(host) ? host[0] : host}`;
+  const publicOrigin = (settings.publicBaseUrl || fallbackOrigin).replace(/\/+$/, '');
+  try {
+    const flow = await startMcpOAuthFlow({
+      serverId,
+      userId: req.user!.id,
+      userRole: req.user!.role,
+      publicOrigin,
+    });
+    res.json({ flow });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to start OAuth sign-in' });
+  }
+});
+
+app.get('/api/mcp/oauth/flows/:flowId', requireAuth, (req: AuthedRequest, res) => {
+  const flow = getMcpOAuthFlowForUser(String(req.params.flowId), req.user!.id);
+  if (!flow) {
+    res.status(404).json({ error: 'OAuth flow not found or expired' });
+    return;
+  }
+  res.json({ flow });
+});
+
+app.post('/api/mcp/oauth/flows/:flowId/complete', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const flow = await completeMcpOAuthFlow({
+      flowId: String(req.params.flowId),
+      code: typeof req.body?.code === 'string' ? req.body.code : undefined,
+      callbackUrl: typeof req.body?.callbackUrl === 'string' ? req.body.callbackUrl : undefined,
+      expectedUserId: req.user!.id,
+    });
+    res.json({ flow, servers: listUserMcpServers(req.user!.id, req.user!.role) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to complete OAuth sign-in' });
+  }
+});
+
+app.get('/api/mcp/oauth/callback', async (req: AuthedRequest, res) => {
+  const user = authenticateCookieHeader(req.headers.cookie);
+  const state = typeof req.query.state === 'string' ? req.query.state : '';
+  const code = typeof req.query.code === 'string' ? req.query.code : '';
+  const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
+
+  if (!user) {
+    res.status(401).type('html').send(`<!doctype html><html><body style="font-family:system-ui;background:#0f1115;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;padding:24px"><div style="max-width:460px;border:1px solid #27272a;border-radius:16px;padding:24px;background:#18181b"><h2 style="margin:0 0 8px">Session Check Required</h2><p style="color:#a1a1aa;font-size:14px">Copy this browser address URL and paste it into the Ensemble MCP OAuth dialog to complete connection safely.</p></div></body></html>`);
+    return;
+  }
+
+  try {
+    const flow = await completeMcpOAuthFlow({
+      state,
+      code,
+      errorParam,
+      expectedUserId: user.id,
+    });
+    res.type('html').send(`<!doctype html><html><body style="font-family:system-ui;background:#0f1115;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;padding:24px"><div style="max-width:460px;border:1px solid #27272a;border-radius:16px;padding:24px;background:#18181b"><h2 style="margin:0 0 8px;color:#34d399">Connected to ${flow.serverName.replace(/[<>&"]/g, '')}</h2><p style="color:#a1a1aa;font-size:14px">You can close this tab and return to Ensemble.</p><script>setTimeout(()=>window.close(),1200)</script></div></body></html>`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'OAuth error';
+    res.status(400).type('html').send(`<!doctype html><html><body style="font-family:system-ui;background:#0f1115;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;padding:24px"><div style="max-width:460px;border:1px solid #7f1d1d;border-radius:16px;padding:24px;background:#18181b"><h2 style="margin:0 0 8px;color:#fb7185">OAuth Sign-In Failed</h2><p style="color:#fca5a5;font-size:14px">${msg.replace(/[<>&"]/g, '')}</p></div></body></html>`);
+  }
+});
+
 // ---- Admin Panel Endpoints ----
 app.get('/api/admin/settings', requireAuth, requireAdmin, (_req, res) => {
   res.json({ settings: getSiteSettings() });
@@ -1118,6 +1487,33 @@ app.post('/api/admin/models', requireAuth, requireAdmin, (req, res) => {
   res.json({ model: saved });
 });
 
+app.patch('/api/admin/models/bulk', requireAuth, requireAdmin, (req, res) => {
+  const modelIds = Array.isArray(req.body?.modelIds)
+    ? req.body.modelIds.filter((id: unknown): id is string => typeof id === 'string')
+    : [];
+  if (modelIds.length === 0) {
+    res.status(400).json({ error: 'modelIds array is required' });
+    return;
+  }
+  if (req.body?.delete === true) {
+    const deleted = bulkDeleteModels(modelIds);
+    res.json({ deleted, models: [] });
+    return;
+  }
+  const patch = req.body?.patch && typeof req.body.patch === 'object' ? req.body.patch : {};
+  const updated = bulkUpdateModels(modelIds, {
+    iconKey: patch.iconKey,
+    providerGroup: patch.providerGroup,
+    accessScope: patch.accessScope,
+    systemPrompt: patch.systemPrompt,
+    temperature: patch.temperature,
+    accountId: patch.accountId,
+    thinkingLevels: patch.thinkingLevels,
+    defaultThinkingLevel: patch.defaultThinkingLevel,
+  });
+  res.json({ models: updated });
+});
+
 app.put('/api/admin/models/:id', requireAuth, requireAdmin, (req, res) => {
   const existing = getModelEntry(String(req.params.id));
   if (!existing) {
@@ -1161,17 +1557,333 @@ app.delete('/api/admin/forwards/:id', requireAuth, requireAdmin, (req, res) => {
 });
 
 app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
-  res.json({ users: listUsers() });
+  res.json({ users: listAdminUsers() });
 });
 
-app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
-  const role = req.body?.role === 'admin' ? 'admin' : 'user';
-  const updated = updateUserRole(String(req.params.id), role);
-  if (!updated) {
+app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const userId = String(req.params.id);
+  const existing = getUserById(userId);
+  if (!existing) {
     res.status(404).json({ error: 'User not found' });
     return;
   }
-  res.json({ user: updated });
+
+  let nextUser = existing;
+
+  if (req.body?.role === 'admin' || req.body?.role === 'user') {
+    if (existing.role === 'admin' && req.body.role === 'user' && countAdmins() <= 1) {
+      res.status(400).json({ error: 'Cannot demote the last remaining administrator.' });
+      return;
+    }
+    nextUser = updateUserRole(userId, req.body.role) || nextUser;
+  }
+
+  if (typeof req.body?.email === 'string') {
+    const email = req.body.email.trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    const conflict = getUserByEmailOrUsername(email);
+    if (conflict && conflict.id !== userId) {
+      res.status(409).json({ error: 'Another account is already using that email address.' });
+      return;
+    }
+    nextUser = updateUserEmail(userId, email) || nextUser;
+  }
+
+  let passwordReset = false;
+  if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length > 0) {
+    if (req.body.newPassword.length < 6) {
+      res.status(400).json({ error: 'New password must be at least 6 characters.' });
+      return;
+    }
+    updateUserPassword(userId, hashPassword(req.body.newPassword));
+    passwordReset = true;
+  }
+
+  const summary = listAdminUsers().find((u) => u.id === userId) || nextUser;
+  res.json({ user: summary, passwordReset });
+});
+
+app.get('/api/admin/users/:id/chats', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const targetUser = getUserById(userId);
+  if (!targetUser) {
+    res.status(404).json({ error: 'User not found' });
+    return;
+  }
+  const chats = listUserConversations(userId).map((conv) => ({
+    ...conv,
+    isRunning: isConversationRunning(conv.id),
+    diskUsageBytes: calculateDirBytesSafe(getUserWorkspaceDir(userId, conv.id)),
+  }));
+  res.json({ user: targetUser, chats });
+});
+
+app.get('/api/admin/users/:id/chats/:convId/messages', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  const conv = getUserConversation(convId, userId);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  const messages = listUserMessages(convId, userId);
+  const artifacts = listConversationArtifacts(convId, userId);
+  res.json({ conversation: conv, messages, artifacts });
+});
+
+app.delete('/api/admin/users/:id/chats/:convId', requireAuth, requireAdmin, async (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  const conv = getUserConversation(convId, userId);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  await promptQueue.stop(conv.id);
+  promptQueue.clearConversation(conv.id);
+  await acpManager.destroyConversationContainer(conv.id);
+  cancelApiTurn(conv.id);
+  deleteUserConversation(conv.id, userId);
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/users/:id/chats/:convId/files', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  if (!getUserConversation(convId, userId)) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  try {
+    const dirPath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json(listWorkspaceDirectory(userId, convId, dirPath));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to list files' });
+  }
+});
+
+app.get('/api/admin/users/:id/chats/:convId/files/content', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  if (!getUserConversation(convId, userId)) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json({ file: readWorkspaceFileContent(userId, convId, filePath) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to read file' });
+  }
+});
+
+app.get('/api/admin/users/:id/chats/:convId/files/download', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  if (!getUserConversation(convId, userId)) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    const { hostPath, name } = resolveWorkspaceDownloadFile(userId, convId, filePath);
+    res.download(hostPath, name);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Download failed' });
+  }
+});
+
+app.delete('/api/admin/users/:id/chats/:convId/files', requireAuth, requireAdmin, (req, res) => {
+  const userId = String(req.params.id);
+  const convId = String(req.params.convId);
+  if (!getUserConversation(convId, userId)) {
+    res.status(404).json({ error: 'Conversation not found for this user' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    deleteWorkspaceEntry(userId, convId, filePath);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Delete failed' });
+  }
+});
+
+// ---- Admin Custom MCP Servers & Global Agents ----
+app.get('/api/admin/mcp/servers', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ servers: listAllMcpServers(false) });
+});
+
+app.post('/api/admin/mcp/servers', requireAuth, requireAdmin, (req, res) => {
+  const body = req.body ?? {};
+  if (typeof body.name !== 'string' || !body.name.trim()) {
+    res.status(400).json({ error: 'name is required' });
+    return;
+  }
+  const server = upsertMcpServer(body);
+  res.json({ server });
+});
+
+app.put('/api/admin/mcp/servers/:id', requireAuth, requireAdmin, (req, res) => {
+  const id = String(req.params.id);
+  const existing = getMcpServer(id, false);
+  if (!existing) {
+    res.status(404).json({ error: 'MCP server not found' });
+    return;
+  }
+  const server = upsertMcpServer({
+    ...existing,
+    ...req.body,
+    id,
+    name: req.body?.name ?? existing.name,
+  });
+  res.json({ server });
+});
+
+app.delete('/api/admin/mcp/servers/:id', requireAuth, requireAdmin, (req, res) => {
+  res.json({ ok: deleteMcpServer(String(req.params.id)) });
+});
+
+app.post('/api/admin/mcp/servers/:id/test', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  const id = String(req.params.id);
+  const existing = getMcpServer(id, false);
+  if (!existing) {
+    res.status(404).json({ error: 'MCP server not found' });
+    return;
+  }
+  const result = await probeMcpServer(id, req.user!.id);
+  res.json({ ...result, server: getMcpServer(id, false) });
+});
+
+app.get('/api/admin/agents', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ agents: listGlobalAgents() });
+});
+
+app.post('/api/admin/agents', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const baseModelId = typeof body.baseModelId === 'string' ? body.baseModelId.trim() : '';
+  if (!name || !baseModelId) {
+    res.status(400).json({ error: 'name and baseModelId are required' });
+    return;
+  }
+  const baseModel = getModelEntry(baseModelId);
+  if (!baseModel) {
+    res.status(404).json({ error: 'Base model not found' });
+    return;
+  }
+  const agent = upsertAgent({
+    ownerUserId: req.user!.id,
+    isGlobal: true,
+    accessScope: body.accessScope ?? 'all',
+    name,
+    description: typeof body.description === 'string' ? body.description : '',
+    iconKey: body.iconKey || 'agent',
+    providerGroup: typeof body.providerGroup === 'string' ? body.providerGroup : null,
+    baseModelId,
+    systemPrompt: typeof body.systemPrompt === 'string' ? body.systemPrompt : '',
+    temperature:
+      typeof body.temperature === 'number' && Number.isFinite(body.temperature)
+        ? body.temperature
+        : null,
+    defaultThinkingLevel: body.defaultThinkingLevel || null,
+    enabledTools: body.enabledTools,
+    enabled: body.enabled !== false,
+  });
+  res.json({ agent });
+});
+
+app.put('/api/admin/agents/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const id = String(req.params.id);
+  const existing = getAgentById(id);
+  if (!existing || !existing.isGlobal) {
+    res.status(404).json({ error: 'Global agent not found' });
+    return;
+  }
+  const body = req.body ?? {};
+  const nextBaseId = typeof body.baseModelId === 'string' ? body.baseModelId.trim() : existing.baseModelId;
+  if (!getModelEntry(nextBaseId)) {
+    res.status(404).json({ error: 'Base model not found' });
+    return;
+  }
+  const agent = upsertAgent({
+    id: existing.id,
+    ownerUserId: existing.ownerUserId,
+    isGlobal: true,
+    accessScope: body.accessScope ?? existing.accessScope,
+    name: typeof body.name === 'string' ? body.name.trim() || existing.name : existing.name,
+    description: typeof body.description === 'string' ? body.description : existing.description,
+    iconKey: body.iconKey ?? existing.iconKey,
+    providerGroup: body.providerGroup !== undefined ? body.providerGroup : existing.providerGroup,
+    baseModelId: nextBaseId,
+    systemPrompt: typeof body.systemPrompt === 'string' ? body.systemPrompt : existing.systemPrompt,
+    temperature:
+      body.temperature !== undefined
+        ? typeof body.temperature === 'number' && Number.isFinite(body.temperature)
+          ? body.temperature
+          : null
+        : existing.temperature,
+    defaultThinkingLevel:
+      body.defaultThinkingLevel !== undefined
+        ? body.defaultThinkingLevel
+        : existing.defaultThinkingLevel,
+    enabledTools: body.enabledTools ?? existing.enabledTools,
+    enabled: body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled,
+  });
+  res.json({ agent });
+});
+
+app.delete('/api/admin/agents/:id', requireAuth, requireAdmin, (req, res) => {
+  const existing = getAgentById(String(req.params.id));
+  if (!existing || !existing.isGlobal) {
+    res.status(404).json({ error: 'Global agent not found' });
+    return;
+  }
+  res.json({ ok: deleteAgent(existing.id) });
+});
+
+app.post(
+  '/api/admin/agents/:id/files',
+  requireAuth,
+  requireAdmin,
+  express.raw({ type: ['application/octet-stream', '*/*'], limit: '205mb' }),
+  (req, res) => {
+    const existing = getAgentById(String(req.params.id));
+    if (!existing || !existing.isGlobal) {
+      res.status(404).json({ error: 'Global agent not found' });
+      return;
+    }
+    const maxBytes = getSiteSettings().maxUploadSizeMb * 1024 * 1024;
+    const payload = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (payload.length > maxBytes) {
+      res.status(413).json({ error: `File exceeds maximum upload limit (${getSiteSettings().maxUploadSizeMb} MB)` });
+      return;
+    }
+    const filename = typeof req.query.filename === 'string' ? req.query.filename : 'file.txt';
+    try {
+      const file = saveAgentFile({
+        agentId: existing.id,
+        filename,
+        mimeType: detectMimeType(filename),
+        data: payload,
+      });
+      res.json({ file });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to upload agent file' });
+    }
+  }
+);
+
+app.delete('/api/admin/agents/:id/files/:fileId', requireAuth, requireAdmin, (req, res) => {
+  const existing = getAgentById(String(req.params.id));
+  if (!existing || !existing.isGlobal) {
+    res.status(404).json({ error: 'Global agent not found' });
+    return;
+  }
+  res.json({ ok: deleteAgentFile(String(req.params.fileId), existing.id) });
 });
 
 // ---- Built-in Scoped Ensemble MCP Endpoint (HTTP Streamable JSON-RPC) ----
@@ -1179,6 +1891,10 @@ app.all('/api/mcp/ensemble', (req, res) => {
   void handleEnsembleMcpHttp(req, res, broadcast, (convId, artifactId) =>
     acpManager.attachArtifactToActiveTurn(convId, artifactId)
   );
+});
+
+app.all('/api/mcp/custom/:serverId', (req, res) => {
+  void handleCustomMcpHttp(req, res);
 });
 
 // ---- Reverse Proxy for Container Port Forwarding ----
@@ -1269,6 +1985,158 @@ server.on('upgrade', (req, socket, head) => {
   socket.destroy();
 });
 
+async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
+  const conv = getUserConversation(item.conversationId, item.userId);
+  if (!conv) return;
+
+  const userRecord = getUserById(item.userId);
+  const userRole = userRecord?.role ?? 'user';
+  const resolved = resolveModelOrAgentForUser(
+    item.modelEntryId || conv.modelEntryId,
+    item.userId,
+    userRole
+  );
+  if (!resolved) {
+    broadcast(conv.id, {
+      type: 'turn_complete',
+      conversationId: conv.id,
+      messageId: '',
+      error: 'Selected model is currently unavailable or restricted for your account.',
+    });
+    return;
+  }
+  const { modelEntry, provider, agent } = resolved;
+  const selectedEntryId = agent ? agent.id : modelEntry.id;
+
+  const permissionPolicy = item.permissionPolicy || conv.permissionPolicy || 'ask';
+  const thinkingLevel =
+    item.thinkingLevel !== undefined
+      ? item.thinkingLevel
+      : conv.thinkingLevel ?? modelEntry.defaultThinkingLevel ?? null;
+  const existingMessages = listUserMessages(conv.id, item.userId);
+  const shouldUpdateTitle = existingMessages.length === 0 || conv.title === 'New chat';
+  const autoTitle = shouldUpdateTitle
+    ? item.content.trim().replace(/\s+/g, ' ').slice(0, 52) || 'New chat'
+    : conv.title;
+
+  const updatedConv = updateConversation(conv.id, item.userId, {
+    title: autoTitle,
+    modelEntryId: selectedEntryId,
+    permissionPolicy,
+    thinkingLevel,
+  });
+  if (updatedConv) {
+    broadcast(conv.id, { type: 'conversation_updated', conversation: updatedConv });
+  }
+
+  const now = Date.now();
+  const userMsg: ChatMessage = {
+    id: `msg_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    conversationId: conv.id,
+    userId: item.userId,
+    role: 'user',
+    content: item.content,
+    modelEntryId: selectedEntryId,
+    modelDisplayName: modelEntry.displayName,
+    createdAt: now,
+  };
+  saveMessage(userMsg);
+  broadcast(conv.id, { type: 'message_created', message: userMsg });
+
+  const assistantMsg: ChatMessage = {
+    id: `msg_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
+    conversationId: conv.id,
+    userId: item.userId,
+    role: 'assistant',
+    content: '',
+    thought: '',
+    toolCalls: [],
+    plan: [],
+    permissions: [],
+    trace: [],
+    modelEntryId: selectedEntryId,
+    modelDisplayName: modelEntry.displayName,
+    isStreaming: true,
+    createdAt: now + 1,
+  };
+  saveMessage(assistantMsg);
+  broadcast(conv.id, { type: 'message_created', message: assistantMsg });
+
+  const triggerTitleGeneration = () => {
+    if (!shouldUpdateTitle || assistantMsg.error || !assistantMsg.content.trim()) return;
+    void maybeGenerateConversationTitle({
+      conversationId: conv.id,
+      userId: item.userId,
+      expectedProvisionalTitle: autoTitle,
+      chatProvider: provider,
+      chatModelEntry: modelEntry,
+      userText: item.content,
+      assistantText: assistantMsg.content,
+      broadcast,
+    });
+  };
+
+  if (provider.kind === 'acp') {
+    try {
+      await acpManager.runPrompt({
+        conversationId: conv.id,
+        userId: item.userId,
+        userRole,
+        provider,
+        modelEntry,
+        agent,
+        permissionPolicy,
+        thinkingLevel,
+        promptText: item.content,
+        assistantMessage: assistantMsg,
+      });
+      triggerTitleGeneration();
+    } catch (err) {
+      assistantMsg.error = err instanceof Error ? err.message : String(err);
+      assistantMsg.isStreaming = false;
+      saveMessage(assistantMsg);
+      broadcast(conv.id, {
+        type: 'turn_complete',
+        conversationId: conv.id,
+        messageId: assistantMsg.id,
+        error: assistantMsg.error,
+      });
+    }
+  } else {
+    await runDirectApiTurn({
+      conversationId: conv.id,
+      userId: item.userId,
+      userRole,
+      provider,
+      modelEntry,
+      agent,
+      thinkingLevel,
+      assistantMessage: assistantMsg,
+      broadcast,
+      userBroadcast: broadcastUser,
+    });
+    triggerTitleGeneration();
+  }
+}
+
+const promptQueue = new PromptQueueCoordinator({
+  runTurn: (item) => executePromptTurn(item),
+  cancelActiveTurn: async (conversationId, forceReset) => {
+    cancelApiTurn(conversationId);
+    await acpManager.cancelTurn(conversationId);
+    if (forceReset) {
+      await acpManager.closeActiveAcpProcess(conversationId);
+    }
+  },
+  onQueueUpdated: (conversationId, queue) => {
+    broadcast(conversationId, {
+      type: 'queue_updated',
+      conversationId,
+      queue,
+    });
+  },
+});
+
 wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' }, wsOrigin?: string | null) => {
   const clientState: WsClientState = {
     userId: user.id,
@@ -1313,6 +2181,13 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       if (liveMsg) {
         ws.send(JSON.stringify({ type: 'message_snapshot', message: liveMsg } satisfies WsServerMessage));
       }
+      ws.send(
+        JSON.stringify({
+          type: 'queue_updated',
+          conversationId: conv.id,
+          queue: promptQueue.getQueue(conv.id),
+        } satisfies WsServerMessage)
+      );
       return;
     }
 
@@ -1326,8 +2201,21 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
     if (msg.type === 'cancel_turn') {
       const conv = getUserConversation(msg.conversationId, clientState.userId);
       if (!conv) return;
-      await acpManager.cancelTurn(conv.id);
-      cancelApiTurn(conv.id);
+      await promptQueue.stop(conv.id);
+      return;
+    }
+
+    if (msg.type === 'cancel_queued_prompt') {
+      const conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) return;
+      promptQueue.cancelQueued(conv.id, msg.queueId);
+      return;
+    }
+
+    if (msg.type === 'run_queued_prompt') {
+      const conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) return;
+      await promptQueue.runQueuedNow(conv.id, msg.queueId, msg.deliveryMode || 'steer');
       return;
     }
 
@@ -1354,6 +2242,8 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
     if (msg.type === 'end_chat') {
       const conv = getUserConversation(msg.conversationId, clientState.userId);
       if (!conv) return;
+      await promptQueue.stop(conv.id);
+      promptQueue.clearConversation(conv.id);
       await acpManager.endChatSession(conv.id, clientState.userId);
       return;
     }
@@ -1371,122 +2261,35 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       clientState.conversations.add(conv.id);
       if (wsOrigin) setConversationOrigin(conv.id, wsOrigin);
 
-      const modelEntry = getModelEntry(msg.modelEntryId);
-      const provider = modelEntry ? getProvider(modelEntry.providerId) : null;
-      if (!modelEntry || !provider || !modelEntry.enabled || !provider.enabled) {
+      const resolved = resolveModelOrAgentForUser(
+        msg.modelEntryId,
+        clientState.userId,
+        clientState.role
+      );
+      if (!resolved) {
         ws.send(
           JSON.stringify({
             type: 'turn_complete',
             conversationId: conv.id,
             messageId: '',
-            error: 'Selected model is currently unavailable.',
+            error: 'Selected model is currently unavailable or restricted for your account.',
           } satisfies WsServerMessage)
         );
         return;
       }
 
-      const permissionPolicy = msg.permissionPolicy || conv.permissionPolicy || 'ask';
-      const thinkingLevel =
-        msg.thinkingLevel ?? conv.thinkingLevel ?? modelEntry.defaultThinkingLevel ?? null;
-      const existingMessages = listUserMessages(conv.id, clientState.userId);
-      const shouldUpdateTitle = existingMessages.length === 0 || conv.title === 'New chat';
-      const autoTitle = shouldUpdateTitle
-        ? msg.content.trim().replace(/\s+/g, ' ').slice(0, 52) || 'New chat'
-        : conv.title;
-
-      const updatedConv = updateConversation(conv.id, clientState.userId, {
-        title: autoTitle,
-        modelEntryId: modelEntry.id,
-        permissionPolicy,
-        thinkingLevel,
-      });
-      if (updatedConv) {
-        broadcast(conv.id, { type: 'conversation_updated', conversation: updatedConv });
-      }
-
-      const now = Date.now();
-      const userMsg: ChatMessage = {
-        id: `msg_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
-        conversationId: conv.id,
-        userId: clientState.userId,
-        role: 'user',
-        content: msg.content,
-        modelEntryId: modelEntry.id,
-        modelDisplayName: modelEntry.displayName,
-        createdAt: now,
-      };
-      saveMessage(userMsg);
-      broadcast(conv.id, { type: 'message_created', message: userMsg });
-
-      const assistantMsg: ChatMessage = {
-        id: `msg_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
-        conversationId: conv.id,
-        userId: clientState.userId,
-        role: 'assistant',
-        content: '',
-        thought: '',
-        toolCalls: [],
-        plan: [],
-        permissions: [],
-        trace: [],
-        modelEntryId: modelEntry.id,
-        modelDisplayName: modelEntry.displayName,
-        isStreaming: true,
-        createdAt: now + 1,
-      };
-      saveMessage(assistantMsg);
-      broadcast(conv.id, { type: 'message_created', message: assistantMsg });
-
-      const triggerTitleGeneration = () => {
-        if (!shouldUpdateTitle || assistantMsg.error || !assistantMsg.content.trim()) return;
-        void maybeGenerateConversationTitle({
-          conversationId: conv!.id,
-          userId: clientState.userId,
-          expectedProvisionalTitle: autoTitle,
-          chatProvider: provider,
-          chatModelEntry: modelEntry,
-          userText: msg.content,
-          assistantText: assistantMsg.content,
-          broadcast,
-        });
-      };
-
-      if (provider.kind === 'acp') {
-        acpManager
-          .runPrompt({
-            conversationId: conv.id,
-            userId: clientState.userId,
-            provider,
-            modelEntry,
-            permissionPolicy,
-            thinkingLevel,
-            promptText: msg.content,
-            assistantMessage: assistantMsg,
-          })
-          .then(triggerTitleGeneration)
-          .catch((err) => {
-            assistantMsg.error = err instanceof Error ? err.message : String(err);
-            assistantMsg.isStreaming = false;
-            saveMessage(assistantMsg);
-            broadcast(conv.id, {
-              type: 'turn_complete',
-              conversationId: conv.id,
-              messageId: assistantMsg.id,
-              error: assistantMsg.error,
-            });
-          });
-      } else {
-        runDirectApiTurn({
+      await promptQueue.submit(
+        {
           conversationId: conv.id,
           userId: clientState.userId,
-          provider,
-          modelEntry,
-          thinkingLevel,
-          assistantMessage: assistantMsg,
-          broadcast,
-          userBroadcast: broadcastUser,
-        }).then(triggerTitleGeneration);
-      }
+          content: msg.content,
+          modelEntryId: resolved.agent ? resolved.agent.id : resolved.modelEntry.id,
+          permissionPolicy: msg.permissionPolicy || conv.permissionPolicy || 'ask',
+          thinkingLevel:
+            msg.thinkingLevel ?? conv.thinkingLevel ?? resolved.modelEntry.defaultThinkingLevel ?? null,
+        },
+        msg.deliveryMode === 'queue' ? 'queue' : 'steer'
+      );
     }
   });
 

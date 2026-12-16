@@ -5,7 +5,12 @@ import { StringDecoder } from 'node:string_decoder';
 import type { WebSocket } from 'ws';
 import { buildSafeBaseProcessEnv } from './acp-auth.js';
 import { AcpManager, SANDBOX_GID, SANDBOX_UID, isDockerAvailable } from './acp-manager.js';
-import { getModelEntry, getProvider, getSiteSettings, getUserConversation, getUserWorkspaceDir } from './db.js';
+import {
+  getSiteSettings,
+  getUserConversation,
+  getUserWorkspaceDir,
+  resolveModelOrAgentForUser,
+} from './db.js';
 
 const PTY_BRIDGE_PY = String.raw`
 import base64, errno, fcntl, json, os, pty, select, signal, struct, sys, termios
@@ -165,10 +170,8 @@ export async function handleWorkspaceTerminalWs(
   const workspaceHostDir = getUserWorkspaceDir(user.id, conv.id);
 
   if (isDockerAvailable()) {
-    const modelEntry = getModelEntry(conv.modelEntryId);
-    const provider =
-      (modelEntry ? getProvider(modelEntry.providerId) : null) ||
-      getProvider('ensemble-sandbox');
+    const resolved = resolveModelOrAgentForUser(conv.modelEntryId, user.id, user.role);
+    const provider = resolved?.provider;
     if (provider) {
       try {
         const ensured = await acpManager.ensureChatContainer({

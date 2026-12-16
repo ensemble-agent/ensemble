@@ -7,6 +7,7 @@ export interface ThemedSelectOption<T extends string = string> {
   value: T;
   label: string;
   description?: string;
+  icon?: ReactNode;
 }
 
 interface ThemedSelectProps<T extends string = string> {
@@ -15,6 +16,7 @@ interface ThemedSelectProps<T extends string = string> {
   onChange: (value: T) => void;
   disabled?: boolean;
   variant?: 'pill' | 'field';
+  size?: 'sm' | 'md';
   placement?: 'top' | 'bottom';
   align?: 'left' | 'right';
   icon?: ReactNode;
@@ -38,6 +40,7 @@ export function ThemedSelect<T extends string = string>({
   onChange,
   disabled = false,
   variant = 'field',
+  size = 'md',
   placement = 'bottom',
   align = 'left',
   icon,
@@ -174,13 +177,16 @@ export function ThemedSelect<T extends string = string>({
                             : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/50'
                         }`}
                       >
-                        <div className="min-w-0">
-                          <div className="text-[13px] font-medium leading-snug">{opt.label}</div>
-                          {opt.description && (
-                            <div className="mt-0.5 text-[11.5px] leading-snug text-[var(--cgpt-text-muted)]">
-                              {opt.description}
-                            </div>
-                          )}
+                        <div className="flex min-w-0 items-start gap-2">
+                          {opt.icon && <span className="mt-0.5 shrink-0">{opt.icon}</span>}
+                          <div className="min-w-0">
+                            <div className="text-[13px] font-medium leading-snug">{opt.label}</div>
+                            {opt.description && (
+                              <div className="mt-0.5 text-[11.5px] leading-snug text-[var(--cgpt-text-muted)]">
+                                {opt.description}
+                              </div>
+                            )}
+                          </div>
                         </div>
                         {active && (
                           <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text)]" />
@@ -196,6 +202,15 @@ export function ThemedSelect<T extends string = string>({
         )
       : null;
 
+  const triggerClass =
+    variant === 'pill'
+      ? 'inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-3 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)] disabled:cursor-not-allowed disabled:opacity-50'
+      : size === 'sm'
+        ? 'flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-left text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface)] disabled:cursor-not-allowed disabled:opacity-60'
+        : 'flex h-9 w-full items-center justify-between gap-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/70 px-3 text-left text-[13px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface)] disabled:cursor-not-allowed disabled:opacity-60';
+
+  const triggerIcon = icon ?? selected?.icon;
+
   return (
     <div ref={rootRef} className={`relative ${variant === 'field' ? 'w-full' : 'inline-block'}`}>
       <button
@@ -205,14 +220,10 @@ export function ThemedSelect<T extends string = string>({
         aria-label={ariaLabel}
         aria-expanded={open}
         onClick={() => !disabled && setOpen((v) => !v)}
-        className={
-          variant === 'pill'
-            ? 'inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-3 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)] disabled:cursor-not-allowed disabled:opacity-50'
-            : 'flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/70 px-3 py-2.5 text-left text-[13px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface)] disabled:cursor-not-allowed disabled:opacity-60'
-        }
+        className={triggerClass}
       >
         <span className="flex min-w-0 items-center gap-1.5">
-          {icon}
+          {triggerIcon && <span className="shrink-0">{triggerIcon}</span>}
           <span className="truncate">{selected?.label}</span>
         </span>
         <ChevronDown

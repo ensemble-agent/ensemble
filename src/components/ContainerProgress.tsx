@@ -17,11 +17,11 @@ export function ContainerProgress({
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: -6, scale: 0.98 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={{ opacity: 0, y: -6, scale: 0.98 }}
+      initial={{ opacity: 0, scale: 0.985 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0, scale: 0.985 }}
       transition={{ type: 'spring', stiffness: 400, damping: 32 }}
-      className="mx-auto mb-3 w-full max-w-[48rem] rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/80 px-4 py-3 shadow-sm"
+      className="mx-auto w-full max-w-[48rem] rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/80 px-4 py-3 shadow-sm"
     >
       <div className="flex items-center gap-3.5">
         {/* Circular progress ring */}
@@ -57,7 +57,9 @@ export function ContainerProgress({
 
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2 text-[13px] font-medium text-[var(--cgpt-text)]">
-            <span className="truncate">{notice || progress?.label || 'Preparing workspace...'}</span>
+            <span className="line-clamp-2 sm:truncate">
+              {notice || progress?.label || 'Preparing workspace...'}
+            </span>
           </div>
           {/* Linear progress bar */}
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--cgpt-bg)]">

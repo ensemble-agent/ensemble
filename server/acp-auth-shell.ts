@@ -9,6 +9,7 @@ import {
   deriveDefaultShellCommand,
   resolveAccountHomeDir,
   resolveAuthShellEnv,
+  resolveProviderCommandForHost,
   syncAccountHomePermissions,
 } from './acp-auth.js';
 import { DATA_DIR, getProvider, getProviderAccount } from './db.js';
@@ -25,10 +26,20 @@ function sendJson(ws: WebSocket, payload: unknown): void {
 export function handleAdminAuthShellWs(req: IncomingMessage, ws: WebSocket): void {
   let accountId = '';
   let requestedCommand = '';
+  let requestedCols = 96;
+  let requestedRows = 24;
   try {
     const parsed = new URL(req.url || '/', 'http://127.0.0.1');
     accountId = parsed.searchParams.get('accountId')?.trim() || '';
     requestedCommand = parsed.searchParams.get('command')?.trim() || '';
+    const colsRaw = Number(parsed.searchParams.get('cols'));
+    const rowsRaw = Number(parsed.searchParams.get('rows'));
+    if (Number.isFinite(colsRaw) && colsRaw >= 40) {
+      requestedCols = Math.min(300, Math.floor(colsRaw));
+    }
+    if (Number.isFinite(rowsRaw) && rowsRaw >= 10) {
+      requestedRows = Math.min(120, Math.floor(rowsRaw));
+    }
   } catch {
     sendJson(ws, { type: 'error', message: 'Invalid auth shell URL parameters.' });
     ws.close(1008, 'Invalid URL');
@@ -58,9 +69,19 @@ export function handleAdminAuthShellWs(req: IncomingMessage, ws: WebSocket): voi
   const runnerPath = resolve(flowTmpDir, `shell_${token}.sh`);
   writeFileSync(urlFile, '');
 
-  const initCmd = requestedCommand || deriveDefaultShellCommand(provider);
+  let initCmd = requestedCommand || deriveDefaultShellCommand(provider);
+  if (initCmd.startsWith('/opt/acp-tools/')) {
+    try {
+      const hostCmd = resolveProviderCommandForHost(provider).command;
+      const firstSpace = initCmd.indexOf(' ');
+      initCmd = firstSpace >= 0 ? `${hostCmd}${initCmd.slice(firstSpace)}` : hostCmd;
+    } catch {
+      initCmd = deriveDefaultShellCommand(provider);
+    }
+  }
   const runnerScript = `#!/usr/bin/env bash
 cd "$ENSEMBLE_ACCOUNT_HOME" || exit 1
+stty cols "$ENSEMBLE_SHELL_COLS" rows "$ENSEMBLE_SHELL_ROWS" 2>/dev/null || true
 if [ -n "$ENSEMBLE_SHELL_INIT_CMD" ] && [ "$ENSEMBLE_SHELL_INIT_CMD" != "bash" ]; then
   printf '\\033[90m$ %s\\033[0m\\r\\n' "$ENSEMBLE_SHELL_INIT_CMD"
   eval "$ENSEMBLE_SHELL_INIT_CMD"
@@ -80,8 +101,10 @@ exec bash -i
   const env = resolveAuthShellEnv(provider, account, {
     TERM: 'xterm-256color',
     COLORTERM: 'truecolor',
-    LINES: '26',
-    COLUMNS: '100',
+    LINES: String(requestedRows),
+    COLUMNS: String(requestedCols),
+    ENSEMBLE_SHELL_ROWS: String(requestedRows),
+    ENSEMBLE_SHELL_COLS: String(requestedCols),
     ENSEMBLE_ACCOUNT_HOME: accountHome,
     ENSEMBLE_SHELL_INIT_CMD: initCmd,
     ENSEMBLE_AUTH_URL_FILE: urlFile,

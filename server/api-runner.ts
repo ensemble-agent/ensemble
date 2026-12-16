@@ -1,5 +1,22 @@
-import type { ChatMessage, MessageBlock, ModelEntry, ProviderConfig, ThinkingLevel, WsServerMessage } from '../shared/types.js';
+import type {
+  AgentConfig,
+  ChatMessage,
+  MessageBlock,
+  ModelEntry,
+  ProviderConfig,
+  ThinkingLevel,
+  ToolCallItem,
+  UserRole,
+  WsServerMessage,
+} from '../shared/types.js';
 import { getConversationInternal, listUserMessages, saveMessage } from './db.js';
+import { buildAgentContextAddon, syncAgentFilesToWorkspace } from './agent-runtime.js';
+import {
+  callCustomMcpToolDirect,
+  closeConversationMcpTransports,
+  listCustomMcpToolsForDirectApi,
+  resolveActiveCustomMcpServerIds,
+} from './custom-mcp.js';
 import {
   handleRateLimitAndRotate,
   isRateLimitError,
@@ -20,6 +37,37 @@ function appendBlock(message: ChatMessage, type: 'thought' | 'text', delta: stri
     });
   }
   message.blocks = blocks;
+}
+
+function appendToolCallBlock(message: ChatMessage, toolCall: ToolCallItem): void {
+  const existing = message.toolCalls ?? [];
+  const idx = existing.findIndex((t) => t.toolCallId === toolCall.toolCallId);
+  if (idx >= 0) {
+    existing[idx] = toolCall;
+  } else {
+    existing.push(toolCall);
+  }
+  message.toolCalls = existing;
+  const blocks: MessageBlock[] = message.blocks ? [...message.blocks] : [];
+  if (!blocks.some((b) => b.type === 'tool_call' && b.toolCallId === toolCall.toolCallId)) {
+    blocks.push({ id: `blk_tc_${toolCall.toolCallId}`, type: 'tool_call', toolCallId: toolCall.toolCallId });
+    message.blocks = blocks;
+  }
+}
+
+const WORKSPACE_VISIBILITY_GUIDANCE =
+  'Note: The only files the user can access, open, or see embedded in chat are inside the workspace directory (/workspace). If you create or save any file or image outside /workspace (such as /tmp), move or copy it into /workspace before referencing or embedding it.';
+
+function buildApiSystemPrompt(
+  modelSystemPrompt?: string | null,
+  agent?: AgentConfig | null
+): string {
+  const agentAddon = agent
+    ? buildAgentContextAddon({ agent, workspaceCwd: '/workspace' })
+    : '';
+  return [WORKSPACE_VISIBILITY_GUIDANCE, modelSystemPrompt?.trim() || '', agentAddon]
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
@@ -83,14 +131,17 @@ export function cancelApiTurn(conversationId: string): boolean {
 export async function runDirectApiTurn(params: {
   conversationId: string;
   userId: string;
+  userRole?: UserRole;
   provider: ProviderConfig;
   modelEntry: ModelEntry;
+  agent?: AgentConfig | null;
   thinkingLevel?: ThinkingLevel | null;
   assistantMessage: ChatMessage;
   broadcast: BroadcastFn;
   userBroadcast?: UserBroadcastFn;
 }): Promise<void> {
-  const { conversationId, userId, provider, modelEntry, assistantMessage, broadcast, userBroadcast } = params;
+  const { conversationId, userId, provider, modelEntry, agent, assistantMessage, broadcast, userBroadcast } = params;
+  const userRole: UserRole = params.userRole ?? 'user';
   const effectiveThinking =
     params.thinkingLevel ??
     getConversationInternal(conversationId)?.thinkingLevel ??
@@ -110,6 +161,24 @@ export async function runDirectApiTurn(params: {
     return;
   }
 
+  if (agent) {
+    syncAgentFilesToWorkspace({ agentId: agent.id, userId, conversationId });
+  }
+
+  const activeMcpServerIds = resolveActiveCustomMcpServerIds({
+    userId,
+    userRole,
+    explicitAgentServerIds: agent?.enabledTools.mcpServerIds ?? null,
+  });
+  const mcpTools =
+    activeMcpServerIds.length > 0
+      ? await listCustomMcpToolsForDirectApi({
+          conversationId,
+          userId,
+          serverIds: activeMcpServerIds,
+        })
+      : [];
+
   const history = listUserMessages(conversationId, userId).filter((m) => m.id !== assistantMessage.id);
   let account = selectActiveAccount(provider.id);
 
@@ -123,6 +192,8 @@ export async function runDirectApiTurn(params: {
 
     try {
       const apiKey = account?.apiKey ?? '';
+      const isOpenCodeEndpoint = /^https:\/\/([^/]+\.)?opencode\.ai(\/|$)/i.test(baseUrl);
+      const systemPromptText = buildApiSystemPrompt(modelEntry.systemPrompt, agent);
 
       if (provider.kind === 'anthropic') {
         const budgetByLevel: Record<string, number> = {
@@ -130,65 +201,159 @@ export async function runDirectApiTurn(params: {
           low: 2048,
           medium: 6144,
           high: 16384,
+          xhigh: 24576,
           max: 32768,
         };
         const thinkingBudget = effectiveThinking ? budgetByLevel[effectiveThinking] : undefined;
-        const res = await fetch(`${baseUrl}/v1/messages`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': apiKey,
-            'anthropic-version': '2023-06-01',
-          },
-          body: JSON.stringify({
-            model: modelEntry.rawModelId,
-            max_tokens: thinkingBudget ? Math.max(4096, thinkingBudget + 4096) : 4096,
-            stream: true,
-            system: modelEntry.systemPrompt || undefined,
-            temperature: thinkingBudget ? undefined : (modelEntry.temperature ?? undefined),
-            thinking: thinkingBudget ? { type: 'enabled', budget_tokens: thinkingBudget } : undefined,
-            messages: history.map((m) => ({ role: m.role, content: m.content })),
-          }),
-          signal: controller.signal,
-        });
-        if (!res.ok || !res.body) {
-          throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        };
+        if (isOpenCodeEndpoint) {
+          headers['x-opencode-session'] = conversationId;
         }
-        if (account) markAccountUsed(account);
+        const anthropicMessages: Array<Record<string, unknown>> = history.map((m) => ({
+          role: m.role,
+          content: m.content,
+        }));
+        const anthropicTools =
+          mcpTools.length > 0
+            ? mcpTools.map((t) => ({
+                name: t.fullName,
+                description: t.description,
+                input_schema: t.inputSchema,
+              }))
+            : undefined;
 
-        await readSseLines(res.body, (data) => {
-          if (data.type === 'content_block_delta' && data.delta?.type === 'thinking_delta' && data.delta.thinking) {
-            assistantMessage.thought = (assistantMessage.thought ?? '') + data.delta.thinking;
-            appendBlock(assistantMessage, 'thought', data.delta.thinking);
-            scheduleApiTurnSave(conversationId, false);
-            broadcast(conversationId, {
-              type: 'turn_delta',
-              conversationId,
-              messageId: assistantMessage.id,
-              deltaType: 'thought',
-              delta: data.delta.thinking,
-            });
+        for (let round = 0; round < 8; round++) {
+          const res = await fetch(`${baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: modelEntry.rawModelId,
+              max_tokens: thinkingBudget ? Math.max(4096, thinkingBudget + 4096) : 4096,
+              stream: true,
+              system: systemPromptText,
+              temperature: thinkingBudget ? undefined : (modelEntry.temperature ?? undefined),
+              thinking: thinkingBudget ? { type: 'enabled', budget_tokens: thinkingBudget } : undefined,
+              tools: anthropicTools,
+              messages: anthropicMessages,
+            }),
+            signal: controller.signal,
+          });
+          if (!res.ok || !res.body) {
+            throw new Error(`HTTP ${res.status}: ${await res.text()}`);
           }
-          if (data.type === 'content_block_delta' && data.delta?.type === 'text_delta' && data.delta.text) {
-            assistantMessage.content += data.delta.text;
-            appendBlock(assistantMessage, 'text', data.delta.text);
-            scheduleApiTurnSave(conversationId, false);
-            broadcast(conversationId, {
-              type: 'turn_delta',
-              conversationId,
-              messageId: assistantMessage.id,
-              deltaType: 'text',
-              delta: data.delta.text,
-            });
+          if (account) markAccountUsed(account);
+
+          let roundText = '';
+          const blockTools = new Map<number, { id: string; name: string; argumentsJson: string }>();
+          await readSseLines(res.body, (data) => {
+            if (data.type === 'content_block_start' && data.content_block?.type === 'tool_use') {
+              blockTools.set(Number(data.index ?? 0), {
+                id: String(data.content_block.id || `tc_${Date.now()}`),
+                name: String(data.content_block.name || ''),
+                argumentsJson: '',
+              });
+            } else if (data.type === 'content_block_delta') {
+              if (data.delta?.type === 'thinking_delta' && data.delta.thinking) {
+                assistantMessage.thought = (assistantMessage.thought ?? '') + data.delta.thinking;
+                appendBlock(assistantMessage, 'thought', data.delta.thinking);
+                scheduleApiTurnSave(conversationId, false);
+                broadcast(conversationId, {
+                  type: 'turn_delta',
+                  conversationId,
+                  messageId: assistantMessage.id,
+                  deltaType: 'thought',
+                  delta: data.delta.thinking,
+                });
+              } else if (data.delta?.type === 'text_delta' && data.delta.text) {
+                roundText += data.delta.text;
+                assistantMessage.content += data.delta.text;
+                appendBlock(assistantMessage, 'text', data.delta.text);
+                scheduleApiTurnSave(conversationId, false);
+                broadcast(conversationId, {
+                  type: 'turn_delta',
+                  conversationId,
+                  messageId: assistantMessage.id,
+                  deltaType: 'text',
+                  delta: data.delta.text,
+                });
+              } else if (data.delta?.type === 'input_json_delta' && data.delta.partial_json) {
+                const entry = blockTools.get(Number(data.index ?? 0));
+                if (entry) entry.argumentsJson += String(data.delta.partial_json);
+              }
+            }
+          });
+
+          const calls = Array.from(blockTools.values());
+          if (calls.length === 0) break;
+
+          const assistantBlocks: Array<Record<string, unknown>> = [];
+          if (roundText) assistantBlocks.push({ type: 'text', text: roundText });
+          for (const tc of calls) {
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              parsedArgs = JSON.parse(tc.argumentsJson || '{}') as Record<string, unknown>;
+            } catch {
+              parsedArgs = {};
+            }
+            assistantBlocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: parsedArgs });
           }
-        });
+          anthropicMessages.push({ role: 'assistant', content: assistantBlocks });
+
+          const resultBlocks: Array<Record<string, unknown>> = [];
+          for (const tc of calls) {
+            const matchedTool = mcpTools.find((t) => t.fullName === tc.name);
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              parsedArgs = JSON.parse(tc.argumentsJson || '{}') as Record<string, unknown>;
+            } catch {
+              parsedArgs = {};
+            }
+            const item: ToolCallItem = {
+              toolCallId: tc.id,
+              title: matchedTool ? `MCP: ${matchedTool.toolName}` : tc.name,
+              name: tc.name,
+              kind: 'execute',
+              status: 'in_progress',
+              rawInput: parsedArgs,
+            };
+            appendToolCallBlock(assistantMessage, item);
+            broadcast(conversationId, { type: 'tool_call_update', conversationId, messageId: assistantMessage.id, toolCall: item });
+
+            const out = matchedTool
+              ? await callCustomMcpToolDirect({
+                  serverId: matchedTool.serverId,
+                  conversationId,
+                  userId,
+                  toolName: matchedTool.toolName,
+                  args: parsedArgs,
+                })
+              : { isError: true, text: `Unknown tool: ${tc.name}` };
+
+            const doneItem: ToolCallItem = {
+              ...item,
+              status: out.isError ? 'failed' : 'completed',
+              rawOutput: out.text.slice(0, 1200),
+              content: [{ type: 'text', text: out.text.slice(0, 8000) }],
+            };
+            appendToolCallBlock(assistantMessage, doneItem);
+            scheduleApiTurnSave(conversationId, true);
+            broadcast(conversationId, { type: 'tool_call_update', conversationId, messageId: assistantMessage.id, toolCall: doneItem });
+            resultBlocks.push({ type: 'tool_result', tool_use_id: tc.id, content: out.text });
+          }
+          anthropicMessages.push({ role: 'user', content: resultBlocks });
+        }
       } else {
         const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+        if (isOpenCodeEndpoint) headers['x-opencode-session'] = conversationId;
 
-        const apiMessages = [
-          ...(modelEntry.systemPrompt ? [{ role: 'system', content: modelEntry.systemPrompt }] : []),
+        const apiMessages: Array<Record<string, unknown>> = [
+          { role: 'system', content: systemPromptText },
           ...history.map((m) => ({ role: m.role, content: m.content })),
         ];
 
@@ -199,50 +364,134 @@ export async function runDirectApiTurn(params: {
               : effectiveThinking
             : undefined;
 
-        const res = await fetch(url, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            model: modelEntry.rawModelId,
-            stream: true,
-            temperature: modelEntry.temperature ?? undefined,
-            reasoning_effort: reasoningEffort,
-            messages: apiMessages,
-          }),
-          signal: controller.signal,
-        });
-        if (!res.ok || !res.body) {
-          throw new Error(`HTTP ${res.status}: ${await res.text()}`);
-        }
-        if (account) markAccountUsed(account);
+        const openaiTools =
+          mcpTools.length > 0
+            ? mcpTools.map((t) => ({
+                type: 'function',
+                function: { name: t.fullName, description: t.description, parameters: t.inputSchema },
+              }))
+            : undefined;
 
-        await readSseLines(res.body, (data) => {
-          const delta = data.choices?.[0]?.delta;
-          if (delta?.reasoning_content) {
-            assistantMessage.thought = (assistantMessage.thought ?? '') + delta.reasoning_content;
-            appendBlock(assistantMessage, 'thought', delta.reasoning_content);
-            scheduleApiTurnSave(conversationId, false);
-            broadcast(conversationId, {
-              type: 'turn_delta',
-              conversationId,
-              messageId: assistantMessage.id,
-              deltaType: 'thought',
-              delta: delta.reasoning_content,
-            });
+        for (let round = 0; round < 8; round++) {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: modelEntry.rawModelId,
+              stream: true,
+              temperature: modelEntry.temperature ?? undefined,
+              reasoning_effort: reasoningEffort,
+              tools: openaiTools,
+              messages: apiMessages,
+            }),
+            signal: controller.signal,
+          });
+          if (!res.ok || !res.body) {
+            throw new Error(`HTTP ${res.status}: ${await res.text()}`);
           }
-          if (delta?.content) {
-            assistantMessage.content += delta.content;
-            appendBlock(assistantMessage, 'text', delta.content);
-            scheduleApiTurnSave(conversationId, false);
-            broadcast(conversationId, {
-              type: 'turn_delta',
-              conversationId,
-              messageId: assistantMessage.id,
-              deltaType: 'text',
-              delta: delta.content,
-            });
+          if (account) markAccountUsed(account);
+
+          let roundText = '';
+          const tcByIndex = new Map<number, { id: string; name: string; argumentsJson: string }>();
+          await readSseLines(res.body, (data) => {
+            const delta = data.choices?.[0]?.delta;
+            if (!delta) return;
+            if (delta.reasoning_content) {
+              assistantMessage.thought = (assistantMessage.thought ?? '') + delta.reasoning_content;
+              appendBlock(assistantMessage, 'thought', delta.reasoning_content);
+              scheduleApiTurnSave(conversationId, false);
+              broadcast(conversationId, {
+                type: 'turn_delta',
+                conversationId,
+                messageId: assistantMessage.id,
+                deltaType: 'thought',
+                delta: delta.reasoning_content,
+              });
+            }
+            if (delta.content) {
+              roundText += delta.content;
+              assistantMessage.content += delta.content;
+              appendBlock(assistantMessage, 'text', delta.content);
+              scheduleApiTurnSave(conversationId, false);
+              broadcast(conversationId, {
+                type: 'turn_delta',
+                conversationId,
+                messageId: assistantMessage.id,
+                deltaType: 'text',
+                delta: delta.content,
+              });
+            }
+            if (Array.isArray(delta.tool_calls)) {
+              for (const tc of delta.tool_calls) {
+                const idx = Number(tc.index ?? 0);
+                const existing = tcByIndex.get(idx) ?? {
+                  id: tc.id ? String(tc.id) : `tc_${Date.now()}_${idx}`,
+                  name: '',
+                  argumentsJson: '',
+                };
+                if (tc.id) existing.id = String(tc.id);
+                if (tc.function?.name) existing.name += String(tc.function.name);
+                if (tc.function?.arguments) existing.argumentsJson += String(tc.function.arguments);
+                tcByIndex.set(idx, existing);
+              }
+            }
+          });
+
+          const calls = Array.from(tcByIndex.values());
+          if (calls.length === 0) break;
+
+          apiMessages.push({
+            role: 'assistant',
+            content: roundText || null,
+            tool_calls: calls.map((tc) => ({
+              id: tc.id,
+              type: 'function',
+              function: { name: tc.name, arguments: tc.argumentsJson },
+            })),
+          });
+
+          for (const tc of calls) {
+            const matchedTool = mcpTools.find((t) => t.fullName === tc.name);
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              parsedArgs = JSON.parse(tc.argumentsJson || '{}') as Record<string, unknown>;
+            } catch {
+              parsedArgs = {};
+            }
+            const item: ToolCallItem = {
+              toolCallId: tc.id,
+              title: matchedTool ? `MCP: ${matchedTool.toolName}` : tc.name,
+              name: tc.name,
+              kind: 'execute',
+              status: 'in_progress',
+              rawInput: parsedArgs,
+            };
+            appendToolCallBlock(assistantMessage, item);
+            broadcast(conversationId, { type: 'tool_call_update', conversationId, messageId: assistantMessage.id, toolCall: item });
+
+            const out = matchedTool
+              ? await callCustomMcpToolDirect({
+                  serverId: matchedTool.serverId,
+                  conversationId,
+                  userId,
+                  toolName: matchedTool.toolName,
+                  args: parsedArgs,
+                })
+              : { isError: true, text: `Unknown tool: ${tc.name}` };
+
+            const doneItem: ToolCallItem = {
+              ...item,
+              status: out.isError ? 'failed' : 'completed',
+              rawOutput: out.text.slice(0, 1200),
+              content: [{ type: 'text', text: out.text.slice(0, 8000) }],
+            };
+            appendToolCallBlock(assistantMessage, doneItem);
+            scheduleApiTurnSave(conversationId, true);
+            broadcast(conversationId, { type: 'tool_call_update', conversationId, messageId: assistantMessage.id, toolCall: doneItem });
+
+            apiMessages.push({ role: 'tool', tool_call_id: tc.id, content: out.text });
           }
-        });
+        }
       }
 
       assistantMessage.stopReason = 'end_turn';
@@ -262,17 +511,28 @@ export async function runDirectApiTurn(params: {
       const errMsg = err instanceof Error ? err.message : String(err);
 
       if (!isAbort && account && isRateLimitError(errMsg)) {
-        const nextAcc = await handleRateLimitAndRotate(provider, account, errMsg, (notice) => {
-          broadcast(conversationId, {
-            type: 'session_state',
-            state: {
-              conversationId,
-              status: 'connecting',
-              containerStatus: 'none',
-              notice,
-            },
-          });
-        });
+        const nextAcc = await handleRateLimitAndRotate(
+          provider,
+          account,
+          errMsg,
+          (notice, progressPct) => {
+            broadcast(conversationId, {
+              type: 'session_state',
+              state: {
+                conversationId,
+                status: 'connecting',
+                containerStatus: 'none',
+                progress: {
+                  step: 'harness',
+                  progress: progressPct,
+                  label: notice,
+                },
+                notice,
+              },
+            });
+          },
+          modelEntry
+        );
         if (nextAcc) {
           account = nextAcc;
           continue;
@@ -294,6 +554,7 @@ export async function runDirectApiTurn(params: {
     }
     }
   } finally {
+    closeConversationMcpTransports(conversationId);
     const entry = activeApiTurns.get(conversationId);
     if (entry?.saveTimer) {
       clearTimeout(entry.saveTimer);

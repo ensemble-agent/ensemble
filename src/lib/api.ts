@@ -1,15 +1,27 @@
+import {
+  formatModelDisplayName,
+  inferModelIcon,
+} from '../../shared/model-providers';
 import type {
   AcpAuthAccountInfo,
   AcpAuthFlowState,
   AcpAuthMethodInfo,
   AcpAuthState,
   AcpRegistryAgent,
+  AdminUserSummary,
+  AgentConfig,
+  AgentFileInfo,
+  AgentToolsConfig,
   ArtifactItem,
   ArtifactType,
   ChatMessage,
   Conversation,
   DetectedContainerPort,
   ManagedContainerInfo,
+  McpOAuthFlowState,
+  McpServerConfig,
+  McpToolSummary,
+  ModelAccessScope,
   ModelEntry,
   ModelIconKey,
   PermissionPolicy,
@@ -19,6 +31,7 @@ import type {
   SessionRuntimeState,
   SiteSettings,
   ThinkingLevel,
+  UserMcpServerView,
   UserModelOption,
   UserPublic,
   UserRole,
@@ -50,6 +63,9 @@ export function fetchAuthStatus(): Promise<{
   workspaceExplorerEnabled: boolean;
   artifactsEnabled: boolean;
   maxUploadSizeMb: number;
+  modelPickerSplitByProvider: boolean;
+  customAgentsEnabled?: boolean;
+  customMcpEnabled?: boolean;
 }> {
   return apiFetch('/api/auth/status');
 }
@@ -79,10 +95,150 @@ export function logoutAccount(): Promise<{ ok: boolean }> {
   return apiFetch('/api/auth/logout', { method: 'POST' });
 }
 
-// ---- User Models & Conversations ----
-export async function fetchUserModels(): Promise<UserModelOption[]> {
-  const data = await apiFetch<{ models: UserModelOption[] }>('/api/models');
+// ---- User Models, Visibility, Agents & MCP Connections ----
+export async function fetchUserModels(includeHidden = false): Promise<UserModelOption[]> {
+  const qs = includeHidden ? '?includeHidden=1' : '';
+  const data = await apiFetch<{ models: UserModelOption[] }>(`/api/models${qs}`);
   return data.models;
+}
+
+export async function toggleUserHiddenModel(
+  entryId: string,
+  hidden: boolean
+): Promise<string[]> {
+  const data = await apiFetch<{ hiddenIds: string[] }>('/api/user/hidden-models/toggle', {
+    method: 'POST',
+    body: JSON.stringify({ entryId, hidden }),
+  });
+  return data.hiddenIds;
+}
+
+export async function saveUserHiddenModels(hiddenIds: string[]): Promise<string[]> {
+  const data = await apiFetch<{ hiddenIds: string[] }>('/api/user/hidden-models', {
+    method: 'PUT',
+    body: JSON.stringify({ hiddenIds }),
+  });
+  return data.hiddenIds;
+}
+
+export async function fetchUserAgents(): Promise<{
+  agents: AgentConfig[];
+  customAgentsEnabled: boolean;
+}> {
+  return apiFetch('/api/agents');
+}
+
+export async function saveUserAgent(input: {
+  id?: string;
+  name: string;
+  description?: string;
+  iconKey?: ModelIconKey;
+  baseModelId: string;
+  systemPrompt?: string;
+  temperature?: number | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
+  enabledTools?: AgentToolsConfig;
+  enabled?: boolean;
+}): Promise<AgentConfig> {
+  const url = input.id ? `/api/agents/${encodeURIComponent(input.id)}` : '/api/agents';
+  const method = input.id ? 'PUT' : 'POST';
+  const data = await apiFetch<{ agent: AgentConfig }>(url, {
+    method,
+    body: JSON.stringify(input),
+  });
+  return data.agent;
+}
+
+export function deleteUserAgent(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function uploadUserAgentFile(agentId: string, file: File): Promise<AgentFileInfo> {
+  const res = await fetch(
+    `/api/agents/${encodeURIComponent(agentId)}/files?filename=${encodeURIComponent(file.name)}`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    }
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Upload failed (${res.status})`);
+  }
+  const data = (await res.json()) as { file: AgentFileInfo };
+  return data.file;
+}
+
+export function deleteUserAgentFile(agentId: string, fileId: string): Promise<{ ok: boolean }> {
+  return apiFetch(
+    `/api/agents/${encodeURIComponent(agentId)}/files/${encodeURIComponent(fileId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function fetchUserMcpServers(): Promise<{
+  servers: UserMcpServerView[];
+  customMcpEnabled: boolean;
+}> {
+  return apiFetch('/api/mcp/servers');
+}
+
+export async function toggleUserMcpServer(
+  serverId: string,
+  enabled: boolean
+): Promise<UserMcpServerView[]> {
+  const data = await apiFetch<{ servers: UserMcpServerView[] }>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/toggle`,
+    { method: 'PUT', body: JSON.stringify({ enabled }) }
+  );
+  return data.servers;
+}
+
+export async function saveUserMcpCredentials(
+  serverId: string,
+  values: Record<string, string>,
+  accountLabel?: string
+): Promise<UserMcpServerView[]> {
+  const data = await apiFetch<{ servers: UserMcpServerView[] }>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/credentials`,
+    { method: 'POST', body: JSON.stringify({ values, accountLabel }) }
+  );
+  return data.servers;
+}
+
+export async function disconnectUserMcpServer(serverId: string): Promise<UserMcpServerView[]> {
+  const data = await apiFetch<{ servers: UserMcpServerView[] }>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/credentials`,
+    { method: 'DELETE' }
+  );
+  return data.servers;
+}
+
+export async function startUserMcpOAuth(serverId: string): Promise<McpOAuthFlowState> {
+  const data = await apiFetch<{ flow: McpOAuthFlowState }>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/oauth/start`,
+    { method: 'POST' }
+  );
+  return data.flow;
+}
+
+export async function pollUserMcpOAuth(flowId: string): Promise<McpOAuthFlowState> {
+  const data = await apiFetch<{ flow: McpOAuthFlowState }>(
+    `/api/mcp/oauth/flows/${encodeURIComponent(flowId)}`
+  );
+  return data.flow;
+}
+
+export async function completeUserMcpOAuth(
+  flowId: string,
+  payload: { code?: string; callbackUrl?: string }
+): Promise<{ flow: McpOAuthFlowState; servers: UserMcpServerView[] }> {
+  return apiFetch(`/api/mcp/oauth/flows/${encodeURIComponent(flowId)}/complete`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function fetchConversations(): Promise<Conversation[]> {
@@ -411,6 +567,34 @@ export function adminDeleteModel(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/admin/models/${id}`, { method: 'DELETE' });
 }
 
+export async function adminBulkUpdateModels(
+  modelIds: string[],
+  patch: {
+    iconKey?: ModelIconKey;
+    providerGroup?: string | null;
+    accessScope?: ModelAccessScope;
+    systemPrompt?: string | null;
+    temperature?: number | null;
+    accountId?: string | null;
+    thinkingLevels?: ThinkingLevel[] | null;
+    defaultThinkingLevel?: ThinkingLevel | null;
+  }
+): Promise<ModelEntry[]> {
+  const data = await apiFetch<{ models: ModelEntry[] }>('/api/admin/models/bulk', {
+    method: 'PATCH',
+    body: JSON.stringify({ modelIds, patch }),
+  });
+  return data.models;
+}
+
+export async function adminBulkDeleteModels(modelIds: string[]): Promise<number> {
+  const data = await apiFetch<{ deleted: number }>('/api/admin/models/bulk', {
+    method: 'PATCH',
+    body: JSON.stringify({ modelIds, delete: true }),
+  });
+  return data.deleted;
+}
+
 export async function adminFetchContainers(): Promise<ManagedContainerInfo[]> {
   const data = await apiFetch<{ containers: ManagedContainerInfo[] }>('/api/admin/containers');
   return data.containers;
@@ -433,17 +617,107 @@ export function adminDeleteForward(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/admin/forwards/${id}`, { method: 'DELETE' });
 }
 
-export async function adminFetchUsers(): Promise<UserPublic[]> {
-  const data = await apiFetch<{ users: UserPublic[] }>('/api/admin/users');
+export async function adminFetchUsers(): Promise<AdminUserSummary[]> {
+  const data = await apiFetch<{ users: AdminUserSummary[] }>('/api/admin/users');
   return data.users;
 }
 
-export async function adminUpdateUserRole(id: string, role: UserRole): Promise<UserPublic> {
-  const data = await apiFetch<{ user: UserPublic }>(`/api/admin/users/${id}`, {
+export async function adminUpdateUser(
+  id: string,
+  payload: { role?: UserRole; email?: string; newPassword?: string }
+): Promise<{ user: AdminUserSummary; passwordReset: boolean }> {
+  return apiFetch(`/api/admin/users/${encodeURIComponent(id)}`, {
     method: 'PATCH',
-    body: JSON.stringify({ role }),
+    body: JSON.stringify(payload),
   });
+}
+
+export async function adminUpdateUserRole(id: string, role: UserRole): Promise<AdminUserSummary> {
+  const data = await adminUpdateUser(id, { role });
   return data.user;
+}
+
+export interface AdminUserChatSummary extends Conversation {
+  diskUsageBytes: number;
+}
+
+export async function adminFetchUserChats(
+  userId: string
+): Promise<{ user: UserPublic; chats: AdminUserChatSummary[] }> {
+  return apiFetch(`/api/admin/users/${encodeURIComponent(userId)}/chats`);
+}
+
+export async function adminFetchUserChatMessages(
+  userId: string,
+  convId: string
+): Promise<{ conversation: Conversation; messages: ChatMessage[]; artifacts: ArtifactItem[] }> {
+  return apiFetch(
+    `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}/messages`
+  );
+}
+
+export async function adminDeleteUserChat(userId: string, convId: string): Promise<{ ok: boolean }> {
+  return apiFetch(
+    `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function adminFetchUserChatFiles(
+  userId: string,
+  convId: string,
+  dirPath = ''
+): Promise<{ path: string; entries: WorkspaceFileEntry[] }> {
+  return apiFetch(
+    `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}/files?path=${encodeURIComponent(
+      dirPath
+    )}`
+  );
+}
+
+export async function adminFetchUserChatFileContent(
+  userId: string,
+  convId: string,
+  filePath: string
+): Promise<{
+  file: {
+    path: string;
+    name: string;
+    size: number;
+    mimeType: string;
+    isBinary: boolean;
+    tooLarge: boolean;
+    content: string;
+  };
+}> {
+  return apiFetch(
+    `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}/files/content?path=${encodeURIComponent(
+      filePath
+    )}`
+  );
+}
+
+export async function adminDeleteUserChatFile(
+  userId: string,
+  convId: string,
+  filePath: string
+): Promise<{ ok: boolean }> {
+  return apiFetch(
+    `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}/files?path=${encodeURIComponent(
+      filePath
+    )}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function adminUserChatFileDownloadUrl(
+  userId: string,
+  convId: string,
+  filePath: string
+): string {
+  return `/api/admin/users/${encodeURIComponent(userId)}/chats/${encodeURIComponent(convId)}/files/download?path=${encodeURIComponent(
+    filePath
+  )}`;
 }
 
 // ---- Admin ACP Registry & Account Auth ----
@@ -546,28 +820,99 @@ export async function adminRelayAccountOAuthCallback(
   });
 }
 
-// Client preview helper mirroring server model-utils
+// ---- Admin Custom MCP Servers & Global Agents ----
+export async function adminFetchMcpServers(): Promise<McpServerConfig[]> {
+  const data = await apiFetch<{ servers: McpServerConfig[] }>('/api/admin/mcp/servers');
+  return data.servers;
+}
+
+export async function adminSaveMcpServer(
+  input: Partial<McpServerConfig> & { name: string }
+): Promise<McpServerConfig> {
+  const url = input.id
+    ? `/api/admin/mcp/servers/${encodeURIComponent(input.id)}`
+    : '/api/admin/mcp/servers';
+  const method = input.id ? 'PUT' : 'POST';
+  const data = await apiFetch<{ server: McpServerConfig }>(url, {
+    method,
+    body: JSON.stringify(input),
+  });
+  return data.server;
+}
+
+export function adminDeleteMcpServer(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/mcp/servers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export function adminTestMcpServer(
+  id: string
+): Promise<{ ok: boolean; tools: McpToolSummary[]; error?: string; server: McpServerConfig }> {
+  return apiFetch(`/api/admin/mcp/servers/${encodeURIComponent(id)}/test`, { method: 'POST' });
+}
+
+export async function adminFetchAgents(): Promise<AgentConfig[]> {
+  const data = await apiFetch<{ agents: AgentConfig[] }>('/api/admin/agents');
+  return data.agents;
+}
+
+export async function adminSaveAgent(input: {
+  id?: string;
+  name: string;
+  description?: string;
+  iconKey?: ModelIconKey;
+  providerGroup?: string | null;
+  accessScope?: ModelAccessScope;
+  baseModelId: string;
+  systemPrompt?: string;
+  temperature?: number | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
+  enabledTools?: AgentToolsConfig;
+  enabled?: boolean;
+}): Promise<AgentConfig> {
+  const url = input.id ? `/api/admin/agents/${encodeURIComponent(input.id)}` : '/api/admin/agents';
+  const method = input.id ? 'PUT' : 'POST';
+  const data = await apiFetch<{ agent: AgentConfig }>(url, {
+    method,
+    body: JSON.stringify(input),
+  });
+  return data.agent;
+}
+
+export function adminDeleteAgent(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function adminUploadAgentFile(agentId: string, file: File): Promise<AgentFileInfo> {
+  const res = await fetch(
+    `/api/admin/agents/${encodeURIComponent(agentId)}/files?filename=${encodeURIComponent(file.name)}`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    }
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Upload failed (${res.status})`);
+  }
+  const data = (await res.json()) as { file: AgentFileInfo };
+  return data.file;
+}
+
+export function adminDeleteAgentFile(agentId: string, fileId: string): Promise<{ ok: boolean }> {
+  return apiFetch(
+    `/api/admin/agents/${encodeURIComponent(agentId)}/files/${encodeURIComponent(fileId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+// Client preview helper mirroring shared model-providers
 export function previewFormattedModelName(rawModelId: string): string {
-  const cleaned = rawModelId.trim().replace(/^[^/]+\//, '').replace(/:/g, ' ');
-  if (!cleaned) return '';
-  return cleaned
-    .split(/[-_\s]+/)
-    .filter(Boolean)
-    .map((t) => t.charAt(0).toUpperCase() + t.slice(1))
-    .join(' ');
+  if (!rawModelId.trim()) return '';
+  return formatModelDisplayName(rawModelId);
 }
 
 export function previewModelIcon(rawModelId: string): ModelIconKey {
-  const s = rawModelId.toLowerCase();
-  if (s.includes('gemini') || s.includes('hydrogen') || s.includes('agy')) return 'gemini';
-  if (s.includes('claude') || s.includes('sonnet') || s.includes('opus') || s.includes('haiku')) return 'claude';
-  if (s.includes('codex')) return 'codex';
-  if (s.includes('gpt') || /\bo[134]\b/.test(s)) return 'openai';
-  if (s.includes('opencode')) return 'opencode';
-  if (s.includes('deepseek')) return 'deepseek';
-  if (s.includes('qwen')) return 'qwen';
-  if (s.includes('llama')) return 'llama';
-  if (s.includes('mistral')) return 'mistral';
-  if (s.includes('ensemble') || s.includes('sandbox')) return 'sandbox';
-  return 'spark';
+  return inferModelIcon(rawModelId);
 }

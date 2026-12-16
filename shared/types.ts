@@ -4,7 +4,7 @@ export type ApiFormat = 'openai-compatible' | 'anthropic' | 'gemini';
 
 export type PermissionPolicy = 'ask' | 'auto-read' | 'auto-all';
 
-export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'max';
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export type UserRole = 'admin' | 'user';
 
@@ -16,11 +16,23 @@ export type ModelIconKey =
   | 'opencode'
   | 'deepseek'
   | 'qwen'
+  | 'glm'
+  | 'grok'
+  | 'kimi'
+  | 'minimax'
   | 'llama'
   | 'mistral'
+  | 'cohere'
+  | 'perplexity'
+  | 'nvidia'
+  | 'phi'
+  | 'nova'
   | 'ensemble'
   | 'sandbox'
+  | 'agent'
   | 'spark';
+
+export type ModelAccessScope = 'all' | 'admin_only' | 'hidden';
 
 export interface UserPublic {
   id: string;
@@ -28,6 +40,15 @@ export interface UserPublic {
   email: string;
   role: UserRole;
   createdAt: number;
+}
+
+export interface AdminUserSummary extends UserPublic {
+  conversationCount: number;
+  messageCount: number;
+  containersRunning: number;
+  containersStopped: number;
+  diskUsageBytes: number;
+  lastActiveAt: number | null;
 }
 
 export interface SiteSettings {
@@ -47,8 +68,11 @@ export interface SiteSettings {
   artifactsEnabled: boolean;
   titleGenerationEnabled: boolean;
   titleGenerationModelId: string | null;
+  modelPickerSplitByProvider: boolean;
   rateLimitSwitchDelaySeconds: number;
   accountResetCheckMinutes: number;
+  customAgentsEnabled: boolean;
+  customMcpEnabled: boolean;
 }
 
 export interface ProviderConfig {
@@ -166,6 +190,7 @@ export interface ModelEntry {
   accountId?: string | null;
   displayName: string;
   iconKey: ModelIconKey;
+  providerGroup?: string | null;
   description?: string;
   systemPrompt?: string | null;
   temperature?: number | null;
@@ -173,18 +198,159 @@ export interface ModelEntry {
   defaultThinkingLevel?: ThinkingLevel | null;
   source: 'manual' | 'scanned';
   enabled: boolean;
+  accessScope: ModelAccessScope;
   createdAt: number;
   updatedAt: number;
 }
 
-/** Public model item returned to non-admin users (no harness details exposed). */
+/** Public model or agent item returned to users (no harness details exposed). */
 export interface UserModelOption {
   id: string;
   displayName: string;
   iconKey: ModelIconKey;
+  providerGroup?: string | null;
   description?: string;
   thinkingLevels?: ThinkingLevel[] | null;
   defaultThinkingLevel?: ThinkingLevel | null;
+  accessScope?: ModelAccessScope;
+  kind?: 'model' | 'agent';
+  agentId?: string;
+  baseModelId?: string;
+  isGlobalAgent?: boolean;
+  isHidden?: boolean;
+}
+
+export type McpServerTransport = 'http' | 'sse' | 'stdio';
+
+export type McpServerAuthMode = 'none' | 'pre_authenticated' | 'user_credentials' | 'user_oauth';
+
+export interface McpCredentialField {
+  key: string;
+  label: string;
+  target: 'bearer' | 'header' | 'env';
+  headerName?: string;
+  envName?: string;
+  secret?: boolean;
+  placeholder?: string;
+  required?: boolean;
+}
+
+export interface McpToolSummary {
+  name: string;
+  description?: string;
+}
+
+export interface McpOAuthConfigInput {
+  authorizationUrl?: string;
+  tokenUrl?: string;
+  clientId?: string;
+  clientSecret?: string;
+  scopes?: string;
+  usePkce?: boolean;
+  autoDiscover?: boolean;
+  hasClientSecret?: boolean;
+}
+
+export interface McpSharedSecretInput {
+  bearerToken?: string;
+  apiKey?: string;
+  headerName?: string;
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+  hasSecret?: boolean;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  description: string;
+  transport: McpServerTransport;
+  url?: string | null;
+  command?: string | null;
+  args?: string[];
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+  authMode: McpServerAuthMode;
+  credentialFields?: McpCredentialField[];
+  oauthConfig?: McpOAuthConfigInput | null;
+  sharedSecret?: McpSharedSecretInput | null;
+  accessScope: ModelAccessScope;
+  enabled: boolean;
+  defaultEnabled: boolean;
+  lastStatus?: 'unknown' | 'connected' | 'error';
+  lastError?: string | null;
+  lastTools?: McpToolSummary[];
+  connectedUsersCount?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UserMcpServerView {
+  id: string;
+  name: string;
+  description: string;
+  transport: McpServerTransport;
+  authMode: McpServerAuthMode;
+  credentialFields: McpCredentialField[];
+  defaultEnabled: boolean;
+  userStatus: 'ready_shared' | 'connected' | 'needs_setup' | 'expired' | 'error';
+  accountLabel?: string | null;
+  userDisabled?: boolean;
+  tools: McpToolSummary[];
+  lastError?: string | null;
+}
+
+export interface McpOAuthFlowState {
+  flowId: string;
+  serverId: string;
+  serverName: string;
+  userId: string;
+  phase: 'starting' | 'waiting_user' | 'completed' | 'failed';
+  authorizationUrl?: string | null;
+  message?: string | null;
+  error?: string | null;
+  expiresAt: number;
+}
+
+export interface AgentToolsConfig {
+  workspaceRead: boolean;
+  workspaceWrite: boolean;
+  terminal: boolean;
+  ports: boolean;
+  artifacts: boolean;
+  /** null = use user's default enabled custom MCP servers; array = explicit server IDs */
+  mcpServerIds: string[] | null;
+}
+
+export interface AgentFileInfo {
+  id: string;
+  agentId: string;
+  filename: string;
+  size: number;
+  mimeType: string;
+  createdAt: number;
+}
+
+export interface AgentConfig {
+  id: string;
+  ownerUserId: string;
+  isGlobal: boolean;
+  accessScope: ModelAccessScope;
+  name: string;
+  description: string;
+  iconKey: ModelIconKey;
+  providerGroup?: string | null;
+  baseModelId: string;
+  baseModelDisplayName?: string;
+  systemPrompt: string;
+  temperature?: number | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
+  thinkingLevels?: ThinkingLevel[] | null;
+  enabledTools: AgentToolsConfig;
+  enabled: boolean;
+  files?: AgentFileInfo[];
+  createdAt: number;
+  updatedAt: number;
 }
 
 export type ContainerLifecycleStatus =
@@ -250,6 +416,16 @@ export interface PlanEntryItem {
   status: 'pending' | 'in_progress' | 'completed';
 }
 
+export interface ToolCallContentPart {
+  type: 'text' | 'diff' | 'terminal' | 'image';
+  text?: string;
+  path?: string;
+  oldText?: string | null;
+  newText?: string;
+  terminalId?: string;
+  mimeType?: string;
+}
+
 export interface ToolCallItem {
   toolCallId: string;
   title: string;
@@ -258,7 +434,18 @@ export interface ToolCallItem {
   status: 'pending' | 'in_progress' | 'completed' | 'failed';
   rawInput?: unknown;
   rawOutput?: unknown;
+  content?: ToolCallContentPart[];
   locations?: Array<{ path: string; line?: number | null }>;
+}
+
+export interface QueuedPromptItem {
+  id: string;
+  conversationId: string;
+  content: string;
+  modelEntryId: string;
+  permissionPolicy?: PermissionPolicy;
+  thinkingLevel?: ThinkingLevel | null;
+  createdAt: number;
 }
 
 export interface PermissionOptionItem {
@@ -401,8 +588,11 @@ export type WsClientMessage =
       modelEntryId: string;
       permissionPolicy?: PermissionPolicy;
       thinkingLevel?: ThinkingLevel;
+      deliveryMode?: 'steer' | 'queue';
     }
   | { type: 'cancel_turn'; conversationId: string }
+  | { type: 'cancel_queued_prompt'; conversationId: string; queueId: string }
+  | { type: 'run_queued_prompt'; conversationId: string; queueId: string; deliveryMode?: 'steer' | 'run' }
   | {
       type: 'resolve_permission';
       conversationId: string;
@@ -466,7 +656,8 @@ export type WsServerMessage =
     }
   | { type: 'conversation_updated'; conversation: Conversation }
   | { type: 'conversation_running'; conversationId: string; running: boolean }
-  | { type: 'message_snapshot'; message: ChatMessage }
+  | { type: 'queue_updated'; conversationId: string; queue: QueuedPromptItem[] }
+  | { type: 'message_snapshot'; message: ChatMessage; replace?: boolean }
   | { type: 'forwards_updated'; conversationId: string; forwards: PortForward[] }
   | {
       type: 'artifact_updated';

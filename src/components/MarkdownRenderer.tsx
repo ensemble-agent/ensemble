@@ -4,6 +4,7 @@ import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import { Check, Copy, FileCode2 } from 'lucide-react';
 import { copyToClipboard } from '../lib/clipboard';
+import { workspaceDownloadUrl } from '../lib/api';
 import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
 
 interface CodeBlockProps {
@@ -65,9 +66,11 @@ function CodeBlock({ className, children }: CodeBlockProps) {
 
 export function MarkdownRenderer({
   content,
+  conversationId,
   onOpenWorkspaceFile,
 }: {
   content: string;
+  conversationId?: string;
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
 }) {
   return (
@@ -148,6 +151,20 @@ export function MarkdownRenderer({
               >
                 {children}
               </a>
+            );
+          },
+          img({ src, alt }) {
+            const workspaceImage = conversationId ? parseWorkspaceLinkHref(src) : null;
+            const resolvedSrc =
+              workspaceImage && conversationId
+                ? workspaceDownloadUrl(conversationId, workspaceImage.path, true)
+                : src;
+            return (
+              <img
+                src={resolvedSrc}
+                alt={alt || ''}
+                className="my-3 max-h-[460px] max-w-full rounded-xl border border-[var(--cgpt-border)] object-contain shadow-sm"
+              />
             );
           },
           table({ children }) {

@@ -4,22 +4,21 @@ import {
   ArrowUp,
   Check,
   Copy,
+  CornerDownRight,
   ExternalLink,
   FileSearch,
   Globe,
   ListChecks,
-  Moon,
+  ListPlus,
   Network,
   PanelLeft,
   Power,
-  Settings,
   Shield,
   ShieldCheck,
   Sparkles,
   Square,
   SquarePen,
   SquareTerminal,
-  Sun,
   X,
 } from 'lucide-react';
 import type {
@@ -30,6 +29,7 @@ import type {
   MessageBlock,
   PermissionPolicy,
   PortForward,
+  QueuedPromptItem,
   SessionRuntimeState,
   ThinkingLevel,
   UserModelOption,
@@ -59,10 +59,13 @@ import { AuthView } from './components/AuthView';
 import { ContainerProgress } from './components/ContainerProgress';
 import { PortForwardPopover } from './components/PortForwardPopover';
 import { AdminPanel } from './components/AdminPanel';
+import { UserSettingsModal, type UserSettingsTab } from './components/UserSettingsModal';
 import { ArtifactViewer } from './components/ArtifactViewer';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import { ModelIcon } from './components/ModelIcon';
+import { TopToast } from './components/TopToast';
 import { copyToClipboard } from './lib/clipboard';
+import { notifySaved } from './lib/toast';
 
 function messageCompletenessScore(m: ChatMessage): number {
   return (
@@ -140,6 +143,7 @@ export function App() {
   const [workspaceExplorerEnabled, setWorkspaceExplorerEnabled] = useState(true);
   const [artifactsEnabled, setArtifactsEnabled] = useState(true);
   const [maxUploadSizeMb, setMaxUploadSizeMb] = useState(25);
+  const [modelPickerSplitByProvider, setModelPickerSplitByProvider] = useState(true);
 
   const [mainTab, setMainTab] = useState<'chat' | 'workspace'>('chat');
   const [requestedWorkspaceFile, setRequestedWorkspaceFile] = useState<{
@@ -166,9 +170,15 @@ export function App() {
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('ask');
 
   const [input, setInput] = useState('');
+  const [queuedPrompts, setQueuedPrompts] = useState<QueuedPromptItem[]>([]);
+  const [ctrlPressed, setCtrlPressed] = useState(false);
+  const [loadingConvId, setLoadingConvId] = useState<string | null>(null);
+  const lastInputPointerTypeRef = useRef<'mouse' | 'touch' | 'pen' | 'keyboard'>('keyboard');
   const swipeStartRef = useRef<{ x: number; y: number; ignored: boolean } | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<UserSettingsTab>('general');
+  const [pendingCloseSettings, setPendingCloseSettings] = useState(false);
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
   const [portNotification, setPortNotification] = useState<PortForward | null>(null);
@@ -178,6 +188,7 @@ export function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const activeIdRef = useRef<string>('');
   const userIdRef = useRef<string | null>(null);
+  const conversationsRef = useRef<Conversation[]>([]);
   const openSeqRef = useRef<number>(0);
   const progressClearTimerRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
@@ -185,10 +196,26 @@ export function App() {
 
   activeIdRef.current = activeId;
   userIdRef.current = user?.id ?? null;
+  conversationsRef.current = conversations;
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  useEffect(() => {
+    const syncModifier = (e: KeyboardEvent) => {
+      setCtrlPressed(Boolean(e.ctrlKey));
+    };
+    const clearModifier = () => setCtrlPressed(false);
+    window.addEventListener('keydown', syncModifier);
+    window.addEventListener('keyup', syncModifier);
+    window.addEventListener('blur', clearModifier);
+    return () => {
+      window.removeEventListener('keydown', syncModifier);
+      window.removeEventListener('keyup', syncModifier);
+      window.removeEventListener('blur', clearModifier);
+    };
+  }, []);
 
   const sendWs = useCallback((payload: WsClientMessage) => {
     const ws = wsRef.current;
@@ -216,6 +243,7 @@ export function App() {
     setWorkspaceExplorerEnabled(st.workspaceExplorerEnabled);
     setArtifactsEnabled(st.artifactsEnabled);
     setMaxUploadSizeMb(st.maxUploadSizeMb);
+    setModelPickerSplitByProvider(st.modelPickerSplitByProvider);
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
     setAuthChecked(true);
@@ -260,14 +288,25 @@ export function App() {
         progressClearTimerRef.current = null;
       }
       if (switching) {
+        const knownTarget = conversationsRef.current.find((c) => c.id === convId);
+        const expectMessages = !knownTarget || (knownTarget.messageCount ?? 0) > 0;
+        setLoadingConvId(expectMessages ? convId : null);
         setMessages([]);
         setRuntimeState(null);
+        setQueuedPrompts([]);
       }
       setContainerProgress(null);
       setPortNotification(null);
       setActiveArtifactId(null);
       sendWs({ type: 'subscribe', conversationId: convId });
-      const detail = await fetchConversationDetail(convId);
+      let detail;
+      try {
+        detail = await fetchConversationDetail(convId);
+      } finally {
+        if (openSeqRef.current === seq) {
+          setLoadingConvId((cur) => (cur === convId ? null : cur));
+        }
+      }
       if (openSeqRef.current !== seq) return;
       setMessages((prev) => mergeMessagesWithLive(prev, detail.messages, convId));
       setArtifacts(detail.artifacts ?? []);
@@ -388,6 +427,7 @@ export function App() {
             if (idx < 0) return [...prev, msg.message];
             const existing = prev[idx];
             if (
+              !msg.replace &&
               existing.isStreaming &&
               msg.message.isStreaming &&
               messageCompletenessScore(existing) > messageCompletenessScore(msg.message)
@@ -421,6 +461,13 @@ export function App() {
         if (msg.type === 'forwards_updated') {
           if (msg.conversationId === activeIdRef.current) {
             syncForwardsWithNotification(msg.forwards, true);
+          }
+          return;
+        }
+
+        if (msg.type === 'queue_updated') {
+          if (msg.conversationId === activeIdRef.current) {
+            setQueuedPrompts(msg.queue);
           }
           return;
         }
@@ -683,16 +730,15 @@ export function App() {
     setMainTab('chat');
     setActiveArtifactId(null);
 
-    if (activeConversation && messages.length === 0 && !isStreaming) {
-      textareaRef.current?.focus();
-      return;
-    }
-
-    const existingEmpty = conversations.find(
-      (c) => (c.messageCount ?? 0) === 0 && c.title === 'New chat'
-    );
-    if (existingEmpty) {
-      await openConversation(existingEmpty.id);
+    if (
+      activeConversation &&
+      activeConversation.title === 'New chat' &&
+      messages.length === 0 &&
+      !isStreaming &&
+      activeConversation.containerStatus === 'none' &&
+      artifacts.length === 0 &&
+      forwards.length === 0
+    ) {
       textareaRef.current?.focus();
       return;
     }
@@ -702,18 +748,22 @@ export function App() {
       permissionPolicy,
       reuseEmpty: true,
     });
-    setConversations((prev) =>
-      prev.some((c) => c.id === created.id)
+    setConversations((prev) => {
+      const next = prev.some((c) => c.id === created.id)
         ? prev.map((c) => (c.id === created.id ? created : c))
-        : [created, ...prev]
-    );
+        : [created, ...prev];
+      return [...next].sort(
+        (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
+      );
+    });
     await openConversation(created.id);
     textareaRef.current?.focus();
   }, [
     activeConversation,
+    artifacts.length,
+    forwards.length,
     messages.length,
     isStreaming,
-    conversations,
     selectedModelId,
     models,
     permissionPolicy,
@@ -774,9 +824,9 @@ export function App() {
     }
   };
 
-  const sendPrompt = (text: string) => {
+  const sendPrompt = (text: string, deliveryMode: 'steer' | 'queue' = 'steer') => {
     const trimmed = text.trim();
-    if (!trimmed || !activeId || isStreaming) return;
+    if (!trimmed || !activeId) return;
     setInput('');
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
 
@@ -787,7 +837,31 @@ export function App() {
       modelEntryId: selectedModelId,
       permissionPolicy,
       thinkingLevel: thinkingLevel ?? undefined,
+      deliveryMode,
     });
+  };
+
+  const isOnscreenKeyboardInput = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
+    const native = e.nativeEvent;
+    if (native.isComposing || native.keyCode === 229 || e.key === 'Process') {
+      return true;
+    }
+    const hasFineHoverPointer =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(any-pointer: fine)').matches) &&
+      Boolean(window.matchMedia?.('(any-hover: hover)').matches);
+    if (!hasFineHoverPointer) {
+      return true;
+    }
+    if (
+      lastInputPointerTypeRef.current === 'touch' &&
+      typeof window !== 'undefined' &&
+      window.visualViewport &&
+      window.innerHeight - window.visualViewport.height > 120
+    ) {
+      return true;
+    }
+    return false;
   };
 
   const handleRegenerate = async (assistantMessage: ChatMessage) => {
@@ -842,7 +916,10 @@ export function App() {
     );
   }
 
-  const isEmpty = messages.length === 0;
+  const isEmpty =
+    messages.length === 0 &&
+    loadingConvId !== activeId &&
+    !(activeConversation && (activeConversation.messageCount ?? 0) > 0);
   const containerIsActive =
     activeConversation?.containerStatus === 'ready' ||
     runtimeState?.containerStatus === 'ready';
@@ -876,23 +953,133 @@ export function App() {
         )}
       </AnimatePresence>
 
+      <AnimatePresence initial={false}>
+        {queuedPrompts.length > 0 && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+            className="mb-2 overflow-hidden"
+          >
+            <div className="rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/80 px-3 py-2 shadow-sm backdrop-blur">
+              <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <ListPlus className="h-3.5 w-3.5 text-emerald-500" />
+                  <span>Queued prompts ({queuedPrompts.length})</span>
+                </span>
+                <span className="text-[10.5px] text-[var(--cgpt-text-muted)]">
+                  Runs automatically next
+                </span>
+              </div>
+              <div className="max-h-32 space-y-1 overflow-y-auto">
+                {queuedPrompts.map((item, idx) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--cgpt-border)]/70 bg-[var(--cgpt-bg)]/70 px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="shrink-0 font-mono text-[10.5px] text-[var(--cgpt-text-muted)]">
+                        #{idx + 1}
+                      </span>
+                      <span className="truncate text-[var(--cgpt-text)]">{item.content}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          activeId &&
+                          sendWs({
+                            type: 'run_queued_prompt',
+                            conversationId: activeId,
+                            queueId: item.id,
+                            deliveryMode: 'steer',
+                          })
+                        }
+                        title={isStreaming ? 'Interrupt & steer now' : 'Run now'}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--cgpt-border)] px-2 py-0.5 text-[11px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                      >
+                        <CornerDownRight className="h-3 w-3" />
+                        <span>Steer</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          activeId &&
+                          sendWs({
+                            type: 'cancel_queued_prompt',
+                            conversationId: activeId,
+                            queueId: item.id,
+                          })
+                        }
+                        aria-label="Remove queued prompt"
+                        title="Remove from queue"
+                        className="rounded-lg p-1 text-[var(--cgpt-text-muted)] transition hover:bg-rose-500/10 hover:text-rose-400"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <div className="rounded-[28px] border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-3.5 pb-2.5 pt-2 shadow-sm transition focus-within:border-black/20 dark:focus-within:border-white/20">
         <textarea
           ref={textareaRef}
           value={input}
           rows={1}
+          enterKeyHint={
+            typeof window !== 'undefined' &&
+            window.matchMedia?.('(any-pointer: fine)').matches &&
+            window.matchMedia?.('(any-hover: hover)').matches
+              ? 'send'
+              : 'enter'
+          }
+          onPointerDown={(e) => {
+            lastInputPointerTypeRef.current =
+              e.pointerType === 'touch' || e.pointerType === 'pen' || e.pointerType === 'mouse'
+                ? e.pointerType
+                : 'keyboard';
+          }}
           onChange={(e) => {
             setInput(e.target.value);
             e.target.style.height = 'auto';
             e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+            if (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Alt' && e.key !== 'Meta') {
+              if (!e.nativeEvent.isComposing && e.nativeEvent.code && lastInputPointerTypeRef.current !== 'touch') {
+                lastInputPointerTypeRef.current = 'keyboard';
+              }
+            }
+            if (e.key === 'Enter') {
+              if (e.shiftKey || e.altKey) {
+                return;
+              }
+              if (e.ctrlKey || e.metaKey) {
+                if (isOnscreenKeyboardInput(e)) return;
+                e.preventDefault();
+                sendPrompt(input, e.ctrlKey && isStreaming ? 'queue' : 'steer');
+                return;
+              }
+              if (isOnscreenKeyboardInput(e)) {
+                return;
+              }
               e.preventDefault();
-              sendPrompt(input);
+              sendPrompt(input, 'steer');
             }
           }}
-          placeholder="Ask anything"
+          placeholder={
+            isStreaming
+              ? ctrlPressed
+                ? 'Type to queue next message (Ctrl+Enter)...'
+                : 'Steer active response (Enter) · Hold Ctrl to queue'
+              : 'Ask anything'
+          }
           className="max-h-[192px] w-full resize-none bg-transparent px-1.5 py-2 text-[15.5px] leading-relaxed text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
         />
 
@@ -964,28 +1151,67 @@ export function App() {
             )}
           </div>
 
-          {isStreaming ? (
-            <motion.button
-              type="button"
-              whileTap={{ scale: 0.92 }}
-              onClick={() => activeId && sendWs({ type: 'cancel_turn', conversationId: activeId })}
-              aria-label="Stop generating"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85"
-            >
-              <Square className="h-3.5 w-3.5 fill-current" />
-            </motion.button>
-          ) : (
-            <motion.button
-              type="button"
-              whileTap={{ scale: 0.92 }}
-              disabled={!input.trim()}
-              onClick={() => sendPrompt(input)}
-              aria-label="Send message"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
-            >
-              <ArrowUp className="h-4.5 w-4.5 stroke-[2.25]" />
-            </motion.button>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <AnimatePresence initial={false} mode="popLayout">
+              {isStreaming && input.trim().length > 0 && (
+                <motion.button
+                  key={ctrlPressed ? 'queue-btn' : 'steer-btn'}
+                  type="button"
+                  initial={{ opacity: 0, scale: 0.9, width: 0 }}
+                  animate={{ opacity: 1, scale: 1, width: 'auto' }}
+                  exit={{ opacity: 0, scale: 0.9, width: 0 }}
+                  whileTap={{ scale: 0.94 }}
+                  transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                  onClick={(e) => sendPrompt(input, e.ctrlKey || ctrlPressed ? 'queue' : 'steer')}
+                  title={
+                    ctrlPressed
+                      ? 'Queue to run after current response (Ctrl+Enter)'
+                      : 'Steer active response immediately (Enter) — Hold Ctrl to Queue'
+                  }
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 overflow-hidden rounded-full px-3 text-xs font-semibold transition ${
+                    ctrlPressed
+                      ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                      : 'border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
+                  }`}
+                >
+                  {ctrlPressed ? (
+                    <>
+                      <ListPlus className="h-3.5 w-3.5 shrink-0" />
+                      <span>Queue</span>
+                    </>
+                  ) : (
+                    <>
+                      <CornerDownRight className="h-3.5 w-3.5 shrink-0" />
+                      <span>Steer</span>
+                    </>
+                  )}
+                </motion.button>
+              )}
+            </AnimatePresence>
+
+            {isStreaming ? (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.92 }}
+                onClick={() => activeId && sendWs({ type: 'cancel_turn', conversationId: activeId })}
+                aria-label="Stop generating"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+              </motion.button>
+            ) : (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.92 }}
+                disabled={!input.trim()}
+                onClick={(e) => sendPrompt(input, e.ctrlKey || ctrlPressed ? 'queue' : 'steer')}
+                aria-label="Send message"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
+              >
+                <ArrowUp className="h-4.5 w-4.5 stroke-[2.25]" />
+              </motion.button>
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -1093,44 +1319,73 @@ export function App() {
               models={models}
               selectedModelId={selectedModelId}
               thinkingLevel={thinkingLevel}
+              splitByProvider={modelPickerSplitByProvider}
               onSelectModel={handleSelectModel}
               onSelectThinkingLevel={handleSelectThinkingLevel}
+              onManageAgents={() => {
+                setSettingsTab('agents');
+                setSettingsOpen(true);
+              }}
+              onManageVisibility={() => {
+                setSettingsTab('models');
+                setSettingsOpen(true);
+              }}
             />
           </div>
 
           <div className="flex items-center gap-1 pr-1">
-            {artifactsEnabled && artifacts.length > 0 && mainTab === 'chat' && (
-              <button
-                type="button"
-                onClick={() =>
-                  setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null))
-                }
-                className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium transition ${
-                  activeArtifact
-                    ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
-                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
-                }`}
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Artifacts ({artifacts.length})</span>
-              </button>
-            )}
+            <AnimatePresence initial={false}>
+              {artifactsEnabled && artifacts.length > 0 && mainTab === 'chat' && (
+                <motion.div
+                  key="header-artifacts-btn"
+                  initial={{ width: 0, opacity: 0, scale: 0.92 }}
+                  animate={{ width: 'auto', opacity: 1, scale: 1 }}
+                  exit={{ width: 0, opacity: 0, scale: 0.92 }}
+                  transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                  className="overflow-hidden"
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null))
+                    }
+                    className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                      activeArtifact
+                        ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                        : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                    }`}
+                  >
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                    <span className="hidden sm:inline">Artifacts ({artifacts.length})</span>
+                  </button>
+                </motion.div>
+              )}
 
-            {workspaceExplorerEnabled && activeId && (
-              <button
-                type="button"
-                onClick={() => setMainTab((t) => (t === 'workspace' ? 'chat' : 'workspace'))}
-                className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium transition ${
-                  mainTab === 'workspace'
-                    ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
-                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
-                }`}
-                title="Files & Terminal"
-              >
-                <SquareTerminal className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Workspace</span>
-              </button>
-            )}
+              {workspaceExplorerEnabled && activeId && (
+                <motion.div
+                  key="header-workspace-btn"
+                  initial={{ width: 0, opacity: 0, scale: 0.92 }}
+                  animate={{ width: 'auto', opacity: 1, scale: 1 }}
+                  exit={{ width: 0, opacity: 0, scale: 0.92 }}
+                  transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                  className="overflow-hidden"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setMainTab((t) => (t === 'workspace' ? 'chat' : 'workspace'))}
+                    className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                      mainTab === 'workspace'
+                        ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                        : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                    }`}
+                    title="Files & Terminal"
+                  >
+                    <SquareTerminal className="h-3.5 w-3.5 shrink-0" />
+                    <span className="hidden sm:inline">Workspace</span>
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             {activeId && (
               <PortForwardPopover
@@ -1141,112 +1396,169 @@ export function App() {
               />
             )}
 
-            {containerIsActive && (
-              <button
-                type="button"
-                onClick={() => setPendingEndChat(true)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
-              >
-                <Power className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">End chat</span>
-              </button>
-            )}
+            <AnimatePresence initial={false}>
+              {containerIsActive && (
+                <motion.div
+                  key="header-end-chat-btn"
+                  initial={{ width: 0, opacity: 0, scale: 0.92 }}
+                  animate={{ width: 'auto', opacity: 1, scale: 1 }}
+                  exit={{ width: 0, opacity: 0, scale: 0.92 }}
+                  transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                  className="overflow-hidden"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setPendingEndChat(true)}
+                    className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                  >
+                    <Power className="h-3.5 w-3.5 shrink-0" />
+                    <span className="hidden sm:inline">End chat</span>
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
         </header>
 
         {/* Live Container Provisioning Progress Bar / Ring */}
-        <AnimatePresence>
+        <AnimatePresence initial={false}>
           {(containerProgress || runtimeState?.notice) && (
-            <div className="px-3 pt-2 sm:px-4">
-              <ContainerProgress progress={containerProgress} notice={runtimeState?.notice} />
-            </div>
+            <motion.div
+              key="container-progress-banner"
+              initial={{ height: 0, opacity: 0, y: -6 }}
+              animate={{ height: 'auto', opacity: 1, y: 0 }}
+              exit={{ height: 0, opacity: 0, y: -6 }}
+              transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+              className="shrink-0 overflow-hidden"
+            >
+              <div className="px-3 pb-3 pt-2 sm:px-4">
+                <ContainerProgress progress={containerProgress} notice={runtimeState?.notice} />
+              </div>
+            </motion.div>
           )}
         </AnimatePresence>
 
         {/* Stopped Container Persistent Data Banner */}
-        {mainTab === 'chat' && activeConversation?.containerStatus === 'stopped' && !containerProgress && (
-          <div className="mx-auto mb-2 px-4 text-center text-[11.5px] text-[var(--cgpt-text-muted)]">
-            Chat container stopped — workspace files persist across sessions. Send a message to resume.
-          </div>
-        )}
+        <AnimatePresence initial={false}>
+          {mainTab === 'chat' && activeConversation?.containerStatus === 'stopped' && !containerProgress && (
+            <motion.div
+              key="stopped-container-banner"
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 380, damping: 34 }}
+              className="shrink-0 overflow-hidden"
+            >
+              <div className="mx-auto mb-2 px-4 text-center text-[11.5px] text-[var(--cgpt-text-muted)]">
+                Chat container stopped — workspace files persist across sessions. Send a message to resume.
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
+        <AnimatePresence mode="wait" initial={false}>
         {mainTab === 'workspace' && workspaceExplorerEnabled && activeId ? (
-          <WorkspacePanel
-            conversations={conversations}
-            activeConversationId={activeId}
-            onSelectConversation={(convId) => {
-              void openConversation(convId);
-            }}
-            onBackToChat={() => setMainTab('chat')}
-            artifactsEnabled={artifactsEnabled}
-            maxUploadSizeMb={maxUploadSizeMb}
-            requestedFile={requestedWorkspaceFile}
-            onArtifactCreated={(artifact) => {
-              setArtifacts((prev) =>
-                prev.some((a) => a.id === artifact.id)
-                  ? prev.map((a) => (a.id === artifact.id ? artifact : a))
-                  : [artifact, ...prev]
-              );
-              setActiveArtifactId(artifact.id);
-              setMainTab('chat');
-            }}
-          />
+          <motion.div
+            key="main-workspace-tab"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.16, ease: 'easeOut' }}
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
+          >
+            <WorkspacePanel
+              conversations={conversations}
+              activeConversationId={activeId}
+              onSelectConversation={(convId) => {
+                void openConversation(convId);
+              }}
+              onBackToChat={() => setMainTab('chat')}
+              artifactsEnabled={artifactsEnabled}
+              maxUploadSizeMb={maxUploadSizeMb}
+              requestedFile={requestedWorkspaceFile}
+              onArtifactCreated={(artifact) => {
+                setArtifacts((prev) =>
+                  prev.some((a) => a.id === artifact.id)
+                    ? prev.map((a) => (a.id === artifact.id ? artifact : a))
+                    : [artifact, ...prev]
+                );
+                setActiveArtifactId(artifact.id);
+                setMainTab('chat');
+              }}
+            />
+          </motion.div>
         ) : (
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <motion.div
+          key="main-chat-tab"
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -4 }}
+          transition={{ duration: 0.16, ease: 'easeOut' }}
+          className="flex min-h-0 flex-1 overflow-hidden"
+        >
           {/* Single persistent flex column so the composer smoothly slides UP from bottom to center on New Chat */}
           <div className="flex min-w-0 flex-1 flex-col">
             <div
-              className={`min-h-0 flex-1 overflow-y-auto px-3 sm:px-4 ${
+              className={`relative min-h-0 flex-1 overflow-y-auto px-3 sm:px-4 ${
                 isEmpty ? 'flex flex-col justify-end pb-5 sm:pb-7' : 'pb-4 pt-3 sm:pb-6 sm:pt-4'
               }`}
             >
-              {isEmpty ? (
-                <motion.h1
-                  key="empty-heading"
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-                  className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]"
-                >
-                  What can I help with?
-                </motion.h1>
-              ) : (
-                <div className="mx-auto max-w-[48rem] space-y-5 pb-2 sm:space-y-6 sm:pb-4">
-                  {messages.map((msg) => (
-                    <MessageItem
-                      key={msg.id}
-                      message={msg}
-                      modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
-                      artifacts={artifacts}
-                      activeArtifactId={activeArtifactId}
-                      onOpenArtifact={(art) => setActiveArtifactId(art.id)}
-                      onOpenWorkspaceFile={
-                        workspaceExplorerEnabled ? handleOpenWorkspaceFile : undefined
-                      }
-                      onCopy={(text) => copyToClipboard(text)}
-                      onRegenerate={
-                        msg.role === 'assistant' ? () => handleRegenerate(msg) : undefined
-                      }
-                      onEditUserMessage={
-                        msg.role === 'user'
-                          ? (newText) => handleEditUserMessage(msg, newText)
-                          : undefined
-                      }
-                      onResolvePermission={(requestId, optionId, cancelled) => {
-                        if (!activeId) return;
-                        sendWs({
-                          type: 'resolve_permission',
-                          conversationId: activeId,
-                          requestId,
-                          optionId,
-                          cancelled,
-                        });
-                      }}
-                    />
-                  ))}
-                  <div ref={scrollEndRef} />
-                </div>
-              )}
+              <AnimatePresence mode="popLayout" initial={false}>
+                {isEmpty ? (
+                  <motion.h1
+                    key="empty-heading"
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -8 }}
+                    transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+                    className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]"
+                  >
+                    What can I help with?
+                  </motion.h1>
+                ) : (
+                  <motion.div
+                    key="messages-list"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    transition={{ duration: 0.16 }}
+                    className="mx-auto max-w-[48rem] space-y-5 pb-2 sm:space-y-6 sm:pb-4"
+                  >
+                    {messages.map((msg) => (
+                      <MessageItem
+                        key={msg.id}
+                        message={msg}
+                        modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
+                        artifacts={artifacts}
+                        activeArtifactId={activeArtifactId}
+                        onOpenArtifact={(art) => setActiveArtifactId(art.id)}
+                        onOpenWorkspaceFile={
+                          workspaceExplorerEnabled ? handleOpenWorkspaceFile : undefined
+                        }
+                        onCopy={(text) => copyToClipboard(text)}
+                        onRegenerate={
+                          msg.role === 'assistant' ? () => handleRegenerate(msg) : undefined
+                        }
+                        onEditUserMessage={
+                          msg.role === 'user'
+                            ? (newText) => handleEditUserMessage(msg, newText)
+                            : undefined
+                        }
+                        onResolvePermission={(requestId, optionId, cancelled) => {
+                          if (!activeId) return;
+                          sendWs({
+                            type: 'resolve_permission',
+                            conversationId: activeId,
+                            requestId,
+                            optionId,
+                            cancelled,
+                          });
+                        }}
+                      />
+                    ))}
+                    <div ref={scrollEndRef} />
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
 
             <motion.div
@@ -1257,11 +1569,19 @@ export function App() {
               }`}
             >
               {composerElement}
-              {!isEmpty && (
-                <p className="mt-2 hidden text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block">
-                  Each chat runs in an isolated container with persistent workspace storage.
-                </p>
-              )}
+              <AnimatePresence initial={false}>
+                {!isEmpty && (
+                  <motion.p
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: 'auto', opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+                    className="hidden overflow-hidden pt-2 text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block"
+                  >
+                    Each chat runs in an isolated container with persistent workspace storage.
+                  </motion.p>
+                )}
+              </AnimatePresence>
             </motion.div>
 
             <div
@@ -1271,29 +1591,32 @@ export function App() {
                   : 'h-0 shrink-0 overflow-hidden'
               }
             >
-              {isEmpty && (
-                <motion.div
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: 0.04, duration: 0.2 }}
-                  className="mx-auto flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2"
-                >
-                  {STARTER_CHIPS.map((chip) => {
-                    const Icon = chip.icon;
-                    return (
-                      <button
-                        key={chip.label}
-                        type="button"
-                        onClick={() => sendPrompt(chip.prompt)}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
-                      >
-                        <Icon className="h-3.5 w-3.5 shrink-0" />
-                        <span>{chip.label}</span>
-                      </button>
-                    );
-                  })}
-                </motion.div>
-              )}
+              <AnimatePresence initial={false}>
+                {isEmpty && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: 6 }}
+                    transition={{ delay: 0.04, duration: 0.18 }}
+                    className="mx-auto flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2"
+                  >
+                    {STARTER_CHIPS.map((chip) => {
+                      const Icon = chip.icon;
+                      return (
+                        <button
+                          key={chip.label}
+                          type="button"
+                          onClick={() => sendPrompt(chip.prompt)}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
+                        >
+                          <Icon className="h-3.5 w-3.5 shrink-0" />
+                          <span>{chip.label}</span>
+                        </button>
+                      );
+                    })}
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
           </div>
 
@@ -1309,8 +1632,9 @@ export function App() {
               />
             )}
           </AnimatePresence>
-        </div>
+        </motion.div>
         )}
+        </AnimatePresence>
       </main>
 
       {user.role === 'admin' && (
@@ -1319,91 +1643,41 @@ export function App() {
           onClose={() => setAdminOpen(false)}
           onModelsUpdated={refreshModels}
           onSettingsUpdated={refreshAuth}
+          currentUserId={user.id}
         />
       )}
 
-      {/* User Settings Modal (opened from bottom-left account menu) */}
-      <AnimatePresence>
-        {settingsOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setSettingsOpen(false)}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-          >
-            <motion.div
-              initial={{ opacity: 0, scale: 0.96, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 8 }}
-              transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-              onClick={(e) => e.stopPropagation()}
-              className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] shadow-2xl"
-            >
-              <div className="flex shrink-0 items-center justify-between border-b border-[var(--cgpt-border)] px-5 py-3.5">
-                <div className="flex items-center gap-2">
-                  <Settings className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
-                  <h2 className="text-[15px] font-semibold">Settings</h2>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSettingsOpen(false)}
-                  aria-label="Close Settings"
-                  className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
+      {/* User Settings Modal (opened from bottom-left account menu or model picker shortcuts) */}
+      <UserSettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        user={user}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        permissionPolicy={permissionPolicy}
+        onChangePermissionPolicy={handleChangePermissionPolicy}
+        onModelsUpdated={refreshModels}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsTab('general');
+        }}
+        onRequestBackdropClose={() => setPendingCloseSettings(true)}
+      />
 
-              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 text-xs">
-                <div className="flex items-center justify-between rounded-xl border border-[var(--cgpt-border)] p-3">
-                  <div>
-                    <div className="font-medium text-[var(--cgpt-text)]">Account</div>
-                    <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                      {user.username} • {user.email}
-                    </div>
-                  </div>
-                  <span className="rounded-full bg-[var(--cgpt-surface)] px-2.5 py-0.5 text-[11px] capitalize text-[var(--cgpt-text-secondary)]">
-                    {user.role}
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between rounded-xl border border-[var(--cgpt-border)] p-3">
-                  <div>
-                    <div className="font-medium text-[var(--cgpt-text)]">Appearance</div>
-                    <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                      Switch between dark and light theme
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setDarkMode((d) => !d)}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-3 py-1.5 font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
-                  >
-                    {darkMode ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-                    <span>{darkMode ? 'Dark' : 'Light'}</span>
-                  </button>
-                </div>
-
-                <div className="rounded-xl border border-[var(--cgpt-border)] p-3">
-                  <div className="mb-1.5 font-medium text-[var(--cgpt-text)]">
-                    Tool Permission Policy
-                  </div>
-                  <ThemedSelect<PermissionPolicy>
-                    value={permissionPolicy}
-                    onChange={handleChangePermissionPolicy}
-                    options={[
-                      { value: 'ask', label: 'Ask', description: 'Prompt before running tools or edits' },
-                      { value: 'auto-read', label: 'Auto reads', description: 'Allow reads; ask for writes' },
-                      { value: 'auto-all', label: 'Auto all', description: 'Auto-approve tool requests' },
-                    ]}
-                  />
-                </div>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <ConfirmDialog
+        open={pendingCloseSettings}
+        title="Exit Settings?"
+        description="You clicked outside the Settings window. Your theme and permission policy changes are already saved."
+        confirmLabel="Save & Exit"
+        cancelLabel="Keep Open"
+        onCancel={() => setPendingCloseSettings(false)}
+        onConfirm={() => {
+          setPendingCloseSettings(false);
+          setSettingsOpen(false);
+          setSettingsTab('general');
+          notifySaved('Settings saved');
+        }}
+      />
 
       <ConfirmDialog
         open={Boolean(pendingDeleteConv)}
@@ -1508,6 +1782,8 @@ export function App() {
           );
         })()}
       </AnimatePresence>
+
+      <TopToast />
     </div>
   );
 }

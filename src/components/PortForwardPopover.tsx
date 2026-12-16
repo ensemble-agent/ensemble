@@ -133,11 +133,19 @@ export function PortForwardPopover({
       >
         <Network className="h-4 w-4" />
         <span className="hidden sm:inline">Ports</span>
-        {activeCount > 0 && (
-          <span className="rounded-full bg-[var(--cgpt-text)] px-1.5 py-0.2 text-[10.5px] font-semibold text-[var(--cgpt-bg)]">
-            {activeCount}
-          </span>
-        )}
+        <AnimatePresence initial={false}>
+          {activeCount > 0 && (
+            <motion.span
+              initial={{ scale: 0.6, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.6, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 450, damping: 30 }}
+              className="rounded-full bg-[var(--cgpt-text)] px-1.5 py-0.2 text-[10.5px] font-semibold text-[var(--cgpt-bg)]"
+            >
+              {activeCount}
+            </motion.span>
+          )}
+        </AnimatePresence>
       </button>
 
       <AnimatePresence>
@@ -173,8 +181,16 @@ export function PortForwardPopover({
               </button>
             </div>
 
-            {detectedPorts.length > 0 && (
-              <div className="mb-3 space-y-1.5 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/45 p-2.5">
+            <AnimatePresence initial={false}>
+              {detectedPorts.length > 0 && (
+                <motion.div
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ type: 'spring', stiffness: 380, damping: 34 }}
+                  className="overflow-hidden"
+                >
+                  <div className="mb-3 space-y-1.5 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/45 p-2.5">
                 <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--cgpt-text-muted)]">
                   Detected Running Servers
                 </div>
@@ -238,7 +254,9 @@ export function PortForwardPopover({
                   })}
                 </div>
               </div>
-            )}
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             <div className="space-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/60 p-3">
               <div className="flex gap-2">
@@ -276,7 +294,19 @@ export function PortForwardPopover({
                   <span>Expose Port</span>
                 </button>
               </div>
-              {error && <p className="text-[11px] text-rose-400">{error}</p>}
+              <AnimatePresence initial={false}>
+                {error && (
+                  <motion.p
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: 'auto', opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                    className="overflow-hidden text-[11px] text-rose-400"
+                  >
+                    {error}
+                  </motion.p>
+                )}
+              </AnimatePresence>
             </div>
 
             <div className="mt-3 max-h-52 space-y-2 overflow-y-auto">

@@ -89,6 +89,63 @@ function ArtifactCard({
   );
 }
 
+function extractRawOutputSummary(rawOutput: unknown): {
+  exitCode: number | null;
+  displayText: string | null;
+} {
+  if (rawOutput === undefined || rawOutput === null) {
+    return { exitCode: null, displayText: null };
+  }
+  if (typeof rawOutput === 'string') {
+    return { exitCode: null, displayText: rawOutput };
+  }
+  if (typeof rawOutput !== 'object' || Array.isArray(rawOutput)) {
+    return { exitCode: null, displayText: JSON.stringify(rawOutput, null, 2) };
+  }
+  const obj = rawOutput as Record<string, unknown>;
+  const rawExit = obj.exit_code ?? obj.exitCode;
+  const exitCode = typeof rawExit === 'number' && Number.isFinite(rawExit) ? rawExit : null;
+
+  const textField = [
+    obj.formatted_output,
+    obj.aggregated_output,
+    obj.stdout,
+    obj.output,
+    obj.text,
+    obj.preview,
+    obj.error,
+  ].find((v) => typeof v === 'string' && v.length > 0) as string | undefined;
+
+  const stderrField = typeof obj.stderr === 'string' && obj.stderr.length > 0 ? obj.stderr : null;
+
+  const remainingKeys = Object.keys(obj).filter(
+    (k) =>
+      k !== 'exit_code' &&
+      k !== 'exitCode' &&
+      k !== 'formatted_output' &&
+      k !== 'aggregated_output' &&
+      k !== 'stdout' &&
+      k !== 'stderr' &&
+      k !== 'output' &&
+      k !== 'text' &&
+      k !== 'preview' &&
+      k !== 'error'
+  );
+
+  if (textField || stderrField) {
+    const combined = [textField, stderrField ? `stderr:\n${stderrField}` : null]
+      .filter(Boolean)
+      .join('\n');
+    return { exitCode, displayText: combined };
+  }
+
+  if (exitCode !== null && remainingKeys.length === 0) {
+    return { exitCode, displayText: null };
+  }
+
+  return { exitCode, displayText: JSON.stringify(rawOutput, null, 2) };
+}
+
 function ToolCallRow({
   tool,
   onOpenWorkspaceFile,
@@ -97,6 +154,9 @@ function ToolCallRow({
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const contentParts = tool.content ?? [];
+  const hasContent = contentParts.length > 0;
+  const { exitCode, displayText: rawOutputText } = extractRawOutputSummary(tool.rawOutput);
 
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/55">
@@ -123,6 +183,17 @@ function ToolCallRow({
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          {exitCode !== null && (
+            <span
+              className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                exitCode === 0
+                  ? 'bg-emerald-500/10 text-emerald-500'
+                  : 'bg-rose-500/15 text-rose-400'
+              }`}
+            >
+              exit {exitCode}
+            </span>
+          )}
           {tool.status === 'completed' ? (
             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
           ) : tool.status === 'failed' ? (
@@ -178,16 +249,93 @@ function ToolCallRow({
                 </div>
               )}
               {tool.rawInput !== undefined && (
-                <pre className="max-h-40 overflow-auto rounded-lg bg-[var(--cgpt-code-bg)] p-2.5 text-[var(--cgpt-text-secondary)]">
-                  {JSON.stringify(tool.rawInput, null, 2)}
-                </pre>
+                <div>
+                  <div className="mb-1 text-[10px] font-sans font-semibold uppercase tracking-wider text-[var(--cgpt-text-muted)]">
+                    Input
+                  </div>
+                  <pre className="max-h-40 overflow-auto rounded-lg bg-[var(--cgpt-code-bg)] p-2.5 text-[var(--cgpt-text-secondary)]">
+                    {typeof tool.rawInput === 'string'
+                      ? tool.rawInput
+                      : JSON.stringify(tool.rawInput, null, 2)}
+                  </pre>
+                </div>
               )}
-              {tool.rawOutput !== undefined && (
-                <pre className="max-h-48 overflow-auto rounded-lg bg-[var(--cgpt-code-bg)] p-2.5 text-[var(--cgpt-text-secondary)]">
-                  {typeof tool.rawOutput === 'string'
-                    ? tool.rawOutput
-                    : JSON.stringify(tool.rawOutput, null, 2)}
-                </pre>
+              {hasContent && (
+                <div className="space-y-2">
+                  <div className="text-[10px] font-sans font-semibold uppercase tracking-wider text-[var(--cgpt-text-muted)]">
+                    Output
+                  </div>
+                  {contentParts.map((part, idx) => {
+                    if (part.type === 'diff') {
+                      return (
+                        <div
+                          key={idx}
+                          className="overflow-hidden rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-code-bg)]"
+                        >
+                          <div className="border-b border-[var(--cgpt-border)] px-2.5 py-1 text-[10.5px] text-[var(--cgpt-text-secondary)]">
+                            {part.path}
+                          </div>
+                          <pre className="max-h-52 overflow-auto p-2.5 text-[11px] leading-relaxed">
+                            {part.oldText ? (
+                              <span className="block text-rose-400">
+                                {part.oldText
+                                  .split('\n')
+                                  .map((l) => `- ${l}`)
+                                  .join('\n')}
+                              </span>
+                            ) : null}
+                            {part.newText ? (
+                              <span className="block text-emerald-400">
+                                {part.newText
+                                  .split('\n')
+                                  .map((l) => `+ ${l}`)
+                                  .join('\n')}
+                              </span>
+                            ) : null}
+                          </pre>
+                        </div>
+                      );
+                    }
+                    if (part.type === 'image' && part.text) {
+                      return (
+                        <img
+                          key={idx}
+                          src={part.text}
+                          alt={tool.title}
+                          className="max-h-56 rounded-lg border border-[var(--cgpt-border)] object-contain"
+                        />
+                      );
+                    }
+                    if (part.text) {
+                      return (
+                        <pre
+                          key={idx}
+                          className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[var(--cgpt-code-bg)] p-2.5 text-[var(--cgpt-text-secondary)]"
+                        >
+                          {part.text}
+                        </pre>
+                      );
+                    }
+                    return null;
+                  })}
+                </div>
+              )}
+              {rawOutputText && (
+                <div>
+                  {!hasContent && (
+                    <div className="mb-1 text-[10px] font-sans font-semibold uppercase tracking-wider text-[var(--cgpt-text-muted)]">
+                      Output
+                    </div>
+                  )}
+                  <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[var(--cgpt-code-bg)] p-2.5 text-[var(--cgpt-text-secondary)]">
+                    {rawOutputText}
+                  </pre>
+                </div>
+              )}
+              {!hasContent && !rawOutputText && exitCode !== null && (
+                <div className="rounded-lg bg-[var(--cgpt-code-bg)] px-2.5 py-2 text-[11px] text-[var(--cgpt-text-muted)]">
+                  Completed with exit code {exitCode} (no output produced).
+                </div>
               )}
             </div>
           </motion.div>
@@ -353,42 +501,58 @@ export function MessageItem({
         className="group flex justify-end"
       >
         <div className="max-w-[88%] space-y-1 sm:max-w-[75%]">
-          {editing ? (
-            <div className="rounded-3xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] p-3.5">
-              <textarea
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                rows={3}
-                className="w-full min-w-0 resize-none bg-transparent text-[15px] text-[var(--cgpt-text)] outline-none sm:min-w-[280px]"
-              />
-              <div className="mt-2.5 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditing(false);
-                    setDraft(message.content);
-                  }}
-                  className="rounded-full border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditing(false);
-                    if (draft.trim() && onEditUserMessage) onEditUserMessage(draft.trim());
-                  }}
-                  className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-bg)] hover:opacity-85"
-                >
-                  Send
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="rounded-[24px] bg-[var(--cgpt-surface)] px-5 py-2.5 text-[15.5px] leading-[1.6] text-[var(--cgpt-text)]">
-              <div className="whitespace-pre-wrap">{message.content}</div>
-            </div>
-          )}
+          <AnimatePresence mode="wait" initial={false}>
+            {editing ? (
+              <motion.div
+                key="user-edit-box"
+                initial={{ opacity: 0, scale: 0.98 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.98 }}
+                transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+                className="rounded-3xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] p-3.5"
+              >
+                <textarea
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  rows={3}
+                  className="w-full min-w-0 resize-none bg-transparent text-[15px] text-[var(--cgpt-text)] outline-none sm:min-w-[280px]"
+                />
+                <div className="mt-2.5 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditing(false);
+                      setDraft(message.content);
+                    }}
+                    className="rounded-full border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditing(false);
+                      if (draft.trim() && onEditUserMessage) onEditUserMessage(draft.trim());
+                    }}
+                    className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-bg)] hover:opacity-85"
+                  >
+                    Send
+                  </button>
+                </div>
+              </motion.div>
+            ) : (
+              <motion.div
+                key="user-bubble"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.14 }}
+                className="rounded-[24px] bg-[var(--cgpt-surface)] px-5 py-2.5 text-[15.5px] leading-[1.6] text-[var(--cgpt-text)]"
+              >
+                <div className="whitespace-pre-wrap">{message.content}</div>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
           {!editing && (
             <div className="flex justify-end gap-0.5 opacity-80 transition-opacity duration-150 sm:opacity-0 sm:group-hover:opacity-100">
@@ -454,36 +618,46 @@ export function MessageItem({
 
       <div className="min-w-0 flex-1 space-y-3">
         {/* Execution Plan */}
-        {hasPlan && (
-          <div className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 p-3.5">
-            <div className="mb-2 flex items-center gap-2 text-[12.5px] font-semibold text-[var(--cgpt-text)]">
-              <ListChecks className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
-              <span>Plan</span>
-            </div>
-            <div className="space-y-1.5">
-              {message.plan!.map((step, i) => (
-                <div key={i} className="flex items-start gap-2 text-[13px]">
-                  {step.status === 'completed' ? (
-                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                  ) : step.status === 'in_progress' ? (
-                    <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text)]" />
-                  ) : (
-                    <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-muted)]" />
-                  )}
-                  <span
-                    className={
-                      step.status === 'completed'
-                        ? 'text-[var(--cgpt-text-muted)] line-through'
-                        : 'text-[var(--cgpt-text)]'
-                    }
-                  >
-                    {step.content}
-                  </span>
+        <AnimatePresence initial={false}>
+          {hasPlan && (
+            <motion.div
+              initial={{ height: 0, opacity: 0, y: 4 }}
+              animate={{ height: 'auto', opacity: 1, y: 0 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 380, damping: 34 }}
+              className="overflow-hidden"
+            >
+              <div className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 p-3.5">
+                <div className="mb-2 flex items-center gap-2 text-[12.5px] font-semibold text-[var(--cgpt-text)]">
+                  <ListChecks className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+                  <span>Plan</span>
                 </div>
-              ))}
-            </div>
-          </div>
-        )}
+                <div className="space-y-1.5">
+                  {message.plan!.map((step, i) => (
+                    <div key={i} className="flex items-start gap-2 text-[13px]">
+                      {step.status === 'completed' ? (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                      ) : step.status === 'in_progress' ? (
+                        <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text)]" />
+                      ) : (
+                        <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-muted)]" />
+                      )}
+                      <span
+                        className={
+                          step.status === 'completed'
+                            ? 'text-[var(--cgpt-text-muted)] line-through'
+                            : 'text-[var(--cgpt-text)]'
+                        }
+                      >
+                        {step.content}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Chronological interleaved timeline: Thought -> Tool Call -> Thought -> Tool Call -> Markdown */}
         {hasBlocks ? (
@@ -527,6 +701,7 @@ export function MessageItem({
                 <MarkdownRenderer
                   key={block.id}
                   content={block.text}
+                  conversationId={message.conversationId}
                   onOpenWorkspaceFile={onOpenWorkspaceFile}
                 />
               ) : null;
@@ -592,6 +767,7 @@ export function MessageItem({
             {message.content ? (
               <MarkdownRenderer
                 content={message.content}
+                conversationId={message.conversationId}
                 onOpenWorkspaceFile={onOpenWorkspaceFile}
               />
             ) : message.isStreaming && !message.error ? (
@@ -602,16 +778,33 @@ export function MessageItem({
           </>
         )}
 
-        {message.error && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">{message.error}</div>
-          </div>
-        )}
+        <AnimatePresence initial={false}>
+          {message.error && (
+            <motion.div
+              initial={{ height: 0, opacity: 0, y: 4 }}
+              animate={{ height: 'auto', opacity: 1, y: 0 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+              className="overflow-hidden"
+            >
+              <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">{message.error}</div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* ChatGPT-style compact bottom action icons */}
-        {!message.isStreaming && (
-          <div className="flex items-center gap-1 pt-0.5">
+        <AnimatePresence initial={false}>
+          {!message.isStreaming && (
+            <motion.div
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16, ease: 'easeOut' }}
+              className="flex items-center gap-1 pt-0.5"
+            >
             {copyableContent && (
               <button
                 type="button"
@@ -647,8 +840,9 @@ export function MessageItem({
                 <span>ACP ({message.trace!.length})</span>
               </button>
             )}
-          </div>
-        )}
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         <AnimatePresence>
           {traceOpen && hasTrace && (
