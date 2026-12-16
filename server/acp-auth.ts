@@ -135,6 +135,35 @@ export function isOpenCodeProvider(provider: ProviderConfig): boolean {
   return regId.includes('opencode') || cmd === 'opencode' || cmd.endsWith('/opencode');
 }
 
+export function isCopilotProvider(provider: ProviderConfig): boolean {
+  const regId = (provider.registryAgentId || mapProviderToRegistryAgentId(provider) || provider.id || '').toLowerCase();
+  const cmd = (provider.command || '').trim().toLowerCase();
+  const argsStr = (provider.args ?? []).join(' ').toLowerCase();
+  return `${regId} ${cmd} ${argsStr}`.includes('copilot');
+}
+
+export function ensureCopilotPlaintextConfig(accountHome: string): void {
+  const copilotDir = resolve(accountHome, '.copilot');
+  const configPath = resolve(copilotDir, 'config.json');
+  mkdirSync(copilotDir, { recursive: true });
+  let existing: Record<string, unknown> = {};
+  if (existsSync(configPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    } catch {
+      existing = {};
+    }
+  }
+  if (existing.storeTokenPlaintext !== true) {
+    existing.storeTokenPlaintext = true;
+    writeFileSync(configPath, `${JSON.stringify(existing, null, 2)}\n`, { mode: 0o600 });
+  }
+  chownRecursiveBestEffort(copilotDir, ACP_CONTAINER_UID, ACP_CONTAINER_UID, 0o700);
+}
+
 export function resolveProviderCommandForHost(provider: ProviderConfig): {
   command: string;
   args: string[];
@@ -158,6 +187,16 @@ export function resolveProviderCommandForHost(provider: ProviderConfig): {
 
 function collectAccountBinPaths(provider: ProviderConfig | undefined, accountHome: string): string[] {
   const extra: string[] = [];
+  if (provider) {
+    try {
+      const resolvedDir = dirname(resolveProviderCommandForHost(provider).command);
+      if (resolvedDir && resolvedDir !== '.' && existsSync(resolvedDir)) {
+        extra.push(resolvedDir);
+      }
+    } catch {
+      // ignore if provider has no command
+    }
+  }
   if (provider?.installedToolDir && existsSync(provider.installedToolDir)) {
     extra.push(provider.installedToolDir);
     const binSub = resolve(provider.installedToolDir, 'bin');
@@ -185,8 +224,11 @@ export function resolveAuthShellEnv(
   account: ProviderAccount,
   extraEnv?: Record<string, string>
 ): NodeJS.ProcessEnv {
-  const baseEnv = buildIsolatedAccountEnv(account, extraEnv);
   const accountHome = resolveAccountHomeDir(account);
+  if (isCopilotProvider(provider)) {
+    ensureCopilotPlaintextConfig(accountHome);
+  }
+  const baseEnv = buildIsolatedAccountEnv(account, extraEnv);
   const extraBins = collectAccountBinPaths(provider, accountHome);
   if (extraBins.length > 0) {
     const existing = baseEnv.PATH ? baseEnv.PATH.split(':') : [];
@@ -325,6 +367,7 @@ function inferEnvVarNamesFromAuthMethod(
   if (providerHint.includes('mistral')) return ['MISTRAL_API_KEY'];
   if (providerHint.includes('openrouter')) return ['OPENROUTER_API_KEY'];
   if (providerHint.includes('dashscope') || providerHint.includes('qwen')) return ['DASHSCOPE_API_KEY'];
+  if (providerHint.includes('kiro')) return ['KIRO_API_KEY'];
   if (providerHint.includes('github') || providerHint.includes('copilot')) return ['GH_TOKEN'];
   return ['API_KEY'];
 }
@@ -400,6 +443,7 @@ export function normalizeAuthMethods(raw: unknown): AcpAuthMethodInfo[] {
       name: obj.name,
       description: typeof obj.description === 'string' ? obj.description : null,
       type,
+      command: termCmd,
       args: termArgs,
       env: rawEnv,
       envVarNames: envVarNames && envVarNames.length > 0 ? envVarNames : undefined,
@@ -439,8 +483,8 @@ export function deriveDefaultShellCommand(provider: ProviderConfig): string {
   if (regId.includes('qwen') || args.some((a) => a.includes('qwen'))) {
     return 'npx -y @qwen-code/qwen-code';
   }
-  if (regId.includes('copilot') || cmd.includes('copilot')) {
-    return 'gh auth login || copilot /login';
+  if (regId.includes('copilot') || cmd.includes('copilot') || args.some((a) => a.includes('copilot'))) {
+    return 'npx -y @github/copilot login --device-code';
   }
   if (regId.includes('goose') || cmd.includes('goose')) {
     return `${cmd || 'goose'} configure`;
@@ -455,7 +499,7 @@ export function deriveDefaultShellCommand(provider: ProviderConfig): string {
     return 'npx -y @augmentcode/auggie login';
   }
   if (regId.includes('kiro')) {
-    return 'kiro-cli login || kiro login';
+    return 'kiro-cli login --use-device-flow || kiro login --use-device-flow';
   }
   if (regId.includes('cursor')) {
     return 'cursor-agent login || agent login';
@@ -605,15 +649,16 @@ export function getServerAuthPresetMethods(provider: ProviderConfig): AcpAuthMet
       {
         id: 'copilot-cli-login',
         name: 'GitHub Device Auth (CLI)',
-        description: 'Authenticate GitHub Copilot CLI interactively.',
+        description: 'Authenticate GitHub Copilot CLI via OAuth device flow in the interactive shell.',
         type: 'terminal',
         isShellFallback: true,
-        shellCommand: 'npx -y @github/copilot /login || gh auth login',
+        shellCommand: 'npx -y @github/copilot login --device-code',
       },
       {
         id: 'github-token',
         name: 'GitHub Token (GH_TOKEN)',
-        description: 'Authenticate using a GitHub Personal Access Token with Copilot access.',
+        description:
+          'Authenticate using a Fine-Grained GitHub PAT with "Copilot Requests" permission (classic ghp_ tokens are unsupported).',
         type: 'env_var',
         envVarNames: ['GH_TOKEN'],
       }
@@ -673,14 +718,23 @@ export function getServerAuthPresetMethods(provider: ProviderConfig): AcpAuthMet
       shellCommand: 'npx -y @augmentcode/auggie login',
     });
   } else if (key.includes('kiro')) {
-    presets.push({
-      id: 'kiro-cli-login',
-      name: 'Kiro Login (CLI)',
-      description: 'Authenticate Kiro CLI inside the interactive terminal.',
-      type: 'terminal',
-      isShellFallback: true,
-      shellCommand: 'kiro-cli login || kiro login',
-    });
+    presets.push(
+      {
+        id: 'kiro-cli-login',
+        name: 'Kiro Login (CLI)',
+        description: 'Authenticate Kiro CLI via device flow inside the interactive terminal.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'kiro-cli login --use-device-flow || kiro login --use-device-flow',
+      },
+      {
+        id: 'kiro-api-key',
+        name: 'Kiro API Key',
+        description: 'Authenticate Kiro CLI using KIRO_API_KEY.',
+        type: 'env_var',
+        envVarNames: ['KIRO_API_KEY'],
+      }
+    );
   } else if (key.includes('cursor')) {
     presets.push({
       id: 'cursor-cli-login',
@@ -890,13 +944,36 @@ export async function discoverAccountAuth(accountId: string): Promise<{
   const { command, args } = resolveProviderCommandForHost(readyProvider);
   const env = buildIsolatedAccountEnv(account);
   const cwd = resolveAccountHomeDir(account);
+  if (isCopilotProvider(readyProvider)) {
+    ensureCopilotPlaintextConfig(cwd);
+  }
 
   const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stderrTail = '';
+  let probeSettled = false;
+  child.stderr.on('data', (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1500);
+  });
   let rejectSpawn!: (err: Error) => void;
   const spawnErrorPromise = new Promise<never>((_res, rej) => {
     rejectSpawn = rej;
   });
-  child.on('error', (err) => rejectSpawn(formatSpawnError(err, command)));
+  child.on('error', (err) => {
+    if (!probeSettled) {
+      rejectSpawn(formatSpawnError(err, command));
+    }
+  });
+  child.on('exit', (code, signal) => {
+    if (!probeSettled) {
+      const cleanErr = stripVTControlCharacters(stderrTail).trim();
+      rejectSpawn(
+        new Error(
+          cleanErr ||
+            `ACP server exited before completing auth probe (${signal || `code ${code}`}).`
+        )
+      );
+    }
+  });
   child.stdin.on('error', () => {
     // Ignore EPIPE when child fails to spawn
   });
@@ -973,9 +1050,19 @@ export async function discoverAccountAuth(accountId: string): Promise<{
         };
       }),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Auth probe timed out after 20s')), 20_000)
+        setTimeout(() => {
+          const cleanErr = stripVTControlCharacters(stderrTail).trim();
+          reject(
+            new Error(
+              cleanErr
+                ? `Auth probe timed out after 45s (${cleanErr.slice(-300)})`
+                : 'Auth probe timed out after 45s'
+            )
+          );
+        }, 45_000)
       ),
     ]);
+    probeSettled = true;
 
     const mergedMethods = mergeAuthMethods(probeResult.authMethods, readyProvider);
     const updated = upsertProviderAccount({
@@ -994,7 +1081,15 @@ export async function discoverAccountAuth(accountId: string): Promise<{
       authMethods: mergedMethods,
       authAccounts: probeResult.authAccounts,
     };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const cleanErr = stripVTControlCharacters(stderrTail).trim();
+    if (cleanErr && /connection closed/i.test(msg)) {
+      throw new Error(cleanErr);
+    }
+    throw err;
   } finally {
+    probeSettled = true;
     destroyProc(child);
   }
 }
@@ -1197,29 +1292,79 @@ function startUrlFileWatcher(entry: InternalFlow): {
   };
 }
 
+function isDeviceFlowAuthUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.includes('github.com/login/device') ||
+    lower.includes('view.awsapps.com/start/#/device') ||
+    lower.includes('user_code=') ||
+    lower.includes('/device')
+  );
+}
+
 function captureAuthUrls(entry: InternalFlow, text: string): void {
   const cleanChunk = stripVTControlCharacters(text);
   const markerIdx = cleanChunk.indexOf(AUTH_URL_MARKER);
   if (markerIdx >= 0) {
     const raw = cleanChunk.slice(markerIdx + AUTH_URL_MARKER.length).split(/\s/)[0]?.trim();
     if (raw && raw.startsWith('http')) {
+      const isDevice = isDeviceFlowAuthUrl(raw);
       entry.state.authorizationUrl = raw;
       entry.state.phase = 'waiting_user';
-      entry.state.needsCallbackRelay = true;
-      entry.state.needsCodeInput = true;
-      entry.state.message = 'Click "Open OAuth Sign-In Page" below to authorize in your browser.';
+      entry.state.needsCallbackRelay = !isDevice;
+      entry.state.needsCodeInput = !isDevice;
+      entry.state.message = isDevice
+        ? 'Open the OAuth link and enter the device code shown in the output; sign-in will complete automatically.'
+        : 'Click "Open OAuth Sign-In Page" below to authorize in your browser.';
       return;
     }
   }
   const fullClean = stripVTControlCharacters(entry.state.terminalOutput || cleanChunk);
   const matches = fullClean.match(URL_REGEX);
   if (matches && matches.length > 0) {
-    entry.state.authorizationUrl = matches[matches.length - 1];
+    const url = matches[matches.length - 1];
+    const isDevice = isDeviceFlowAuthUrl(url);
+    entry.state.authorizationUrl = url;
     entry.state.phase = 'waiting_user';
-    entry.state.needsCallbackRelay = true;
-    entry.state.needsCodeInput = true;
-    entry.state.message = 'Click "Open OAuth Sign-In Page" below to authorize in your browser.';
+    entry.state.needsCallbackRelay = !isDevice;
+    entry.state.needsCodeInput = !isDevice;
+    entry.state.message = isDevice
+      ? 'Open the OAuth link and enter the device code shown in the output; sign-in will complete automatically.'
+      : 'Click "Open OAuth Sign-In Page" below to authorize in your browser.';
   }
+}
+
+export function resolveTerminalLoginSpawn(
+  provider: ProviderConfig,
+  method: AcpAuthMethodInfo
+): { command: string; args: string[] } {
+  const methodArgs = [...(method.args ?? [])];
+  const hostSpec = resolveProviderCommandForHost(provider);
+  const copilot = isCopilotProvider(provider);
+
+  let command = hostSpec.command;
+  let args: string[];
+
+  if (method.command && (!method.command.includes('/') || existsSync(method.command))) {
+    command = method.command;
+    args = methodArgs;
+  } else if (
+    hostSpec.command === 'npx' &&
+    methodArgs.length > 0 &&
+    (method.id === 'copilot-login' || !methodArgs.every((a) => a.startsWith('--')))
+  ) {
+    const pkgIdx = hostSpec.args.findIndex((a) => !a.startsWith('-'));
+    const npxPrefix = pkgIdx >= 0 ? hostSpec.args.slice(0, pkgIdx + 1) : hostSpec.args.filter((a) => a !== '--acp');
+    args = [...npxPrefix, ...methodArgs];
+  } else {
+    args = [...hostSpec.args, ...methodArgs];
+  }
+
+  if (copilot && args.includes('login') && !args.includes('--device-code') && !args.includes('--web-flow')) {
+    args = [...args, '--device-code'];
+  }
+
+  return { command, args };
 }
 
 function runTerminalLogin(
@@ -1228,7 +1373,7 @@ function runTerminalLogin(
   account: ProviderAccount,
   method: AcpAuthMethodInfo
 ): void {
-  const { command, args } = resolveProviderCommandForHost(provider);
+  const { command, args } = resolveTerminalLoginSpawn(provider, method);
   const urlWatcher = startUrlFileWatcher(entry);
   const env = resolveAuthShellEnv(provider, account, {
     ...(method.env ?? {}),
@@ -1236,7 +1381,7 @@ function runTerminalLogin(
   });
   const cwd = resolveAccountHomeDir(account);
 
-  const child = spawn(command, [...args, ...(method.args ?? [])], {
+  const child = spawn(command, args, {
     cwd,
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -1252,7 +1397,7 @@ function runTerminalLogin(
 
   entry.state.methodId = method.id;
   entry.state.phase = 'waiting_user';
-  entry.state.needsCodeInput = true;
+  entry.state.needsCodeInput = !isCopilotProvider(provider);
   entry.state.message = `Interactive login running for ${method.name}`;
 
   entry.cleanup = () => {
@@ -1273,9 +1418,9 @@ function runTerminalLogin(
   };
 
   const onChunk = (buf: Buffer) => {
-    const text = buf.toString('utf8');
-    entry.state.terminalOutput = ((entry.state.terminalOutput ?? '') + text).slice(-12_000);
-    captureAuthUrls(entry, text);
+    const cleanText = stripVTControlCharacters(buf.toString('utf8')).replace(/\r+/g, '\n');
+    entry.state.terminalOutput = ((entry.state.terminalOutput ?? '') + cleanText).slice(-12_000);
+    captureAuthUrls(entry, cleanText);
   };
 
   child.stdout.on('data', onChunk);
@@ -1709,7 +1854,9 @@ export function getAccountCredentialEnvForContainer(account: ProviderAccount): C
       customEnv.OPENROUTER_API_KEY ||
       customEnv.DASHSCOPE_API_KEY ||
       customEnv.MISTRAL_API_KEY ||
-      customEnv.GH_TOKEN
+      customEnv.KIRO_API_KEY ||
+      customEnv.GH_TOKEN ||
+      customEnv.COPILOT_GITHUB_TOKEN
   );
 
   const anthropicApiKey =
