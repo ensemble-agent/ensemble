@@ -19,6 +19,7 @@ import {
   adminRelayAccountOAuthCallback,
 } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
+import { notifySaved } from '../lib/toast';
 
 interface AuthShellTerminalProps {
   accountId: string;
@@ -119,6 +120,7 @@ export function AuthShellTerminal({
         } else if (msg.type === 'cli_exited') {
           setCliExitCode(typeof msg.exitCode === 'number' ? msg.exitCode : 0);
         } else if (msg.type === 'auth_saved' && msg.account) {
+          notifySaved('Account connection saved');
           onSavedRef.current(msg.account);
         } else if (msg.type === 'error' && msg.message) {
           setError(msg.message);
@@ -181,6 +183,7 @@ export function AuthShellTerminal({
     setError(null);
     try {
       const updated = await adminCompleteManualAccountAuth(accountId);
+      notifySaved('Account connection saved');
       onSaved(updated);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save connection.');

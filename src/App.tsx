@@ -62,7 +62,9 @@ import { AdminPanel } from './components/AdminPanel';
 import { ArtifactViewer } from './components/ArtifactViewer';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import { ModelIcon } from './components/ModelIcon';
+import { TopToast } from './components/TopToast';
 import { copyToClipboard } from './lib/clipboard';
+import { notifySaved } from './lib/toast';
 
 function messageCompletenessScore(m: ChatMessage): number {
   return (
@@ -1508,6 +1510,7 @@ export function App() {
         onConfirm={() => {
           setPendingCloseSettings(false);
           setSettingsOpen(false);
+          notifySaved('Settings saved');
         }}
       />
 
@@ -1614,6 +1617,8 @@ export function App() {
           );
         })()}
       </AnimatePresence>
+
+      <TopToast />
     </div>
   );
 }

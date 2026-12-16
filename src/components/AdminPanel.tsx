@@ -84,6 +84,7 @@ import { copyToClipboard } from '../lib/clipboard';
 import { ThemedSelect } from './ThemedSelect';
 import { ConfirmDialog } from './ConfirmDialog';
 import { AuthShellTerminal } from './AuthShellTerminal';
+import { notifySaved } from '../lib/toast';
 
 type AdminTab = 'providers' | 'registry' | 'accounts' | 'containers' | 'forwards' | 'users';
 
@@ -301,6 +302,7 @@ export function AdminPanel({
     setSelectedProviderId(saved.id);
     await loadAll();
     await onModelsUpdated();
+    notifySaved(`Provider "${saved.name}" saved`);
   };
 
   const handleScanModels = async () => {
@@ -350,6 +352,7 @@ export function AdminPanel({
     setModelAccountId('');
     await loadAll();
     await onModelsUpdated();
+    notifySaved('Model saved');
   };
 
   const loadRegistry = useCallback(async (q = registryQuery) => {
@@ -383,6 +386,7 @@ export function AdminPanel({
     if (activeAuthFlow.phase === 'completed' || activeAuthFlow.phase === 'failed') {
       void loadAll();
       if (activeAuthFlow.phase === 'completed') {
+        notifySaved('Account connection saved');
         const prov = providers.find((p) => p.id === activeAuthFlow.providerId);
         if (prov?.autoScanModels) {
           void adminScanProviderModels(prov.id)
@@ -540,8 +544,11 @@ export function AdminPanel({
       await loadAll();
       if (isEnsembleHarness && scanAfter) {
         await handleScanAccount(created.id, created.label);
+        notifySaved(`Account "${created.label}" saved`);
       } else if (startOAuth && currentProvider.kind === 'acp' && !isEnsembleHarness) {
         await handleStartLogin(created);
+      } else {
+        notifySaved(`Account "${created.label}" saved`);
       }
     } catch (err) {
       setAuthFeedback(err instanceof Error ? err.message : 'Failed to create or authenticate account.');
@@ -552,6 +559,7 @@ export function AdminPanel({
     const updated = await adminUpdateSettings(patch);
     setSettings(updated);
     await onSettingsUpdated();
+    notifySaved('Settings saved');
   };
 
   const tabs: Array<{ id: AdminTab; label: string; icon: typeof Cpu }> = [
@@ -634,6 +642,7 @@ export function AdminPanel({
         }
         await loadAll();
         setActiveAuthFlow(null);
+        notifySaved('Account connection saved');
       },
       onSecondary: () => {
         setActiveAuthFlow(null);
@@ -1146,6 +1155,7 @@ export function AdminPanel({
                                     await adminSaveModel({ ...m, enabled: !m.enabled });
                                     await loadAll();
                                     await onModelsUpdated();
+                                    notifySaved(m.enabled ? 'Model hidden' : 'Model enabled');
                                   }}
                                   className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
                                     m.enabled
@@ -1234,6 +1244,7 @@ export function AdminPanel({
                                     setEditingModel(null);
                                     await loadAll();
                                     await onModelsUpdated();
+                                    notifySaved('Model updated');
                                   }}
                                   className="rounded-full bg-[var(--cgpt-text)] px-3 py-1.5 text-[11px] font-semibold text-[var(--cgpt-bg)]"
                                 >

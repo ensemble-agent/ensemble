@@ -37,6 +37,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ThemedSelect } from './ThemedSelect';
 import { WorkspaceTerminal } from './WorkspaceTerminal';
+import { notifySaved } from '../lib/toast';
 
 interface WorkspacePanelProps {
   conversations: Conversation[];
@@ -215,6 +216,7 @@ export function WorkspacePanel({
         prev ? { ...prev, size: entry.size, savedContent: prev.content } : null
       );
       setJustSaved(true);
+      notifySaved(`Saved ${openFile.name}`);
       setTimeout(() => setJustSaved(false), 1600);
       await loadDirectory(currentDir);
     } catch (err) {
