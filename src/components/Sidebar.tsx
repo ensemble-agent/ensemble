@@ -10,6 +10,7 @@ import {
   Settings,
   ShieldCheck,
   SquarePen,
+  SquareTerminal,
   Sun,
   Trash2,
 } from 'lucide-react';
@@ -22,10 +23,13 @@ interface SidebarProps {
   models: UserModelOption[];
   conversations: Conversation[];
   activeConversationId: string;
+  activeMainTab: 'chat' | 'workspace';
+  workspaceExplorerEnabled: boolean;
   darkMode: boolean;
   onToggleTheme: () => void;
   onSelectConversation: (id: string) => void;
   onNewChat: () => void;
+  onOpenWorkspace: () => void;
   onDeleteConversation: (id: string) => void;
   onTogglePin: (conv: Conversation) => void;
   onOpenAdmin: () => void;
@@ -69,10 +73,13 @@ export function Sidebar({
   models,
   conversations,
   activeConversationId,
+  activeMainTab,
+  workspaceExplorerEnabled,
   darkMode,
   onToggleTheme,
   onSelectConversation,
   onNewChat,
+  onOpenWorkspace,
   onDeleteConversation,
   onTogglePin,
   onOpenAdmin,
@@ -226,6 +233,24 @@ export function Sidebar({
           <SquarePen className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
           <span>New chat</span>
         </button>
+
+        {workspaceExplorerEnabled && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenWorkspace();
+              if (isMobile) onClose();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-[14px] transition ${
+              activeMainTab === 'workspace'
+                ? 'bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
+                : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
+            }`}
+          >
+            <SquareTerminal className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+            <span>Files &amp; Terminal</span>
+          </button>
+        )}
       </div>
 
       <AnimatePresence initial={false}>
@@ -264,7 +289,7 @@ export function Sidebar({
               </div>
               <div className="space-y-0.5">
                 {group.items.map((conv) => {
-                  const isActive = conv.id === activeConversationId;
+                  const isActive = activeMainTab === 'chat' && conv.id === activeConversationId;
                   return (
                     <div
                       key={conv.id}

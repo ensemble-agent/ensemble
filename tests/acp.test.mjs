@@ -19,6 +19,7 @@ const {
   deleteProviderAccount,
   deleteUserConversation,
   deleteUserMessagesFrom,
+  findEmptyUserConversation,
   getModelEntry,
   getPortForwardById,
   getProvider,
@@ -26,6 +27,7 @@ const {
   getSiteSettings,
   getUserConversation,
   getUserWorkspaceDir,
+  listConversationArtifacts,
   pruneExpiredPortForwards,
   saveMessage,
   updateSiteSettings,
@@ -33,6 +35,15 @@ const {
   upsertProvider,
   upsertProviderAccount,
 } = await import('../dist/server/db.js');
+const {
+  createWorkspaceDirectory,
+  deleteWorkspaceEntry,
+  listWorkspaceDirectory,
+  normalizeWorkspaceRelPath,
+  readWorkspaceFileContent,
+  writeWorkspaceTextFile,
+  writeWorkspaceUploadedFile,
+} = await import('../dist/server/workspace-files.js');
 const {
   buildIsolatedAccountEnv,
   completeManualAccountAuth,
@@ -1186,5 +1197,180 @@ test('AcpManager restores prior conversation history when resuming an ended chat
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
     await new Promise((r) => gwSrv.close(r));
     await new Promise((r) => mockUpstream.close(r));
+  }
+});
+
+test('findEmptyUserConversation detects un-written New chat and stops reusing after first message', () => {
+  const user = createUser({
+    username: `newchat_${Date.now()}`,
+    email: `newchat_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const convId = `conv_empty_${Date.now()}`;
+  try {
+    const conv = createConversation({ id: convId, userId: user.id, title: 'New chat' });
+    assert.equal(conv.messageCount, 0);
+    assert.equal(findEmptyUserConversation(user.id)?.id, convId);
+
+    saveMessage({
+      id: `msg_u_${Date.now()}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'user',
+      content: 'Hello world',
+      createdAt: Date.now(),
+    });
+    assert.equal(getUserConversation(convId, user.id)?.messageCount, 1);
+    assert.equal(findEmptyUserConversation(user.id), null);
+  } finally {
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('workspace-files enforces sandboxed paths, upload limits, edit/read/delete, and present_artifact MCP flow', async () => {
+  const prevSettings = getSiteSettings();
+  const user = createUser({
+    username: `wsart_${Date.now()}`,
+    email: `wsart_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const convId = `conv_wsart_${Date.now()}`;
+  createConversation({ id: convId, userId: user.id, title: 'Workspace Artifact Test' });
+
+  try {
+    // Path normalization strips file://, /workspace/, and line anchors while rejecting escapes
+    assert.equal(normalizeWorkspaceRelPath('file:///workspace/src/app.tsx#L12-L20'), 'src/app.tsx');
+    assert.equal(normalizeWorkspaceRelPath('/workspace/notes.txt:42'), 'notes.txt');
+    assert.throws(() => normalizeWorkspaceRelPath('../../etc/passwd'), /escapes/i);
+
+    createWorkspaceDirectory(user.id, convId, 'charts');
+    writeWorkspaceTextFile(user.id, convId, 'charts/demo.html', '<h1>Hello v1</h1>');
+    const listing = listWorkspaceDirectory(user.id, convId, 'charts');
+    assert.equal(listing.entries.length, 1);
+    assert.equal(listing.entries[0].name, 'demo.html');
+
+    // Upload limit enforcement
+    assert.throws(
+      () =>
+        writeWorkspaceUploadedFile(
+          user.id,
+          convId,
+          '',
+          'too-big.bin',
+          Buffer.alloc(1024),
+          512
+        ),
+      /exceeds maximum/i
+    );
+    const uploaded = writeWorkspaceUploadedFile(
+      user.id,
+      convId,
+      'charts',
+      'data.csv',
+      Buffer.from('name,value\nalpha,10\n', 'utf8'),
+      1024 * 1024
+    );
+    assert.equal(uploaded.path, 'charts/data.csv');
+    const readCsv = readWorkspaceFileContent(user.id, convId, 'charts/data.csv');
+    assert.equal(readCsv.isBinary, false);
+    assert.match(readCsv.content, /alpha,10/);
+
+    // Ensemble MCP present_artifact requires file to exist first
+    const token = createMcpSessionToken(convId, user.id);
+    const events = [];
+    const callMcp = async (rpc) => {
+      let status = 200;
+      let payload = null;
+      const req = { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: rpc };
+      const res = {
+        status(code) { status = code; return this; },
+        json(obj) { payload = obj; return this; },
+        end() { return this; },
+      };
+      await handleEnsembleMcpHttp(
+        req,
+        res,
+        (cId, m) => events.push({ cId, m }),
+        () => 'msg_active_1'
+      );
+      return { status, payload };
+    };
+
+    const missingArt = await callMcp({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'present_artifact', arguments: { path: '/workspace/missing.html', title: 'Missing' } },
+    });
+    assert.equal(missingArt.payload.result.isError, true);
+
+    // Present existing workspace file -> v1 artifact + websocket broadcast + attached messageId
+    const present1 = await callMcp({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'present_artifact',
+        arguments: { path: '/workspace/charts/demo.html', title: 'Demo App' },
+      },
+    });
+    assert.ok(!present1.payload.result.isError);
+    const parsed1 = JSON.parse(present1.payload.result.content[0].text);
+    assert.equal(parsed1.artifact.type, 'html');
+    assert.equal(parsed1.artifact.version, 1);
+    assert.equal(parsed1.artifact.filePath, '/workspace/charts/demo.html');
+    assert.ok(
+      events.some(
+        (e) =>
+          e.cId === convId &&
+          e.m.type === 'artifact_updated' &&
+          e.m.messageId === 'msg_active_1' &&
+          e.m.focus === true
+      )
+    );
+
+    // Edit workspace file and present again -> increments version to v2 cleanly
+    writeWorkspaceTextFile(user.id, convId, 'charts/demo.html', '<h1>Hello v2</h1>');
+    const present2 = await callMcp({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'present_artifact',
+        arguments: { path: 'charts/demo.html', title: 'Demo App Updated' },
+      },
+    });
+    const parsed2 = JSON.parse(present2.payload.result.content[0].text);
+    assert.equal(parsed2.artifact.version, 2);
+    assert.equal(listConversationArtifacts(convId, user.id).length, 1);
+
+    // Admin toggle disables present_artifact
+    updateSiteSettings({ artifactsEnabled: false });
+    const disabledRes = await callMcp({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'present_artifact',
+        arguments: { path: 'charts/demo.html', title: 'Blocked' },
+      },
+    });
+    assert.equal(disabledRes.payload.result.isError, true);
+
+    // Delete file and folder cleanly
+    deleteWorkspaceEntry(user.id, convId, 'charts/data.csv');
+    deleteWorkspaceEntry(user.id, convId, 'charts');
+    assert.equal(listWorkspaceDirectory(user.id, convId, '').entries.length, 0);
+  } finally {
+    updateSiteSettings({
+      artifactsEnabled: prevSettings.artifactsEnabled,
+      workspaceExplorerEnabled: prevSettings.workspaceExplorerEnabled,
+      maxUploadSizeMb: prevSettings.maxUploadSizeMb,
+    });
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
   }
 });

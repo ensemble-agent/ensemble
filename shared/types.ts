@@ -42,6 +42,9 @@ export interface SiteSettings {
   portForwardRetentionHours: number;
   publicBaseUrl: string;
   ensembleMcpEnabled: boolean;
+  workspaceExplorerEnabled: boolean;
+  maxUploadSizeMb: number;
+  artifactsEnabled: boolean;
   titleGenerationEnabled: boolean;
   titleGenerationModelId: string | null;
   rateLimitSwitchDelaySeconds: number;
@@ -287,10 +290,43 @@ export interface AcpTraceEntry {
   payload?: unknown;
 }
 
+export type ArtifactType =
+  | 'html'
+  | 'react'
+  | 'svg'
+  | 'mermaid'
+  | 'markdown'
+  | 'csv'
+  | 'code';
+
+export interface ArtifactItem {
+  id: string;
+  conversationId: string;
+  userId: string;
+  messageId?: string | null;
+  title: string;
+  filePath: string;
+  type: ArtifactType;
+  language?: string | null;
+  content: string;
+  version: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkspaceFileEntry {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  size: number;
+  modifiedAt: number;
+}
+
 export type MessageBlock =
   | { id: string; type: 'thought'; text: string }
   | { id: string; type: 'text'; text: string }
-  | { id: string; type: 'tool_call'; toolCallId: string };
+  | { id: string; type: 'tool_call'; toolCallId: string }
+  | { id: string; type: 'artifact'; artifactId: string };
 
 export interface ChatMessage {
   id: string;
@@ -325,6 +361,7 @@ export interface Conversation {
   endedAt?: number | null;
   removeAfterAt?: number | null;
   pinned?: boolean;
+  messageCount?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -427,4 +464,11 @@ export type WsServerMessage =
       error?: string;
     }
   | { type: 'conversation_updated'; conversation: Conversation }
-  | { type: 'forwards_updated'; conversationId: string; forwards: PortForward[] };
+  | { type: 'forwards_updated'; conversationId: string; forwards: PortForward[] }
+  | {
+      type: 'artifact_updated';
+      conversationId: string;
+      messageId?: string | null;
+      artifact: ArtifactItem;
+      focus?: boolean;
+    };

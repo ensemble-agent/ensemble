@@ -236,7 +236,7 @@ function getWorkspaceTools(session: DemoSession): ToolDefinition[] {
     },
   ];
 
-  const mcpReadOnly = new Set(['scan_ports', 'list_port_forwards']);
+  const mcpReadOnly = new Set(['scan_ports', 'list_port_forwards', 'list_artifacts']);
   const mcpDefs: ToolDefinition[] = session.mcpTools
     .filter((t) => session.modeId !== 'architect' || mcpReadOnly.has(t.name))
     .map((t) => ({
@@ -486,7 +486,12 @@ async function executeHarnessTool(
 
   const mcpTool = session.mcpTools.find((t) => t.fullName === name || t.name === name);
   if (mcpTool) {
-    const kind = mcpTool.name === 'scan_ports' || mcpTool.name === 'list_port_forwards' ? 'read' : 'execute';
+    const kind =
+      mcpTool.name === 'scan_ports' ||
+      mcpTool.name === 'list_port_forwards' ||
+      mcpTool.name === 'list_artifacts'
+        ? 'read'
+        : 'execute';
     await sendUpdate({
       sessionUpdate: 'tool_call',
       toolCallId,
@@ -966,6 +971,7 @@ const app = agent({ name: 'Ensemble Harness' })
               { name: 'permission', description: 'Trigger an interactive ACP permission prompt' },
               { name: 'plan', description: 'Stream an ACP execution plan' },
               { name: 'serve', description: 'Start a local preview server inside this container on port 4173' },
+              { name: 'artifact', description: 'Create a workspace HTML file and display it as an Artifact' },
             ],
           },
         });
@@ -1068,8 +1074,13 @@ const app = agent({ name: 'Ensemble Harness' })
       session.abortController = ctrl;
       session.history.push({ role: 'user', content: rawUserText });
 
+      const hasArtifactTool = session.mcpTools.some((t) => t.name === 'present_artifact');
       const baseSystem = [
-        `You are Ensemble, an AI coding and research assistant running inside an isolated per-chat workspace at ${session.cwd}. When you expose a running port via the Ensemble MCP server, share the full \`url\` returned by \`expose_port\` with the user (for example: "The website is running on <url>"). You can install packages unprivileged via apt, pip, and npm.`,
+        `You are Ensemble, an AI coding and research assistant running inside an isolated per-chat workspace at ${session.cwd}. When you expose a running port via the Ensemble MCP server, share the full \`url\` returned by \`expose_port\` with the user (for example: "The website is running on <url>"). You can install packages unprivileged via apt, pip, and npm.${
+          hasArtifactTool
+            ? ' When creating standalone HTML apps, interactive React components (.jsx/.tsx), SVG graphics, Mermaid diagrams, Markdown reports, CSV data tables, or code files that are best viewed side-by-side, first write the file inside /workspace with write_file and then call `mcp_ensemble_present_artifact` with its path and title to display it in the Artifact viewer.'
+            : ''
+        }`,
         metaEnsemble?.systemPrompt?.trim() || '',
       ]
         .filter(Boolean)
@@ -1162,6 +1173,7 @@ const app = agent({ name: 'Ensemble Harness' })
     const wantsInspect = /\/inspect|readme|file|workspace|read/i.test(userText) && session.modeId !== 'ask';
     const wantsPermission = /\/permission|permission|approve/i.test(userText) && session.modeId !== 'ask';
     const wantsServe = /\/serve|preview|server|port/i.test(userText) && session.modeId !== 'ask';
+    const wantsArtifact = /\/artifact|artifact/i.test(userText) && session.modeId !== 'ask';
 
     if (wantsPlan) {
       await sendUpdate({
@@ -1309,6 +1321,47 @@ const app = agent({ name: 'Ensemble Harness' })
       });
     }
 
+    let artifactNote = '';
+    if (wantsArtifact) {
+      const artifactPath = `${session.cwd.replace(/\/$/, '')}/artifact-demo.html`;
+      const demoHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0d1117; color: #f0f6fc; display: grid; place-items: center; min-height: 100vh; }
+    .card { padding: 28px; border-radius: 16px; border: 1px solid rgba(255,255,255,.12); background: #161b22; max-width: 420px; text-align: center; }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    p { margin: 0 0 18px; color: #9ca3af; font-size: 14px; }
+    button { border: 0; border-radius: 999px; padding: 9px 18px; font-weight: 600; cursor: pointer; background: #fff; color: #111; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Workspace Artifact Preview</h1>
+    <p>Created in <code>${artifactPath}</code> inside your isolated container.</p>
+    <button onclick="this.textContent = 'Clicks: ' + ((Number(this.dataset.c || 0)) + 1); this.dataset.c = Number(this.dataset.c || 0) + 1;">Click Counter</button>
+  </div>
+</body>
+</html>`;
+      await client.request(CLIENT_METHODS.fs_write_text_file, {
+        sessionId: session.id,
+        path: artifactPath,
+        content: demoHtml,
+      });
+      const artTool = session.mcpTools.find((t) => t.name === 'present_artifact');
+      if (artTool) {
+        const res = await callHttpMcpTool(artTool, {
+          path: artifactPath,
+          title: 'Workspace Artifact Demo',
+          type: 'html',
+        });
+        artifactNote = res.isError
+          ? `\n\n> Artifact presentation error: ${res.text}`
+          : `\n\n### Artifact Published\nCreated \`${artifactPath}\` and opened it in the side-by-side Artifact viewer.`;
+      }
+    }
+
     const reply = [
       `Running inside your isolated per-chat workspace (\`${session.cwd}\`).`,
       '',
@@ -1317,9 +1370,10 @@ const app = agent({ name: 'Ensemble Harness' })
       servedPort
         ? `\n### Preview Server Ready\nA demo web server is now listening on port **${servedPort}** inside this chat container. Open **Ports** in the top bar and forward port \`${servedPort}\` to browse it through Ensemble.`
         : '',
+      artifactNote,
       permissionSummary,
       '',
-      '_Try `/inspect`, `/plan`, `/permission`, or `/serve` to test workspace persistence, plans, permission sheets, and container port forwarding._',
+      '_Try `/inspect`, `/plan`, `/permission`, `/serve`, or `/artifact` to test workspace persistence, plans, permission sheets, port forwarding, and Artifacts._',
     ]
       .filter(Boolean)
       .join('\n');

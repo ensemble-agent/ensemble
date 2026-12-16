@@ -13,12 +13,15 @@ import {
   createSessionToken,
   createUser,
   defaultProjectRoot,
+  deleteConversationArtifact,
   deleteModelEntry,
   deletePortForward,
   deleteProvider,
   deleteProviderAccount,
   deleteUserConversation,
   deleteUserMessagesFrom,
+  findEmptyUserConversation,
+  getConversationArtifact,
   getConversationInternal,
   getModelEntry,
   getPortForwardById,
@@ -29,6 +32,7 @@ import {
   getUserConversation,
   listAllModels,
   listAllPortForwards,
+  listConversationArtifacts,
   listProviderAccounts,
   listProviders,
   listUserConversations,
@@ -41,6 +45,7 @@ import {
   updatePortForward,
   updateSiteSettings,
   updateUserRole,
+  upsertConversationArtifact,
   upsertModelEntry,
   upsertProvider,
   upsertProviderAccount,
@@ -61,7 +66,17 @@ import { AcpManager, isDockerAvailable } from './acp-manager.js';
 import { cancelApiTurn, runDirectApiTurn } from './api-runner.js';
 import { refreshExpiredRateLimits } from './account-rotator.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
-import { handleEnsembleMcpHttp } from './ensemble-mcp.js';
+import { handleEnsembleMcpHttp, inferArtifactTypeAndLanguage } from './ensemble-mcp.js';
+import {
+  createWorkspaceDirectory,
+  deleteWorkspaceEntry,
+  listWorkspaceDirectory,
+  readWorkspaceFileContent,
+  resolveWorkspaceDownloadFile,
+  writeWorkspaceTextFile,
+  writeWorkspaceUploadedFile,
+} from './workspace-files.js';
+import { handleWorkspaceTerminalWs } from './workspace-terminal.js';
 import { recordExternalOrigin, setConversationOrigin } from './public-url.js';
 import { maybeGenerateConversationTitle } from './title-generator.js';
 import { closeAllSocketServers, handleGatewayExpress } from './secret-gateway.js';
@@ -120,7 +135,9 @@ internalIpcApp.all('/api/gateway/:token/:upstream/*splat', (req, res) => {
 });
 internalIpcApp.use(express.json({ limit: '4mb' }));
 internalIpcApp.all('/api/mcp/ensemble', (req, res) => {
-  void handleEnsembleMcpHttp(req, res, broadcast);
+  void handleEnsembleMcpHttp(req, res, broadcast, (convId, artifactId) =>
+    acpManager.attachArtifactToActiveTurn(convId, artifactId)
+  );
 });
 internalIpcApp.use((_req, res) => {
   res.status(404).json({ error: 'Not exposed on container IPC' });
@@ -129,6 +146,7 @@ internalIpcApp.use((_req, res) => {
 const server = createServer(app);
 const wss = new WebSocketServer({ noServer: true });
 const adminAuthShellWss = new WebSocketServer({ noServer: true });
+const workspaceTerminalWss = new WebSocketServer({ noServer: true });
 
 interface WsClientState {
   userId: string;
@@ -194,6 +212,9 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     hasUsers: countUsers() > 0,
     allowRegistration: settings.allowRegistration,
     portForwardingEnabled: settings.portForwardingEnabled,
+    workspaceExplorerEnabled: settings.workspaceExplorerEnabled,
+    artifactsEnabled: settings.artifactsEnabled,
+    maxUploadSizeMb: settings.maxUploadSizeMb,
   });
 });
 
@@ -266,16 +287,48 @@ app.get('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
 app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
   const models = listUserModels();
   const defaultModelId = models[0]?.id || 'model-ensemble-sandbox-pro';
+  const requestedModel =
+    typeof req.body?.modelEntryId === 'string' ? req.body.modelEntryId : defaultModelId;
+  const requestedPolicy = req.body?.permissionPolicy || 'ask';
+
+  if (req.body?.reuseEmpty === true) {
+    const emptyExisting = findEmptyUserConversation(req.user!.id);
+    if (emptyExisting) {
+      const synced =
+        updateConversation(emptyExisting.id, req.user!.id, {
+          modelEntryId: requestedModel,
+          permissionPolicy: requestedPolicy,
+        }) || emptyExisting;
+      res.json({ conversation: synced, reused: true });
+      return;
+    }
+  }
+
   const id = `conv_${Math.random().toString(36).slice(2, 10)}`;
   const conv = createConversation({
     id,
     userId: req.user!.id,
     title: typeof req.body?.title === 'string' ? req.body.title : 'New chat',
-    modelEntryId: typeof req.body?.modelEntryId === 'string' ? req.body.modelEntryId : defaultModelId,
-    permissionPolicy: req.body?.permissionPolicy || 'ask',
+    modelEntryId: requestedModel,
+    permissionPolicy: requestedPolicy,
   });
-  res.json({ conversation: conv });
+  res.json({ conversation: conv, reused: false });
 });
+
+function refreshArtifactFromWorkspace(
+  artifact: ReturnType<typeof listConversationArtifacts>[number],
+  userId: string
+) {
+  try {
+    const file = readWorkspaceFileContent(userId, artifact.conversationId, artifact.filePath);
+    if (!file.isBinary && !file.tooLarge) {
+      return { ...artifact, content: file.content };
+    }
+  } catch {
+    // Keep saved snapshot if file was removed or unreadable
+  }
+  return artifact;
+}
 
 app.get('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
   const convId = String(req.params.id);
@@ -287,7 +340,10 @@ app.get('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
   const messages = listUserMessages(conv.id, req.user!.id);
   const runtimeState = acpManager.getRuntimeState(conv.id);
   const forwards = listUserPortForwards(req.user!.id, conv.id);
-  res.json({ conversation: conv, messages, runtimeState, forwards });
+  const artifacts = listConversationArtifacts(conv.id, req.user!.id).map((a) =>
+    refreshArtifactFromWorkspace(a, req.user!.id)
+  );
+  res.json({ conversation: conv, messages, runtimeState, forwards, artifacts });
 });
 
 app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
@@ -461,6 +517,255 @@ app.delete('/api/forwards/:id', requireAuth, (req: AuthedRequest, res) => {
     forwards: listUserPortForwards(pf.userId, pf.conversationId),
   });
   res.json({ ok: true });
+});
+
+// ---- User Workspace Files (strictly scoped to req.user.id + conversation workspace) ----
+app.get('/api/conversations/:id/files', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().workspaceExplorerEnabled) {
+    res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  try {
+    const dirPath = typeof req.query.path === 'string' ? req.query.path : '';
+    const listing = listWorkspaceDirectory(req.user!.id, conv.id, dirPath);
+    res.json(listing);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to list files' });
+  }
+});
+
+app.get('/api/conversations/:id/files/content', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().workspaceExplorerEnabled) {
+    res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    const file = readWorkspaceFileContent(req.user!.id, conv.id, filePath);
+    res.json(file);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to read file' });
+  }
+});
+
+app.get('/api/conversations/:id/files/download', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().workspaceExplorerEnabled) {
+    res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    const info = resolveWorkspaceDownloadFile(req.user!.id, conv.id, filePath);
+    const wantsInline = req.query.inline === '1';
+    const safeInlineMime = info.mimeType.startsWith('image/') && !info.mimeType.includes('svg');
+    res.setHeader('Content-Type', info.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', 'sandbox');
+    if (wantsInline && safeInlineMime) {
+      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(info.name)}"`);
+    } else {
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(info.name)}"`);
+    }
+    res.sendFile(info.hostPath);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to download file' });
+  }
+});
+
+app.put('/api/conversations/:id/files/content', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().workspaceExplorerEnabled) {
+    res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const filePath = typeof req.body?.path === 'string' ? req.body.path : '';
+  const content = typeof req.body?.content === 'string' ? req.body.content : null;
+  if (!filePath || content === null) {
+    res.status(400).json({ error: 'path and string content are required' });
+    return;
+  }
+  try {
+    const entry = writeWorkspaceTextFile(req.user!.id, conv.id, filePath, content);
+    res.json({ entry });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save file' });
+  }
+});
+
+app.post('/api/conversations/:id/files/mkdir', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().workspaceExplorerEnabled) {
+    res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const dirPath = typeof req.body?.path === 'string' ? req.body.path : '';
+  try {
+    const entry = createWorkspaceDirectory(req.user!.id, conv.id, dirPath);
+    res.json({ entry });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create folder' });
+  }
+});
+
+app.post(
+  '/api/conversations/:id/files/upload',
+  requireAuth,
+  express.raw({ type: ['application/octet-stream', '*/*'], limit: '205mb' }),
+  (req: AuthedRequest, res) => {
+    const settings = getSiteSettings();
+    if (!settings.workspaceExplorerEnabled) {
+      res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+      return;
+    }
+    const conv = getUserConversation(String(req.params.id), req.user!.id);
+    if (!conv) {
+      res.status(404).json({ error: 'Conversation not found' });
+      return;
+    }
+    const targetDir = typeof req.query.dir === 'string' ? req.query.dir : '';
+    const filename = typeof req.query.filename === 'string' ? req.query.filename : '';
+    const payload = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    try {
+      const entry = writeWorkspaceUploadedFile(
+        req.user!.id,
+        conv.id,
+        targetDir,
+        filename,
+        payload,
+        settings.maxUploadSizeMb * 1024 * 1024
+      );
+      res.json({ entry });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed' });
+    }
+  }
+);
+
+app.delete('/api/conversations/:id/files', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().workspaceExplorerEnabled) {
+    res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const targetPath = typeof req.query.path === 'string' ? req.query.path : '';
+  try {
+    const result = deleteWorkspaceEntry(req.user!.id, conv.id, targetPath);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete entry' });
+  }
+});
+
+// ---- User Artifacts (backed by workspace files) ----
+app.get('/api/conversations/:id/artifacts', requireAuth, (req: AuthedRequest, res) => {
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const artifacts = listConversationArtifacts(conv.id, req.user!.id).map((a) =>
+    refreshArtifactFromWorkspace(a, req.user!.id)
+  );
+  res.json({ artifacts });
+});
+
+app.get('/api/conversations/:id/artifacts/:artifactId', requireAuth, (req: AuthedRequest, res) => {
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const found = getConversationArtifact(String(req.params.artifactId), conv.id, req.user!.id);
+  if (!found) {
+    res.status(404).json({ error: 'Artifact not found' });
+    return;
+  }
+  res.json({ artifact: refreshArtifactFromWorkspace(found, req.user!.id) });
+});
+
+app.post('/api/conversations/:id/artifacts', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().artifactsEnabled) {
+    res.status(403).json({ error: 'Artifacts are disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const rawPath = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  if (!rawPath) {
+    res.status(400).json({ error: 'path is required' });
+    return;
+  }
+  try {
+    const file = readWorkspaceFileContent(req.user!.id, conv.id, rawPath);
+    if (file.tooLarge || file.isBinary) {
+      res.status(400).json({ error: 'Only text files up to 2 MB can be presented as artifacts' });
+      return;
+    }
+    const { type, language } = inferArtifactTypeAndLanguage(
+      file.path,
+      typeof req.body?.type === 'string' ? req.body.type : undefined
+    );
+    const artifact = upsertConversationArtifact({
+      conversationId: conv.id,
+      userId: req.user!.id,
+      title: title || file.name,
+      filePath: `/workspace/${file.path}`,
+      type,
+      language,
+      content: file.content,
+    });
+    broadcast(conv.id, {
+      type: 'artifact_updated',
+      conversationId: conv.id,
+      messageId: artifact.messageId ?? null,
+      artifact,
+      focus: false,
+    });
+    res.json({ artifact });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create artifact' });
+  }
+});
+
+app.delete('/api/conversations/:id/artifacts/:artifactId', requireAuth, (req: AuthedRequest, res) => {
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const ok = deleteConversationArtifact(String(req.params.artifactId), conv.id, req.user!.id);
+  res.json({ ok });
 });
 
 // ---- Admin Panel Endpoints ----
@@ -815,7 +1120,9 @@ app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
 
 // ---- Built-in Scoped Ensemble MCP Endpoint (HTTP Streamable JSON-RPC) ----
 app.all('/api/mcp/ensemble', (req, res) => {
-  void handleEnsembleMcpHttp(req, res, broadcast);
+  void handleEnsembleMcpHttp(req, res, broadcast, (convId, artifactId) =>
+    acpManager.attachArtifactToActiveTurn(convId, artifactId)
+  );
 });
 
 // ---- Reverse Proxy for Container Port Forwarding ----
@@ -875,6 +1182,18 @@ server.on('upgrade', (req, socket, head) => {
     }
     adminAuthShellWss.handleUpgrade(req, socket, head, (ws) => {
       handleAdminAuthShellWs(req, ws);
+    });
+    return;
+  }
+  if (url.startsWith('/ws/workspace-terminal')) {
+    const user = authenticateCookieHeader(req.headers.cookie);
+    if (!user) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    workspaceTerminalWss.handleUpgrade(req, socket, head, (ws) => {
+      void handleWorkspaceTerminalWs(req, ws, user, acpManager);
     });
     return;
   }

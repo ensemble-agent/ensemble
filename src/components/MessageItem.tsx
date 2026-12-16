@@ -18,20 +18,84 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import type { ChatMessage, ModelIconKey, PermissionRequestItem, ToolCallItem } from '../../shared/types';
+import type {
+  ArtifactItem,
+  ChatMessage,
+  ModelIconKey,
+  PermissionRequestItem,
+  ToolCallItem,
+} from '../../shared/types';
+import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
+import { artifactIcon } from './ArtifactViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelIcon } from './ModelIcon';
 
 interface MessageItemProps {
   message: ChatMessage;
   modelIcon?: ModelIconKey;
+  artifacts?: ArtifactItem[];
+  activeArtifactId?: string | null;
+  onOpenArtifact?: (artifact: ArtifactItem) => void;
+  onOpenWorkspaceFile?: (path: string, line?: number) => void;
   onCopy: (text: string) => Promise<boolean> | boolean | void;
   onRegenerate?: () => void;
   onEditUserMessage?: (newText: string) => void;
   onResolvePermission?: (requestId: string, optionId?: string, cancelled?: boolean) => void;
 }
 
-function ToolCallRow({ tool }: { tool: ToolCallItem }) {
+function ArtifactCard({
+  artifact,
+  isActive,
+  onOpen,
+}: {
+  artifact: ArtifactItem;
+  isActive: boolean;
+  onOpen: () => void;
+}) {
+  const Icon = artifactIcon(artifact.type);
+  return (
+    <motion.button
+      type="button"
+      whileTap={{ scale: 0.99 }}
+      onClick={onOpen}
+      className={`group flex w-full max-w-md items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-left transition ${
+        isActive
+          ? 'border-[var(--cgpt-text)]/40 bg-[var(--cgpt-surface)] shadow-sm'
+          : 'border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/55 hover:border-[var(--cgpt-text)]/25 hover:bg-[var(--cgpt-surface)]'
+      }`}
+    >
+      <div className="flex min-w-0 items-center gap-3">
+        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)]">
+          <Icon className="h-4.5 w-4.5" />
+        </div>
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="truncate text-[13.5px] font-semibold text-[var(--cgpt-text)]">
+              {artifact.title}
+            </span>
+            <span className="shrink-0 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--cgpt-text-secondary)]">
+              v{artifact.version}
+            </span>
+          </div>
+          <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
+            {artifact.filePath}
+          </div>
+        </div>
+      </div>
+      <span className="shrink-0 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--cgpt-text-secondary)] transition group-hover:text-[var(--cgpt-text)]">
+        {isActive ? 'Viewing' : 'Open'}
+      </span>
+    </motion.button>
+  );
+}
+
+function ToolCallRow({
+  tool,
+  onOpenWorkspaceFile,
+}: {
+  tool: ToolCallItem;
+  onOpenWorkspaceFile?: (path: string, line?: number) => void;
+}) {
   const [expanded, setExpanded] = useState(false);
 
   return (
@@ -86,15 +150,31 @@ function ToolCallRow({ tool }: { tool: ToolCallItem }) {
             <div className="space-y-2 p-3 font-mono text-[11.5px]">
               {tool.locations && tool.locations.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
-                  {tool.locations.map((loc, idx) => (
-                    <span
-                      key={idx}
-                      className="rounded-md bg-[var(--cgpt-bg)] px-2 py-0.5 text-[11px] text-[var(--cgpt-text-secondary)]"
-                    >
-                      {loc.path}
-                      {loc.line ? `:${loc.line}` : ''}
-                    </span>
-                  ))}
+                  {tool.locations.map((loc, idx) => {
+                    const parsed = onOpenWorkspaceFile ? parseWorkspaceLinkHref(loc.path) : null;
+                    if (parsed && onOpenWorkspaceFile) {
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => onOpenWorkspaceFile(parsed.path, loc.line ?? parsed.line)}
+                          className="rounded-md bg-[var(--cgpt-bg)] px-2 py-0.5 text-[11px] text-[var(--cgpt-text-secondary)] underline decoration-[var(--cgpt-border)] underline-offset-2 hover:text-[var(--cgpt-text)]"
+                        >
+                          {loc.path}
+                          {loc.line ? `:${loc.line}` : ''}
+                        </button>
+                      );
+                    }
+                    return (
+                      <span
+                        key={idx}
+                        className="rounded-md bg-[var(--cgpt-bg)] px-2 py-0.5 text-[11px] text-[var(--cgpt-text-secondary)]"
+                      >
+                        {loc.path}
+                        {loc.line ? `:${loc.line}` : ''}
+                      </span>
+                    );
+                  })}
                 </div>
               )}
               {tool.rawInput !== undefined && (
@@ -236,6 +316,10 @@ function ThoughtBlockDisclosure({
 export function MessageItem({
   message,
   modelIcon = 'spark',
+  artifacts = [],
+  activeArtifactId = null,
+  onOpenArtifact,
+  onOpenWorkspaceFile,
   onCopy,
   onRegenerate,
   onEditUserMessage,
@@ -343,6 +427,15 @@ export function MessageItem({
   const hasPermissions = Boolean(message.permissions && message.permissions.length > 0);
   const hasTrace = Boolean(message.trace && message.trace.length > 0);
   const toolById = new Map((message.toolCalls ?? []).map((t) => [t.toolCallId, t]));
+  const artifactById = new Map(artifacts.map((a) => [a.id, a]));
+  const blockArtifactIds = new Set(
+    (message.blocks ?? [])
+      .filter((b): b is Extract<typeof b, { type: 'artifact' }> => b.type === 'artifact')
+      .map((b) => b.artifactId)
+  );
+  const trailingMessageArtifacts = artifacts.filter(
+    (a) => a.messageId === message.id && !blockArtifactIds.has(a.id)
+  );
 
   return (
     <motion.div
@@ -410,10 +503,47 @@ export function MessageItem({
               if (block.type === 'tool_call') {
                 const tool = toolById.get(block.toolCallId);
                 if (!tool) return null;
-                return <ToolCallRow key={block.id} tool={tool} />;
+                return (
+                  <ToolCallRow
+                    key={block.id}
+                    tool={tool}
+                    onOpenWorkspaceFile={onOpenWorkspaceFile}
+                  />
+                );
               }
-              return block.text ? <MarkdownRenderer key={block.id} content={block.text} /> : null;
+              if (block.type === 'artifact') {
+                const art = artifactById.get(block.artifactId);
+                if (!art || !onOpenArtifact) return null;
+                return (
+                  <ArtifactCard
+                    key={block.id}
+                    artifact={art}
+                    isActive={activeArtifactId === art.id}
+                    onOpen={() => onOpenArtifact(art)}
+                  />
+                );
+              }
+              return block.text ? (
+                <MarkdownRenderer
+                  key={block.id}
+                  content={block.text}
+                  onOpenWorkspaceFile={onOpenWorkspaceFile}
+                />
+              ) : null;
             })}
+
+            {trailingMessageArtifacts.length > 0 && onOpenArtifact && (
+              <div className="space-y-2">
+                {trailingMessageArtifacts.map((art) => (
+                  <ArtifactCard
+                    key={art.id}
+                    artifact={art}
+                    isActive={activeArtifactId === art.id}
+                    onOpen={() => onOpenArtifact(art)}
+                  />
+                ))}
+              </div>
+            )}
 
             {hasPermissions && (
               <div className="space-y-2">
@@ -442,7 +572,11 @@ export function MessageItem({
             {hasTools && (
               <div className="space-y-2">
                 {message.toolCalls!.map((tool) => (
-                  <ToolCallRow key={tool.toolCallId} tool={tool} />
+                  <ToolCallRow
+                    key={tool.toolCallId}
+                    tool={tool}
+                    onOpenWorkspaceFile={onOpenWorkspaceFile}
+                  />
                 ))}
               </div>
             )}
@@ -456,7 +590,10 @@ export function MessageItem({
             )}
 
             {message.content ? (
-              <MarkdownRenderer content={message.content} />
+              <MarkdownRenderer
+                content={message.content}
+                onOpenWorkspaceFile={onOpenWorkspaceFile}
+              />
             ) : message.isStreaming && !message.error ? (
               <div className="flex items-center gap-1.5 py-2">
                 <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--cgpt-text)]" />

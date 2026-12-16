@@ -4,6 +4,8 @@ import type {
   AcpAuthMethodInfo,
   AcpAuthState,
   AcpRegistryAgent,
+  ArtifactItem,
+  ArtifactType,
   ChatMessage,
   Conversation,
   DetectedContainerPort,
@@ -20,6 +22,7 @@ import type {
   UserModelOption,
   UserPublic,
   UserRole,
+  WorkspaceFileEntry,
 } from '../../shared/types';
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -44,6 +47,9 @@ export function fetchAuthStatus(): Promise<{
   hasUsers: boolean;
   allowRegistration: boolean;
   portForwardingEnabled: boolean;
+  workspaceExplorerEnabled: boolean;
+  artifactsEnabled: boolean;
+  maxUploadSizeMb: number;
 }> {
   return apiFetch('/api/auth/status');
 }
@@ -88,6 +94,7 @@ export async function createConversation(input?: {
   modelEntryId?: string;
   permissionPolicy?: PermissionPolicy;
   thinkingLevel?: ThinkingLevel | null;
+  reuseEmpty?: boolean;
 }): Promise<Conversation> {
   const data = await apiFetch<{ conversation: Conversation }>('/api/conversations', {
     method: 'POST',
@@ -101,6 +108,7 @@ export function fetchConversationDetail(id: string): Promise<{
   messages: ChatMessage[];
   runtimeState: SessionRuntimeState | null;
   forwards: PortForward[];
+  artifacts: ArtifactItem[];
 }> {
   return apiFetch(`/api/conversations/${id}`);
 }
@@ -173,6 +181,127 @@ export async function updatePortForward(
 
 export function deletePortForward(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/forwards/${id}`, { method: 'DELETE' });
+}
+
+// ---- Workspace Files & Artifacts ----
+export function fetchWorkspaceFiles(
+  conversationId: string,
+  path = ''
+): Promise<{ path: string; entries: WorkspaceFileEntry[] }> {
+  return apiFetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/files?path=${encodeURIComponent(path)}`
+  );
+}
+
+export function fetchWorkspaceFileContent(
+  conversationId: string,
+  path: string
+): Promise<{
+  path: string;
+  name: string;
+  size: number;
+  modifiedAt: number;
+  mimeType: string;
+  isBinary: boolean;
+  tooLarge: boolean;
+  content: string;
+}> {
+  return apiFetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/files/content?path=${encodeURIComponent(path)}`
+  );
+}
+
+export function saveWorkspaceFileContent(
+  conversationId: string,
+  path: string,
+  content: string
+): Promise<{ entry: WorkspaceFileEntry }> {
+  return apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/files/content`, {
+    method: 'PUT',
+    body: JSON.stringify({ path, content }),
+  });
+}
+
+export function createWorkspaceFolder(
+  conversationId: string,
+  path: string
+): Promise<{ entry: WorkspaceFileEntry }> {
+  return apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/files/mkdir`, {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+  });
+}
+
+export async function uploadWorkspaceFile(
+  conversationId: string,
+  dir: string,
+  file: File
+): Promise<{ entry: WorkspaceFileEntry }> {
+  const res = await fetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/files/upload?dir=${encodeURIComponent(
+      dir
+    )}&filename=${encodeURIComponent(file.name)}`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+      },
+      body: file,
+    }
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Upload failed (${res.status})`);
+  }
+  return res.json() as Promise<{ entry: WorkspaceFileEntry }>;
+}
+
+export function deleteWorkspaceFile(
+  conversationId: string,
+  path: string
+): Promise<{ ok: boolean; deletedPath: string }> {
+  return apiFetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/files?path=${encodeURIComponent(path)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function workspaceDownloadUrl(conversationId: string, path: string, inline = false): string {
+  return `/api/conversations/${encodeURIComponent(conversationId)}/files/download?path=${encodeURIComponent(
+    path
+  )}${inline ? '&inline=1' : ''}`;
+}
+
+export async function fetchArtifactDetail(
+  conversationId: string,
+  artifactId: string
+): Promise<ArtifactItem> {
+  const data = await apiFetch<{ artifact: ArtifactItem }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/artifacts/${encodeURIComponent(artifactId)}`
+  );
+  return data.artifact;
+}
+
+export async function presentWorkspaceArtifact(
+  conversationId: string,
+  input: { path: string; title?: string; type?: ArtifactType }
+): Promise<ArtifactItem> {
+  const data = await apiFetch<{ artifact: ArtifactItem }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/artifacts`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+  return data.artifact;
+}
+
+export function deleteArtifact(conversationId: string, artifactId: string): Promise<{ ok: boolean }> {
+  return apiFetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/artifacts/${encodeURIComponent(artifactId)}`,
+    { method: 'DELETE' }
+  );
 }
 
 // ---- Admin APIs ----

@@ -9,6 +9,8 @@ import type {
   AcpAuthMethodInfo,
   AcpAuthState,
   ApiFormat,
+  ArtifactItem,
+  ArtifactType,
   ChatMessage,
   ContainerLifecycleStatus,
   Conversation,
@@ -250,6 +252,9 @@ ensureColumn('models', 'default_thinking_level', 'TEXT');
 ensureColumn('conversations', 'thinking_level', 'TEXT');
 ensureColumn('messages', 'blocks_json', 'TEXT');
 ensureColumn('site_settings', 'ensemble_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'workspace_explorer_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'max_upload_size_mb', 'INTEGER NOT NULL DEFAULT 25');
+ensureColumn('site_settings', 'artifacts_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'port_forward_retention_hours', 'REAL NOT NULL DEFAULT 6');
 ensureColumn('site_settings', 'public_base_url', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('site_settings', 'title_generation_enabled', 'INTEGER NOT NULL DEFAULT 1');
@@ -268,9 +273,24 @@ db.prepare(
 ).run();
 
 db.exec(`
+  CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    message_id TEXT,
+    title TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    type TEXT NOT NULL,
+    language TEXT,
+    content TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at ASC);
   CREATE INDEX IF NOT EXISTS idx_forwards_conv ON port_forwards(conversation_id, user_id);
+  CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id, user_id, updated_at DESC);
 `);
 
 function seedDefaults(): void {
@@ -616,6 +636,14 @@ export function getSiteSettings(): SiteSettings {
         : Number(row.port_forward_retention_hours),
     publicBaseUrl: row.public_base_url ? String(row.public_base_url) : '',
     ensembleMcpEnabled: row.ensemble_mcp_enabled === undefined ? true : Boolean(row.ensemble_mcp_enabled),
+    workspaceExplorerEnabled:
+      row.workspace_explorer_enabled === undefined ? true : Boolean(row.workspace_explorer_enabled),
+    maxUploadSizeMb:
+      row.max_upload_size_mb === undefined || row.max_upload_size_mb === null
+        ? 25
+        : Number(row.max_upload_size_mb),
+    artifactsEnabled:
+      row.artifacts_enabled === undefined ? true : Boolean(row.artifacts_enabled),
     titleGenerationEnabled:
       row.title_generation_enabled === undefined ? true : Boolean(row.title_generation_enabled),
     titleGenerationModelId: row.title_generation_model_id
@@ -633,6 +661,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     Number.isFinite(Number(next.portForwardRetentionHours)) && Number(next.portForwardRetentionHours) >= 0
       ? Number(next.portForwardRetentionHours)
       : 6;
+  const cleanUploadMb = Math.max(1, Math.min(200, Math.round(Number(next.maxUploadSizeMb || 25))));
   db.prepare(
     `UPDATE site_settings SET
       allow_registration = ?,
@@ -646,6 +675,9 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       port_forward_retention_hours = ?,
       public_base_url = ?,
       ensemble_mcp_enabled = ?,
+      workspace_explorer_enabled = ?,
+      max_upload_size_mb = ?,
+      artifacts_enabled = ?,
       title_generation_enabled = ?,
       title_generation_model_id = ?,
       rate_limit_switch_delay_seconds = ?,
@@ -663,6 +695,9 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     cleanRetention,
     (next.publicBaseUrl || '').trim().replace(/\/+$/, ''),
     next.ensembleMcpEnabled ? 1 : 0,
+    next.workspaceExplorerEnabled ? 1 : 0,
+    cleanUploadMb,
+    next.artifactsEnabled ? 1 : 0,
     next.titleGenerationEnabled ? 1 : 0,
     next.titleGenerationModelId ? next.titleGenerationModelId.trim() : null,
     next.rateLimitSwitchDelaySeconds,
@@ -1072,6 +1107,8 @@ function mapConversation(r: Record<string, unknown>): Conversation {
     endedAt: r.ended_at ? Number(r.ended_at) : null,
     removeAfterAt: r.remove_after_at ? Number(r.remove_after_at) : null,
     pinned: Boolean(r.pinned),
+    messageCount:
+      r.message_count === undefined || r.message_count === null ? undefined : Number(r.message_count),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };
@@ -1079,15 +1116,43 @@ function mapConversation(r: Record<string, unknown>): Conversation {
 
 export function listUserConversations(userId: string): Conversation[] {
   const rows = db
-    .prepare('SELECT * FROM conversations WHERE user_id = ? ORDER BY pinned DESC, updated_at DESC')
+    .prepare(
+      `SELECT c.*,
+        (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id) AS message_count
+       FROM conversations c
+       WHERE c.user_id = ?
+       ORDER BY c.pinned DESC, c.updated_at DESC`
+    )
     .all(userId) as Array<Record<string, unknown>>;
   return rows.map(mapConversation);
 }
 
 export function getUserConversation(id: string, userId: string): Conversation | null {
   const row = db
-    .prepare('SELECT * FROM conversations WHERE id = ? AND user_id = ?')
+    .prepare(
+      `SELECT c.*,
+        (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id) AS message_count
+       FROM conversations c
+       WHERE c.id = ? AND c.user_id = ?`
+    )
     .get(id, userId) as Record<string, unknown> | undefined;
+  return row ? mapConversation(row) : null;
+}
+
+export function findEmptyUserConversation(userId: string): Conversation | null {
+  const row = db
+    .prepare(
+      `SELECT c.*, 0 AS message_count
+       FROM conversations c
+       WHERE c.user_id = ?
+         AND c.title = 'New chat'
+         AND NOT EXISTS (
+           SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id
+         )
+       ORDER BY c.updated_at DESC
+       LIMIT 1`
+    )
+    .get(userId) as Record<string, unknown> | undefined;
   return row ? mapConversation(row) : null;
 }
 
@@ -1382,4 +1447,123 @@ export function getUserWorkspaceDir(userId: string, conversationId: string): str
   const dir = resolve(WORKSPACES_DIR, safeUser, safeConv);
   mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+// ---- Artifacts (strictly scoped by user_id + conversation_id) ----
+function mapArtifact(r: Record<string, unknown>): ArtifactItem {
+  return {
+    id: String(r.id),
+    conversationId: String(r.conversation_id),
+    userId: String(r.user_id),
+    messageId: r.message_id ? String(r.message_id) : null,
+    title: String(r.title),
+    filePath: String(r.file_path),
+    type: r.type as ArtifactType,
+    language: r.language ? String(r.language) : null,
+    content: String(r.content),
+    version: Number(r.version),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+  };
+}
+
+export function listConversationArtifacts(conversationId: string, userId: string): ArtifactItem[] {
+  const rows = db
+    .prepare('SELECT * FROM artifacts WHERE conversation_id = ? AND user_id = ? ORDER BY updated_at DESC')
+    .all(conversationId, userId) as Array<Record<string, unknown>>;
+  return rows.map(mapArtifact);
+}
+
+export function getConversationArtifact(
+  artifactId: string,
+  conversationId: string,
+  userId: string
+): ArtifactItem | null {
+  const row = db
+    .prepare('SELECT * FROM artifacts WHERE id = ? AND conversation_id = ? AND user_id = ?')
+    .get(artifactId, conversationId, userId) as Record<string, unknown> | undefined;
+  return row ? mapArtifact(row) : null;
+}
+
+export function upsertConversationArtifact(input: {
+  id?: string;
+  conversationId: string;
+  userId: string;
+  messageId?: string | null;
+  title: string;
+  filePath: string;
+  type: ArtifactType;
+  language?: string | null;
+  content: string;
+}): ArtifactItem {
+  const now = Date.now();
+  const existingById = input.id
+    ? getConversationArtifact(input.id, input.conversationId, input.userId)
+    : null;
+  const existingByPath = !existingById
+    ? (db
+        .prepare('SELECT * FROM artifacts WHERE conversation_id = ? AND user_id = ? AND file_path = ?')
+        .get(input.conversationId, input.userId, input.filePath) as Record<string, unknown> | undefined)
+    : undefined;
+  const existing = existingById || (existingByPath ? mapArtifact(existingByPath) : null);
+
+  if (existing) {
+    const nextVersion = existing.version + 1;
+    db.prepare(
+      `UPDATE artifacts SET
+        message_id = ?,
+        title = ?,
+        file_path = ?,
+        type = ?,
+        language = ?,
+        content = ?,
+        version = ?,
+        updated_at = ?
+      WHERE id = ? AND conversation_id = ? AND user_id = ?`
+    ).run(
+      input.messageId ?? existing.messageId ?? null,
+      input.title.trim() || existing.title,
+      input.filePath,
+      input.type,
+      input.language ?? existing.language ?? null,
+      input.content,
+      nextVersion,
+      now,
+      existing.id,
+      input.conversationId,
+      input.userId
+    );
+    return getConversationArtifact(existing.id, input.conversationId, input.userId)!;
+  }
+
+  const id = input.id?.trim() || `art_${randomBytes(5).toString('hex')}`;
+  db.prepare(
+    `INSERT INTO artifacts (
+      id, conversation_id, user_id, message_id, title, file_path, type, language, content, version, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+  ).run(
+    id,
+    input.conversationId,
+    input.userId,
+    input.messageId ?? null,
+    input.title.trim() || input.filePath.split('/').pop() || 'Artifact',
+    input.filePath,
+    input.type,
+    input.language ?? null,
+    input.content,
+    now,
+    now
+  );
+  return getConversationArtifact(id, input.conversationId, input.userId)!;
+}
+
+export function deleteConversationArtifact(
+  artifactId: string,
+  conversationId: string,
+  userId: string
+): boolean {
+  const res = db
+    .prepare('DELETE FROM artifacts WHERE id = ? AND conversation_id = ? AND user_id = ?')
+    .run(artifactId, conversationId, userId);
+  return res.changes > 0;
 }

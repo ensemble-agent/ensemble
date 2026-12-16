@@ -1903,6 +1903,64 @@ export function AdminPanel({
                   </div>
 
                   <div className="rounded-2xl border border-[var(--cgpt-border)] p-4">
+                    <h3 className="text-sm font-semibold">Workspace Files, Terminal &amp; Artifacts</h3>
+                    <p className="mt-0.5 text-xs text-[var(--cgpt-text-muted)]">
+                      Control per-chat container terminal &amp; file explorer access, upload quotas, and Claude-style workspace Artifact previews.
+                    </p>
+                    <div className="mt-3 flex flex-wrap items-center gap-5 text-xs">
+                      <label className="inline-flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={settings.workspaceExplorerEnabled}
+                          onChange={(e) =>
+                            handleSaveSettings({ workspaceExplorerEnabled: e.target.checked })
+                          }
+                          className="h-4 w-4 rounded"
+                        />
+                        <span>Enable Files &amp; Terminal Tab</span>
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={settings.artifactsEnabled}
+                          onChange={(e) =>
+                            handleSaveSettings({ artifactsEnabled: e.target.checked })
+                          }
+                          className="h-4 w-4 rounded"
+                        />
+                        <span>Enable Workspace Artifacts (MCP &amp; Side Viewer)</span>
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <span>Max file upload size (MB):</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={200}
+                          value={settings.maxUploadSizeMb}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              maxUploadSizeMb: Number(e.target.value),
+                            })
+                          }
+                          className="w-20 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1 text-xs outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleSaveSettings({
+                              maxUploadSizeMb: settings.maxUploadSizeMb,
+                            })
+                          }
+                          className="rounded-full bg-[var(--cgpt-text)] px-3 py-1 text-xs font-semibold text-[var(--cgpt-bg)]"
+                        >
+                          Save
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-[var(--cgpt-border)] p-4">
                     <h3 className="text-sm font-semibold">Chat Title Generation</h3>
                     <p className="mt-0.5 text-xs text-[var(--cgpt-text-muted)]">
                       Automatically generate descriptive titles after the first exchange using the chat&apos;s own model or a dedicated fast model.

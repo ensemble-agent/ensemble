@@ -2,8 +2,9 @@ import { useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, FileCode2 } from 'lucide-react';
 import { copyToClipboard } from '../lib/clipboard';
+import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
 
 interface CodeBlockProps {
   className?: string;
@@ -62,7 +63,13 @@ function CodeBlock({ className, children }: CodeBlockProps) {
   );
 }
 
-export function MarkdownRenderer({ content }: { content: string }) {
+export function MarkdownRenderer({
+  content,
+  onOpenWorkspaceFile,
+}: {
+  content: string;
+  onOpenWorkspaceFile?: (path: string, line?: number) => void;
+}) {
   return (
     <div className="text-[15.5px] leading-[1.72] text-[var(--cgpt-text)]">
       <ReactMarkdown
@@ -118,6 +125,20 @@ export function MarkdownRenderer({ content }: { content: string }) {
             return <hr className="my-5 border-[var(--cgpt-border)]" />;
           },
           a({ href, children }) {
+            const workspaceLink = onOpenWorkspaceFile ? parseWorkspaceLinkHref(href) : null;
+            if (workspaceLink && onOpenWorkspaceFile) {
+              return (
+                <button
+                  type="button"
+                  onClick={() => onOpenWorkspaceFile(workspaceLink.path, workspaceLink.line)}
+                  title={`Open /workspace/${workspaceLink.path}${workspaceLink.line ? ` at line ${workspaceLink.line}` : ''} in Files & Terminal`}
+                  className="inline-flex items-baseline gap-1 font-medium underline decoration-[var(--cgpt-text-muted)] underline-offset-2 transition hover:decoration-[var(--cgpt-text)]"
+                >
+                  <FileCode2 className="inline h-3.5 w-3.5 translate-y-[2px] text-[var(--cgpt-text-secondary)]" />
+                  <span>{children}</span>
+                </button>
+              );
+            }
             return (
               <a
                 href={href}

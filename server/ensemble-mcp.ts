@@ -1,19 +1,75 @@
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { extname, resolve } from 'node:path';
 import type { Request, Response } from 'express';
-import type { WsServerMessage } from '../shared/types.js';
+import type { ArtifactType, WsServerMessage } from '../shared/types.js';
 import { verifyMcpSessionToken } from './auth.js';
 import {
   DATA_DIR,
   createPortForward,
+  db,
   deletePortForward,
   getPortForwardById,
   getSiteSettings,
   getUserConversation,
+  listConversationArtifacts,
   listUserPortForwards,
+  upsertConversationArtifact,
 } from './db.js';
 import { scanConversationListeningPorts } from './port-scanner.js';
 import { resolvePublicBaseUrl } from './public-url.js';
+import { readWorkspaceFileContent } from './workspace-files.js';
+
+export function inferArtifactTypeAndLanguage(
+  relPath: string,
+  requestedType?: string
+): { type: ArtifactType; language: string | null } {
+  const ext = extname(relPath).toLowerCase();
+  const langMap: Record<string, string> = {
+    '.html': 'html',
+    '.htm': 'html',
+    '.jsx': 'jsx',
+    '.tsx': 'tsx',
+    '.js': 'javascript',
+    '.mjs': 'javascript',
+    '.ts': 'typescript',
+    '.svg': 'svg',
+    '.mmd': 'mermaid',
+    '.mermaid': 'mermaid',
+    '.md': 'markdown',
+    '.markdown': 'markdown',
+    '.csv': 'csv',
+    '.tsv': 'csv',
+    '.css': 'css',
+    '.json': 'json',
+    '.py': 'python',
+    '.sh': 'bash',
+    '.bash': 'bash',
+    '.sql': 'sql',
+    '.yaml': 'yaml',
+    '.yml': 'yaml',
+    '.xml': 'xml',
+    '.rs': 'rust',
+    '.go': 'go',
+    '.txt': 'text',
+  };
+  const language = langMap[ext] || (ext ? ext.slice(1) : 'text');
+  const explicit =
+    requestedType &&
+    ['html', 'react', 'svg', 'mermaid', 'markdown', 'csv', 'code'].includes(requestedType)
+      ? (requestedType as ArtifactType)
+      : null;
+
+  if (explicit) {
+    return { type: explicit, language };
+  }
+  if (ext === '.html' || ext === '.htm') return { type: 'html', language: 'html' };
+  if (ext === '.jsx' || ext === '.tsx') return { type: 'react', language: ext.slice(1) };
+  if (ext === '.svg') return { type: 'svg', language: 'svg' };
+  if (ext === '.mmd' || ext === '.mermaid') return { type: 'mermaid', language: 'mermaid' };
+  if (ext === '.md' || ext === '.markdown') return { type: 'markdown', language: 'markdown' };
+  if (ext === '.csv' || ext === '.tsv') return { type: 'csv', language: 'csv' };
+  return { type: 'code', language };
+}
 
 function buildForwardPublicUrl(baseUrl: string, f: { id: string; publicAccess: boolean; shareToken: string }): {
   proxyPath: string;
@@ -91,6 +147,47 @@ const MCP_TOOLS = [
   },
 ];
 
+const ARTIFACT_MCP_TOOLS = [
+  {
+    name: 'present_artifact',
+    description:
+      'Display an existing file from /workspace to the user inside a side-by-side interactive Artifact viewer (similar to Claude Artifacts) supporting HTML, React (JSX/TSX), SVG, Mermaid diagrams, Markdown, CSV tables, and formatted code. IMPORTANT: Always write or update the file in /workspace BEFORE calling this tool; do not pass raw code content directly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Path to the existing file inside /workspace (e.g. "/workspace/dashboard.html" or "chart.svg").',
+        },
+        title: {
+          type: 'string',
+          description: 'Clear, short title displayed on the Artifact card and panel header.',
+        },
+        type: {
+          type: 'string',
+          enum: ['auto', 'html', 'react', 'svg', 'mermaid', 'markdown', 'csv', 'code'],
+          description: 'Optional display renderer override. Defaults to "auto" (inferred from extension).',
+        },
+        artifactId: {
+          type: 'string',
+          description: 'Optional existing artifactId when updating an earlier artifact version.',
+        },
+      },
+      required: ['path', 'title'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_artifacts',
+    description: 'List all Artifacts currently published for this conversation.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+];
+
 export function ensureMcpBridgeScript(): string {
   mkdirSync(MCP_BRIDGE_HOST_DIR, { recursive: true });
   const scriptPath = resolve(MCP_BRIDGE_HOST_DIR, 'bridge.mjs');
@@ -158,7 +255,8 @@ function jsonRpcError(id: unknown, code: number, message: string) {
 export async function handleEnsembleMcpHttp(
   req: Request,
   res: Response,
-  broadcast: BroadcastFn
+  broadcast: BroadcastFn,
+  onArtifactPresented?: (conversationId: string, artifactId: string) => string | null
 ): Promise<void> {
   if (req.method === 'GET') {
     res.status(405).json({ error: 'Use POST JSON-RPC for Ensemble MCP endpoint' });
@@ -219,7 +317,9 @@ export async function handleEnsembleMcpHttp(
   }
 
   if (rpc.method === 'tools/list') {
-    res.json(jsonRpcResult(id, { tools: MCP_TOOLS }));
+    const settings = getSiteSettings();
+    const tools = settings.artifactsEnabled ? [...MCP_TOOLS, ...ARTIFACT_MCP_TOOLS] : MCP_TOOLS;
+    res.json(jsonRpcResult(id, { tools }));
     return;
   }
 
@@ -364,6 +464,105 @@ export async function handleEnsembleMcpHttp(
         res.json(
           jsonRpcResult(id, {
             content: [{ type: 'text', text: JSON.stringify({ removed: true, forwardId }) }],
+          })
+        );
+        return;
+      }
+
+      if (toolName === 'list_artifacts') {
+        if (!settings.artifactsEnabled) {
+          throw new Error('Artifacts are currently disabled by an administrator.');
+        }
+        const artifacts = listConversationArtifacts(conv.id, scoped.userId).map((a) => ({
+          id: a.id,
+          title: a.title,
+          filePath: a.filePath,
+          type: a.type,
+          version: a.version,
+          updatedAt: a.updatedAt,
+        }));
+        res.json(
+          jsonRpcResult(id, {
+            content: [{ type: 'text', text: JSON.stringify({ artifacts }, null, 2) }],
+          })
+        );
+        return;
+      }
+
+      if (toolName === 'present_artifact') {
+        if (!settings.artifactsEnabled) {
+          throw new Error('Artifacts are currently disabled by an administrator.');
+        }
+        const rawPath = typeof args.path === 'string' ? args.path.trim() : '';
+        const title = typeof args.title === 'string' ? args.title.trim() : '';
+        if (!rawPath) {
+          throw new Error('path is required (must point to an existing file in /workspace).');
+        }
+        if (!title) {
+          throw new Error('title is required.');
+        }
+        const file = readWorkspaceFileContent(scoped.userId, conv.id, rawPath);
+        if (file.tooLarge) {
+          throw new Error('File exceeds 2 MB artifact preview limit.');
+        }
+        if (file.isBinary) {
+          throw new Error(
+            'Binary files cannot be displayed as a text/interactive artifact; link the workspace file in markdown instead.'
+          );
+        }
+        const { type, language } = inferArtifactTypeAndLanguage(
+          file.path,
+          typeof args.type === 'string' ? args.type : undefined
+        );
+        const containerFilePath = `/workspace/${file.path}`;
+        let saved = upsertConversationArtifact({
+          id: typeof args.artifactId === 'string' && args.artifactId.trim() ? args.artifactId.trim() : undefined,
+          conversationId: conv.id,
+          userId: scoped.userId,
+          title,
+          filePath: containerFilePath,
+          type,
+          language,
+          content: file.content,
+        });
+        const attachedMessageId = onArtifactPresented?.(conv.id, saved.id) ?? null;
+        if (attachedMessageId && saved.messageId !== attachedMessageId) {
+          db.prepare('UPDATE artifacts SET message_id = ? WHERE id = ? AND conversation_id = ? AND user_id = ?').run(
+            attachedMessageId,
+            saved.id,
+            conv.id,
+            scoped.userId
+          );
+          saved = { ...saved, messageId: attachedMessageId };
+        }
+        broadcast(conv.id, {
+          type: 'artifact_updated',
+          conversationId: conv.id,
+          messageId: attachedMessageId,
+          artifact: saved,
+          focus: true,
+        });
+        res.json(
+          jsonRpcResult(id, {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    artifact: {
+                      id: saved.id,
+                      title: saved.title,
+                      filePath: saved.filePath,
+                      type: saved.type,
+                      version: saved.version,
+                    },
+                    message: `Artifact "${saved.title}" (v${saved.version}) from ${saved.filePath} is now displayed to the user.`,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
           })
         );
         return;

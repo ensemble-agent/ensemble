@@ -15,12 +15,15 @@ import {
   Settings,
   Shield,
   ShieldCheck,
+  Sparkles,
   Square,
   SquarePen,
+  SquareTerminal,
   Sun,
   X,
 } from 'lucide-react';
 import type {
+  ArtifactItem,
   ChatMessage,
   ContainerProgress as ContainerProgressType,
   Conversation,
@@ -37,6 +40,7 @@ import type {
 import {
   createConversation,
   endChatSession,
+  fetchArtifactDetail,
   fetchAuthStatus,
   fetchConversationDetail,
   fetchConversations,
@@ -55,6 +59,8 @@ import { AuthView } from './components/AuthView';
 import { ContainerProgress } from './components/ContainerProgress';
 import { PortForwardPopover } from './components/PortForwardPopover';
 import { AdminPanel } from './components/AdminPanel';
+import { ArtifactViewer } from './components/ArtifactViewer';
+import { WorkspacePanel } from './components/WorkspacePanel';
 import { ModelIcon } from './components/ModelIcon';
 import { copyToClipboard } from './lib/clipboard';
 
@@ -88,6 +94,16 @@ export function App() {
   const [hasUsers, setHasUsers] = useState(true);
   const [allowRegistration, setAllowRegistration] = useState(true);
   const [portForwardingEnabled, setPortForwardingEnabled] = useState(true);
+  const [workspaceExplorerEnabled, setWorkspaceExplorerEnabled] = useState(true);
+  const [artifactsEnabled, setArtifactsEnabled] = useState(true);
+  const [maxUploadSizeMb, setMaxUploadSizeMb] = useState(25);
+
+  const [mainTab, setMainTab] = useState<'chat' | 'workspace'>('chat');
+  const [requestedWorkspaceFile, setRequestedWorkspaceFile] = useState<{
+    path: string;
+    line?: number;
+    nonce: number;
+  } | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
@@ -96,6 +112,8 @@ export function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string>('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
+  const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
   const [forwards, setForwards] = useState<PortForward[]>([]);
   const [runtimeState, setRuntimeState] = useState<SessionRuntimeState | null>(null);
   const [containerProgress, setContainerProgress] = useState<ContainerProgressType | null>(null);
@@ -148,6 +166,11 @@ export function App() {
     setHasUsers(st.hasUsers);
     setAllowRegistration(st.allowRegistration);
     setPortForwardingEnabled(st.portForwardingEnabled);
+    setWorkspaceExplorerEnabled(st.workspaceExplorerEnabled);
+    setArtifactsEnabled(st.artifactsEnabled);
+    setMaxUploadSizeMb(st.maxUploadSizeMb);
+    if (!st.workspaceExplorerEnabled) setMainTab('chat');
+    if (!st.artifactsEnabled) setActiveArtifactId(null);
     setAuthChecked(true);
   }, []);
 
@@ -177,9 +200,11 @@ export function App() {
       setActiveId(convId);
       setContainerProgress(null);
       setPortNotification(null);
+      setActiveArtifactId(null);
       sendWs({ type: 'subscribe', conversationId: convId });
       const detail = await fetchConversationDetail(convId);
       setMessages(detail.messages);
+      setArtifacts(detail.artifacts ?? []);
       syncForwardsWithNotification(detail.forwards, false);
       setRuntimeState(detail.runtimeState);
       setSelectedModelId(detail.conversation.modelEntryId);
@@ -283,10 +308,47 @@ export function App() {
 
         if (msg.type === 'message_created') {
           if (msg.message.conversationId !== activeIdRef.current) return;
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === msg.message.conversationId
+                ? { ...c, messageCount: (c.messageCount ?? 0) + 1 }
+                : c
+            )
+          );
           setMessages((prev) => {
             if (prev.some((m) => m.id === msg.message.id)) return prev;
             return [...prev, msg.message];
           });
+          return;
+        }
+
+        if (msg.type === 'artifact_updated') {
+          if (msg.conversationId !== activeIdRef.current) return;
+          setArtifacts((prev) => {
+            const exists = prev.some((a) => a.id === msg.artifact.id);
+            return exists
+              ? prev.map((a) => (a.id === msg.artifact.id ? msg.artifact : a))
+              : [msg.artifact, ...prev];
+          });
+          if (msg.messageId) {
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (m.id !== msg.messageId) return m;
+                const blocks: MessageBlock[] = m.blocks ? [...m.blocks] : [];
+                if (!blocks.some((b) => b.type === 'artifact' && b.artifactId === msg.artifact.id)) {
+                  blocks.push({
+                    id: `blk_art_${msg.artifact.id}`,
+                    type: 'artifact',
+                    artifactId: msg.artifact.id,
+                  });
+                }
+                return { ...m, blocks };
+              })
+            );
+          }
+          if (msg.focus) {
+            setActiveArtifactId(msg.artifact.id);
+          }
           return;
         }
 
@@ -444,15 +506,73 @@ export function App() {
 
   const modelMap = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
+  const activeArtifact = useMemo(
+    () => (activeArtifactId ? artifacts.find((a) => a.id === activeArtifactId) ?? null : null),
+    [artifacts, activeArtifactId]
+  );
+
+  const handleOpenWorkspaceFile = useCallback(
+    (filePath: string, line?: number) => {
+      if (!workspaceExplorerEnabled) return;
+      setRequestedWorkspaceFile({ path: filePath, line, nonce: Date.now() });
+      setMainTab('workspace');
+    },
+    [workspaceExplorerEnabled]
+  );
+
+  const handleRefreshArtifact = useCallback(
+    async (artifactId: string) => {
+      if (!activeId) return;
+      const fresh = await fetchArtifactDetail(activeId, artifactId);
+      setArtifacts((prev) =>
+        prev.some((a) => a.id === fresh.id)
+          ? prev.map((a) => (a.id === fresh.id ? fresh : a))
+          : [fresh, ...prev]
+      );
+    },
+    [activeId]
+  );
+
   const handleNewChat = useCallback(async () => {
+    setMainTab('chat');
+    setActiveArtifactId(null);
+
+    if (activeConversation && messages.length === 0 && !isStreaming) {
+      textareaRef.current?.focus();
+      return;
+    }
+
+    const existingEmpty = conversations.find(
+      (c) => (c.messageCount ?? 0) === 0 && c.title === 'New chat'
+    );
+    if (existingEmpty) {
+      await openConversation(existingEmpty.id);
+      textareaRef.current?.focus();
+      return;
+    }
+
     const created = await createConversation({
       modelEntryId: selectedModelId || models[0]?.id,
       permissionPolicy,
+      reuseEmpty: true,
     });
-    setConversations((prev) => [created, ...prev]);
+    setConversations((prev) =>
+      prev.some((c) => c.id === created.id)
+        ? prev.map((c) => (c.id === created.id ? created : c))
+        : [created, ...prev]
+    );
     await openConversation(created.id);
     textareaRef.current?.focus();
-  }, [selectedModelId, models, permissionPolicy, openConversation]);
+  }, [
+    activeConversation,
+    messages.length,
+    isStreaming,
+    conversations,
+    selectedModelId,
+    models,
+    permissionPolicy,
+    openConversation,
+  ]);
 
   const handleDeleteConversation = async (id: string) => {
     await removeConversation(id);
@@ -531,6 +651,9 @@ export function App() {
     if (!prevUser) return;
     const remaining = await truncateConversationMessages(activeId, prevUser.createdAt);
     setMessages(remaining);
+    setConversations((prev) =>
+      prev.map((c) => (c.id === activeId ? { ...c, messageCount: remaining.length } : c))
+    );
     sendPrompt(prevUser.content);
   };
 
@@ -538,6 +661,9 @@ export function App() {
     if (!activeId || isStreaming) return;
     const remaining = await truncateConversationMessages(activeId, userMessage.createdAt);
     setMessages(remaining);
+    setConversations((prev) =>
+      prev.map((c) => (c.id === activeId ? { ...c, messageCount: remaining.length } : c))
+    );
     sendPrompt(newText);
   };
 
@@ -727,13 +853,17 @@ export function App() {
         models={models}
         conversations={conversations}
         activeConversationId={activeId}
+        activeMainTab={mainTab}
+        workspaceExplorerEnabled={workspaceExplorerEnabled}
         darkMode={darkMode}
         onToggleTheme={() => setDarkMode((d) => !d)}
         onSelectConversation={(id) => {
+          setMainTab('chat');
           openConversation(id);
           if (window.innerWidth < 768) setSidebarOpen(false);
         }}
         onNewChat={handleNewChat}
+        onOpenWorkspace={() => setMainTab('workspace')}
         onDeleteConversation={(id) => {
           const target = conversations.find((c) => c.id === id) ?? null;
           setPendingDeleteConv(target);
@@ -746,6 +876,9 @@ export function App() {
           setUser(null);
           setConversations([]);
           setMessages([]);
+          setArtifacts([]);
+          setActiveArtifactId(null);
+          setMainTab('chat');
         }}
         onClose={() => setSidebarOpen(false)}
       />
@@ -819,6 +952,39 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-1 pr-1">
+            {artifactsEnabled && artifacts.length > 0 && mainTab === 'chat' && (
+              <button
+                type="button"
+                onClick={() =>
+                  setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null))
+                }
+                className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                  activeArtifact
+                    ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Artifacts ({artifacts.length})</span>
+              </button>
+            )}
+
+            {workspaceExplorerEnabled && activeId && (
+              <button
+                type="button"
+                onClick={() => setMainTab((t) => (t === 'workspace' ? 'chat' : 'workspace'))}
+                className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                  mainTab === 'workspace'
+                    ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                }`}
+                title="Files & Terminal"
+              >
+                <SquareTerminal className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Workspace</span>
+              </button>
+            )}
+
             {activeId && (
               <PortForwardPopover
                 conversationId={activeId}
@@ -851,109 +1017,153 @@ export function App() {
         </AnimatePresence>
 
         {/* Stopped Container Persistent Data Banner */}
-        {activeConversation?.containerStatus === 'stopped' && !containerProgress && (
+        {mainTab === 'chat' && activeConversation?.containerStatus === 'stopped' && !containerProgress && (
           <div className="mx-auto mb-2 px-4 text-center text-[11.5px] text-[var(--cgpt-text-muted)]">
             Chat container stopped — workspace files persist across sessions. Send a message to resume.
           </div>
         )}
 
-        {/* Single persistent flex column so the composer smoothly slides UP from bottom to center on New Chat */}
-        <div className="flex min-h-0 flex-1 flex-col">
-          <div
-            className={`min-h-0 flex-1 overflow-y-auto px-3 sm:px-4 ${
-              isEmpty ? 'flex flex-col justify-end pb-5 sm:pb-7' : 'pb-4 pt-3 sm:pb-6 sm:pt-4'
-            }`}
-          >
-            {isEmpty ? (
-              <motion.h1
-                key="empty-heading"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-                className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]"
-              >
-                What can I help with?
-              </motion.h1>
-            ) : (
-              <div className="mx-auto max-w-[48rem] space-y-5 pb-2 sm:space-y-6 sm:pb-4">
-                {messages.map((msg) => (
-                  <MessageItem
-                    key={msg.id}
-                    message={msg}
-                    modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
-                    onCopy={(text) => copyToClipboard(text)}
-                    onRegenerate={
-                      msg.role === 'assistant' ? () => handleRegenerate(msg) : undefined
-                    }
-                    onEditUserMessage={
-                      msg.role === 'user'
-                        ? (newText) => handleEditUserMessage(msg, newText)
-                        : undefined
-                    }
-                    onResolvePermission={(requestId, optionId, cancelled) => {
-                      if (!activeId) return;
-                      sendWs({
-                        type: 'resolve_permission',
-                        conversationId: activeId,
-                        requestId,
-                        optionId,
-                        cancelled,
-                      });
-                    }}
-                  />
-                ))}
-                <div ref={scrollEndRef} />
-              </div>
-            )}
+        {mainTab === 'workspace' && workspaceExplorerEnabled && activeId ? (
+          <WorkspacePanel
+            conversations={conversations}
+            activeConversationId={activeId}
+            onSelectConversation={(convId) => {
+              void openConversation(convId);
+            }}
+            onBackToChat={() => setMainTab('chat')}
+            artifactsEnabled={artifactsEnabled}
+            maxUploadSizeMb={maxUploadSizeMb}
+            requestedFile={requestedWorkspaceFile}
+            onArtifactCreated={(artifact) => {
+              setArtifacts((prev) =>
+                prev.some((a) => a.id === artifact.id)
+                  ? prev.map((a) => (a.id === artifact.id ? artifact : a))
+                  : [artifact, ...prev]
+              );
+              setActiveArtifactId(artifact.id);
+              setMainTab('chat');
+            }}
+          />
+        ) : (
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Single persistent flex column so the composer smoothly slides UP from bottom to center on New Chat */}
+          <div className="flex min-w-0 flex-1 flex-col">
+            <div
+              className={`min-h-0 flex-1 overflow-y-auto px-3 sm:px-4 ${
+                isEmpty ? 'flex flex-col justify-end pb-5 sm:pb-7' : 'pb-4 pt-3 sm:pb-6 sm:pt-4'
+              }`}
+            >
+              {isEmpty ? (
+                <motion.h1
+                  key="empty-heading"
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+                  className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]"
+                >
+                  What can I help with?
+                </motion.h1>
+              ) : (
+                <div className="mx-auto max-w-[48rem] space-y-5 pb-2 sm:space-y-6 sm:pb-4">
+                  {messages.map((msg) => (
+                    <MessageItem
+                      key={msg.id}
+                      message={msg}
+                      modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
+                      artifacts={artifacts}
+                      activeArtifactId={activeArtifactId}
+                      onOpenArtifact={(art) => setActiveArtifactId(art.id)}
+                      onOpenWorkspaceFile={
+                        workspaceExplorerEnabled ? handleOpenWorkspaceFile : undefined
+                      }
+                      onCopy={(text) => copyToClipboard(text)}
+                      onRegenerate={
+                        msg.role === 'assistant' ? () => handleRegenerate(msg) : undefined
+                      }
+                      onEditUserMessage={
+                        msg.role === 'user'
+                          ? (newText) => handleEditUserMessage(msg, newText)
+                          : undefined
+                      }
+                      onResolvePermission={(requestId, optionId, cancelled) => {
+                        if (!activeId) return;
+                        sendWs({
+                          type: 'resolve_permission',
+                          conversationId: activeId,
+                          requestId,
+                          optionId,
+                          cancelled,
+                        });
+                      }}
+                    />
+                  ))}
+                  <div ref={scrollEndRef} />
+                </div>
+              )}
+            </div>
+
+            <motion.div
+              layout="position"
+              transition={{ type: 'spring', stiffness: 320, damping: 32, mass: 0.9 }}
+              className={`shrink-0 bg-[var(--cgpt-bg)] px-3 sm:px-4 ${
+                isEmpty ? 'pt-0' : 'pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:pb-3'
+              }`}
+            >
+              {composerElement}
+              {!isEmpty && (
+                <p className="mt-2 hidden text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block">
+                  Each chat runs in an isolated container with persistent workspace storage.
+                </p>
+              )}
+            </motion.div>
+
+            <div
+              className={
+                isEmpty
+                  ? 'flex-1 px-3 pt-4 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16'
+                  : 'h-0 shrink-0 overflow-hidden'
+              }
+            >
+              {isEmpty && (
+                <motion.div
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ delay: 0.04, duration: 0.2 }}
+                  className="mx-auto flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2"
+                >
+                  {STARTER_CHIPS.map((chip) => {
+                    const Icon = chip.icon;
+                    return (
+                      <button
+                        key={chip.label}
+                        type="button"
+                        onClick={() => sendPrompt(chip.prompt)}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" />
+                        <span>{chip.label}</span>
+                      </button>
+                    );
+                  })}
+                </motion.div>
+              )}
+            </div>
           </div>
 
-          <motion.div
-            layout="position"
-            transition={{ type: 'spring', stiffness: 320, damping: 32, mass: 0.9 }}
-            className={`shrink-0 bg-[var(--cgpt-bg)] px-3 sm:px-4 ${
-              isEmpty ? 'pt-0' : 'pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:pb-3'
-            }`}
-          >
-            {composerElement}
-            {!isEmpty && (
-              <p className="mt-2 hidden text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block">
-                Each chat runs in an isolated container with persistent workspace storage.
-              </p>
+          <AnimatePresence>
+            {artifactsEnabled && activeArtifact && (
+              <ArtifactViewer
+                artifact={activeArtifact}
+                artifacts={artifacts}
+                onSelectArtifact={(art) => setActiveArtifactId(art.id)}
+                onRefreshArtifact={handleRefreshArtifact}
+                onOpenInWorkspace={(filePath) => handleOpenWorkspaceFile(filePath)}
+                onClose={() => setActiveArtifactId(null)}
+              />
             )}
-          </motion.div>
-
-          <div
-            className={
-              isEmpty
-                ? 'flex-1 px-3 pt-4 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16'
-                : 'h-0 shrink-0 overflow-hidden'
-            }
-          >
-            {isEmpty && (
-              <motion.div
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: 0.04, duration: 0.2 }}
-                className="mx-auto flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2"
-              >
-                {STARTER_CHIPS.map((chip) => {
-                  const Icon = chip.icon;
-                  return (
-                    <button
-                      key={chip.label}
-                      type="button"
-                      onClick={() => sendPrompt(chip.prompt)}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
-                    >
-                      <Icon className="h-3.5 w-3.5 shrink-0" />
-                      <span>{chip.label}</span>
-                    </button>
-                  );
-                })}
-              </motion.div>
-            )}
-          </div>
+          </AnimatePresence>
         </div>
+        )}
       </main>
 
       {user.role === 'admin' && (

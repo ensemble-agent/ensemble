@@ -92,8 +92,8 @@ type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
 type InternalIpcHandler = (req: IncomingMessage, res: ServerResponse) => void;
 
 const ACP_UID = 10001;
-const SANDBOX_UID = 10002;
-const SANDBOX_GID = 10002;
+export const SANDBOX_UID = 10002;
+export const SANDBOX_GID = 10002;
 
 interface ManagedTerminal {
   id: string;
@@ -224,7 +224,7 @@ function validateContainerSubpath(containerCwd: string, requestedCwd?: string | 
   throw new Error(`Working directory escapes isolated workspace: ${requestedCwd}`);
 }
 
-function chownRecursiveBestEffort(targetDir: string, uid: number, gid: number, dirMode?: number): void {
+export function chownRecursiveBestEffort(targetDir: string, uid: number, gid: number, dirMode?: number): void {
   try {
     chownSync(targetDir, uid, gid);
     if (dirMode !== undefined) chmodSync(targetDir, dirMode);
@@ -1668,6 +1668,22 @@ export class AcpManager {
       pending.resolve({ outcome: { outcome: 'selected', optionId } });
     }
     return true;
+  }
+
+  attachArtifactToActiveTurn(conversationId: string, artifactId: string): string | null {
+    const session = this.sessions.get(conversationId);
+    const turn = session?.activeTurn;
+    if (!turn) return null;
+    const blocks: MessageBlock[] = turn.message.blocks ? [...turn.message.blocks] : [];
+    const blockId = `blk_art_${artifactId}_${Date.now().toString(36)}`;
+    blocks.push({
+      id: blockId,
+      type: 'artifact',
+      artifactId,
+    });
+    turn.message.blocks = blocks;
+    saveMessage(turn.message);
+    return turn.messageId;
   }
 
   async runPrompt(params: {
