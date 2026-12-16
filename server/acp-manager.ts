@@ -87,6 +87,7 @@ import {
   saveMessage,
   updateConversation,
   updatePortForward,
+  updateProviderCachedCommands,
   upsertModelEntry,
 } from './db.js';
 import {
@@ -551,6 +552,8 @@ export class AcpManager {
   private activeProgress = new Map<string, ContainerProgress>();
   private activePromptRuns = new Set<string>();
   private lastRunningState = new Map<string, boolean>();
+  private commandProbesInFlight = new Map<string, Promise<AcpCommandInfo[]>>();
+  private emptyCommandProbeTimestamps = new Map<string, number>();
 
   constructor(
     broadcast: BroadcastFn,
@@ -2050,6 +2053,9 @@ export class AcpManager {
         inputHint: c.input?.hint ?? null,
       }));
       session.state = { ...session.state, availableCommands: cmds };
+      if (cmds.length > 0) {
+        updateProviderCachedCommands(session.providerId, cmds);
+      }
       this.emitState(session);
       return;
     }
@@ -2979,56 +2985,12 @@ export class AcpManager {
     }
   }
 
-  /** Scans a provider (Ensemble multi-API endpoints, ACP, or HTTP) for available models. */
-  async scanProviderModels(providerId: string): Promise<{ added: ModelEntry[]; error?: string }> {
-    const provider = getProvider(providerId);
-    if (!provider) return { added: [], error: 'Provider not found' };
-
-    if (provider.id === 'ensemble-sandbox') {
-      const apiAccounts = listProviderAccounts(provider.id, true).filter(
-        (a) => a.status === 'active' && Boolean(a.baseUrl || a.apiKey)
-      );
-      if (apiAccounts.length > 0) {
-        const allAdded: ModelEntry[] = [];
-        const errors: string[] = [];
-        for (const acc of apiAccounts) {
-          const r = await this.scanAccountModels(acc.id);
-          allAdded.push(...r.added);
-          if (r.error) errors.push(`${acc.label}: ${r.error}`);
-        }
-        return {
-          added: allAdded,
-          error: allAdded.length === 0 && errors.length > 0 ? errors.join('; ') : undefined,
-        };
-      }
-    }
-
+  /** Spawns a disposable ACP session briefly to inspect configOptions and slash commands. */
+  private async runDisposableAcpProbe(
+    provider: ProviderConfig,
+    waitForCommandsMs = 900
+  ): Promise<{ configOptions: SessionConfigOption[]; commands: AcpCommandInfo[]; error?: string }> {
     const account = selectActiveAccount(provider.id);
-
-    if (provider.kind !== 'acp') {
-      try {
-        const base = (provider.baseUrl || '').replace(/\/$/, '');
-        if (!base) return { added: [], error: 'Base URL not configured' };
-        const res = await fetch(`${base}/models`, {
-          headers: account?.apiKey ? { Authorization: `Bearer ${account.apiKey}` } : {},
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (!res.ok) return { added: [], error: `HTTP ${res.status}` };
-        const json = (await res.json()) as { data?: Array<{ id: string }> };
-        const added = (json.data ?? []).map((item) =>
-          upsertModelEntry({
-            rawModelId: item.id,
-            providerId: provider.id,
-            source: 'scanned',
-          })
-        );
-        return { added };
-      } catch (err) {
-        return { added: [], error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-
-    // ACP scan in a temporary disposable container (or local if Docker disabled)
     const dockerOk = isDockerAvailable();
     const isSandbox = provider.id === 'ensemble-sandbox';
     const hostResolved = !dockerOk ? resolveProviderCommandForHost(provider) : null;
@@ -3046,7 +3008,7 @@ export class AcpManager {
       : dockerOk
         ? provider.args ?? []
         : hostResolved!.args;
-    if (!cmd) return { added: [], error: 'No command configured' };
+    if (!cmd) return { configOptions: [], commands: [], error: 'No command configured' };
 
     const probeName = `ensemble-scan-${Math.random().toString(36).slice(2, 8)}`;
     const image = provider.containerImage || DEFAULT_SESSION_IMAGE;
@@ -3148,10 +3110,28 @@ export class AcpManager {
     child.stdin.on('error', () => {
       // ignore broken pipe
     });
+
+    let capturedCommands: AcpCommandInfo[] = [];
+    let notifyCommandsArrived: (() => void) | null = null;
+
     try {
       const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
-      const app = client({ name: 'Ensemble Scanner' });
-      const configOpts = await Promise.race([
+      const app = client({ name: 'Ensemble Scanner' }).onNotification(
+        CLIENT_METHODS.session_update,
+        async ({ params: notif }) => {
+          const update = notif.update;
+          if (update.sessionUpdate === 'available_commands_update') {
+            capturedCommands = update.availableCommands.map((c) => ({
+              name: c.name,
+              description: c.description,
+              inputHint: c.input?.hint ?? null,
+            }));
+            notifyCommandsArrived?.();
+          }
+        }
+      );
+
+      const configOptions = await Promise.race([
         scanSpawnErr,
         app.connectWith(stream, async (ctx) => {
           await ctx.request(AGENT_METHODS.initialize, {
@@ -3162,6 +3142,16 @@ export class AcpManager {
             cwd: '/workspace',
             mcpServers: [],
           });
+          if (capturedCommands.length === 0 && waitForCommandsMs > 0) {
+            await new Promise<void>((resolveWait) => {
+              const timer = setTimeout(resolveWait, waitForCommandsMs);
+              timer.unref();
+              notifyCommandsArrived = () => {
+                clearTimeout(timer);
+                resolveWait();
+              };
+            });
+          }
           return sess.configOptions ?? [];
         }),
         new Promise<never>((_, reject) =>
@@ -3169,44 +3159,145 @@ export class AcpManager {
         ),
       ]);
 
-      const scannedThinking = this.extractThinkingLevelsFromConfig(configOpts);
-      const modelOpt = configOpts.find((o) => o.category === 'model' || o.id === 'model');
-      const added: ModelEntry[] = [];
-      if (modelOpt && modelOpt.type === 'select') {
-        for (const item of modelOpt.options) {
-          if ('options' in item) {
-            for (const sub of item.options) {
-              added.push(
-                upsertModelEntry({
-                  rawModelId: sub.value,
-                  providerId: provider.id,
-                  description: sub.description ?? undefined,
-                  thinkingLevels: scannedThinking,
-                  source: 'scanned',
-                })
-              );
-            }
-          } else {
-            added.push(
-              upsertModelEntry({
-                rawModelId: item.value,
-                providerId: provider.id,
-                description: item.description ?? undefined,
-                thinkingLevels: scannedThinking,
-                source: 'scanned',
-              })
-            );
-          }
-        }
+      if (capturedCommands.length > 0) {
+        updateProviderCachedCommands(provider.id, capturedCommands);
       }
-      return { added };
+      return { configOptions, commands: capturedCommands };
     } catch (err) {
-      return { added: [], error: err instanceof Error ? err.message : String(err) };
+      return {
+        configOptions: [],
+        commands: capturedCommands,
+        error: err instanceof Error ? err.message : String(err),
+      };
     } finally {
       destroyChild(child);
       if (dockerOk) {
         execFile('docker', ['rm', '-f', probeName], () => {});
       }
     }
+  }
+
+  /** Probes and caches an ACP provider's slash commands before a chat session starts. */
+  async probeProviderCommands(providerId: string): Promise<AcpCommandInfo[]> {
+    const provider = getProvider(providerId);
+    if (!provider) return [];
+    if (provider.cachedCommands && provider.cachedCommands.length > 0) {
+      return provider.cachedCommands;
+    }
+    if (provider.kind !== 'acp') return [];
+
+    const lastEmpty = this.emptyCommandProbeTimestamps.get(providerId);
+    if (lastEmpty && Date.now() - lastEmpty < 5 * 60_000) {
+      return [];
+    }
+
+    const inflight = this.commandProbesInFlight.get(providerId);
+    if (inflight) return inflight;
+
+    const run = (async () => {
+      const res = await this.runDisposableAcpProbe(provider, 1500);
+      if (res.commands.length === 0) {
+        this.emptyCommandProbeTimestamps.set(providerId, Date.now());
+      } else {
+        this.emptyCommandProbeTimestamps.delete(providerId);
+      }
+      return res.commands;
+    })();
+    this.commandProbesInFlight.set(providerId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.commandProbesInFlight.get(providerId) === run) {
+        this.commandProbesInFlight.delete(providerId);
+      }
+    }
+  }
+
+  /** Scans a provider (Ensemble multi-API endpoints, ACP, or HTTP) for available models. */
+  async scanProviderModels(providerId: string): Promise<{ added: ModelEntry[]; error?: string }> {
+    const provider = getProvider(providerId);
+    if (!provider) return { added: [], error: 'Provider not found' };
+
+    if (provider.id === 'ensemble-sandbox') {
+      const apiAccounts = listProviderAccounts(provider.id, true).filter(
+        (a) => a.status === 'active' && Boolean(a.baseUrl || a.apiKey)
+      );
+      if (apiAccounts.length > 0) {
+        const allAdded: ModelEntry[] = [];
+        const errors: string[] = [];
+        for (const acc of apiAccounts) {
+          const r = await this.scanAccountModels(acc.id);
+          allAdded.push(...r.added);
+          if (r.error) errors.push(`${acc.label}: ${r.error}`);
+        }
+        return {
+          added: allAdded,
+          error: allAdded.length === 0 && errors.length > 0 ? errors.join('; ') : undefined,
+        };
+      }
+    }
+
+    const account = selectActiveAccount(provider.id);
+
+    if (provider.kind !== 'acp') {
+      try {
+        const base = (provider.baseUrl || '').replace(/\/$/, '');
+        if (!base) return { added: [], error: 'Base URL not configured' };
+        const res = await fetch(`${base}/models`, {
+          headers: account?.apiKey ? { Authorization: `Bearer ${account.apiKey}` } : {},
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) return { added: [], error: `HTTP ${res.status}` };
+        const json = (await res.json()) as { data?: Array<{ id: string }> };
+        const added = (json.data ?? []).map((item) =>
+          upsertModelEntry({
+            rawModelId: item.id,
+            providerId: provider.id,
+            source: 'scanned',
+          })
+        );
+        return { added };
+      } catch (err) {
+        return { added: [], error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    const probe = await this.runDisposableAcpProbe(provider, 600);
+    if (probe.error) {
+      return { added: [], error: probe.error };
+    }
+
+    const configOpts = probe.configOptions;
+    const scannedThinking = this.extractThinkingLevelsFromConfig(configOpts);
+    const modelOpt = configOpts.find((o) => o.category === 'model' || o.id === 'model');
+    const added: ModelEntry[] = [];
+    if (modelOpt && modelOpt.type === 'select') {
+      for (const item of modelOpt.options) {
+        if ('options' in item) {
+          for (const sub of item.options) {
+            added.push(
+              upsertModelEntry({
+                rawModelId: sub.value,
+                providerId: provider.id,
+                description: sub.description ?? undefined,
+                thinkingLevels: scannedThinking,
+                source: 'scanned',
+              })
+            );
+          }
+        } else {
+          added.push(
+            upsertModelEntry({
+              rawModelId: item.value,
+              providerId: provider.id,
+              description: item.description ?? undefined,
+              thinkingLevels: scannedThinking,
+              source: 'scanned',
+            })
+          );
+        }
+      }
+    }
+    return { added };
   }
 }

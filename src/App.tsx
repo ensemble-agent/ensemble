@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AcpCommandInfo,
   ArtifactItem,
   ChatMessage,
   ContainerProgress as ContainerProgressType,
@@ -53,6 +54,7 @@ import {
   fetchConversationDetail,
   fetchConversations,
   fetchProjects,
+  fetchModelCommands,
   fetchUserMcpServers,
   fetchUserModels,
   fetchUserPrompts,
@@ -181,6 +183,10 @@ export function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
   const [models, setModels] = useState<UserModelOption[]>([]);
+  const [probedCommandsByModel, setProbedCommandsByModel] = useState<
+    Record<string, AcpCommandInfo[]>
+  >({});
+  const probingCommandModelsRef = useRef<Set<string>>(new Set());
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string>('');
   const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
@@ -1051,10 +1057,52 @@ export function App() {
     sendPrompt(newText);
   };
 
+  useEffect(() => {
+    if (!user || !selectedModelId) return;
+    const liveCmds = runtimeState?.availableCommands;
+    if (liveCmds && liveCmds.length > 0) return;
+    const model = models.find((m) => m.id === selectedModelId);
+    if (!model) return;
+    if ((model.availableCommands && model.availableCommands.length > 0) || probedCommandsByModel[selectedModelId]) {
+      return;
+    }
+    if (probingCommandModelsRef.current.has(selectedModelId)) return;
+    probingCommandModelsRef.current.add(selectedModelId);
+    let cancelled = false;
+    fetchModelCommands(selectedModelId)
+      .then((res) => {
+        if (cancelled) return;
+        const cmds = res.commands ?? [];
+        setProbedCommandsByModel((prev) => ({ ...prev, [selectedModelId]: cmds }));
+        if (cmds.length > 0) {
+          setModels((prev) =>
+            prev.map((m) => (m.id === selectedModelId ? { ...m, availableCommands: cmds } : m))
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setProbedCommandsByModel((prev) => ({ ...prev, [selectedModelId]: [] }));
+        }
+      })
+      .finally(() => {
+        probingCommandModelsRef.current.delete(selectedModelId);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, selectedModelId, models, runtimeState?.availableCommands, probedCommandsByModel]);
+
   const slashSuggestions = useMemo(() => {
     if (!input.startsWith('/') || /\s/.test(input)) return [];
     const term = input.slice(1).toLowerCase();
-    const acpItems = (runtimeState?.availableCommands ?? [])
+    const selectedModel = modelMap.get(selectedModelId);
+    const liveCommands = runtimeState?.availableCommands ?? [];
+    const rawAcpCommands =
+      liveCommands.length > 0
+        ? liveCommands
+        : (probedCommandsByModel[selectedModelId] ?? selectedModel?.availableCommands ?? []);
+    const acpItems = rawAcpCommands
       .filter((c) => c.name.toLowerCase().startsWith(term))
       .map((c) => ({
         key: `acp:${c.name}`,
@@ -1090,7 +1138,15 @@ export function App() {
         content: `Use the "${s.name}" skill (.agents/skills/${s.slug}/SKILL.md): `,
       }));
     return [...promptItems, ...skillItems, ...acpItems];
-  }, [input, runtimeState?.availableCommands, customPrompts, customSkills]);
+  }, [
+    input,
+    runtimeState?.availableCommands,
+    probedCommandsByModel,
+    selectedModelId,
+    modelMap,
+    customPrompts,
+    customSkills,
+  ]);
 
   const activeTaskState = useMemo(() => {
     if (!tasksEnabled) return null;

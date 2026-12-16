@@ -8,6 +8,7 @@ import type {
   AcpAuthAccountInfo,
   AcpAuthMethodInfo,
   AcpAuthState,
+  AcpCommandInfo,
   AdminUserSummary,
   AgentConfig,
   AgentFileInfo,
@@ -263,6 +264,7 @@ ensureColumn('messages', 'model_display_name', 'TEXT');
 ensureColumn('providers', 'registry_agent_id', 'TEXT');
 ensureColumn('providers', 'registry_version', 'TEXT');
 ensureColumn('providers', 'installed_tool_dir', 'TEXT');
+ensureColumn('providers', 'cached_commands_json', 'TEXT');
 ensureColumn('provider_accounts', 'auth_state', "TEXT DEFAULT 'unknown'");
 ensureColumn('provider_accounts', 'auth_methods_json', 'TEXT');
 ensureColumn('provider_accounts', 'auth_accounts_json', 'TEXT');
@@ -1039,9 +1041,18 @@ function mapProvider(r: Record<string, unknown>): ProviderConfig {
     containerCpus: r.container_cpus ? String(r.container_cpus) : '1',
     enabled: Boolean(r.enabled),
     builtIn: Boolean(r.built_in),
+    cachedCommands: parseJsonSafe<AcpCommandInfo[]>(r.cached_commands_json, []),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };
+}
+
+export function updateProviderCachedCommands(providerId: string, commands: AcpCommandInfo[]): void {
+  db.prepare('UPDATE providers SET cached_commands_json = ?, updated_at = ? WHERE id = ?').run(
+    JSON.stringify(commands),
+    Date.now(),
+    providerId
+  );
 }
 
 export function listProviders(): ProviderConfig[] {
@@ -1322,7 +1333,7 @@ export function listUserModels(userRole: UserRole = 'user'): UserModelOption[] {
   const roleClause = userRole === 'admin' ? '' : "AND m.access_scope = 'all'";
   const rows = db
     .prepare(
-      `SELECT m.id, m.display_name, m.icon_key, m.provider_group, m.description, m.thinking_levels_json, m.default_thinking_level, m.access_scope
+      `SELECT m.id, m.display_name, m.icon_key, m.provider_group, m.description, m.thinking_levels_json, m.default_thinking_level, m.access_scope, p.cached_commands_json
        FROM models m
        JOIN providers p ON p.id = m.provider_id
        WHERE m.enabled = 1 AND m.access_scope != 'hidden' AND p.enabled = 1 ${roleClause}
@@ -1338,6 +1349,7 @@ export function listUserModels(userRole: UserRole = 'user'): UserModelOption[] {
     thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
     defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
     accessScope: normalizeAccessScope(r.access_scope, true),
+    availableCommands: parseJsonSafe<AcpCommandInfo[]>(r.cached_commands_json, []),
   }));
 }
 
@@ -3077,6 +3089,9 @@ export function listUserModelsAndAgents(
   includeHidden = false
 ): UserModelOption[] {
   const hiddenSet = new Set(listUserHiddenModelIds(userId));
+  const providerCommandMap = new Map(
+    listProviders().map((p) => [p.id, p.cachedCommands ?? []])
+  );
   const baseModels: UserModelOption[] = listUserModels(userRole).map((m) => ({
     ...m,
     kind: 'model',
@@ -3110,6 +3125,7 @@ export function listUserModelsAndAgents(
       baseModelId: ag.baseModelId,
       isGlobalAgent: ag.isGlobal,
       isHidden: hiddenSet.has(ag.id),
+      availableCommands: providerCommandMap.get(check.baseModel.providerId) ?? [],
     });
   }
 

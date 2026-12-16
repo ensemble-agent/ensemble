@@ -101,6 +101,7 @@ export interface ProviderConfig {
   containerCpus?: string;
   enabled: boolean;
   builtIn?: boolean;
+  cachedCommands?: AcpCommandInfo[];
   createdAt: number;
   updatedAt: number;
 }
@@ -225,6 +226,7 @@ export interface UserModelOption {
   baseModelId?: string;
   isGlobalAgent?: boolean;
   isHidden?: boolean;
+  availableCommands?: AcpCommandInfo[];
 }
 
 export type McpServerTransport = 'http' | 'sse' | 'stdio';

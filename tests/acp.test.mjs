@@ -3315,3 +3315,27 @@ test('custom MCP connects over Streamable HTTP (with session recovery) and legac
     sseSrv.close();
   }
 });
+
+test('probeProviderCommands caches ACP slash commands before first chat message', async () => {
+  const user = createUser({
+    username: `cmdprobe_${Date.now()}`,
+    email: `cmdprobe_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const mgr = new AcpManager(() => {});
+  try {
+    db.prepare('UPDATE providers SET cached_commands_json = NULL WHERE id = ?').run('ensemble-sandbox');
+    const cmds = await mgr.probeProviderCommands('ensemble-sandbox');
+    assert.ok(cmds.length > 0);
+    assert.equal(cmds.some((c) => c.name === 'help' || c.name === 'inspect' || c.name === 'plan'), true);
+
+    const models = listUserModelsAndAgents(user.id, 'user', false);
+    const sandboxModel = models.find((m) => m.id === 'model-ensemble-sandbox-pro');
+    assert.ok(sandboxModel);
+    assert.ok((sandboxModel.availableCommands?.length ?? 0) > 0);
+  } finally {
+    mgr.stopReaper();
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});

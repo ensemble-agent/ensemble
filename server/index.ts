@@ -407,6 +407,23 @@ app.get('/api/models', requireAuth, (req: AuthedRequest, res) => {
   res.json({ models, hiddenIds });
 });
 
+app.get('/api/models/:id/commands', requireAuth, async (req: AuthedRequest, res) => {
+  const resolved = resolveModelOrAgentForUser(
+    String(req.params.id),
+    req.user!.id,
+    req.user!.role
+  );
+  if (!resolved) {
+    res.status(404).json({ error: 'Model not found' });
+    return;
+  }
+  const commands =
+    resolved.provider.cachedCommands && resolved.provider.cachedCommands.length > 0
+      ? resolved.provider.cachedCommands
+      : await acpManager.probeProviderCommands(resolved.provider.id);
+  res.json({ commands });
+});
+
 app.get('/api/user/hidden-models', requireAuth, (req: AuthedRequest, res) => {
   res.json({ hiddenIds: listUserHiddenModelIds(req.user!.id) });
 });

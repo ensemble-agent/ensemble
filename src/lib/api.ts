@@ -7,6 +7,7 @@ import type {
   AcpAuthFlowState,
   AcpAuthMethodInfo,
   AcpAuthState,
+  AcpCommandInfo,
   AcpRegistryAgent,
   AdminUserSummary,
   AgentConfig,
@@ -111,6 +112,10 @@ export async function fetchUserModels(includeHidden = false): Promise<UserModelO
   const qs = includeHidden ? '?includeHidden=1' : '';
   const data = await apiFetch<{ models: UserModelOption[] }>(`/api/models${qs}`);
   return data.models;
+}
+
+export function fetchModelCommands(modelId: string): Promise<{ commands: AcpCommandInfo[] }> {
+  return apiFetch(`/api/models/${encodeURIComponent(modelId)}/commands`);
 }
 
 export async function toggleUserHiddenModel(
