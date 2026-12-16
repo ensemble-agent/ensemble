@@ -1033,6 +1033,21 @@ export function App() {
     return [...promptItems, ...skillItems, ...acpItems];
   }, [input, runtimeState?.availableCommands, customPrompts, customSkills]);
 
+  const activeTaskState = useMemo(() => {
+    if (!tasksEnabled) return null;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role === 'assistant' && m.plan && m.plan.length > 0) {
+        const hasPending = m.plan.some((p) => p.status === 'pending' || p.status === 'in_progress');
+        if (m.isStreaming || hasPending) {
+          return { plan: m.plan, isStreaming: Boolean(m.isStreaming) };
+        }
+        break;
+      }
+    }
+    return null;
+  }, [messages, tasksEnabled]);
+
   if (!authChecked) {
     return (
       <div className="flex h-dvh w-full flex-col items-center justify-center gap-3 bg-[var(--cgpt-bg)] text-sm text-[var(--cgpt-text-muted)]">
@@ -1062,21 +1077,6 @@ export function App() {
   const containerIsActive =
     activeConversation?.containerStatus === 'ready' ||
     runtimeState?.containerStatus === 'ready';
-
-  const activeTaskState = useMemo(() => {
-    if (!tasksEnabled) return null;
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      const m = messages[i];
-      if (m.role === 'assistant' && m.plan && m.plan.length > 0) {
-        const hasPending = m.plan.some((p) => p.status === 'pending' || p.status === 'in_progress');
-        if (m.isStreaming || hasPending) {
-          return { plan: m.plan, isStreaming: Boolean(m.isStreaming) };
-        }
-        break;
-      }
-    }
-    return null;
-  }, [messages, tasksEnabled]);
 
   const composerElement = (
     <div className="relative mx-auto w-full max-w-[48rem]">
