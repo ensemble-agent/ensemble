@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { ChatMessage, WsClientMessage, WsServerMessage } from '../shared/types.js';
+import type { ChatMessage, Conversation, WsClientMessage, WsServerMessage } from '../shared/types.js';
 import {
   countUsers,
   createConversation,
@@ -63,7 +63,13 @@ import {
   type AuthedRequest,
 } from './auth.js';
 import { AcpManager, isDockerAvailable } from './acp-manager.js';
-import { cancelApiTurn, runDirectApiTurn } from './api-runner.js';
+import {
+  cancelApiTurn,
+  getActiveApiTurnMessage,
+  isApiTurnRunning,
+  listRunningApiConversationIdsForUser,
+  runDirectApiTurn,
+} from './api-runner.js';
 import { refreshExpiredRateLimits } from './account-rotator.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
 import { handleEnsembleMcpHttp, inferArtifactTypeAndLanguage } from './ensemble-mcp.js';
@@ -169,8 +175,48 @@ function broadcast(conversationId: string, msg: WsServerMessage): void {
   }
 }
 
-const acpManager = new AcpManager(broadcast, internalIpcApp);
+function broadcastUser(userId: string, msg: WsServerMessage): void {
+  const raw = JSON.stringify(msg);
+  for (const [ws, clientState] of wsClients.entries()) {
+    if (ws.readyState !== ws.OPEN) continue;
+    if (clientState.userId === userId) {
+      ws.send(raw);
+    }
+  }
+}
+
+const acpManager = new AcpManager(broadcast, internalIpcApp, broadcastUser);
 acpManager.startReaper();
+
+function isConversationRunning(conversationId: string): boolean {
+  return acpManager.isConversationRunning(conversationId) || isApiTurnRunning(conversationId);
+}
+
+function mergeActiveTurnMessage(conversationId: string, messages: ChatMessage[]): ChatMessage[] {
+  const liveMsg = acpManager.getActiveTurnMessage(conversationId) || getActiveApiTurnMessage(conversationId);
+  if (!liveMsg) return messages;
+  const idx = messages.findIndex((m) => m.id === liveMsg.id);
+  if (idx >= 0) {
+    const next = [...messages];
+    next[idx] = liveMsg;
+    return next;
+  }
+  return [...messages, liveMsg];
+}
+
+function getEffectiveRuntimeState(conversationId: string, containerStatus: Conversation['containerStatus'], containerName?: string | null) {
+  const acpState = acpManager.getRuntimeState(conversationId);
+  if (acpState) return acpState;
+  if (isApiTurnRunning(conversationId)) {
+    return {
+      conversationId,
+      status: 'streaming' as const,
+      containerStatus,
+      containerName: containerName ?? null,
+    };
+  }
+  return null;
+}
 
 // Periodic background rate-limit recovery (switches back to Account 1 when limit resets)
 const resetTimer = setInterval(() => {
@@ -281,7 +327,11 @@ app.get('/api/models', requireAuth, (_req, res) => {
 });
 
 app.get('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
-  res.json({ conversations: listUserConversations(req.user!.id) });
+  const conversations = listUserConversations(req.user!.id).map((c) => ({
+    ...c,
+    isRunning: isConversationRunning(c.id),
+  }));
+  res.json({ conversations });
 });
 
 app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
@@ -337,13 +387,19 @@ app.get('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
     res.status(404).json({ error: 'Conversation not found' });
     return;
   }
-  const messages = listUserMessages(conv.id, req.user!.id);
-  const runtimeState = acpManager.getRuntimeState(conv.id);
+  const messages = mergeActiveTurnMessage(conv.id, listUserMessages(conv.id, req.user!.id));
+  const runtimeState = getEffectiveRuntimeState(conv.id, conv.containerStatus, conv.containerName);
   const forwards = listUserPortForwards(req.user!.id, conv.id);
   const artifacts = listConversationArtifacts(conv.id, req.user!.id).map((a) =>
     refreshArtifactFromWorkspace(a, req.user!.id)
   );
-  res.json({ conversation: conv, messages, runtimeState, forwards, artifacts });
+  res.json({
+    conversation: { ...conv, isRunning: isConversationRunning(conv.id) },
+    messages,
+    runtimeState,
+    forwards,
+    artifacts,
+  });
 });
 
 app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
@@ -1221,6 +1277,20 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
   };
   wsClients.set(ws, clientState);
 
+  const runningIds = new Set([
+    ...acpManager.listRunningConversationIdsForUser(user.id),
+    ...listRunningApiConversationIdsForUser(user.id),
+  ]);
+  for (const runningId of runningIds) {
+    ws.send(
+      JSON.stringify({
+        type: 'conversation_running',
+        conversationId: runningId,
+        running: true,
+      } satisfies WsServerMessage)
+    );
+  }
+
   ws.on('message', async (raw) => {
     let msg: WsClientMessage;
     try {
@@ -1234,9 +1304,14 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       if (!conv) return;
       clientState.conversations.add(conv.id);
       if (wsOrigin) setConversationOrigin(conv.id, wsOrigin);
-      const state = acpManager.getRuntimeState(conv.id);
+      const state = getEffectiveRuntimeState(conv.id, conv.containerStatus, conv.containerName);
       if (state) {
         ws.send(JSON.stringify({ type: 'session_state', state } satisfies WsServerMessage));
+      }
+      const liveMsg =
+        acpManager.getActiveTurnMessage(conv.id) || getActiveApiTurnMessage(conv.id);
+      if (liveMsg) {
+        ws.send(JSON.stringify({ type: 'message_snapshot', message: liveMsg } satisfies WsServerMessage));
       }
       return;
     }
@@ -1409,6 +1484,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
           thinkingLevel,
           assistantMessage: assistantMsg,
           broadcast,
+          userBroadcast: broadcastUser,
         }).then(triggerTitleGeneration);
       }
     }

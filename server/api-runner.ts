@@ -23,8 +23,52 @@ function appendBlock(message: ChatMessage, type: 'thought' | 'text', delta: stri
 }
 
 type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
+type UserBroadcastFn = (userId: string, msg: WsServerMessage) => void;
 
 const activeApiControllers = new Map<string, AbortController>();
+const activeApiTurns = new Map<string, { userId: string; message: ChatMessage; saveTimer: NodeJS.Timeout | null }>();
+
+export function isApiTurnRunning(conversationId: string): boolean {
+  return activeApiTurns.has(conversationId);
+}
+
+export function listRunningApiConversationIdsForUser(userId: string): string[] {
+  const ids: string[] = [];
+  for (const [convId, entry] of activeApiTurns.entries()) {
+    if (entry.userId === userId) ids.push(convId);
+  }
+  return ids;
+}
+
+export function getActiveApiTurnMessage(conversationId: string): ChatMessage | null {
+  const entry = activeApiTurns.get(conversationId);
+  if (!entry) return null;
+  return {
+    ...(JSON.parse(JSON.stringify(entry.message)) as ChatMessage),
+    isStreaming: true,
+  };
+}
+
+function scheduleApiTurnSave(conversationId: string, immediate = false): void {
+  const entry = activeApiTurns.get(conversationId);
+  if (!entry) return;
+  if (immediate) {
+    if (entry.saveTimer) {
+      clearTimeout(entry.saveTimer);
+      entry.saveTimer = null;
+    }
+    saveMessage(entry.message);
+    return;
+  }
+  if (entry.saveTimer) return;
+  entry.saveTimer = setTimeout(() => {
+    const cur = activeApiTurns.get(conversationId);
+    if (!cur) return;
+    cur.saveTimer = null;
+    saveMessage(cur.message);
+  }, 300);
+  entry.saveTimer.unref();
+}
 
 export function cancelApiTurn(conversationId: string): boolean {
   const ctrl = activeApiControllers.get(conversationId);
@@ -44,8 +88,9 @@ export async function runDirectApiTurn(params: {
   thinkingLevel?: ThinkingLevel | null;
   assistantMessage: ChatMessage;
   broadcast: BroadcastFn;
+  userBroadcast?: UserBroadcastFn;
 }): Promise<void> {
-  const { conversationId, userId, provider, modelEntry, assistantMessage, broadcast } = params;
+  const { conversationId, userId, provider, modelEntry, assistantMessage, broadcast, userBroadcast } = params;
   const effectiveThinking =
     params.thinkingLevel ??
     getConversationInternal(conversationId)?.thinkingLevel ??
@@ -68,7 +113,11 @@ export async function runDirectApiTurn(params: {
   const history = listUserMessages(conversationId, userId).filter((m) => m.id !== assistantMessage.id);
   let account = selectActiveAccount(provider.id);
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  activeApiTurns.set(conversationId, { userId, message: assistantMessage, saveTimer: null });
+  userBroadcast?.(userId, { type: 'conversation_running', conversationId, running: true });
+
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
     const controller = new AbortController();
     activeApiControllers.set(conversationId, controller);
 
@@ -111,6 +160,7 @@ export async function runDirectApiTurn(params: {
           if (data.type === 'content_block_delta' && data.delta?.type === 'thinking_delta' && data.delta.thinking) {
             assistantMessage.thought = (assistantMessage.thought ?? '') + data.delta.thinking;
             appendBlock(assistantMessage, 'thought', data.delta.thinking);
+            scheduleApiTurnSave(conversationId, false);
             broadcast(conversationId, {
               type: 'turn_delta',
               conversationId,
@@ -122,6 +172,7 @@ export async function runDirectApiTurn(params: {
           if (data.type === 'content_block_delta' && data.delta?.type === 'text_delta' && data.delta.text) {
             assistantMessage.content += data.delta.text;
             appendBlock(assistantMessage, 'text', data.delta.text);
+            scheduleApiTurnSave(conversationId, false);
             broadcast(conversationId, {
               type: 'turn_delta',
               conversationId,
@@ -170,6 +221,7 @@ export async function runDirectApiTurn(params: {
           if (delta?.reasoning_content) {
             assistantMessage.thought = (assistantMessage.thought ?? '') + delta.reasoning_content;
             appendBlock(assistantMessage, 'thought', delta.reasoning_content);
+            scheduleApiTurnSave(conversationId, false);
             broadcast(conversationId, {
               type: 'turn_delta',
               conversationId,
@@ -181,6 +233,7 @@ export async function runDirectApiTurn(params: {
           if (delta?.content) {
             assistantMessage.content += delta.content;
             appendBlock(assistantMessage, 'text', delta.content);
+            scheduleApiTurnSave(conversationId, false);
             broadcast(conversationId, {
               type: 'turn_delta',
               conversationId,
@@ -194,7 +247,7 @@ export async function runDirectApiTurn(params: {
 
       assistantMessage.stopReason = 'end_turn';
       assistantMessage.isStreaming = false;
-      saveMessage(assistantMessage);
+      scheduleApiTurnSave(conversationId, true);
       broadcast(conversationId, {
         type: 'turn_complete',
         conversationId,
@@ -229,7 +282,7 @@ export async function runDirectApiTurn(params: {
       assistantMessage.stopReason = isAbort ? 'cancelled' : undefined;
       assistantMessage.error = isAbort ? undefined : errMsg;
       assistantMessage.isStreaming = false;
-      saveMessage(assistantMessage);
+      scheduleApiTurnSave(conversationId, true);
       broadcast(conversationId, {
         type: 'turn_complete',
         conversationId,
@@ -239,6 +292,14 @@ export async function runDirectApiTurn(params: {
       });
       return;
     }
+    }
+  } finally {
+    const entry = activeApiTurns.get(conversationId);
+    if (entry?.saveTimer) {
+      clearTimeout(entry.saveTimer);
+    }
+    activeApiTurns.delete(conversationId);
+    userBroadcast?.(userId, { type: 'conversation_running', conversationId, running: false });
   }
 }
 

@@ -28,6 +28,7 @@ const {
   getUserConversation,
   getUserWorkspaceDir,
   listConversationArtifacts,
+  listUserMessages,
   pruneExpiredPortForwards,
   saveMessage,
   updateSiteSettings,
@@ -1370,6 +1371,159 @@ test('workspace-files enforces sandboxed paths, upload limits, edit/read/delete,
       workspaceExplorerEnabled: prevSettings.workspaceExplorerEnabled,
       maxUploadSizeMb: prevSettings.maxUploadSizeMb,
     });
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('AcpManager exposes mid-turn snapshots, running status events, and non-stuck standalone workspace progress', async () => {
+  const user = createUser({
+    username: `live_${Date.now()}`,
+    email: `live_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const convId = `conv_live_${Date.now()}`;
+  createConversation({ id: convId, userId: user.id, title: 'Live Refresh Test' });
+
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  const convEvents = [];
+  const userEvents = [];
+  const manager = new AcpManager(
+    (cId, msg) => convEvents.push({ cId, msg }),
+    null,
+    (uId, msg) => userEvents.push({ uId, msg })
+  );
+
+  try {
+    const provider = getProvider('ensemble-sandbox');
+    assert.ok(provider);
+    const model = getModelEntry('model-ensemble-sandbox-pro');
+    assert.ok(model);
+
+    // 1. Standalone container ensure (used by WorkspaceTerminal) never leaves dangling progress
+    await manager.ensureChatContainer({
+      conversationId: convId,
+      userId: user.id,
+      provider,
+      account: null,
+      standalone: true,
+    });
+    assert.equal(manager.getRuntimeState(convId)?.progress ?? null, null);
+    assert.ok(!convEvents.some((e) => e.msg.type === 'container_progress' && e.msg.progress.step === 'workspace'));
+
+    // 2. Run a turn that pauses on permission_request so we can inspect mid-turn snapshot & running state
+    const t0 = Date.now();
+    saveMessage({
+      id: `msg_u_prev_${t0}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'user',
+      content: 'Earlier turn prompt',
+      createdAt: t0,
+    });
+    saveMessage({
+      id: `msg_a_prev_${t0}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: 'Earlier turn reply',
+      createdAt: t0 + 1,
+    });
+
+    const userMsg = {
+      id: `msg_u_run_${t0}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'user',
+      content: '/permission',
+      createdAt: t0 + 2,
+    };
+    saveMessage(userMsg);
+
+    const assistantMsg = {
+      id: `msg_a_run_${t0}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      permissions: [],
+      trace: [],
+      blocks: [],
+      isStreaming: true,
+      createdAt: t0 + 3,
+    };
+    saveMessage(assistantMsg);
+
+    const runPromise = manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider,
+      modelEntry: model,
+      permissionPolicy: 'ask',
+      promptText: '/permission',
+      assistantMessage: assistantMsg,
+    });
+
+    // Wait for permission_request event while agent turn is paused mid-flight
+    let permEvent = null;
+    for (let i = 0; i < 60; i += 1) {
+      permEvent = convEvents.find((e) => e.msg.type === 'permission_request');
+      if (permEvent) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(permEvent, 'Expected permission_request during /permission turn');
+
+    assert.equal(manager.isConversationRunning(convId), true);
+    assert.ok(manager.listRunningConversationIdsForUser(user.id).includes(convId));
+    assert.ok(
+      userEvents.some(
+        (e) =>
+          e.uId === user.id &&
+          e.msg.type === 'conversation_running' &&
+          e.msg.conversationId === convId &&
+          e.msg.running === true
+      )
+    );
+
+    const snapshot = manager.getActiveTurnMessage(convId);
+    assert.ok(snapshot);
+    assert.equal(snapshot.id, assistantMsg.id);
+    assert.equal(snapshot.isStreaming, true);
+    assert.ok((snapshot.permissions?.length ?? 0) >= 1);
+
+    // Persisted DB messages also include the earlier turns + structural updates mid-flight
+    const dbMessages = listUserMessages(convId, user.id);
+    assert.equal(dbMessages.length, 4);
+    assert.equal(dbMessages[0].content, 'Earlier turn prompt');
+    assert.equal(dbMessages[1].content, 'Earlier turn reply');
+    assert.ok((dbMessages[3].permissions?.length ?? 0) >= 1);
+
+    // Approve permission to let turn complete cleanly
+    const allowOpt = permEvent.msg.permission.options.find((o) => o.kind.startsWith('allow'));
+    manager.resolvePermission(convId, permEvent.msg.permission.requestId, allowOpt.optionId, false);
+    await runPromise;
+
+    assert.equal(manager.isConversationRunning(convId), false);
+    assert.equal(manager.getActiveTurnMessage(convId), null);
+    assert.ok(
+      userEvents.some(
+        (e) =>
+          e.uId === user.id &&
+          e.msg.type === 'conversation_running' &&
+          e.msg.conversationId === convId &&
+          e.msg.running === false
+      )
+    );
+  } finally {
+    await manager.closeAll();
+    if (prevDisableDocker === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
     deleteUserConversation(convId, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
   }

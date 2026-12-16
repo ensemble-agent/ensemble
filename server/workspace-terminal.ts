@@ -170,14 +170,24 @@ export async function handleWorkspaceTerminalWs(
       (modelEntry ? getProvider(modelEntry.providerId) : null) ||
       getProvider('ensemble-sandbox');
     if (provider) {
-      const ensured = await acpManager.ensureChatContainer({
-        conversationId: conv.id,
-        userId: user.id,
-        provider,
-        account: null,
-      });
-      dockerMode = ensured.dockerMode;
-      containerName = ensured.containerName;
+      try {
+        const ensured = await acpManager.ensureChatContainer({
+          conversationId: conv.id,
+          userId: user.id,
+          provider,
+          account: null,
+          standalone: true,
+        });
+        dockerMode = ensured.dockerMode;
+        containerName = ensured.containerName;
+      } catch (err) {
+        sendJson(ws, {
+          type: 'error',
+          message: err instanceof Error ? err.message : 'Failed to start workspace container.',
+        });
+        ws.close(1011, 'Container startup failed');
+        return;
+      }
     }
   }
 
