@@ -1102,38 +1102,58 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-1 pr-1">
-            {artifactsEnabled && artifacts.length > 0 && mainTab === 'chat' && (
-              <button
-                type="button"
-                onClick={() =>
-                  setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null))
-                }
-                className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium transition ${
-                  activeArtifact
-                    ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
-                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
-                }`}
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Artifacts ({artifacts.length})</span>
-              </button>
-            )}
+            <AnimatePresence initial={false}>
+              {artifactsEnabled && artifacts.length > 0 && mainTab === 'chat' && (
+                <motion.div
+                  key="header-artifacts-btn"
+                  initial={{ width: 0, opacity: 0, scale: 0.92 }}
+                  animate={{ width: 'auto', opacity: 1, scale: 1 }}
+                  exit={{ width: 0, opacity: 0, scale: 0.92 }}
+                  transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                  className="overflow-hidden"
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null))
+                    }
+                    className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                      activeArtifact
+                        ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                        : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                    }`}
+                  >
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                    <span className="hidden sm:inline">Artifacts ({artifacts.length})</span>
+                  </button>
+                </motion.div>
+              )}
 
-            {workspaceExplorerEnabled && activeId && (
-              <button
-                type="button"
-                onClick={() => setMainTab((t) => (t === 'workspace' ? 'chat' : 'workspace'))}
-                className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium transition ${
-                  mainTab === 'workspace'
-                    ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
-                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
-                }`}
-                title="Files & Terminal"
-              >
-                <SquareTerminal className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Workspace</span>
-              </button>
-            )}
+              {workspaceExplorerEnabled && activeId && (
+                <motion.div
+                  key="header-workspace-btn"
+                  initial={{ width: 0, opacity: 0, scale: 0.92 }}
+                  animate={{ width: 'auto', opacity: 1, scale: 1 }}
+                  exit={{ width: 0, opacity: 0, scale: 0.92 }}
+                  transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                  className="overflow-hidden"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setMainTab((t) => (t === 'workspace' ? 'chat' : 'workspace'))}
+                    className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                      mainTab === 'workspace'
+                        ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                        : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                    }`}
+                    title="Files & Terminal"
+                  >
+                    <SquareTerminal className="h-3.5 w-3.5 shrink-0" />
+                    <span className="hidden sm:inline">Workspace</span>
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             {activeId && (
               <PortForwardPopover
@@ -1144,112 +1164,169 @@ export function App() {
               />
             )}
 
-            {containerIsActive && (
-              <button
-                type="button"
-                onClick={() => setPendingEndChat(true)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
-              >
-                <Power className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">End chat</span>
-              </button>
-            )}
+            <AnimatePresence initial={false}>
+              {containerIsActive && (
+                <motion.div
+                  key="header-end-chat-btn"
+                  initial={{ width: 0, opacity: 0, scale: 0.92 }}
+                  animate={{ width: 'auto', opacity: 1, scale: 1 }}
+                  exit={{ width: 0, opacity: 0, scale: 0.92 }}
+                  transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                  className="overflow-hidden"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setPendingEndChat(true)}
+                    className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                  >
+                    <Power className="h-3.5 w-3.5 shrink-0" />
+                    <span className="hidden sm:inline">End chat</span>
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
         </header>
 
         {/* Live Container Provisioning Progress Bar / Ring */}
-        <AnimatePresence>
+        <AnimatePresence initial={false}>
           {(containerProgress || runtimeState?.notice) && (
-            <div className="px-3 pt-2 sm:px-4">
-              <ContainerProgress progress={containerProgress} notice={runtimeState?.notice} />
-            </div>
+            <motion.div
+              key="container-progress-banner"
+              initial={{ height: 0, opacity: 0, y: -6 }}
+              animate={{ height: 'auto', opacity: 1, y: 0 }}
+              exit={{ height: 0, opacity: 0, y: -6 }}
+              transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+              className="shrink-0 overflow-hidden"
+            >
+              <div className="px-3 pb-3 pt-2 sm:px-4">
+                <ContainerProgress progress={containerProgress} notice={runtimeState?.notice} />
+              </div>
+            </motion.div>
           )}
         </AnimatePresence>
 
         {/* Stopped Container Persistent Data Banner */}
-        {mainTab === 'chat' && activeConversation?.containerStatus === 'stopped' && !containerProgress && (
-          <div className="mx-auto mb-2 px-4 text-center text-[11.5px] text-[var(--cgpt-text-muted)]">
-            Chat container stopped — workspace files persist across sessions. Send a message to resume.
-          </div>
-        )}
+        <AnimatePresence initial={false}>
+          {mainTab === 'chat' && activeConversation?.containerStatus === 'stopped' && !containerProgress && (
+            <motion.div
+              key="stopped-container-banner"
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 380, damping: 34 }}
+              className="shrink-0 overflow-hidden"
+            >
+              <div className="mx-auto mb-2 px-4 text-center text-[11.5px] text-[var(--cgpt-text-muted)]">
+                Chat container stopped — workspace files persist across sessions. Send a message to resume.
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
+        <AnimatePresence mode="wait" initial={false}>
         {mainTab === 'workspace' && workspaceExplorerEnabled && activeId ? (
-          <WorkspacePanel
-            conversations={conversations}
-            activeConversationId={activeId}
-            onSelectConversation={(convId) => {
-              void openConversation(convId);
-            }}
-            onBackToChat={() => setMainTab('chat')}
-            artifactsEnabled={artifactsEnabled}
-            maxUploadSizeMb={maxUploadSizeMb}
-            requestedFile={requestedWorkspaceFile}
-            onArtifactCreated={(artifact) => {
-              setArtifacts((prev) =>
-                prev.some((a) => a.id === artifact.id)
-                  ? prev.map((a) => (a.id === artifact.id ? artifact : a))
-                  : [artifact, ...prev]
-              );
-              setActiveArtifactId(artifact.id);
-              setMainTab('chat');
-            }}
-          />
+          <motion.div
+            key="main-workspace-tab"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.16, ease: 'easeOut' }}
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
+          >
+            <WorkspacePanel
+              conversations={conversations}
+              activeConversationId={activeId}
+              onSelectConversation={(convId) => {
+                void openConversation(convId);
+              }}
+              onBackToChat={() => setMainTab('chat')}
+              artifactsEnabled={artifactsEnabled}
+              maxUploadSizeMb={maxUploadSizeMb}
+              requestedFile={requestedWorkspaceFile}
+              onArtifactCreated={(artifact) => {
+                setArtifacts((prev) =>
+                  prev.some((a) => a.id === artifact.id)
+                    ? prev.map((a) => (a.id === artifact.id ? artifact : a))
+                    : [artifact, ...prev]
+                );
+                setActiveArtifactId(artifact.id);
+                setMainTab('chat');
+              }}
+            />
+          </motion.div>
         ) : (
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <motion.div
+          key="main-chat-tab"
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -4 }}
+          transition={{ duration: 0.16, ease: 'easeOut' }}
+          className="flex min-h-0 flex-1 overflow-hidden"
+        >
           {/* Single persistent flex column so the composer smoothly slides UP from bottom to center on New Chat */}
           <div className="flex min-w-0 flex-1 flex-col">
             <div
-              className={`min-h-0 flex-1 overflow-y-auto px-3 sm:px-4 ${
+              className={`relative min-h-0 flex-1 overflow-y-auto px-3 sm:px-4 ${
                 isEmpty ? 'flex flex-col justify-end pb-5 sm:pb-7' : 'pb-4 pt-3 sm:pb-6 sm:pt-4'
               }`}
             >
-              {isEmpty ? (
-                <motion.h1
-                  key="empty-heading"
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-                  className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]"
-                >
-                  What can I help with?
-                </motion.h1>
-              ) : (
-                <div className="mx-auto max-w-[48rem] space-y-5 pb-2 sm:space-y-6 sm:pb-4">
-                  {messages.map((msg) => (
-                    <MessageItem
-                      key={msg.id}
-                      message={msg}
-                      modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
-                      artifacts={artifacts}
-                      activeArtifactId={activeArtifactId}
-                      onOpenArtifact={(art) => setActiveArtifactId(art.id)}
-                      onOpenWorkspaceFile={
-                        workspaceExplorerEnabled ? handleOpenWorkspaceFile : undefined
-                      }
-                      onCopy={(text) => copyToClipboard(text)}
-                      onRegenerate={
-                        msg.role === 'assistant' ? () => handleRegenerate(msg) : undefined
-                      }
-                      onEditUserMessage={
-                        msg.role === 'user'
-                          ? (newText) => handleEditUserMessage(msg, newText)
-                          : undefined
-                      }
-                      onResolvePermission={(requestId, optionId, cancelled) => {
-                        if (!activeId) return;
-                        sendWs({
-                          type: 'resolve_permission',
-                          conversationId: activeId,
-                          requestId,
-                          optionId,
-                          cancelled,
-                        });
-                      }}
-                    />
-                  ))}
-                  <div ref={scrollEndRef} />
-                </div>
-              )}
+              <AnimatePresence mode="popLayout" initial={false}>
+                {isEmpty ? (
+                  <motion.h1
+                    key="empty-heading"
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -8 }}
+                    transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+                    className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]"
+                  >
+                    What can I help with?
+                  </motion.h1>
+                ) : (
+                  <motion.div
+                    key="messages-list"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    transition={{ duration: 0.16 }}
+                    className="mx-auto max-w-[48rem] space-y-5 pb-2 sm:space-y-6 sm:pb-4"
+                  >
+                    {messages.map((msg) => (
+                      <MessageItem
+                        key={msg.id}
+                        message={msg}
+                        modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
+                        artifacts={artifacts}
+                        activeArtifactId={activeArtifactId}
+                        onOpenArtifact={(art) => setActiveArtifactId(art.id)}
+                        onOpenWorkspaceFile={
+                          workspaceExplorerEnabled ? handleOpenWorkspaceFile : undefined
+                        }
+                        onCopy={(text) => copyToClipboard(text)}
+                        onRegenerate={
+                          msg.role === 'assistant' ? () => handleRegenerate(msg) : undefined
+                        }
+                        onEditUserMessage={
+                          msg.role === 'user'
+                            ? (newText) => handleEditUserMessage(msg, newText)
+                            : undefined
+                        }
+                        onResolvePermission={(requestId, optionId, cancelled) => {
+                          if (!activeId) return;
+                          sendWs({
+                            type: 'resolve_permission',
+                            conversationId: activeId,
+                            requestId,
+                            optionId,
+                            cancelled,
+                          });
+                        }}
+                      />
+                    ))}
+                    <div ref={scrollEndRef} />
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
 
             <motion.div
@@ -1260,11 +1337,19 @@ export function App() {
               }`}
             >
               {composerElement}
-              {!isEmpty && (
-                <p className="mt-2 hidden text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block">
-                  Each chat runs in an isolated container with persistent workspace storage.
-                </p>
-              )}
+              <AnimatePresence initial={false}>
+                {!isEmpty && (
+                  <motion.p
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: 'auto', opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+                    className="hidden overflow-hidden pt-2 text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block"
+                  >
+                    Each chat runs in an isolated container with persistent workspace storage.
+                  </motion.p>
+                )}
+              </AnimatePresence>
             </motion.div>
 
             <div
@@ -1274,29 +1359,32 @@ export function App() {
                   : 'h-0 shrink-0 overflow-hidden'
               }
             >
-              {isEmpty && (
-                <motion.div
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: 0.04, duration: 0.2 }}
-                  className="mx-auto flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2"
-                >
-                  {STARTER_CHIPS.map((chip) => {
-                    const Icon = chip.icon;
-                    return (
-                      <button
-                        key={chip.label}
-                        type="button"
-                        onClick={() => sendPrompt(chip.prompt)}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
-                      >
-                        <Icon className="h-3.5 w-3.5 shrink-0" />
-                        <span>{chip.label}</span>
-                      </button>
-                    );
-                  })}
-                </motion.div>
-              )}
+              <AnimatePresence initial={false}>
+                {isEmpty && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: 6 }}
+                    transition={{ delay: 0.04, duration: 0.18 }}
+                    className="mx-auto flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2"
+                  >
+                    {STARTER_CHIPS.map((chip) => {
+                      const Icon = chip.icon;
+                      return (
+                        <button
+                          key={chip.label}
+                          type="button"
+                          onClick={() => sendPrompt(chip.prompt)}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
+                        >
+                          <Icon className="h-3.5 w-3.5 shrink-0" />
+                          <span>{chip.label}</span>
+                        </button>
+                      );
+                    })}
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
           </div>
 
@@ -1312,8 +1400,9 @@ export function App() {
               />
             )}
           </AnimatePresence>
-        </div>
+        </motion.div>
         )}
+        </AnimatePresence>
       </main>
 
       {user.role === 'admin' && (

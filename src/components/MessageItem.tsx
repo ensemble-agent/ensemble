@@ -353,42 +353,58 @@ export function MessageItem({
         className="group flex justify-end"
       >
         <div className="max-w-[88%] space-y-1 sm:max-w-[75%]">
-          {editing ? (
-            <div className="rounded-3xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] p-3.5">
-              <textarea
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                rows={3}
-                className="w-full min-w-0 resize-none bg-transparent text-[15px] text-[var(--cgpt-text)] outline-none sm:min-w-[280px]"
-              />
-              <div className="mt-2.5 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditing(false);
-                    setDraft(message.content);
-                  }}
-                  className="rounded-full border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditing(false);
-                    if (draft.trim() && onEditUserMessage) onEditUserMessage(draft.trim());
-                  }}
-                  className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-bg)] hover:opacity-85"
-                >
-                  Send
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="rounded-[24px] bg-[var(--cgpt-surface)] px-5 py-2.5 text-[15.5px] leading-[1.6] text-[var(--cgpt-text)]">
-              <div className="whitespace-pre-wrap">{message.content}</div>
-            </div>
-          )}
+          <AnimatePresence mode="wait" initial={false}>
+            {editing ? (
+              <motion.div
+                key="user-edit-box"
+                initial={{ opacity: 0, scale: 0.98 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.98 }}
+                transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+                className="rounded-3xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] p-3.5"
+              >
+                <textarea
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  rows={3}
+                  className="w-full min-w-0 resize-none bg-transparent text-[15px] text-[var(--cgpt-text)] outline-none sm:min-w-[280px]"
+                />
+                <div className="mt-2.5 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditing(false);
+                      setDraft(message.content);
+                    }}
+                    className="rounded-full border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditing(false);
+                      if (draft.trim() && onEditUserMessage) onEditUserMessage(draft.trim());
+                    }}
+                    className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-bg)] hover:opacity-85"
+                  >
+                    Send
+                  </button>
+                </div>
+              </motion.div>
+            ) : (
+              <motion.div
+                key="user-bubble"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.14 }}
+                className="rounded-[24px] bg-[var(--cgpt-surface)] px-5 py-2.5 text-[15.5px] leading-[1.6] text-[var(--cgpt-text)]"
+              >
+                <div className="whitespace-pre-wrap">{message.content}</div>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
           {!editing && (
             <div className="flex justify-end gap-0.5 opacity-80 transition-opacity duration-150 sm:opacity-0 sm:group-hover:opacity-100">
@@ -454,36 +470,46 @@ export function MessageItem({
 
       <div className="min-w-0 flex-1 space-y-3">
         {/* Execution Plan */}
-        {hasPlan && (
-          <div className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 p-3.5">
-            <div className="mb-2 flex items-center gap-2 text-[12.5px] font-semibold text-[var(--cgpt-text)]">
-              <ListChecks className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
-              <span>Plan</span>
-            </div>
-            <div className="space-y-1.5">
-              {message.plan!.map((step, i) => (
-                <div key={i} className="flex items-start gap-2 text-[13px]">
-                  {step.status === 'completed' ? (
-                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                  ) : step.status === 'in_progress' ? (
-                    <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text)]" />
-                  ) : (
-                    <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-muted)]" />
-                  )}
-                  <span
-                    className={
-                      step.status === 'completed'
-                        ? 'text-[var(--cgpt-text-muted)] line-through'
-                        : 'text-[var(--cgpt-text)]'
-                    }
-                  >
-                    {step.content}
-                  </span>
+        <AnimatePresence initial={false}>
+          {hasPlan && (
+            <motion.div
+              initial={{ height: 0, opacity: 0, y: 4 }}
+              animate={{ height: 'auto', opacity: 1, y: 0 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 380, damping: 34 }}
+              className="overflow-hidden"
+            >
+              <div className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 p-3.5">
+                <div className="mb-2 flex items-center gap-2 text-[12.5px] font-semibold text-[var(--cgpt-text)]">
+                  <ListChecks className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+                  <span>Plan</span>
                 </div>
-              ))}
-            </div>
-          </div>
-        )}
+                <div className="space-y-1.5">
+                  {message.plan!.map((step, i) => (
+                    <div key={i} className="flex items-start gap-2 text-[13px]">
+                      {step.status === 'completed' ? (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                      ) : step.status === 'in_progress' ? (
+                        <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text)]" />
+                      ) : (
+                        <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-muted)]" />
+                      )}
+                      <span
+                        className={
+                          step.status === 'completed'
+                            ? 'text-[var(--cgpt-text-muted)] line-through'
+                            : 'text-[var(--cgpt-text)]'
+                        }
+                      >
+                        {step.content}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Chronological interleaved timeline: Thought -> Tool Call -> Thought -> Tool Call -> Markdown */}
         {hasBlocks ? (
@@ -602,16 +628,33 @@ export function MessageItem({
           </>
         )}
 
-        {message.error && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">{message.error}</div>
-          </div>
-        )}
+        <AnimatePresence initial={false}>
+          {message.error && (
+            <motion.div
+              initial={{ height: 0, opacity: 0, y: 4 }}
+              animate={{ height: 'auto', opacity: 1, y: 0 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+              className="overflow-hidden"
+            >
+              <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">{message.error}</div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* ChatGPT-style compact bottom action icons */}
-        {!message.isStreaming && (
-          <div className="flex items-center gap-1 pt-0.5">
+        <AnimatePresence initial={false}>
+          {!message.isStreaming && (
+            <motion.div
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16, ease: 'easeOut' }}
+              className="flex items-center gap-1 pt-0.5"
+            >
             {copyableContent && (
               <button
                 type="button"
@@ -647,8 +690,9 @@ export function MessageItem({
                 <span>ACP ({message.trace!.length})</span>
               </button>
             )}
-          </div>
-        )}
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         <AnimatePresence>
           {traceOpen && hasTrace && (

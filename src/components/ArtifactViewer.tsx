@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import { transform as transformSucrase } from 'sucrase';
 import {
@@ -186,6 +186,17 @@ export function ArtifactViewer({
   const [viewMode, setViewMode] = useState<'preview' | 'code'>(canPreview ? 'preview' : 'code');
   const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 768px)').matches : true
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 768px)');
+    const update = () => setIsDesktop(mq.matches);
+    update();
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
+  }, []);
 
   const effectiveMode = canPreview ? viewMode : 'code';
   const Icon = artifactIcon(artifact.type);
@@ -235,11 +246,11 @@ export function ArtifactViewer({
 
   return (
     <motion.aside
-      initial={{ opacity: 0, x: 24 }}
-      animate={{ opacity: 1, x: 0 }}
-      exit={{ opacity: 0, x: 24 }}
+      initial={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
+      animate={isDesktop ? { width: '48%', opacity: 1 } : { opacity: 1, x: 0 }}
+      exit={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
       transition={{ type: 'spring', stiffness: 360, damping: 34 }}
-      className="fixed inset-0 z-40 flex flex-col border-l border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] md:static md:z-auto md:h-full md:w-[48%] md:max-w-[760px] md:shrink-0 lg:w-[50%]"
+      className="fixed inset-0 z-40 flex flex-col overflow-hidden border-l border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] md:static md:z-auto md:h-full md:max-w-[760px] md:shrink-0"
     >
       {/* Artifact Panel Header */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
