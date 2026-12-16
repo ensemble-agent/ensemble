@@ -208,6 +208,7 @@ export function App() {
   const userIdRef = useRef<string | null>(null);
   const conversationsRef = useRef<Conversation[]>([]);
   const openSeqRef = useRef<number>(0);
+  const creatingNewChatRef = useRef<boolean>(false);
   const progressClearTimerRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -779,52 +780,33 @@ export function App() {
 
   const handleNewChat = useCallback(
     async (projectId: string | null = null) => {
+      if (creatingNewChatRef.current) return;
+      creatingNewChatRef.current = true;
       setMainTab('chat');
       setActiveArtifactId(null);
 
-      const currentProjId = activeConversation?.projectId ?? null;
-      if (
-        activeConversation &&
-        currentProjId === (projectId ?? null) &&
-        activeConversation.title === 'New chat' &&
-        messages.length === 0 &&
-        !isStreaming &&
-        activeConversation.containerStatus === 'none' &&
-        artifacts.length === 0 &&
-        forwards.length === 0
-      ) {
+      try {
+        const created = await createConversation({
+          modelEntryId: selectedModelId || models[0]?.id,
+          permissionPolicy,
+          projectId: projectId ?? null,
+          reuseEmpty: false,
+        });
+        setConversations((prev) => {
+          const next = prev.some((c) => c.id === created.id)
+            ? prev.map((c) => (c.id === created.id ? created : c))
+            : [created, ...prev];
+          return [...next].sort(
+            (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
+          );
+        });
+        await openConversation(created.id);
         textareaRef.current?.focus();
-        return;
+      } finally {
+        creatingNewChatRef.current = false;
       }
-
-      const created = await createConversation({
-        modelEntryId: selectedModelId || models[0]?.id,
-        permissionPolicy,
-        projectId: projectId ?? null,
-        reuseEmpty: true,
-      });
-      setConversations((prev) => {
-        const next = prev.some((c) => c.id === created.id)
-          ? prev.map((c) => (c.id === created.id ? created : c))
-          : [created, ...prev];
-        return [...next].sort(
-          (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
-        );
-      });
-      await openConversation(created.id);
-      textareaRef.current?.focus();
     },
-    [
-      activeConversation,
-      artifacts.length,
-      forwards.length,
-      messages.length,
-      isStreaming,
-      selectedModelId,
-      models,
-      permissionPolicy,
-      openConversation,
-    ]
+    [selectedModelId, models, permissionPolicy, openConversation]
   );
 
   const handleCreateProject = useCallback(async (name: string) => {
