@@ -3184,7 +3184,7 @@ export class AcpManager {
     const base = rawBase || defaultBase;
 
     const openCodeGroup = /opencode\.ai\/(zen|inference)\/go\b/i.test(base)
-      ? 'OpenCode Go'
+      ? 'OpenCode'
       : /opencode\.ai\/zen\b/i.test(base)
         ? 'OpenCode Zen'
         : undefined;
