@@ -11,7 +11,7 @@ export function ContainerProgress({
   if (!progress && !notice) return null;
 
   const pct = Math.max(0, Math.min(100, progress?.progress ?? 0));
-  const radius = 14;
+  const radius = 16;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference - (pct / 100) * circumference;
 
@@ -25,24 +25,24 @@ export function ContainerProgress({
     >
       <div className="flex items-center gap-3.5">
         {/* Circular progress ring */}
-        <div className="relative flex h-9 w-9 shrink-0 items-center justify-center">
-          <svg className="h-9 w-9 -rotate-90" viewBox="0 0 36 36">
+        <div className="relative flex h-10 w-10 shrink-0 items-center justify-center">
+          <svg className="h-10 w-10 -rotate-90" viewBox="0 0 40 40">
             <circle
-              cx="18"
-              cy="18"
+              cx="20"
+              cy="20"
               r={radius}
               fill="none"
               stroke="currentColor"
-              strokeWidth="2.75"
+              strokeWidth="2.5"
               className="text-[var(--cgpt-border)]"
             />
             <motion.circle
-              cx="18"
-              cy="18"
+              cx="20"
+              cy="20"
               r={radius}
               fill="none"
               stroke="currentColor"
-              strokeWidth="2.75"
+              strokeWidth="2.5"
               strokeLinecap="round"
               strokeDasharray={circumference}
               animate={{ strokeDashoffset: dashOffset }}
@@ -50,7 +50,7 @@ export function ContainerProgress({
               className="text-[var(--cgpt-text)]"
             />
           </svg>
-          <span className="absolute text-[9.5px] font-semibold tabular-nums text-[var(--cgpt-text)]">
+          <span className="absolute text-[8.5px] font-semibold leading-none tracking-tight tabular-nums text-[var(--cgpt-text)]">
             {pct}%
           </span>
         </div>

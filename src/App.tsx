@@ -1079,11 +1079,11 @@ export function App() {
           return (
             <motion.div
               key={portNotification.id}
-              initial={{ opacity: 0, y: 16, scale: 0.96 }}
+              initial={{ opacity: 0, y: -14, scale: 0.96 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 12, scale: 0.96 }}
+              exit={{ opacity: 0, y: -10, scale: 0.96 }}
               transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-              className="fixed bottom-4 right-4 z-50 w-[min(92vw,360px)] rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-3.5 text-xs shadow-2xl shadow-black/30"
+              className="fixed inset-x-3 top-[calc(env(safe-area-inset-top)+0.75rem)] z-50 mx-auto max-w-[380px] rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-3.5 text-xs shadow-2xl shadow-black/30 sm:inset-x-auto sm:right-4 sm:top-16 sm:mx-0 sm:w-[360px]"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
