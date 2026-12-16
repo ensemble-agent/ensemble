@@ -138,6 +138,7 @@ export function UserSettingsModal({
   const [customMcpEnabled, setCustomMcpEnabled] = useState(true);
   const [mcpMarketplaceEnabled, setMcpMarketplaceEnabled] = useState(true);
   const [userCustomMcpEnabled, setUserCustomMcpEnabled] = useState(true);
+  const [allowUserInternalMcpUrls, setAllowUserInternalMcpUrls] = useState(false);
   const [mcpSubtab, setMcpSubtab] = useState<'installed' | 'marketplace'>('installed');
   const [marketplaceQuery, setMarketplaceQuery] = useState('');
   const [marketplaceBusyId, setMarketplaceBusyId] = useState<string | null>(null);
@@ -202,6 +203,7 @@ export function UserSettingsModal({
     setCustomMcpEnabled(mcpRes.customMcpEnabled);
     setMcpMarketplaceEnabled(mcpRes.mcpMarketplaceEnabled ?? true);
     setUserCustomMcpEnabled(mcpRes.userCustomMcpEnabled ?? true);
+    setAllowUserInternalMcpUrls(mcpRes.allowUserInternalMcpUrls ?? false);
   }, []);
 
   useEffect(() => {
@@ -1110,13 +1112,19 @@ export function UserSettingsModal({
                             </div>
                           </div>
                           <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
-                            Endpoint URL (public HTTPS/HTTP) *
+                            {allowUserInternalMcpUrls || user.role === 'admin'
+                              ? 'Endpoint URL (External HTTPS/HTTP or Internal HTTP) *'
+                              : 'Endpoint URL (External HTTPS/HTTP) *'}
                             <input
                               required
                               type="url"
                               value={personalUrl}
                               onChange={(e) => setPersonalUrl(e.target.value)}
-                              placeholder="https://mcp.example.com/sse"
+                              placeholder={
+                                allowUserInternalMcpUrls || user.role === 'admin'
+                                  ? 'https://mcp.example.com/mcp or http://playwright-mcp:8931/mcp'
+                                  : 'https://mcp.example.com/mcp'
+                              }
                               className={`${ADMIN_INPUT} mt-1 font-mono`}
                             />
                           </label>

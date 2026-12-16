@@ -289,6 +289,7 @@ ensureColumn('site_settings', 'custom_skills_enabled', 'INTEGER NOT NULL DEFAULT
 ensureColumn('site_settings', 'projects_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'mcp_marketplace_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'user_custom_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'allow_user_internal_mcp_urls', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('conversations', 'project_id', 'TEXT');
 ensureColumn('port_forwards', 'expires_at', 'INTEGER');
 ensureColumn('provider_accounts', 'api_format', 'TEXT');
@@ -937,6 +938,10 @@ export function getSiteSettings(): SiteSettings {
       row.mcp_marketplace_enabled === undefined ? true : Boolean(row.mcp_marketplace_enabled),
     userCustomMcpEnabled:
       row.user_custom_mcp_enabled === undefined ? true : Boolean(row.user_custom_mcp_enabled),
+    allowUserInternalMcpUrls:
+      row.allow_user_internal_mcp_urls === undefined
+        ? false
+        : Boolean(row.allow_user_internal_mcp_urls),
   };
 }
 
@@ -976,7 +981,8 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       custom_skills_enabled = ?,
       projects_enabled = ?,
       mcp_marketplace_enabled = ?,
-      user_custom_mcp_enabled = ?
+      user_custom_mcp_enabled = ?,
+      allow_user_internal_mcp_urls = ?
     WHERE id = 1`
   ).run(
     next.allowRegistration ? 1 : 0,
@@ -1005,7 +1011,8 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.customSkillsEnabled ? 1 : 0,
     next.projectsEnabled ? 1 : 0,
     next.mcpMarketplaceEnabled ? 1 : 0,
-    next.userCustomMcpEnabled ? 1 : 0
+    next.userCustomMcpEnabled ? 1 : 0,
+    next.allowUserInternalMcpUrls ? 1 : 0
   );
   return getSiteSettings();
 }

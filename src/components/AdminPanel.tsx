@@ -2291,7 +2291,15 @@ export function AdminPanel({
                                 handleSaveSettings({ userCustomMcpEnabled: checked })
                               }
                               label="Allow User Personal MCP Servers"
-                              description="Let users connect their own remote HTTP/SSE MCP servers"
+                              description="Let users connect their own HTTP/SSE MCP servers"
+                            />
+                            <AdminSwitch
+                              checked={settings.allowUserInternalMcpUrls}
+                              onChange={(checked) =>
+                                handleSaveSettings({ allowUserInternalMcpUrls: checked })
+                              }
+                              label="Allow Users to Connect Internal / LAN MCP URLs"
+                              description="Permit non-admin personal MCP connections to localhost, Docker internal hostnames, and private LAN IPs"
                             />
                             <AdminSwitch
                               checked={settings.tasksEnabled}

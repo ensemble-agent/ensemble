@@ -72,7 +72,7 @@ const AUTH_MODE_OPTIONS: Array<{ value: McpServerAuthMode; label: string; descri
 const TRANSPORT_OPTIONS: Array<{ value: McpServerTransport; label: string }> = [
   { value: 'http', label: 'Streamable HTTP' },
   { value: 'sse', label: 'SSE / HTTP' },
-  { value: 'stdio', label: 'Stdio Command' },
+  { value: 'stdio', label: 'Stdio Command (Local)' },
 ];
 
 export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: McpServersTabProps) {
@@ -180,12 +180,12 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
   const applyPlaywrightPreset = () => {
     setEditingId('new');
     setName('Playwright Browser');
-    setDescription('Pre-authenticated headless browser automation via @playwright/mcp');
-    setTransport('stdio');
-    setUrl('');
-    setCommand('npx');
-    setArgsText('-y @playwright/mcp@latest --headless');
-    setAuthMode('pre_authenticated');
+    setDescription('Headless browser automation via external or internal Playwright MCP HTTP server');
+    setTransport('http');
+    setUrl('http://playwright-mcp:8931/mcp');
+    setCommand('');
+    setArgsText('');
+    setAuthMode('none');
     setAccessScope('all');
     setEnabled(true);
     setDefaultEnabled(true);
@@ -198,6 +198,10 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
+    if (transport !== 'stdio' && !url.trim()) {
+      setTestNote('MCP Endpoint URL is required for HTTP/SSE servers.');
+      return;
+    }
     setSaving(true);
     setTestNote(null);
     try {
@@ -304,7 +308,7 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
             Custom MCP Servers ({servers.length})
           </h3>
           <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-            Connect pre-authenticated tools (such as Playwright) or per-user credential &amp; OAuth MCP servers securely through the host gateway.
+            Connect external or internal HTTP/SSE MCP servers (such as Playwright) with no-auth, shared pre-auth, per-user credentials, or OAuth 2.0.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -393,11 +397,11 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
 
             {transport !== 'stdio' ? (
               <label className="text-[11px] font-medium text-[var(--cgpt-text-secondary)] sm:col-span-2 lg:col-span-3">
-                MCP Endpoint URL
+                MCP Endpoint URL (External HTTPS/HTTP or Internal HTTP)
                 <input
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
-                  placeholder="https://mcp.example.com/mcp"
+                  placeholder="https://mcp.example.com/mcp or http://playwright-mcp:8931/mcp or http://host.docker.internal:8931/mcp"
                   className={`${ADMIN_INPUT} mt-1 font-mono`}
                 />
               </label>

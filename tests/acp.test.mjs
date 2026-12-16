@@ -106,7 +106,11 @@ const {
   writeWorkspaceUploadedFile,
 } = await import('../dist/server/workspace-files.js');
 const {
+  closeConversationMcpTransports,
+  forwardCustomMcpRpc,
+  isSafeOutboundUrl,
   isSafeUserMcpUrl,
+  probeMcpServer,
   resolveActiveCustomMcpServerIds,
 } = await import('../dist/server/custom-mcp.js');
 const {
@@ -3088,5 +3092,178 @@ test('projects isolate user folders, mount /workspace/project read-write for nes
   } finally {
     deleteUserProject(proj.id, u1.id, true);
     db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(u1.id, u2.id);
+  }
+});
+
+test('custom MCP connects over Streamable HTTP (with session recovery) and legacy HTTP+SSE without commands', async () => {
+  const { createServer } = await import('node:http');
+  const selfPort = String(process.env.PORT || '3001');
+  assert.equal(isSafeOutboundUrl('https://mcp.example.com/mcp'), true);
+  assert.equal(isSafeOutboundUrl('http://playwright-mcp:8931/mcp'), true);
+  assert.equal(isSafeOutboundUrl('http://host.docker.internal:8931/mcp'), true);
+  assert.equal(isSafeOutboundUrl('http://127.0.0.1:8931/mcp'), true);
+  assert.equal(isSafeOutboundUrl('http://169.254.169.254/latest/meta-data'), false);
+  assert.equal(isSafeOutboundUrl(`http://127.0.0.1:${selfPort}/api/mcp/ensemble`), false);
+  assert.equal(isSafeUserMcpUrl('https://mcp.example.com/mcp'), true);
+  assert.equal(isSafeUserMcpUrl('http://playwright-mcp:8931/mcp'), false);
+  assert.equal(isSafeUserMcpUrl('http://127.0.0.1:8931/mcp'), false);
+  assert.equal(isSafeUserMcpUrl('http://host.docker.internal:8931/mcp'), false);
+
+  // 1) Streamable HTTP mock MCP server requiring Mcp-Session-Id + notifications/initialized
+  let currentSid = 'sid-1';
+  let sawInitialized = false;
+  const httpSrv = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (body.method === 'initialize') {
+        sawInitialized = false;
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Mcp-Session-Id': currentSid,
+        });
+        res.end(
+          `event: message\ndata: ${JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'http-mock' } },
+          })}\n\n`
+        );
+        return;
+      }
+      if (req.headers['mcp-session-id'] !== currentSid) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id ?? null, error: { code: -32000, message: 'Session expired' } }));
+        return;
+      }
+      if (body.method === 'notifications/initialized') {
+        sawInitialized = true;
+        res.writeHead(202).end();
+        return;
+      }
+      if (!sawInitialized) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Not initialized' }));
+        return;
+      }
+      if (body.method === 'tools/list') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { tools: [{ name: 'http_ping', description: 'Ping over Streamable HTTP' }] },
+          })
+        );
+        return;
+      }
+      if (body.method === 'tools/call') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { content: [{ type: 'text', text: `pong:${body.params?.name}` }] },
+          })
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((r) => httpSrv.listen(0, '127.0.0.1', r));
+  const httpAddr = httpSrv.address();
+  const httpPort = typeof httpAddr === 'object' && httpAddr ? httpAddr.port : 0;
+
+  // 2) Legacy HTTP + SSE mock MCP server
+  let sseStreamRes = null;
+  const sseSrv = createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/sse') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      sseStreamRes = res;
+      res.write('event: endpoint\ndata: /messages?sessionId=sse1\n\n');
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/messages?sessionId=sse1') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        res.writeHead(202).end();
+        if (body.id === undefined || body.id === null) return;
+        const result =
+          body.method === 'initialize'
+            ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'sse-mock' } }
+            : body.method === 'tools/list'
+              ? { tools: [{ name: 'sse_echo', description: 'Echo over legacy SSE' }] }
+              : { content: [{ type: 'text', text: 'sse-ok' }] };
+        sseStreamRes?.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result })}\n\n`);
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => sseSrv.listen(0, '127.0.0.1', r));
+  const sseAddr = sseSrv.address();
+  const ssePort = typeof sseAddr === 'object' && sseAddr ? sseAddr.port : 0;
+
+  const streamRec = upsertMcpServer({
+    ownerUserId: null,
+    name: 'Internal Streamable HTTP MCP',
+    transport: 'http',
+    url: `http://127.0.0.1:${httpPort}/mcp`,
+    authMode: 'none',
+    enabled: true,
+    defaultEnabled: true,
+  });
+  const sseRec = upsertMcpServer({
+    ownerUserId: null,
+    name: 'Internal Legacy SSE MCP',
+    transport: 'sse',
+    url: `http://127.0.0.1:${ssePort}/sse`,
+    authMode: 'none',
+    enabled: true,
+    defaultEnabled: true,
+  });
+
+  try {
+    const httpProbe = await probeMcpServer(streamRec.id, null);
+    assert.equal(httpProbe.ok, true);
+    assert.equal(httpProbe.tools[0]?.name, 'http_ping');
+
+    // Simulate direct call without prior initialize + session expiration recovery
+    const convId = 'conv_http_recovery';
+    const firstCall = await forwardCustomMcpRpc({
+      serverId: streamRec.id,
+      conversationId: convId,
+      userId: null,
+      cwd: process.cwd(),
+      rpc: { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'http_ping', arguments: {} } },
+    });
+    assert.equal(firstCall?.result?.content?.[0]?.text, 'pong:http_ping');
+
+    // Expire upstream session id -> client should auto-reinitialize and retry seamlessly
+    currentSid = 'sid-2';
+    const recoveredCall = await forwardCustomMcpRpc({
+      serverId: streamRec.id,
+      conversationId: convId,
+      userId: null,
+      cwd: process.cwd(),
+      rpc: { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'http_ping', arguments: {} } },
+    });
+    assert.equal(recoveredCall?.result?.content?.[0]?.text, 'pong:http_ping');
+    closeConversationMcpTransports(convId);
+
+    const sseProbe = await probeMcpServer(sseRec.id, null);
+    assert.equal(sseProbe.ok, true);
+    assert.equal(sseProbe.tools[0]?.name, 'sse_echo');
+  } finally {
+    closeConversationMcpTransports('conv_http_recovery');
+    deleteMcpServer(streamRec.id);
+    deleteMcpServer(sseRec.id);
+    sseStreamRes?.end();
+    httpSrv.close();
+    sseSrv.close();
   }
 });

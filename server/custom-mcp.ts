@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import type { Request, Response } from 'express';
 import type { McpOAuthFlowState, McpToolSummary, UserRole } from '../shared/types.js';
 import { verifyMcpSessionToken } from './auth.js';
@@ -54,10 +55,33 @@ interface InternalOAuthFlow extends McpOAuthFlowState {
   clientSecret?: string;
 }
 
+interface SseRpcPending {
+  resolve: (value: Record<string, unknown>) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface ActiveSseMcpClient {
+  key: string;
+  conversationId: string;
+  messageEndpoint: string;
+  abortController: AbortController;
+  pending: Map<string, SseRpcPending>;
+}
+
 const activeStdioProcs = new Map<string, ActiveStdioMcpProcess>();
 const httpMcpSessionIds = new Map<string, string>(); // key: `${convId}:${serverId}` -> upstream Mcp-Session-Id
+const initializedHttpSessions = new Set<string>(); // key: `${convId}:${serverId}`
+const activeSseClients = new Map<string, ActiveSseMcpClient>();
+const sseConnectPromises = new Map<string, Promise<ActiveSseMcpClient>>();
 const oauthFlows = new Map<string, InternalOAuthFlow>();
 const oauthFlowsByState = new Map<string, InternalOAuthFlow>();
+
+class LegacySseNotSupportedError extends Error {
+  constructor() {
+    super('Endpoint rejected GET SSE stream (405); falling back to Streamable HTTP');
+  }
+}
 
 function jsonRpcResult(id: unknown, result: unknown) {
   return { jsonrpc: '2.0', id, result };
@@ -67,16 +91,57 @@ function jsonRpcError(id: unknown, code: number, message: string) {
   return { jsonrpc: '2.0', id, error: { code, message } };
 }
 
-function isSafeOutboundUrl(rawUrl: string): boolean {
+export function isSafeOutboundUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    const host = u.hostname.toLowerCase();
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (host === '169.254.169.254' || host === 'metadata.google.internal') return false;
+    // Prevent self-looping MCP requests back into Ensemble's own listening port
+    const selfPort = String(process.env.PORT || '3001');
+    const targetPort = u.port || (u.protocol === 'https:' ? '443' : '80');
+    if ((host === 'localhost' || host === '127.0.0.1' || host === '::1') && targetPort === selfPort) {
+      return false;
+    }
     return true;
   } catch {
     return false;
   }
+}
+
+function resolveMcpFetchUrls(rawUrl: string): string[] {
+  const candidates = [rawUrl];
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (existsSync('/.dockerenv') && (host === '127.0.0.1' || host === 'localhost' || host === '::1')) {
+      const alt = new URL(u.toString());
+      alt.hostname = 'host.docker.internal';
+      candidates.push(alt.toString());
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return candidates;
+}
+
+async function fetchWithInternalFallback(
+  rawUrl: string,
+  init: RequestInit
+): Promise<{ res: globalThis.Response; resolvedUrl: string }> {
+  const candidates = resolveMcpFetchUrls(rawUrl);
+  let lastErr: unknown;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    try {
+      const res = await fetch(candidate, init);
+      return { res, resolvedUrl: candidate };
+    } catch (err) {
+      lastErr = err;
+      if (i === candidates.length - 1) throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Failed to connect to MCP server');
 }
 
 export function isSafeUserMcpUrl(rawUrl: string): boolean {
@@ -87,6 +152,7 @@ export function isSafeUserMcpUrl(rawUrl: string): boolean {
       host === 'localhost' ||
       host === '::1' ||
       host === '0.0.0.0' ||
+      !host.includes('.') ||
       host.endsWith('.local') ||
       host.endsWith('.internal')
     ) {
@@ -495,6 +561,263 @@ export function closeConversationMcpTransports(conversationId: string): void {
       httpMcpSessionIds.delete(key);
     }
   }
+  for (const key of initializedHttpSessions.keys()) {
+    if (key.startsWith(prefix)) {
+      initializedHttpSessions.delete(key);
+    }
+  }
+  for (const [key, sseClient] of activeSseClients.entries()) {
+    if (sseClient.conversationId === conversationId) {
+      activeSseClients.delete(key);
+      try {
+        sseClient.abortController.abort();
+      } catch {
+        // ignore
+      }
+      for (const pending of sseClient.pending.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error('MCP SSE session closed'));
+      }
+      sseClient.pending.clear();
+    }
+  }
+}
+
+async function getOrOpenSseMcpClient(params: {
+  sessionKey: string;
+  conversationId: string;
+  url: string;
+  headers: Record<string, string>;
+}): Promise<ActiveSseMcpClient> {
+  const existing = activeSseClients.get(params.sessionKey);
+  if (existing && !existing.abortController.signal.aborted) {
+    return existing;
+  }
+  const inflight = sseConnectPromises.get(params.sessionKey);
+  if (inflight) return inflight;
+
+  const connectPromise = (async () => {
+    const abortController = new AbortController();
+    const { res, resolvedUrl } = await fetchWithInternalFallback(params.url, {
+      method: 'GET',
+      headers: {
+        Accept: 'text/event-stream',
+        ...params.headers,
+      },
+      signal: abortController.signal,
+    });
+
+    if (res.status === 405) {
+      abortController.abort();
+      throw new LegacySseNotSupportedError();
+    }
+    if (!res.ok || !res.body) {
+      const errText = await res.text().catch(() => '');
+      abortController.abort();
+      throw new Error(
+        `MCP SSE upstream HTTP ${res.status}${errText ? `: ${errText.slice(0, 220)}` : ''}`
+      );
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const client: ActiveSseMcpClient = {
+      key: params.sessionKey,
+      conversationId: params.conversationId,
+      messageEndpoint: '',
+      abortController,
+      pending: new Map(),
+    };
+
+    let resolveEndpoint!: (c: ActiveSseMcpClient) => void;
+    let rejectEndpoint!: (e: Error) => void;
+    const readyPromise = new Promise<ActiveSseMcpClient>((resolve, reject) => {
+      resolveEndpoint = resolve;
+      rejectEndpoint = reject;
+    });
+    const endpointTimer = setTimeout(() => {
+      abortController.abort();
+      rejectEndpoint(new Error('Timed out waiting for MCP SSE endpoint event'));
+    }, 10_000);
+    endpointTimer.unref();
+
+    let settledReady = false;
+    const processChunk = (rawBlock: string) => {
+      let eventType = 'message';
+      const dataLines: string[] = [];
+      for (const line of rawBlock.split(/\r?\n/)) {
+        if (line.startsWith('event:')) {
+          eventType = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      const data = dataLines.join('\n');
+      if (!data) return;
+
+      if (eventType === 'endpoint') {
+        try {
+          const endpointUrl = new URL(data, resolvedUrl);
+          if (!isSafeOutboundUrl(endpointUrl.toString())) {
+            throw new Error('Disallowed MCP SSE endpoint URL');
+          }
+          client.messageEndpoint = endpointUrl.toString();
+          activeSseClients.set(params.sessionKey, client);
+          if (!settledReady) {
+            settledReady = true;
+            clearTimeout(endpointTimer);
+            resolveEndpoint(client);
+          }
+        } catch (err) {
+          if (!settledReady) {
+            settledReady = true;
+            clearTimeout(endpointTimer);
+            abortController.abort();
+            rejectEndpoint(err instanceof Error ? err : new Error('Invalid MCP SSE endpoint'));
+          }
+        }
+        return;
+      }
+
+      try {
+        const msg = JSON.parse(data) as Record<string, unknown>;
+        if (msg.id !== undefined && msg.id !== null) {
+          const pending = client.pending.get(String(msg.id));
+          if (pending) {
+            client.pending.delete(String(msg.id));
+            clearTimeout(pending.timer);
+            pending.resolve(msg);
+          }
+        }
+      } catch {
+        // ignore non-JSON SSE keepalives/events
+      }
+    };
+
+    void (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let idx = buffer.search(/\r?\n\r?\n/);
+          while (idx !== -1) {
+            const sepMatch = buffer.slice(idx).match(/^\r?\n\r?\n/);
+            const sepLen = sepMatch ? sepMatch[0].length : 2;
+            const block = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + sepLen);
+            if (block.trim()) processChunk(block);
+            idx = buffer.search(/\r?\n\r?\n/);
+          }
+        }
+      } catch (err) {
+        if (!settledReady) {
+          settledReady = true;
+          clearTimeout(endpointTimer);
+          rejectEndpoint(err instanceof Error ? err : new Error('MCP SSE stream failed'));
+        }
+      } finally {
+        if (!settledReady) {
+          settledReady = true;
+          clearTimeout(endpointTimer);
+          rejectEndpoint(new Error('MCP SSE stream closed before endpoint event'));
+        }
+        if (activeSseClients.get(params.sessionKey) === client) {
+          activeSseClients.delete(params.sessionKey);
+        }
+        for (const pending of client.pending.values()) {
+          clearTimeout(pending.timer);
+          pending.reject(new Error('MCP SSE stream closed'));
+        }
+        client.pending.clear();
+      }
+    })();
+
+    return readyPromise;
+  })();
+
+  sseConnectPromises.set(params.sessionKey, connectPromise);
+  try {
+    return await connectPromise;
+  } finally {
+    if (sseConnectPromises.get(params.sessionKey) === connectPromise) {
+      sseConnectPromises.delete(params.sessionKey);
+    }
+  }
+}
+
+async function sendLegacySseRpc(params: {
+  sessionKey: string;
+  conversationId: string;
+  url: string;
+  headers: Record<string, string>;
+  rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+}): Promise<Record<string, unknown> | null> {
+  const client = await getOrOpenSseMcpClient({
+    sessionKey: params.sessionKey,
+    conversationId: params.conversationId,
+    url: params.url,
+    headers: params.headers,
+  });
+
+  const isNotification =
+    params.rpc.id === undefined || params.rpc.id === null || params.rpc.method?.startsWith('notifications/');
+  const rpcKey = !isNotification ? String(params.rpc.id) : null;
+
+  let waitPromise: Promise<Record<string, unknown>> | null = null;
+  if (rpcKey !== null) {
+    waitPromise = new Promise<Record<string, unknown>>((resolvePromise, reject) => {
+      const timer = setTimeout(() => {
+        client.pending.delete(rpcKey);
+        reject(new Error(`MCP SSE timeout (${params.rpc.method || 'rpc'})`));
+      }, 45_000);
+      timer.unref();
+      client.pending.set(rpcKey, { resolve: resolvePromise, reject, timer });
+    });
+  }
+
+  const res = await fetch(client.messageEndpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      ...params.headers,
+    },
+    body: JSON.stringify(params.rpc),
+    signal: AbortSignal.timeout(45_000),
+  });
+
+  if (!res.ok) {
+    if (rpcKey !== null) {
+      const pending = client.pending.get(rpcKey);
+      if (pending) {
+        clearTimeout(pending.timer);
+        client.pending.delete(rpcKey);
+      }
+    }
+    const errText = await res.text().catch(() => '');
+    throw new Error(`MCP SSE POST HTTP ${res.status}${errText ? `: ${errText.slice(0, 220)}` : ''}`);
+  }
+
+  if (isNotification || rpcKey === null) {
+    return null;
+  }
+
+  const ctype = (res.headers.get('content-type') || '').toLowerCase();
+  if (res.status !== 202 && (ctype.includes('application/json') || ctype.includes('text/event-stream'))) {
+    const bodyText = await res.text();
+    if (bodyText.trim()) {
+      const pending = client.pending.get(rpcKey);
+      if (pending) {
+        clearTimeout(pending.timer);
+        client.pending.delete(rpcKey);
+      }
+      return parseMcpHttpResponse(new Response(bodyText, { headers: res.headers }), params.rpc.id);
+    }
+  }
+
+  return waitPromise;
 }
 
 export async function forwardCustomMcpRpc(params: {
@@ -550,7 +873,11 @@ export async function forwardCustomMcpRpc(params: {
   }
 
   const sessionKey = `${conversationId}:${server.id}`;
-  const sendHttp = async (extraHeaders: Record<string, string>) => {
+
+  const sendStreamableHttp = async (
+    payload: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> },
+    extraHeaders: Record<string, string>
+  ): Promise<globalThis.Response> => {
     const outHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
@@ -560,28 +887,95 @@ export async function forwardCustomMcpRpc(params: {
     if (upstreamSid) {
       outHeaders['Mcp-Session-Id'] = upstreamSid;
     }
-    return fetch(url, {
+    const { res } = await fetchWithInternalFallback(url, {
       method: 'POST',
       headers: outHeaders,
-      body: JSON.stringify(rpc),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(45_000),
     });
+    const nextSid = res.headers.get('mcp-session-id');
+    if (nextSid) {
+      httpMcpSessionIds.set(sessionKey, nextSid);
+    }
+    return res;
   };
 
-  let res = await sendHttp(authHeaders);
+  const ensureHttpInitialized = async (extraHeaders: Record<string, string>) => {
+    if (initializedHttpSessions.has(sessionKey)) return;
+    const initRes = await sendStreamableHttp(
+      {
+        jsonrpc: '2.0',
+        id: 'ensemble-auto-init',
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'ensemble-mcp-gateway', version: '1.0.0' },
+        },
+      },
+      extraHeaders
+    );
+    if (initRes.ok) {
+      await initRes.text().catch(() => '');
+      initializedHttpSessions.add(sessionKey);
+      await sendStreamableHttp(
+        { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+        extraHeaders
+      ).catch(() => null);
+    }
+  };
+
+  if (server.transport === 'sse') {
+    try {
+      return await sendLegacySseRpc({
+        sessionKey,
+        conversationId,
+        url,
+        headers: authHeaders,
+        rpc,
+      });
+    } catch (err) {
+      if (!(err instanceof LegacySseNotSupportedError)) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (rpc.id === undefined || rpc.id === null) return null;
+        return jsonRpcError(rpc.id ?? null, -32000, msg);
+      }
+      // Server uses Streamable HTTP rather than legacy HTTP+SSE; continue to Streamable HTTP below
+    }
+  }
+
+  let headersToUse = authHeaders;
+  if (rpc.method !== 'initialize' && !rpc.method?.startsWith('notifications/')) {
+    await ensureHttpInitialized(headersToUse).catch(() => {});
+  }
+
+  let res = await sendStreamableHttp(rpc, headersToUse);
+
+  if (rpc.method === 'initialize' && res.ok) {
+    initializedHttpSessions.add(sessionKey);
+  }
 
   // Retry once on 401 by forcing OAuth token refresh if applicable
   if (res.status === 401 && server.authMode === 'user_oauth' && userId) {
     const refreshed = await resolveMcpAuthMaterial(serverId, userId, true);
-    res = await sendHttp(refreshed.headers);
+    headersToUse = refreshed.headers;
+    res = await sendStreamableHttp(rpc, headersToUse);
   }
 
-  const nextSid = res.headers.get('mcp-session-id');
-  if (nextSid) {
-    httpMcpSessionIds.set(sessionKey, nextSid);
+  // Recover transparently if an HTTP session expired or wasn't initialized yet
+  if (
+    (res.status === 400 || res.status === 404 || res.status === 409) &&
+    rpc.method !== 'initialize' &&
+    !rpc.method?.startsWith('notifications/')
+  ) {
+    await res.text().catch(() => '');
+    httpMcpSessionIds.delete(sessionKey);
+    initializedHttpSessions.delete(sessionKey);
+    await ensureHttpInitialized(headersToUse).catch(() => {});
+    res = await sendStreamableHttp(rpc, headersToUse);
   }
 
-  if (rpc.id === undefined || res.status === 202) {
+  if (rpc.id === undefined || rpc.id === null || res.status === 202) {
     return null;
   }
 
@@ -671,6 +1065,42 @@ export async function handleCustomMcpHttp(req: Request, res: Response): Promise<
     }
   }
 
+  const cwd = getUserWorkspaceDir(scoped.userId, scoped.conversationId);
+
+  if (Array.isArray(req.body)) {
+    const items = req.body as Array<{
+      jsonrpc?: string;
+      id?: unknown;
+      method?: string;
+      params?: Record<string, unknown>;
+    }>;
+    const responses: Array<Record<string, unknown>> = [];
+    for (const item of items) {
+      try {
+        const resp = await forwardCustomMcpRpc({
+          serverId,
+          conversationId: scoped.conversationId,
+          userId: scoped.userId,
+          cwd,
+          rpc: item ?? {},
+        });
+        if (resp) responses.push(resp);
+      } catch (err) {
+        if (item?.id !== undefined && item?.id !== null) {
+          responses.push(
+            jsonRpcError(item.id, -32000, err instanceof Error ? err.message : 'Custom MCP call failed')
+          );
+        }
+      }
+    }
+    if (responses.length === 0) {
+      res.status(202).end();
+      return;
+    }
+    res.json(responses);
+    return;
+  }
+
   const rpc = (req.body ?? {}) as {
     jsonrpc?: string;
     id?: unknown;
@@ -679,7 +1109,6 @@ export async function handleCustomMcpHttp(req: Request, res: Response): Promise<
   };
 
   try {
-    const cwd = getUserWorkspaceDir(scoped.userId, scoped.conversationId);
     const responsePayload = await forwardCustomMcpRpc({
       serverId,
       conversationId: scoped.conversationId,
@@ -721,6 +1150,13 @@ export async function probeMcpServer(
         },
       },
     });
+    await forwardCustomMcpRpc({
+      serverId,
+      conversationId: probeConvId,
+      userId: userId ?? null,
+      cwd: process.cwd(),
+      rpc: { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+    }).catch(() => null);
     const toolsRes = await forwardCustomMcpRpc({
       serverId,
       conversationId: probeConvId,
@@ -841,6 +1277,13 @@ export async function listCustomMcpToolsForDirectApi(params: {
           },
         },
       }).catch(() => {});
+      await forwardCustomMcpRpc({
+        serverId,
+        conversationId: params.conversationId,
+        userId: params.userId,
+        cwd,
+        rpc: { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+      }).catch(() => null);
       const listRes = await forwardCustomMcpRpc({
         serverId,
         conversationId: params.conversationId,

@@ -124,6 +124,7 @@ import {
   completeMcpOAuthFlow,
   getMcpOAuthFlowForUser,
   handleCustomMcpHttp,
+  isSafeOutboundUrl,
   isSafeUserMcpUrl,
   probeMcpServer,
   startMcpOAuthFlow,
@@ -337,6 +338,7 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     projectsEnabled: settings.projectsEnabled,
     mcpMarketplaceEnabled: settings.mcpMarketplaceEnabled,
     userCustomMcpEnabled: settings.userCustomMcpEnabled,
+    allowUserInternalMcpUrls: settings.allowUserInternalMcpUrls,
   });
 });
 
@@ -1413,6 +1415,7 @@ app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
     customMcpEnabled: settings.customMcpEnabled,
     mcpMarketplaceEnabled: settings.mcpMarketplaceEnabled,
     userCustomMcpEnabled: settings.userCustomMcpEnabled,
+    allowUserInternalMcpUrls: settings.allowUserInternalMcpUrls,
   });
 });
 
@@ -1465,9 +1468,13 @@ app.post('/api/mcp/personal', requireAuth, (req: AuthedRequest, res) => {
     res.status(400).json({ error: 'name and remote HTTP/SSE url are required' });
     return;
   }
-  if (!isSafeUserMcpUrl(url)) {
+  const allowInternal = req.user!.role === 'admin' || settings.allowUserInternalMcpUrls;
+  const urlValid = allowInternal ? isSafeOutboundUrl(url) : isSafeUserMcpUrl(url);
+  if (!urlValid) {
     res.status(400).json({
-      error: 'URL must be a public http:// or https:// endpoint (localhost and private LAN addresses are blocked).',
+      error: allowInternal
+        ? 'URL must be a valid http:// or https:// MCP endpoint (cloud metadata and self-loopback ports are blocked).'
+        : 'URL must be a public http:// or https:// endpoint (localhost and private LAN addresses are blocked unless enabled by an administrator).',
     });
     return;
   }
@@ -2191,8 +2198,19 @@ app.post('/api/admin/mcp/servers', requireAuth, requireAdmin, (req, res) => {
     res.status(400).json({ error: 'name is required' });
     return;
   }
+  const transport = body.transport === 'sse' || body.transport === 'stdio' ? body.transport : 'http';
+  if (transport !== 'stdio') {
+    const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+    if (!rawUrl || !isSafeOutboundUrl(rawUrl)) {
+      res.status(400).json({
+        error: 'A valid http:// or https:// URL is required for HTTP/SSE MCP servers.',
+      });
+      return;
+    }
+  }
   const server = upsertMcpServer({
     ...body,
+    transport,
     ownerUserId: null,
   });
   res.json({ server });
@@ -2204,6 +2222,19 @@ app.put('/api/admin/mcp/servers/:id', requireAuth, requireAdmin, (req, res) => {
   if (!existing || existing.ownerUserId) {
     res.status(404).json({ error: 'MCP server not found' });
     return;
+  }
+  const nextTransport =
+    req.body?.transport === 'sse' || req.body?.transport === 'stdio' || req.body?.transport === 'http'
+      ? req.body.transport
+      : existing.transport;
+  if (nextTransport !== 'stdio') {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : existing.url ?? '';
+    if (!rawUrl || !isSafeOutboundUrl(rawUrl)) {
+      res.status(400).json({
+        error: 'A valid http:// or https:// URL is required for HTTP/SSE MCP servers.',
+      });
+      return;
+    }
   }
   const server = upsertMcpServer({
     ...existing,

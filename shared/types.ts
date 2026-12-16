@@ -79,6 +79,7 @@ export interface SiteSettings {
   projectsEnabled: boolean;
   mcpMarketplaceEnabled: boolean;
   userCustomMcpEnabled: boolean;
+  allowUserInternalMcpUrls: boolean;
 }
 
 export interface ProviderConfig {

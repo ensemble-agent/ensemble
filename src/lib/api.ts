@@ -76,6 +76,7 @@ export function fetchAuthStatus(): Promise<{
   projectsEnabled?: boolean;
   mcpMarketplaceEnabled?: boolean;
   userCustomMcpEnabled?: boolean;
+  allowUserInternalMcpUrls?: boolean;
 }> {
   return apiFetch('/api/auth/status');
 }
@@ -194,6 +195,7 @@ export async function fetchUserMcpServers(): Promise<{
   customMcpEnabled: boolean;
   mcpMarketplaceEnabled: boolean;
   userCustomMcpEnabled: boolean;
+  allowUserInternalMcpUrls?: boolean;
 }> {
   return apiFetch('/api/mcp/servers');
 }
