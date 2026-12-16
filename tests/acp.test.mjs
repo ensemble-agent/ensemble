@@ -3849,11 +3849,26 @@ test('Copilot & Kiro auth presets, terminal-auth spawn resolution, plaintext con
   const tmpHome = mkdtempSync(join(tmpdir(), 'copilot-cfg-'));
   try {
     mkdirSync(join(tmpHome, '.copilot'), { recursive: true });
-    writeFileSync(join(tmpHome, '.copilot', 'config.json'), JSON.stringify({ theme: 'dark' }));
+    // Simulate Copilot CLI-managed config.json with JSONC header comments and saved tokens
+    const rawConfig = [
+      '// User settings belong in settings.json.',
+      '// This file is managed automatically.',
+      JSON.stringify({ copilot_tokens: { 'github.com:octocat': 'tok_123' }, logged_in_users: ['octocat'] }, null, 2),
+      '',
+    ].join('\n');
+    writeFileSync(join(tmpHome, '.copilot', 'config.json'), rawConfig);
+    writeFileSync(
+      join(tmpHome, '.copilot', 'settings.json'),
+      `// user settings\n${JSON.stringify({ theme: 'dim' })}\n`
+    );
+
     ensureCopilotPlaintextConfig(tmpHome);
-    const cfg = JSON.parse(readFileSync(join(tmpHome, '.copilot', 'config.json'), 'utf8'));
-    assert.equal(cfg.storeTokenPlaintext, true);
-    assert.equal(cfg.theme, 'dark');
+
+    const settings = JSON.parse(readFileSync(join(tmpHome, '.copilot', 'settings.json'), 'utf8'));
+    assert.equal(settings.storeTokenPlaintext, true);
+    assert.equal(settings.theme, 'dim');
+    // config.json (and its JSONC comments + saved tokens) must remain untouched
+    assert.equal(readFileSync(join(tmpHome, '.copilot', 'config.json'), 'utf8'), rawConfig);
   } finally {
     rmSync(tmpHome, { recursive: true, force: true });
   }

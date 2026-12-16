@@ -142,24 +142,71 @@ export function isCopilotProvider(provider: ProviderConfig): boolean {
   return `${regId} ${cmd} ${argsStr}`.includes('copilot');
 }
 
+function stripJsonComments(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      while (i < raw.length && raw[i] !== '\n') i++;
+      if (i < raw.length) out += '\n';
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      i += 2;
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 export function ensureCopilotPlaintextConfig(accountHome: string): void {
   const copilotDir = resolve(accountHome, '.copilot');
-  const configPath = resolve(copilotDir, 'config.json');
+  // Copilot CLI reads user settings (including storeTokenPlaintext) from settings.json,
+  // while config.json is CLI-managed state (including tokens and // comment headers) that must not be overwritten.
+  const settingsPath = resolve(copilotDir, 'settings.json');
   mkdirSync(copilotDir, { recursive: true });
   let existing: Record<string, unknown> = {};
-  if (existsSync(configPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        existing = parsed as Record<string, unknown>;
+  let canWrite = true;
+  if (existsSync(settingsPath)) {
+    const raw = readFileSync(settingsPath, 'utf8');
+    if (raw.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(stripJsonComments(raw));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existing = parsed as Record<string, unknown>;
+        } else {
+          canWrite = false;
+        }
+      } catch {
+        // Never overwrite an unparseable non-empty settings file
+        canWrite = false;
       }
-    } catch {
-      existing = {};
     }
   }
-  if (existing.storeTokenPlaintext !== true) {
+  if (canWrite && existing.storeTokenPlaintext !== true) {
     existing.storeTokenPlaintext = true;
-    writeFileSync(configPath, `${JSON.stringify(existing, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(settingsPath, `${JSON.stringify(existing, null, 2)}\n`, { mode: 0o600 });
   }
   chownRecursiveBestEffort(copilotDir, ACP_CONTAINER_UID, ACP_CONTAINER_UID, 0o700);
 }
@@ -1434,7 +1481,13 @@ function runTerminalLogin(
       entry.state.message = 'Verifying account authentication status...';
       try {
         syncAccountHomePermissions(account);
-        await discoverAccountAuth(account.id);
+        const probed = await discoverAccountAuth(account.id);
+        if (probed.authState === 'unauthenticated') {
+          entry.state.phase = 'failed';
+          entry.state.error =
+            'Login exited, but the ACP agent still reports unauthenticated. Try Interactive CLI Shell or a token env var.';
+          return;
+        }
         upsertProviderAccount({
           id: account.id,
           providerId: account.providerId,
@@ -1477,6 +1530,9 @@ function runAcpAuthenticateLogin(
     ENSEMBLE_AUTH_URL_FILE: urlWatcher.urlFile,
   });
   const cwd = resolveAccountHomeDir(account);
+  if (isCopilotProvider(provider)) {
+    ensureCopilotPlaintextConfig(cwd);
+  }
 
   const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
   entry.cleanup = () => {
@@ -1728,12 +1784,18 @@ export async function completeManualAccountAuth(accountId: string): Promise<Prov
 
   let discoveredMethods: AcpAuthMethodInfo[] | undefined;
   let discoveredAccounts: AcpAuthAccountInfo[] | undefined;
+  let probedUnauthenticated = false;
   try {
     const probed = await discoverAccountAuth(account.id);
     discoveredMethods = probed.authMethods;
     discoveredAccounts = probed.authAccounts;
+    probedUnauthenticated = probed.authState === 'unauthenticated';
   } catch {
     // Custom or terminal-only binaries may not implement auth/status or headless probe
+  }
+
+  if (probedUnauthenticated) {
+    throw new Error('ACP agent still reports unauthenticated. Complete sign-in in the shell before saving.');
   }
 
   return upsertProviderAccount({

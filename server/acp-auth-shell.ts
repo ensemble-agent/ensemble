@@ -85,7 +85,7 @@ export function handleAdminAuthShellWs(req: IncomingMessage, ws: WebSocket): voi
     const binPart = firstSpace >= 0 ? initCmd.slice(0, firstSpace) : initCmd;
     if (binPart.includes('/_npx/') && !existsSync(binPart)) {
       initCmd = deriveDefaultShellCommand(provider);
-    } else if (/\bcopilot\s+login\b/.test(initCmd) && !/--(device-code|web-flow|with-token)/.test(initCmd)) {
+    } else if (/\bcopilot(?:@[^\s]+)?\s+login\b/.test(initCmd) && !/--(device-code|web-flow|with-token)/.test(initCmd)) {
       initCmd = `${initCmd} --device-code`;
     }
   }
