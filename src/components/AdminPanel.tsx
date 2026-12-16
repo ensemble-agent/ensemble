@@ -2,7 +2,11 @@ import { useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Box,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   Cpu,
   ExternalLink,
   KeyRound,
@@ -142,6 +146,8 @@ export function AdminPanel({
   const [elicitationValues, setElicitationValues] = useState<Record<string, string>>({});
   const [authCodeInput, setAuthCodeInput] = useState('');
   const [submittingAuthInput, setSubmittingAuthInput] = useState(false);
+  const [showFullAuthUrl, setShowFullAuthUrl] = useState(false);
+  const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
 
   // Confirmations
   const [confirmAction, setConfirmAction] = useState<{
@@ -1597,9 +1603,9 @@ export function AdminPanel({
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.96, y: 8 }}
                   onClick={(e) => e.stopPropagation()}
-                  className="w-full max-w-lg rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-5 text-xs text-[var(--cgpt-text)] shadow-2xl"
+                  className="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-xs text-[var(--cgpt-text)] shadow-2xl"
                 >
-                  <div className="flex items-center justify-between border-b border-[var(--cgpt-border)] pb-3">
+                  <div className="flex shrink-0 items-center justify-between border-b border-[var(--cgpt-border)] px-5 pb-3 pt-4">
                     <div className="flex items-center gap-2">
                       <Terminal className="h-4 w-4 text-emerald-400" />
                       <div>
@@ -1618,7 +1624,7 @@ export function AdminPanel({
                     </button>
                   </div>
 
-                  <div className="mt-4 space-y-3">
+                  <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4">
                     {activeAuthFlow.availableMethods && activeAuthFlow.availableMethods.length > 1 && (
                       <div className="flex flex-wrap items-center gap-1.5">
                         {activeAuthFlow.availableMethods.map((m) => {
@@ -1659,37 +1665,67 @@ export function AdminPanel({
                     {activeAuthFlow.authorizationUrl && (
                       <div className="space-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
-                            OAuth Authorization URL
-                          </span>
-                          <a
-                            href={activeAuthFlow.authorizationUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            onClick={() => {
-                              if (activeAuthFlow.requiresBrowserConsent) {
-                                void handleSubmitAuthResponse('accept');
+                          <span className="truncate font-mono text-[11px] text-[var(--cgpt-text-secondary)]">
+                            {(() => {
+                              try {
+                                const u = new URL(activeAuthFlow.authorizationUrl);
+                                return `${u.origin}${u.pathname}`;
+                              } catch {
+                                return 'OAuth Sign-In URL';
                               }
-                            }}
-                            className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-black hover:opacity-90"
-                          >
-                            <ExternalLink className="h-3 w-3" />
-                            Open OAuth Sign-In Page
-                          </a>
+                            })()}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!activeAuthFlow.authorizationUrl) return;
+                                await navigator.clipboard.writeText(activeAuthFlow.authorizationUrl);
+                                setCopiedAuthUrl(true);
+                                setTimeout(() => setCopiedAuthUrl(false), 1800);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[11px] hover:bg-[var(--cgpt-surface)]"
+                            >
+                              {copiedAuthUrl ? (
+                                <Check className="h-3 w-3 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              {copiedAuthUrl ? 'Copied' : 'Copy'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowFullAuthUrl((v) => !v)}
+                              className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[11px] hover:bg-[var(--cgpt-surface)]"
+                            >
+                              {showFullAuthUrl ? (
+                                <ChevronUp className="h-3 w-3" />
+                              ) : (
+                                <ChevronDown className="h-3 w-3" />
+                              )}
+                              {showFullAuthUrl ? 'Hide URL' : 'Show URL'}
+                            </button>
+                            <a
+                              href={activeAuthFlow.authorizationUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              onClick={() => {
+                                if (activeAuthFlow.requiresBrowserConsent) {
+                                  void handleSubmitAuthResponse('accept');
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-black hover:opacity-90"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              Open OAuth Sign-In Page
+                            </a>
+                          </div>
                         </div>
-                        <a
-                          href={activeAuthFlow.authorizationUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          onClick={() => {
-                            if (activeAuthFlow.requiresBrowserConsent) {
-                              void handleSubmitAuthResponse('accept');
-                            }
-                          }}
-                          className="block break-all font-mono text-[11px] text-emerald-400 underline"
-                        >
-                          {activeAuthFlow.authorizationUrl}
-                        </a>
+                        {showFullAuthUrl && (
+                          <div className="max-h-24 overflow-y-auto rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-2 font-mono text-[10.5px] break-all text-emerald-400">
+                            {activeAuthFlow.authorizationUrl}
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -1798,7 +1834,7 @@ export function AdminPanel({
                     )}
                   </div>
 
-                  <div className="mt-4 flex justify-end border-t border-[var(--cgpt-border)] pt-3">
+                  <div className="flex shrink-0 justify-end border-t border-[var(--cgpt-border)] px-5 pb-4 pt-3">
                     <button
                       type="button"
                       onClick={() => setActiveAuthFlow(null)}

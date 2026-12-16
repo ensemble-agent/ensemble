@@ -304,8 +304,17 @@ export function Sidebar({
               initial={{ x: '-100%' }}
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
+              drag="x"
+              dragDirectionLock
+              dragConstraints={{ left: -300, right: 0 }}
+              dragElastic={{ left: 0.08, right: 0 }}
+              onDragEnd={(_e, info) => {
+                if (info.offset.x < -70 || info.velocity.x < -280) {
+                  onClose();
+                }
+              }}
               transition={{ type: 'spring', stiffness: 400, damping: 38 }}
-              className="fixed inset-y-0 left-0 z-50 flex w-[280px] max-w-[82vw] flex-col bg-[var(--cgpt-sidebar)] shadow-2xl dark:border-r dark:border-white/[0.06]"
+              className="touch-pan-y fixed inset-y-0 left-0 z-50 flex w-[280px] max-w-[82vw] flex-col bg-[var(--cgpt-sidebar)] shadow-2xl dark:border-r dark:border-white/[0.06]"
             >
               {sidebarContent}
             </motion.aside>

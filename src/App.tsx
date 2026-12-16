@@ -92,6 +92,7 @@ export function App() {
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('ask');
 
   const [input, setInput] = useState('');
+  const swipeStartRef = useRef<{ x: number; y: number; ignored: boolean } | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
@@ -490,11 +491,7 @@ export function App() {
     runtimeState?.containerStatus === 'ready';
 
   const composerElement = (
-    <motion.div
-      layoutId="chatgptComposer"
-      transition={{ type: 'spring', stiffness: 360, damping: 34 }}
-      className="relative mx-auto w-full max-w-[48rem]"
-    >
+    <div className="relative mx-auto w-full max-w-[48rem]">
       <AnimatePresence>
         {slashSuggestions.length > 0 && (
           <motion.div
@@ -634,7 +631,7 @@ export function App() {
           )}
         </div>
       </div>
-    </motion.div>
+    </div>
   );
 
   return (
@@ -666,7 +663,30 @@ export function App() {
         onClose={() => setSidebarOpen(false)}
       />
 
-      <main className="relative flex min-w-0 flex-1 flex-col bg-[var(--cgpt-bg)]">
+      <main
+        onTouchStart={(e) => {
+          if (window.innerWidth >= 768 || e.touches.length !== 1) return;
+          const t = e.touches[0];
+          const target = e.target as HTMLElement | null;
+          const ignored = Boolean(target?.closest('pre, table, input, textarea, [data-no-swipe]'));
+          swipeStartRef.current = { x: t.clientX, y: t.clientY, ignored };
+        }}
+        onTouchEnd={(e) => {
+          const start = swipeStartRef.current;
+          swipeStartRef.current = null;
+          if (!start || start.ignored || window.innerWidth >= 768 || e.changedTouches.length !== 1) return;
+          const t = e.changedTouches[0];
+          const dx = t.clientX - start.x;
+          const dy = t.clientY - start.y;
+          if (Math.abs(dx) < Math.abs(dy) * 1.35) return;
+          if (!sidebarOpen && dx > 48 && (start.x <= 72 || dx > 88)) {
+            setSidebarOpen(true);
+          } else if (sidebarOpen && dx < -56) {
+            setSidebarOpen(false);
+          }
+        }}
+        className="touch-pan-y relative flex min-w-0 flex-1 flex-col bg-[var(--cgpt-bg)]"
+      >
         {/* Minimal ChatGPT Top Bar */}
         <header className="relative z-20 flex min-h-14 shrink-0 items-center justify-between gap-1 px-2 pt-[env(safe-area-inset-top)] sm:px-3">
           <div className="flex min-w-0 items-center gap-0.5 sm:gap-1">
@@ -749,41 +769,24 @@ export function App() {
           </div>
         )}
 
-        {isEmpty ? (
-          <div className="flex flex-1 flex-col items-center justify-center px-3 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16">
-            <motion.div
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-              className="w-full max-w-[48rem]"
-            >
-              <h1 className="mb-5 text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:mb-7 sm:text-[32px]">
+        {/* Single persistent flex column so the composer smoothly slides UP from bottom to center on New Chat */}
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div
+            className={`min-h-0 flex-1 overflow-y-auto px-3 sm:px-4 ${
+              isEmpty ? 'flex flex-col justify-end pb-5 sm:pb-7' : 'pb-4 pt-3 sm:pb-6 sm:pt-4'
+            }`}
+          >
+            {isEmpty ? (
+              <motion.h1
+                key="empty-heading"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+                className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]"
+              >
                 What can I help with?
-              </h1>
-
-              {composerElement}
-
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
-                {STARTER_CHIPS.map((chip) => {
-                  const Icon = chip.icon;
-                  return (
-                    <button
-                      key={chip.label}
-                      type="button"
-                      onClick={() => sendPrompt(chip.prompt)}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
-                    >
-                      <Icon className="h-3.5 w-3.5 shrink-0" />
-                      <span>{chip.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </motion.div>
-          </div>
-        ) : (
-          <>
-            <div className="flex-1 overflow-y-auto px-3 pb-4 pt-3 sm:px-4 sm:pb-6 sm:pt-4">
+              </motion.h1>
+            ) : (
               <div className="mx-auto max-w-[48rem] space-y-5 pb-2 sm:space-y-6 sm:pb-4">
                 {messages.map((msg) => (
                   <MessageItem
@@ -813,16 +816,56 @@ export function App() {
                 ))}
                 <div ref={scrollEndRef} />
               </div>
-            </div>
+            )}
+          </div>
 
-            <div className="shrink-0 bg-[var(--cgpt-bg)] px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:px-4 sm:pb-3">
-              {composerElement}
+          <motion.div
+            layout="position"
+            transition={{ type: 'spring', stiffness: 320, damping: 32, mass: 0.9 }}
+            className={`shrink-0 bg-[var(--cgpt-bg)] px-3 sm:px-4 ${
+              isEmpty ? 'pt-0' : 'pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:pb-3'
+            }`}
+          >
+            {composerElement}
+            {!isEmpty && (
               <p className="mt-2 hidden text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block">
                 Each chat runs in an isolated container with persistent workspace storage.
               </p>
-            </div>
-          </>
-        )}
+            )}
+          </motion.div>
+
+          <div
+            className={
+              isEmpty
+                ? 'flex-1 px-3 pt-4 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16'
+                : 'h-0 shrink-0 overflow-hidden'
+            }
+          >
+            {isEmpty && (
+              <motion.div
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.04, duration: 0.2 }}
+                className="mx-auto flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2"
+              >
+                {STARTER_CHIPS.map((chip) => {
+                  const Icon = chip.icon;
+                  return (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      onClick={() => sendPrompt(chip.prompt)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <span>{chip.label}</span>
+                    </button>
+                  );
+                })}
+              </motion.div>
+            )}
+          </div>
+        </div>
       </main>
 
       {user.role === 'admin' && (
