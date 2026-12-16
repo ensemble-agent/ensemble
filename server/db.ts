@@ -513,16 +513,29 @@ db.exec(`
 ensureColumn('mcp_servers', 'owner_user_id', 'TEXT');
 ensureColumn('mcp_servers', 'published_to_marketplace', 'INTEGER NOT NULL DEFAULT 1');
 
-// Normalize any scanned models whose icon_key predates raw-model-first inference
+// Normalize any scanned models whose icon_key, Pro casing, or OpenCode group predates current formatting
 for (const row of db
-  .prepare("SELECT id, raw_model_id, icon_key, provider_group FROM models WHERE source = 'scanned'")
-  .all() as Array<{ id: string; raw_model_id: string; icon_key: string; provider_group: string | null }>) {
+  .prepare("SELECT id, raw_model_id, display_name, icon_key, provider_group FROM models WHERE source = 'scanned'")
+  .all() as Array<{
+    id: string;
+    raw_model_id: string;
+    display_name: string;
+    icon_key: string;
+    provider_group: string | null;
+  }>) {
   const inferred = inferModelIcon(row.raw_model_id);
   if (inferred !== 'spark' && inferred !== row.icon_key) {
     db.prepare('UPDATE models SET icon_key = ? WHERE id = ?').run(inferred, row.id);
   }
-  if (row.raw_model_id.startsWith('opencode-go/') && !row.provider_group) {
-    db.prepare('UPDATE models SET provider_group = ? WHERE id = ?').run('OpenCode Go', row.id);
+  const formatted = formatModelDisplayName(row.raw_model_id);
+  if (row.display_name !== formatted && row.display_name.replace(/\bPRO\b/g, 'Pro') === formatted) {
+    db.prepare('UPDATE models SET display_name = ? WHERE id = ?').run(formatted, row.id);
+  }
+  if (
+    row.provider_group === 'OpenCode Go' ||
+    (row.raw_model_id.startsWith('opencode-go/') && !row.provider_group)
+  ) {
+    db.prepare('UPDATE models SET provider_group = ? WHERE id = ?').run('OpenCode', row.id);
   }
 }
 
@@ -1661,10 +1674,12 @@ export function upsertModelEntry(input: {
         ? Math.round(Number(input.contextWindowTokens))
         : null
       : existing?.contextWindowTokens ?? null;
+  const normalizedExistingGroup =
+    existing?.providerGroup === 'OpenCode Go' ? 'OpenCode' : existing?.providerGroup ?? null;
   const providerGroup =
     input.providerGroup !== undefined
       ? input.providerGroup?.trim() || null
-      : existing?.providerGroup ?? (input.rawModelId.trim().startsWith('opencode-go/') ? 'OpenCode Go' : null);
+      : normalizedExistingGroup ?? (input.rawModelId.trim().startsWith('opencode-go/') ? 'OpenCode' : null);
 
   let accessScope: ModelAccessScope;
   if (input.accessScope) {

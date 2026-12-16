@@ -1,7 +1,8 @@
 import type { ModelIconKey } from './types.js';
 
-const UPPER_TOKENS = new Set(['gpt', 'ai', 'acp', 'llm', 'api', 'xl', 'hd', 'pro']);
+const UPPER_TOKENS = new Set(['gpt', 'ai', 'acp', 'llm', 'api', 'xl', 'hd']);
 const BRAND_CASING: Record<string, string> = {
+  pro: 'Pro',
   gpt: 'GPT',
   openai: 'OpenAI',
   deepseek: 'DeepSeek',
@@ -229,6 +230,9 @@ export function resolveModelProviderGroup(model: {
   const custom = model.providerGroup?.trim();
   if (custom) {
     const slug = custom.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'custom';
+    if (slug === 'opencode' || slug === 'opencode-go') {
+      return ICON_TO_GROUP.opencode;
+    }
     const matchedIcon =
       slug === 'your-agents' || slug === 'shared-agents'
         ? 'agent'
@@ -238,11 +242,9 @@ export function resolveModelProviderGroup(model: {
         ? 5
         : slug === 'shared-agents'
           ? 7
-          : slug === 'opencode-go'
-            ? 85
-            : slug === 'opencode-zen'
-              ? 88
-              : 500;
+          : slug === 'opencode-zen'
+            ? 88
+            : 500;
     return {
       key: `custom:${slug}`,
       label: custom,

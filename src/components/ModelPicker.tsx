@@ -66,8 +66,9 @@ export function ModelPicker({
     const el = popupContentRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const update = () => {
-      const h = el.getBoundingClientRect().height;
-      if (h > 0) setPopupContentHeight(Math.ceil(h));
+      // Measure unscaled layout height (getBoundingClientRect() is shrunk by initial scale: 0.97)
+      const h = el.offsetHeight;
+      if (h > 0) setPopupContentHeight(h);
     };
     update();
     const observer = new ResizeObserver(update);
@@ -286,9 +287,9 @@ export function ModelPicker({
               transition={{ type: 'spring', stiffness: 420, damping: 35 }}
               className="overflow-hidden"
             >
-              <div ref={popupContentRef}>
+              <div ref={popupContentRef} className="flex max-h-[calc(100dvh-5.5rem)] flex-col">
             {models.length > 4 && (
-              <div className="border-b border-[var(--cgpt-border)] px-2.5 py-2">
+              <div className="shrink-0 border-b border-[var(--cgpt-border)] px-2.5 py-2">
                 <div className="relative flex items-center">
                   <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--cgpt-text-muted)]" />
                   <input
@@ -320,11 +321,11 @@ export function ModelPicker({
                 No models enabled yet. Ask an admin to enable models in the Admin Panel.
               </div>
             ) : trimmedSearch ? (
-              <div className="p-1.5">
-                <div className="px-3 py-1 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+              <div className="flex min-h-0 flex-1 flex-col p-1.5">
+                <div className="shrink-0 px-3 py-1 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
                   Matching models ({filteredModels.length})
                 </div>
-                <div className="max-h-[55vh] space-y-0.5 overflow-y-auto">
+                <div className="min-h-0 flex-1 max-h-[55vh] space-y-0.5 overflow-y-auto">
                   {filteredModels.length === 0 ? (
                     <div className="px-3 py-5 text-center text-xs text-[var(--cgpt-text-muted)]">
                       No models match &ldquo;{search.trim()}&rdquo;.
@@ -337,7 +338,7 @@ export function ModelPicker({
             ) : isSplitMode && activeGroup ? (
               <>
                 {/* Mobile: compact wrapped provider pills */}
-                <div className="border-b border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/30 px-2 py-2 sm:hidden">
+                <div className="shrink-0 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/30 px-2 py-2 sm:hidden">
                   <div className="mb-1.5 px-1 text-[10.5px] font-medium uppercase tracking-wider text-[var(--cgpt-text-muted)]">
                     Providers
                   </div>
@@ -377,13 +378,13 @@ export function ModelPicker({
                   </div>
                 </div>
 
-                <div className="flex">
+                <div className="flex min-h-0 flex-1">
                   {/* Desktop: left provider rail */}
-                  <div className="hidden w-[172px] shrink-0 border-r border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/30 p-1.5 sm:block">
-                    <div className="px-2.5 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+                  <div className="hidden w-[172px] shrink-0 flex-col border-r border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/30 p-1.5 sm:flex min-h-0">
+                    <div className="shrink-0 px-2.5 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
                       Providers
                     </div>
-                    <div className="max-h-[55vh] space-y-0.5 overflow-y-auto">
+                    <div className="min-h-0 flex-1 max-h-[55vh] space-y-0.5 overflow-y-auto">
                       {groups.map((group) => {
                         const isActiveGroup = group.key === activeGroup.key;
                         const containsSelected = group.key === selectedGroupKey;
@@ -425,14 +426,15 @@ export function ModelPicker({
                   </div>
 
                   {/* Right pane: models for selected provider */}
-                  <div className="min-w-0 flex-1 p-1.5">
+                  <div className="flex min-h-0 min-w-0 flex-1 flex-col p-1.5">
                     <motion.div
                       key={activeGroup.key}
                       initial={{ opacity: 0.35, y: 3 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ duration: 0.14 }}
+                      className="flex min-h-0 flex-1 flex-col"
                     >
-                      <div className="flex items-center justify-between px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+                      <div className="shrink-0 flex items-center justify-between px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
                         <span className="flex items-center gap-1.5">
                           <ModelIcon iconKey={activeGroup.iconKey} className="h-3.5 w-3.5" />
                           <span>{activeGroup.label}</span>
@@ -442,7 +444,7 @@ export function ModelPicker({
                           {activeGroup.models.length === 1 ? 'model' : 'models'}
                         </span>
                       </div>
-                      <div className="max-h-[46vh] space-y-0.5 overflow-y-auto sm:max-h-[55vh]">
+                      <div className="min-h-0 flex-1 max-h-[46vh] space-y-0.5 overflow-y-auto sm:max-h-[55vh]">
                         {activeGroup.models.map((m) => renderModelItem(m, false))}
                       </div>
                     </motion.div>
@@ -450,17 +452,17 @@ export function ModelPicker({
                 </div>
               </>
             ) : (
-              <div className="p-1.5">
-                <div className="px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+              <div className="flex min-h-0 flex-1 flex-col p-1.5">
+                <div className="shrink-0 px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
                   {groups.length === 1 ? groups[0].label : 'Models'}
                 </div>
-                <div className="max-h-[55vh] space-y-0.5 overflow-y-auto">
+                <div className="min-h-0 flex-1 max-h-[55vh] space-y-0.5 overflow-y-auto">
                   {models.map((m) => renderModelItem(m, !splitByProvider))}
                 </div>
               </div>
             )}
               {(onManageAgents || onManageVisibility) && (
-                <div className="flex items-center justify-between gap-2 border-t border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/40 px-2.5 py-1.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                <div className="shrink-0 flex items-center justify-between gap-2 border-t border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/40 px-2.5 py-1.5 text-[11px] text-[var(--cgpt-text-muted)]">
                   {onManageAgents ? (
                     <button
                       type="button"

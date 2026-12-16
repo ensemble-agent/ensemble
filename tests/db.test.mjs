@@ -43,6 +43,8 @@ after(() => {
 
 test('Model formatting and icon inference transform raw IDs cleanly', () => {
   assert.equal(formatModelDisplayName('gemini-4-hydrogen'), 'Gemini 4 Hydrogen');
+  assert.equal(formatModelDisplayName('gemini-2.5-pro'), 'Gemini 2.5 Pro');
+  assert.equal(formatModelDisplayName('GEMINI-2.5-PRO'), 'Gemini 2.5 Pro');
   assert.equal(formatModelDisplayName('claude-sonnet-4-5'), 'Claude Sonnet 4.5');
   assert.equal(formatModelDisplayName('gpt-4o-mini'), 'GPT-4o Mini');
   assert.equal(inferModelIcon('gemini-4-hydrogen'), 'gemini');
@@ -253,11 +255,22 @@ test('Encrypted credentials and model specs persist safely in SQLite', () => {
     providerId: 'opencode-acp',
     enabled: true,
   });
+  assert.equal(ocGoModel.displayName, 'DeepSeek V4 Pro');
   assert.equal(ocGoModel.iconKey, 'deepseek');
-  assert.equal(ocGoModel.providerGroup, 'OpenCode Go');
+  assert.equal(ocGoModel.providerGroup, 'OpenCode');
   const ocGoGroup = resolveModelProviderGroup(ocGoModel);
-  assert.equal(ocGoGroup.label, 'OpenCode Go');
+  assert.equal(ocGoGroup.key, 'opencode');
+  assert.equal(ocGoGroup.label, 'OpenCode');
   assert.equal(ocGoGroup.iconKey, 'opencode');
+
+  const mergedOpenCodeGroups = groupModelsByProvider([
+    ocGoModel,
+    { displayName: 'Big Pickle', iconKey: 'opencode', rawModelId: 'opencode/big-pickle' },
+    { displayName: 'Legacy Go Model', iconKey: 'spark', providerGroup: 'OpenCode Go' },
+  ]);
+  assert.equal(mergedOpenCodeGroups.length, 1);
+  assert.equal(mergedOpenCodeGroups[0].label, 'OpenCode');
+  assert.equal(mergedOpenCodeGroups[0].models.length, 3);
   db.prepare('DELETE FROM models WHERE id = ?').run(ocGoModel.id);
 
   assert.equal(getSiteSettings().ensembleMcpEnabled, true);
