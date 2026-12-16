@@ -35,6 +35,7 @@ import {
   ADMIN_TEXTAREA,
   AdminSwitch,
   MODEL_ACCESS_OPTIONS,
+  SpringCollapse,
 } from './adminUi';
 
 interface McpServersTabProps {
@@ -334,7 +335,7 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
         </div>
       )}
 
-      {editingId && (
+      <SpringCollapse open={Boolean(editingId)} itemKey={editingId ?? undefined}>
         <form onSubmit={handleSave} className={`${ADMIN_CARD} space-y-4`}>
           <div className="flex items-center justify-between">
             <h4 className="text-xs font-semibold text-[var(--cgpt-text)]">
@@ -444,7 +445,7 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
             </div>
           </div>
 
-          {authMode === 'pre_authenticated' && (
+          <SpringCollapse open={authMode === 'pre_authenticated'} itemKey="pre_authenticated">
             <div className="space-y-3 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/50 p-3">
               <div className="text-[11px] font-semibold text-[var(--cgpt-text)]">
                 Shared Pre-Authenticated Secrets (encrypted at rest)
@@ -499,9 +500,9 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
                 </label>
               )}
             </div>
-          )}
+          </SpringCollapse>
 
-          {authMode === 'user_credentials' && (
+          <SpringCollapse open={authMode === 'user_credentials'} itemKey="user_credentials">
             <div className="space-y-2.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/50 p-3">
               <div className="flex items-center justify-between">
                 <div className="text-[11px] font-semibold text-[var(--cgpt-text)]">
@@ -612,9 +613,9 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
                 </div>
               ))}
             </div>
-          )}
+          </SpringCollapse>
 
-          {authMode === 'user_oauth' && (
+          <SpringCollapse open={authMode === 'user_oauth'} itemKey="user_oauth">
             <div className="space-y-3 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/50 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[11px] font-semibold text-[var(--cgpt-text)]">
@@ -689,7 +690,7 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
                 </label>
               </div>
             </div>
-          )}
+          </SpringCollapse>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {transport !== 'stdio' ? (
@@ -745,7 +746,7 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
             </div>
           </div>
         </form>
-      )}
+      </SpringCollapse>
 
       {servers.length === 0 ? (
         <div className={`${ADMIN_CARD} py-10 text-center text-xs text-[var(--cgpt-text-muted)]`}>

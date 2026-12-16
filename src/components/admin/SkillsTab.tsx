@@ -4,7 +4,7 @@ import type { CustomSkill } from '../../../shared/types';
 import { adminDeleteSkill, adminSaveSkill } from '../../lib/api';
 import { notifySaved } from '../../lib/toast';
 import { SkillEditorForm } from '../SkillEditorForm';
-import { ADMIN_BADGE, ADMIN_BTN, ADMIN_CARD } from './adminUi';
+import { ADMIN_BADGE, ADMIN_BTN, ADMIN_CARD, SpringCollapse } from './adminUi';
 
 interface SkillsTabProps {
   skills: CustomSkill[];
@@ -50,16 +50,16 @@ export function SkillsTab({ skills, onReload, onConfirm, onDirtyChange }: Skills
         </button>
       </div>
 
-      {editingId && (
+      <SpringCollapse open={Boolean(editingId)} itemKey={editingId ?? undefined}>
         <SkillEditorForm
-          key={editingId}
+          key={editingId ?? 'closed'}
           initialSkill={editingSkill}
           isAdmin
           onSave={(payload) => adminSaveSkill(payload)}
           onCancel={() => setEditingId(null)}
           onChanged={onReload}
         />
-      )}
+      </SpringCollapse>
 
       {skills.length === 0 ? (
         <div className={`${ADMIN_CARD} py-10 text-center text-xs text-[var(--cgpt-text-muted)]`}>

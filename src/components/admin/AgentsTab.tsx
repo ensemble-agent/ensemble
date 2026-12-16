@@ -5,7 +5,7 @@ import { adminDeleteAgent, adminDeleteAgentFile, adminSaveAgent, adminUploadAgen
 import { notifySaved } from '../../lib/toast';
 import { ModelIcon } from '../ModelIcon';
 import { AgentEditorForm } from './AgentEditorForm';
-import { ADMIN_BADGE, ADMIN_BTN, ADMIN_CARD } from './adminUi';
+import { ADMIN_BADGE, ADMIN_BTN, ADMIN_CARD, SpringCollapse } from './adminUi';
 
 interface AgentsTabProps {
   agents: AgentConfig[];
@@ -84,9 +84,9 @@ export function AgentsTab({
         </button>
       </div>
 
-      {editingId && (
+      <SpringCollapse open={Boolean(editingId)} itemKey={editingId ?? undefined}>
         <AgentEditorForm
-          key={editingId}
+          key={editingId ?? 'closed'}
           initialAgent={editingAgent}
           baseModels={activeModels}
           mcpOptions={mcpOptions}
@@ -100,7 +100,7 @@ export function AgentsTab({
             await onModelsUpdated();
           }}
         />
-      )}
+      </SpringCollapse>
 
       {agents.length === 0 ? (
         <div className={`${ADMIN_CARD} py-10 text-center text-xs text-[var(--cgpt-text-muted)]`}>

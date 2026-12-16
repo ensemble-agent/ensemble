@@ -10,6 +10,7 @@ import {
   ADMIN_TEXTAREA,
   AdminSwitch,
   MODEL_ACCESS_OPTIONS,
+  SpringCollapse,
 } from './admin/adminUi';
 
 interface PromptEditorFormProps {
@@ -173,7 +174,7 @@ export function PromptEditorForm({
                 : 'Private to your own admin account only'
             }
           />
-          {isGlobal && (
+          <SpringCollapse open={isGlobal} itemKey="prompt-scope">
             <div className="text-[11px] text-[var(--cgpt-text-secondary)]">
               <div className="mb-1">Visibility Scope</div>
               <ThemedSelect
@@ -183,7 +184,7 @@ export function PromptEditorForm({
                 options={MODEL_ACCESS_OPTIONS}
               />
             </div>
-          )}
+          </SpringCollapse>
         </div>
       )}
 

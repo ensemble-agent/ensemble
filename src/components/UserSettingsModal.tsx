@@ -83,6 +83,7 @@ import {
   ADMIN_CARD,
   ADMIN_INPUT,
   AdminSwitch,
+  SpringCollapse,
 } from './admin/adminUi';
 
 export type UserSettingsTab = 'general' | 'agents' | 'prompts' | 'skills' | 'mcp' | 'models';
@@ -556,9 +557,9 @@ export function UserSettingsModal({
                         </div>
                       )}
 
-                      {editingAgentId && (
+                      <SpringCollapse open={Boolean(editingAgentId)} itemKey={editingAgentId ?? undefined}>
                         <AgentEditorForm
-                          key={editingAgentId}
+                          key={editingAgentId ?? 'closed'}
                           initialAgent={editingAgent}
                           baseModels={baseModels}
                           mcpOptions={mcpOptionsForAgents}
@@ -572,7 +573,7 @@ export function UserSettingsModal({
                             await onModelsUpdated();
                           }}
                         />
-                      )}
+                      </SpringCollapse>
 
                       {agents.length === 0 ? (
                         <div
@@ -699,11 +700,11 @@ export function UserSettingsModal({
                         </div>
                       )}
 
-                      {editingPromptId && (
+                      <SpringCollapse open={Boolean(editingPromptId)} itemKey={editingPromptId ?? undefined}>
                         <PromptEditorForm
-                          key={editingPromptId}
+                          key={editingPromptId ?? 'closed'}
                           initialPrompt={
-                            editingPromptId !== 'new'
+                            editingPromptId && editingPromptId !== 'new'
                               ? prompts.find((p) => p.id === editingPromptId) ?? null
                               : null
                           }
@@ -715,7 +716,7 @@ export function UserSettingsModal({
                             if (onPromptsUpdated) await onPromptsUpdated();
                           }}
                         />
-                      )}
+                      </SpringCollapse>
 
                       {prompts.length === 0 ? (
                         <div
@@ -834,11 +835,11 @@ export function UserSettingsModal({
                         </div>
                       )}
 
-                      {editingSkillId && (
+                      <SpringCollapse open={Boolean(editingSkillId)} itemKey={editingSkillId ?? undefined}>
                         <SkillEditorForm
-                          key={editingSkillId}
+                          key={editingSkillId ?? 'closed'}
                           initialSkill={
-                            editingSkillId !== 'new'
+                            editingSkillId && editingSkillId !== 'new'
                               ? skills.find((s) => s.id === editingSkillId) ?? null
                               : null
                           }
@@ -850,7 +851,7 @@ export function UserSettingsModal({
                             if (onSkillsUpdated) await onSkillsUpdated();
                           }}
                         />
-                      )}
+                      </SpringCollapse>
 
                       {skills.length === 0 ? (
                         <div
@@ -1039,7 +1040,10 @@ export function UserSettingsModal({
                         </div>
                       )}
 
-                      {personalFormOpen && mcpSubtab === 'installed' && (
+                      <SpringCollapse
+                        open={personalFormOpen && mcpSubtab === 'installed'}
+                        itemKey={personalEditingId ?? 'new-personal-mcp'}
+                      >
                         <form
                           onSubmit={async (e) => {
                             e.preventDefault();
@@ -1156,9 +1160,10 @@ export function UserSettingsModal({
                             </button>
                           </div>
                         </form>
-                      )}
+                      </SpringCollapse>
 
-                      {oauthFlow && (
+                      <SpringCollapse open={Boolean(oauthFlow)} itemKey={oauthFlow?.serverId ?? 'oauth'}>
+                        {oauthFlow && (
                         <div className={`${ADMIN_CARD} space-y-3 border-sky-500/35`}>
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
@@ -1238,8 +1243,17 @@ export function UserSettingsModal({
                             </form>
                           )}
                         </div>
-                      )}
+                        )}
+                      </SpringCollapse>
 
+                      <AnimatePresence mode="wait" initial={false}>
+                        <motion.div
+                          key={mcpSubtab === 'marketplace' && mcpMarketplaceEnabled ? 'marketplace' : 'installed'}
+                          initial={{ opacity: 0, y: 6 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -4 }}
+                          transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                        >
                       {mcpSubtab === 'marketplace' && mcpMarketplaceEnabled ? (
                         <div className="space-y-3">
                           <div className="relative">
@@ -1597,7 +1611,7 @@ export function UserSettingsModal({
                                   description="Agents can also override this per agent"
                                 />
 
-                                {credSetupServerId === srv.id && (
+                                <SpringCollapse open={credSetupServerId === srv.id} itemKey={`cred-${srv.id}`}>
                                   <form
                                     onSubmit={(e) => handleSaveCreds(srv, e)}
                                     className="space-y-2.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/60 p-3"
@@ -1666,12 +1680,14 @@ export function UserSettingsModal({
                                       </button>
                                     </div>
                                   </form>
-                                )}
+                                </SpringCollapse>
                               </div>
                             );
                           })}
                         </div>
                       )}
+                        </motion.div>
+                      </AnimatePresence>
                     </div>
                   )}
 

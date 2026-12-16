@@ -4,7 +4,7 @@ import type { CustomPrompt } from '../../../shared/types';
 import { adminDeletePrompt, adminSavePrompt } from '../../lib/api';
 import { notifySaved } from '../../lib/toast';
 import { PromptEditorForm } from '../PromptEditorForm';
-import { ADMIN_BADGE, ADMIN_BTN, ADMIN_CARD } from './adminUi';
+import { ADMIN_BADGE, ADMIN_BTN, ADMIN_CARD, SpringCollapse } from './adminUi';
 
 interface PromptsTabProps {
   prompts: CustomPrompt[];
@@ -50,16 +50,16 @@ export function PromptsTab({ prompts, onReload, onConfirm, onDirtyChange }: Prom
         </button>
       </div>
 
-      {editingId && (
+      <SpringCollapse open={Boolean(editingId)} itemKey={editingId ?? undefined}>
         <PromptEditorForm
-          key={editingId}
+          key={editingId ?? 'closed'}
           initialPrompt={editingPrompt}
           isAdmin
           onSave={(payload) => adminSavePrompt(payload)}
           onCancel={() => setEditingId(null)}
           onChanged={onReload}
         />
-      )}
+      </SpringCollapse>
 
       {prompts.length === 0 ? (
         <div className={`${ADMIN_CARD} py-10 text-center text-xs text-[var(--cgpt-text-muted)]`}>
