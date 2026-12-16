@@ -158,6 +158,7 @@ import {
   maybeAutoCompactConversation,
 } from './context-manager.js';
 import { scanConversationListeningPorts, validatePortExposable } from './port-scanner.js';
+import { synthesizeSpeechWithSettings, transcribeAudioWithSettings } from './speech.js';
 import {
   getColoredRegistryIconSvg,
   installRegistryAgent,
@@ -351,8 +352,70 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     autoCompactThresholdPercent: settings.autoCompactThresholdPercent,
     voiceInputEnabled: settings.voiceInputEnabled,
     ttsEnabled: settings.ttsEnabled,
+    sttMode: settings.sttMode,
+    ttsMode: settings.ttsMode,
     draftsEnabled: settings.draftsEnabled,
   });
+});
+
+// ---- Audio Speech-to-Text & Text-to-Speech ----
+app.post(
+  '/api/audio/transcribe',
+  requireAuth,
+  express.raw({ type: ['audio/*', 'application/octet-stream', 'video/webm'], limit: '26mb' }),
+  async (req: AuthedRequest, res) => {
+    try {
+      let audioBuffer: Buffer;
+      let mimeType =
+        (typeof req.query.mimeType === 'string' && req.query.mimeType) ||
+        (typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : 'audio/webm');
+      const filename = typeof req.query.filename === 'string' ? req.query.filename : undefined;
+
+      if (Buffer.isBuffer(req.body)) {
+        audioBuffer = req.body;
+      } else if (req.body && typeof req.body.audioBase64 === 'string') {
+        audioBuffer = Buffer.from(req.body.audioBase64, 'base64');
+        if (typeof req.body.mimeType === 'string') mimeType = req.body.mimeType;
+      } else {
+        res.status(400).json({ error: 'Audio payload is required' });
+        return;
+      }
+
+      if (audioBuffer.length === 0) {
+        res.status(400).json({ error: 'Recorded audio is empty' });
+        return;
+      }
+
+      const result = await transcribeAudioWithSettings({
+        audioBuffer,
+        mimeType,
+        filename,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Transcription failed',
+      });
+    }
+  }
+);
+
+app.post('/api/audio/speech', requireAuth, async (req: AuthedRequest, res) => {
+  const text = typeof req.body?.text === 'string' ? req.body.text : '';
+  if (!text.trim()) {
+    res.status(400).json({ error: 'text is required' });
+    return;
+  }
+  try {
+    const { audioBuffer, contentType } = await synthesizeSpeechWithSettings({ text });
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(audioBuffer);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Text-to-Speech failed',
+    });
+  }
 });
 
 app.post('/api/auth/register', authRateLimit, (req, res) => {
@@ -1595,8 +1658,70 @@ app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
     autoCompactThresholdPercent: settings.autoCompactThresholdPercent,
     voiceInputEnabled: settings.voiceInputEnabled,
     ttsEnabled: settings.ttsEnabled,
+    sttMode: settings.sttMode,
+    ttsMode: settings.ttsMode,
     draftsEnabled: settings.draftsEnabled,
   });
+});
+
+// ---- Audio Speech-to-Text & Text-to-Speech ----
+app.post(
+  '/api/audio/transcribe',
+  requireAuth,
+  express.raw({ type: ['audio/*', 'application/octet-stream', 'video/webm'], limit: '26mb' }),
+  async (req: AuthedRequest, res) => {
+    try {
+      let audioBuffer: Buffer;
+      let mimeType =
+        (typeof req.query.mimeType === 'string' && req.query.mimeType) ||
+        (typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : 'audio/webm');
+      const filename = typeof req.query.filename === 'string' ? req.query.filename : undefined;
+
+      if (Buffer.isBuffer(req.body)) {
+        audioBuffer = req.body;
+      } else if (req.body && typeof req.body.audioBase64 === 'string') {
+        audioBuffer = Buffer.from(req.body.audioBase64, 'base64');
+        if (typeof req.body.mimeType === 'string') mimeType = req.body.mimeType;
+      } else {
+        res.status(400).json({ error: 'Audio payload is required' });
+        return;
+      }
+
+      if (audioBuffer.length === 0) {
+        res.status(400).json({ error: 'Recorded audio is empty' });
+        return;
+      }
+
+      const result = await transcribeAudioWithSettings({
+        audioBuffer,
+        mimeType,
+        filename,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Transcription failed',
+      });
+    }
+  }
+);
+
+app.post('/api/audio/speech', requireAuth, async (req: AuthedRequest, res) => {
+  const text = typeof req.body?.text === 'string' ? req.body.text : '';
+  if (!text.trim()) {
+    res.status(400).json({ error: 'text is required' });
+    return;
+  }
+  try {
+    const { audioBuffer, contentType } = await synthesizeSpeechWithSettings({ text });
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(audioBuffer);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Text-to-Speech failed',
+    });
+  }
 });
 
 app.post('/api/mcp/marketplace/:id/install', requireAuth, (req: AuthedRequest, res) => {

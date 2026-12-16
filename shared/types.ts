@@ -86,9 +86,25 @@ export interface SiteSettings {
   autoCompactThresholdPercent: number;
   voiceInputEnabled: boolean;
   ttsEnabled: boolean;
+  sttMode: SpeechEngineMode;
+  sttPreset: SpeechApiPreset;
+  sttBaseUrl: string;
+  sttModel: string;
+  sttHasApiKey?: boolean;
+  sttApiKey?: string;
+  ttsMode: SpeechEngineMode;
+  ttsPreset: SpeechApiPreset;
+  ttsBaseUrl: string;
+  ttsModel: string;
+  ttsVoice: string;
+  ttsHasApiKey?: boolean;
+  ttsApiKey?: string;
   draftsEnabled: boolean;
   blockedPortForwards: string;
 }
+
+export type SpeechEngineMode = 'web' | 'openai';
+export type SpeechApiPreset = 'openrouter' | 'groqcloud' | 'custom';
 
 export interface ProviderConfig {
   id: string;

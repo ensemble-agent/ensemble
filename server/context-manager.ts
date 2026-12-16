@@ -643,20 +643,40 @@ export async function compactConversationContext(params: {
 
     clearRuntimeContextUsage(conv.id);
     await params.resetSession(conv.id, params.userId);
+    compactingConversations.delete(conv.id);
     params.broadcast(conv.id, { type: 'conversation_updated', conversation: updated });
 
-    const finalUsage = computeConversationContextUsage({
-      conversationId: conv.id,
-      userId: params.userId,
-      userRole: params.userRole,
-    });
+    const finalUsage: ConversationContextUsage = {
+      ...computeConversationContextUsage({
+        conversationId: conv.id,
+        userId: params.userId,
+        userRole: params.userRole,
+      }),
+      isCompacting: false,
+    };
     params.broadcast(conv.id, {
       type: 'context_usage',
       conversationId: conv.id,
-      usage: { ...finalUsage, isCompacting: false },
+      usage: finalUsage,
     });
 
     return { compacted: true, conversation: updated, usage: finalUsage };
+  } catch (err) {
+    compactingConversations.delete(conv.id);
+    const fallbackUsage: ConversationContextUsage = {
+      ...computeConversationContextUsage({
+        conversationId: conv.id,
+        userId: params.userId,
+        userRole: params.userRole,
+      }),
+      isCompacting: false,
+    };
+    params.broadcast(conv.id, {
+      type: 'context_usage',
+      conversationId: conv.id,
+      usage: fallbackUsage,
+    });
+    throw err;
   } finally {
     compactingConversations.delete(conv.id);
   }

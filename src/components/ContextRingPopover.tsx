@@ -99,7 +99,7 @@ export function ContextRingPopover({
   const pct = Math.max(0, Math.min(100, effective.usedPercent));
   const threshold = effective.thresholdPercent;
 
-  const radius = 11;
+  const radius = 10;
   const circumference = 2 * Math.PI * radius;
   const strokeDashoffset = circumference * (1 - pct / 100);
 
@@ -131,18 +131,18 @@ export function ContextRingPopover({
         aria-label={`Context usage ${Math.round(pct)}%`}
         aria-expanded={open}
         title={`Context: ${formatTokens(effective.usedTokens)} / ${formatTokens(effective.contextWindowTokens)} (${effective.usedPercent}%)`}
-        className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full border transition ${
+        className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition ${
           open
-            ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-surface-hover)]'
-            : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/60 hover:bg-[var(--cgpt-surface-hover)]'
+            ? 'bg-[var(--cgpt-surface-hover)]'
+            : 'bg-transparent hover:bg-[var(--cgpt-surface-hover)]'
         }`}
       >
         {isBusy ? (
-          <Loader2 className="h-4 w-4 animate-spin text-[var(--cgpt-text)]" />
+          <Loader2 className="h-[18px] w-[18px] animate-spin text-[var(--cgpt-text)]" />
         ) : (
           <svg
             viewBox="0 0 28 28"
-            className={`h-6 w-6 -rotate-90 ${ringColor}`}
+            className={`h-[26px] w-[26px] -rotate-90 ${ringColor}`}
             aria-hidden="true"
           >
             <circle
@@ -151,8 +151,8 @@ export function ContextRingPopover({
               r={radius}
               fill="none"
               stroke="currentColor"
-              strokeOpacity={0.18}
-              strokeWidth="2.6"
+              strokeOpacity={0.22}
+              strokeWidth="3.6"
             />
             <circle
               cx="14"
@@ -160,7 +160,7 @@ export function ContextRingPopover({
               r={radius}
               fill="none"
               stroke="currentColor"
-              strokeWidth="2.6"
+              strokeWidth="3.6"
               strokeLinecap="round"
               strokeDasharray={circumference}
               strokeDashoffset={strokeDashoffset}

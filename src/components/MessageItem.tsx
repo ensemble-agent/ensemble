@@ -39,6 +39,7 @@ interface MessageItemProps {
   tasksEnabled?: boolean;
   ttsEnabled?: boolean;
   isSpeaking?: boolean;
+  isSpeakLoading?: boolean;
   onToggleSpeak?: (text: string) => void;
   onOpenArtifact?: (artifact: ArtifactItem) => void;
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
@@ -474,6 +475,7 @@ export function MessageItem({
   tasksEnabled = true,
   ttsEnabled = true,
   isSpeaking = false,
+  isSpeakLoading = false,
   onToggleSpeak,
   onOpenArtifact,
   onOpenWorkspaceFile,
@@ -808,12 +810,14 @@ export function MessageItem({
                 aria-label={isSpeaking ? 'Stop speaking' : 'Read aloud'}
                 title={isSpeaking ? 'Stop reading' : 'Read aloud'}
                 className={`rounded-lg p-1.5 transition ${
-                  isSpeaking
+                  isSpeaking || isSpeakLoading
                     ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
                     : 'text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
                 }`}
               >
-                {isSpeaking ? (
+                {isSpeakLoading ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                ) : isSpeaking ? (
                   <VolumeX className="h-4 w-4 text-sky-400" />
                 ) : (
                   <Volume2 className="h-4 w-4" />

@@ -12,6 +12,7 @@ import {
   Globe,
   ListChecks,
   ListPlus,
+  Loader2,
   Mic,
   MicOff,
   Network,
@@ -42,6 +43,7 @@ import type {
   Project,
   QueuedPromptItem,
   SessionRuntimeState,
+  SpeechEngineMode,
   ThinkingLevel,
   UserMcpServerView,
   UserModelOption,
@@ -69,6 +71,7 @@ import {
   patchConversation,
   removeConversation,
   saveProject,
+  transcribeAudioBlob,
   truncateConversationMessages,
 } from './lib/api';
 import { Sidebar } from './components/Sidebar';
@@ -90,7 +93,7 @@ import { ContextRingPopover } from './components/ContextRingPopover';
 import { TopToast } from './components/TopToast';
 import { copyToClipboard } from './lib/clipboard';
 import { notifySaved } from './lib/toast';
-import { isSpeechSynthesisSupported, speakText, stopSpeaking } from './lib/tts';
+import { speakTextWithMode, stopSpeaking } from './lib/tts';
 
 interface StoredNewChatDraft {
   text: string;
@@ -240,6 +243,8 @@ export function App() {
   const [autoCompactEnabled, setAutoCompactEnabled] = useState(true);
   const [voiceInputEnabled, setVoiceInputEnabled] = useState(true);
   const [ttsEnabled, setTtsEnabled] = useState(true);
+  const [sttMode, setSttMode] = useState<SpeechEngineMode>('web');
+  const [ttsMode, setTtsMode] = useState<SpeechEngineMode>('web');
   const [draftsEnabled, setDraftsEnabled] = useState(true);
   const [customPrompts, setCustomPrompts] = useState<CustomPrompt[]>([]);
   const [customSkills, setCustomSkills] = useState<CustomSkill[]>([]);
@@ -285,7 +290,9 @@ export function App() {
   });
   const [contextUsage, setContextUsage] = useState<ConversationContextUsage | null>(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [transcribingVoice, setTranscribingVoice] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [loadingSpeakMessageId, setLoadingSpeakMessageId] = useState<string | null>(null);
   const [queuedPrompts, setQueuedPrompts] = useState<QueuedPromptItem[]>([]);
   const [ctrlPressed, setCtrlPressed] = useState(false);
   const [loadingConvId, setLoadingConvId] = useState<string | null>(null);
@@ -308,6 +315,9 @@ export function App() {
   const draftsEnabledRef = useRef<boolean>(draftsEnabled);
   const draftProjectIdRef = useRef<string | null>(draftProjectId);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
   const voiceBaseInputRef = useRef<string>('');
   const openSeqRef = useRef<number>(0);
   const creatingNewChatRef = useRef<boolean>(false);
@@ -405,6 +415,8 @@ export function App() {
     setAutoCompactEnabled(st.autoCompactEnabled ?? true);
     setVoiceInputEnabled(st.voiceInputEnabled ?? true);
     setTtsEnabled(st.ttsEnabled ?? true);
+    setSttMode(st.sttMode ?? 'web');
+    setTtsMode(st.ttsMode ?? 'web');
     setDraftsEnabled(st.draftsEnabled ?? true);
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
@@ -986,16 +998,87 @@ export function App() {
     }
   }, []);
 
-  const handleToggleVoice = useCallback(() => {
+  const handleToggleVoice = useCallback(async () => {
+    if (transcribingVoice) return;
     if (isRecordingVoice) {
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // ignore
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
+        }
       }
       setIsRecordingVoice(false);
       return;
     }
+
+    if (sttMode === 'openai') {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices?.getUserMedia ||
+        typeof MediaRecorder === 'undefined'
+      ) {
+        notifySaved('Audio recording requires microphone access over HTTPS or localhost', 'info');
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaStreamRef.current = stream;
+        const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find(
+          (m) => MediaRecorder.isTypeSupported?.(m)
+        );
+        const recorder = preferredMime
+          ? new MediaRecorder(stream, { mimeType: preferredMime })
+          : new MediaRecorder(stream);
+        audioChunksRef.current = [];
+        voiceBaseInputRef.current = input;
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) audioChunksRef.current.push(ev.data);
+        };
+        recorder.onstop = async () => {
+          setIsRecordingVoice(false);
+          for (const track of stream.getTracks()) track.stop();
+          mediaStreamRef.current = null;
+          mediaRecorderRef.current = null;
+          const chunks = audioChunksRef.current;
+          audioChunksRef.current = [];
+          if (chunks.length === 0) return;
+          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+          if (blob.size < 128) return;
+          setTranscribingVoice(true);
+          try {
+            const transcript = await transcribeAudioBlob(blob);
+            const clean = transcript.trim();
+            if (clean) {
+              const base = voiceBaseInputRef.current.trimEnd();
+              const combined = base ? `${base} ${clean}` : clean;
+              setComposerInput(combined);
+            } else {
+              notifySaved('No speech detected in recording', 'info');
+            }
+          } catch (err) {
+            notifySaved(err instanceof Error ? err.message : 'Transcription failed', 'info');
+          } finally {
+            setTranscribingVoice(false);
+          }
+        };
+        mediaRecorderRef.current = recorder;
+        recorder.start();
+        setIsRecordingVoice(true);
+      } catch {
+        setIsRecordingVoice(false);
+        notifySaved('Microphone permission denied or unavailable', 'info');
+      }
+      return;
+    }
+
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionInstance;
       webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
@@ -1042,35 +1125,43 @@ export function App() {
       setIsRecordingVoice(false);
       notifySaved('Unable to start microphone voice input', 'info');
     }
-  }, [input, isRecordingVoice, setComposerInput]);
+  }, [input, isRecordingVoice, setComposerInput, sttMode, transcribingVoice]);
 
   const handleToggleSpeak = useCallback(
     (messageId: string, text: string) => {
-      if (speakingMessageId === messageId) {
+      if (speakingMessageId === messageId || loadingSpeakMessageId === messageId) {
         stopSpeaking();
         setSpeakingMessageId(null);
+        setLoadingSpeakMessageId(null);
         return;
       }
-      if (!isSpeechSynthesisSupported()) {
-        notifySaved('Text-to-Speech is not supported in this browser', 'info');
-        return;
-      }
-      const started = speakText(text, {
-        onStart: () => setSpeakingMessageId(messageId),
-        onEnd: () => setSpeakingMessageId((cur) => (cur === messageId ? null : cur)),
-        onError: () => setSpeakingMessageId((cur) => (cur === messageId ? null : cur)),
+      void speakTextWithMode(text, ttsMode, {
+        onLoading: () => {
+          setSpeakingMessageId(null);
+          setLoadingSpeakMessageId(messageId);
+        },
+        onStart: () => {
+          setLoadingSpeakMessageId((cur) => (cur === messageId ? null : cur));
+          setSpeakingMessageId(messageId);
+        },
+        onEnd: () => {
+          setLoadingSpeakMessageId((cur) => (cur === messageId ? null : cur));
+          setSpeakingMessageId((cur) => (cur === messageId ? null : cur));
+        },
+        onError: (msg) => {
+          setLoadingSpeakMessageId((cur) => (cur === messageId ? null : cur));
+          setSpeakingMessageId((cur) => (cur === messageId ? null : cur));
+          notifySaved(msg, 'info');
+        },
       });
-      if (!started) {
-        notifySaved('Nothing readable in this response', 'info');
-      }
     },
-    [speakingMessageId]
+    [loadingSpeakMessageId, speakingMessageId, ttsMode]
   );
 
   const handleCompactContext = useCallback(async () => {
     if (!activeIdRef.current) return;
     const res = await compactConversation(activeIdRef.current);
-    setContextUsage(res.usage);
+    setContextUsage({ ...res.usage, isCompacting: false });
     setConversations((prev) =>
       prev.map((c) => (c.id === res.conversation.id ? res.conversation : c))
     );
@@ -1094,6 +1185,14 @@ export function App() {
         recognitionRef.current?.abort();
       } catch {
         // ignore
+      }
+      try {
+        mediaRecorderRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      if (mediaStreamRef.current) {
+        for (const t of mediaStreamRef.current.getTracks()) t.stop();
       }
       stopSpeaking();
     };
@@ -2039,22 +2138,37 @@ export function App() {
               <motion.button
                 type="button"
                 whileTap={{ scale: 0.92 }}
-                onClick={handleToggleVoice}
-                aria-label={isRecordingVoice ? 'Stop voice input' : 'Start voice input'}
-                title={isRecordingVoice ? 'Stop voice dictation' : 'Voice input'}
-                className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full border transition ${
+                disabled={transcribingVoice}
+                onClick={() => void handleToggleVoice()}
+                aria-label={
+                  transcribingVoice
+                    ? 'Transcribing audio'
+                    : isRecordingVoice
+                      ? 'Stop voice input'
+                      : 'Start voice input'
+                }
+                title={
+                  transcribingVoice
+                    ? 'Transcribing audio...'
+                    : isRecordingVoice
+                      ? 'Stop voice dictation'
+                      : 'Voice input'
+                }
+                className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition disabled:opacity-60 ${
                   isRecordingVoice
-                    ? 'border-rose-500/60 bg-rose-500/15 text-rose-500'
-                    : 'border-[var(--cgpt-border)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
+                    ? 'bg-rose-500/15 text-rose-500'
+                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
                 }`}
               >
                 {isRecordingVoice && (
                   <span className="absolute inset-0 animate-ping rounded-full bg-rose-500/25" />
                 )}
-                {isRecordingVoice ? (
-                  <MicOff className="relative z-10 h-3.5 w-3.5" />
+                {transcribingVoice ? (
+                  <Loader2 className="relative z-10 h-[18px] w-[18px] animate-spin" />
+                ) : isRecordingVoice ? (
+                  <MicOff className="relative z-10 h-[18px] w-[18px]" />
                 ) : (
-                  <Mic className="relative z-10 h-3.5 w-3.5" />
+                  <Mic className="relative z-10 h-[18px] w-[18px]" />
                 )}
               </motion.button>
             )}
@@ -2536,6 +2650,7 @@ export function App() {
                         tasksEnabled={tasksEnabled}
                         ttsEnabled={ttsEnabled}
                         isSpeaking={speakingMessageId === msg.id}
+                        isSpeakLoading={loadingSpeakMessageId === msg.id}
                         onToggleSpeak={
                           msg.role === 'assistant'
                             ? (text) => handleToggleSpeak(msg.id, text)

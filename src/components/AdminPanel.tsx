@@ -50,6 +50,8 @@ import type {
   ProviderConfig,
   ProviderKind,
   SiteSettings,
+  SpeechApiPreset,
+  SpeechEngineMode,
 } from '../../shared/types';
 import {
   adminCompleteManualAccountAuth,
@@ -86,6 +88,7 @@ import {
 } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { notifySaved } from '../lib/toast';
+import { speakTextWithMode } from '../lib/tts';
 import { AuthShellTerminal } from './AuthShellTerminal';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ModelIcon } from './ModelIcon';
@@ -103,6 +106,7 @@ import {
   ADMIN_INPUT,
   ADMIN_TEXTAREA,
   AdminSwitch,
+  SpringCollapse,
   formatAuthMethodTypeLabel,
 } from './admin/adminUi';
 
@@ -242,6 +246,9 @@ export function AdminPanel({
   const [submittingAuthInput, setSubmittingAuthInput] = useState(false);
   const [showFullAuthUrl, setShowFullAuthUrl] = useState(false);
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+  const [sttApiKeyInput, setSttApiKeyInput] = useState('');
+  const [ttsApiKeyInput, setTtsApiKeyInput] = useState('');
+  const [testingTts, setTestingTts] = useState(false);
   const authSwitchSeqRef = useRef(0);
 
   // Confirmations
@@ -2581,6 +2588,366 @@ export function AdminPanel({
                             >
                               <Save className="h-3.5 w-3.5" />
                               Save Context Settings
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className={`${ADMIN_CARD} space-y-3`}>
+                          <div>
+                            <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
+                              Voice: Speech-to-Text (STT) &amp; Text-to-Speech (TTS)
+                            </h3>
+                            <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                              Choose browser-native Web Speech or OpenAI-compatible audio endpoints (GroqCloud, OpenRouter, or custom servers).
+                            </p>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div className="space-y-2.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/50 p-3">
+                              <div className="text-[11.5px] font-semibold text-[var(--cgpt-text)]">
+                                Speech-to-Text (STT)
+                              </div>
+                              <div>
+                                <label className="mb-1 block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                  STT Engine
+                                </label>
+                                <ThemedSelect<SpeechEngineMode>
+                                  size="sm"
+                                  value={settings.sttMode}
+                                  onChange={(val) =>
+                                    setSettings({ ...settings, sttMode: val })
+                                  }
+                                  options={[
+                                    { value: 'web', label: 'Web Browser (SpeechRecognition)' },
+                                    { value: 'openai', label: 'OpenAI-Compatible API' },
+                                  ]}
+                                />
+                              </div>
+
+                              <SpringCollapse open={settings.sttMode === 'openai'}>
+                                <div className="space-y-2.5 pt-1">
+                                  <div>
+                                    <label className="mb-1 block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      Provider Preset
+                                    </label>
+                                    <ThemedSelect<SpeechApiPreset>
+                                      size="sm"
+                                      value={settings.sttPreset}
+                                      onChange={(preset) => {
+                                        const defaults: Record<
+                                          SpeechApiPreset,
+                                          { baseUrl: string; model: string }
+                                        > = {
+                                          groqcloud: {
+                                            baseUrl: 'https://api.groq.com/openai/v1',
+                                            model: 'whisper-large-v3-turbo',
+                                          },
+                                          openrouter: {
+                                            baseUrl: 'https://openrouter.ai/api/v1',
+                                            model: 'openai/whisper-large-v3',
+                                          },
+                                          custom: {
+                                            baseUrl: settings.sttBaseUrl || 'https://api.openai.com/v1',
+                                            model: settings.sttModel || 'whisper-1',
+                                          },
+                                        };
+                                        setSettings({
+                                          ...settings,
+                                          sttPreset: preset,
+                                          sttBaseUrl: defaults[preset].baseUrl,
+                                          sttModel: defaults[preset].model,
+                                        });
+                                      }}
+                                      options={[
+                                        { value: 'groqcloud', label: 'GroqCloud' },
+                                        { value: 'openrouter', label: 'OpenRouter' },
+                                        { value: 'custom', label: 'Custom OpenAI-Compatible' },
+                                      ]}
+                                    />
+                                  </div>
+                                  <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                    API Base URL
+                                    <input
+                                      value={settings.sttBaseUrl}
+                                      onChange={(e) =>
+                                        setSettings({ ...settings, sttBaseUrl: e.target.value })
+                                      }
+                                      placeholder={
+                                        settings.sttPreset === 'openrouter'
+                                          ? 'https://openrouter.ai/api/v1'
+                                          : settings.sttPreset === 'groqcloud'
+                                            ? 'https://api.groq.com/openai/v1'
+                                            : 'https://api.openai.com/v1'
+                                      }
+                                      className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                    />
+                                  </label>
+                                  <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                    STT Model
+                                    <input
+                                      value={settings.sttModel}
+                                      onChange={(e) =>
+                                        setSettings({ ...settings, sttModel: e.target.value })
+                                      }
+                                      placeholder={
+                                        settings.sttPreset === 'openrouter'
+                                          ? 'openai/whisper-large-v3'
+                                          : settings.sttPreset === 'groqcloud'
+                                            ? 'whisper-large-v3-turbo'
+                                            : 'whisper-1'
+                                      }
+                                      className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                    />
+                                  </label>
+                                  <div>
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      API Key {settings.sttHasApiKey ? '(configured)' : ''}
+                                      <div className="mt-1 flex gap-1.5">
+                                        <input
+                                          type="password"
+                                          value={sttApiKeyInput}
+                                          onChange={(e) => setSttApiKeyInput(e.target.value)}
+                                          placeholder={
+                                            settings.sttHasApiKey
+                                              ? '•••••••• (leave blank to keep)'
+                                              : 'sk-... / gsk_... (optional for local)'
+                                          }
+                                          className={`${ADMIN_INPUT} font-mono`}
+                                        />
+                                        {settings.sttHasApiKey && (
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              await handleSaveSettings({ sttApiKey: '__CLEAR__' });
+                                              setSttApiKeyInput('');
+                                            }}
+                                            className={ADMIN_BTN.danger}
+                                          >
+                                            Clear
+                                          </button>
+                                        )}
+                                      </div>
+                                    </label>
+                                  </div>
+                                </div>
+                              </SpringCollapse>
+                            </div>
+
+                            <div className="space-y-2.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/50 p-3">
+                              <div className="text-[11.5px] font-semibold text-[var(--cgpt-text)]">
+                                Text-to-Speech (TTS)
+                              </div>
+                              <div>
+                                <label className="mb-1 block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                  TTS Engine
+                                </label>
+                                <ThemedSelect<SpeechEngineMode>
+                                  size="sm"
+                                  value={settings.ttsMode}
+                                  onChange={(val) =>
+                                    setSettings({ ...settings, ttsMode: val })
+                                  }
+                                  options={[
+                                    { value: 'web', label: 'Web Browser (SpeechSynthesis)' },
+                                    { value: 'openai', label: 'OpenAI-Compatible API' },
+                                  ]}
+                                />
+                              </div>
+
+                              <SpringCollapse open={settings.ttsMode === 'openai'}>
+                                <div className="space-y-2.5 pt-1">
+                                  <div>
+                                    <label className="mb-1 block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      Provider Preset
+                                    </label>
+                                    <ThemedSelect<SpeechApiPreset>
+                                      size="sm"
+                                      value={settings.ttsPreset}
+                                      onChange={(preset) => {
+                                        const defaults: Record<
+                                          SpeechApiPreset,
+                                          { baseUrl: string; model: string; voice: string }
+                                        > = {
+                                          groqcloud: {
+                                            baseUrl: 'https://api.groq.com/openai/v1',
+                                            model: 'canopylabs/orpheus-v1-english',
+                                            voice: 'troy',
+                                          },
+                                          openrouter: {
+                                            baseUrl: 'https://openrouter.ai/api/v1',
+                                            model: 'openai/gpt-4o-mini-tts',
+                                            voice: 'alloy',
+                                          },
+                                          custom: {
+                                            baseUrl: settings.ttsBaseUrl || 'https://api.openai.com/v1',
+                                            model: settings.ttsModel || 'tts-1',
+                                            voice: settings.ttsVoice || 'alloy',
+                                          },
+                                        };
+                                        setSettings({
+                                          ...settings,
+                                          ttsPreset: preset,
+                                          ttsBaseUrl: defaults[preset].baseUrl,
+                                          ttsModel: defaults[preset].model,
+                                          ttsVoice: defaults[preset].voice,
+                                        });
+                                      }}
+                                      options={[
+                                        { value: 'groqcloud', label: 'GroqCloud' },
+                                        { value: 'openrouter', label: 'OpenRouter' },
+                                        { value: 'custom', label: 'Custom OpenAI-Compatible' },
+                                      ]}
+                                    />
+                                  </div>
+                                  <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                    API Base URL
+                                    <input
+                                      value={settings.ttsBaseUrl}
+                                      onChange={(e) =>
+                                        setSettings({ ...settings, ttsBaseUrl: e.target.value })
+                                      }
+                                      placeholder={
+                                        settings.ttsPreset === 'openrouter'
+                                          ? 'https://openrouter.ai/api/v1'
+                                          : settings.ttsPreset === 'groqcloud'
+                                            ? 'https://api.groq.com/openai/v1'
+                                            : 'https://api.openai.com/v1'
+                                      }
+                                      className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                    />
+                                  </label>
+                                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      TTS Model
+                                      <input
+                                        value={settings.ttsModel}
+                                        onChange={(e) =>
+                                          setSettings({ ...settings, ttsModel: e.target.value })
+                                        }
+                                        placeholder={
+                                          settings.ttsPreset === 'openrouter'
+                                            ? 'openai/gpt-4o-mini-tts'
+                                            : settings.ttsPreset === 'groqcloud'
+                                              ? 'canopylabs/orpheus-v1-english'
+                                              : 'tts-1'
+                                        }
+                                        className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                      />
+                                    </label>
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      Voice
+                                      <input
+                                        value={settings.ttsVoice}
+                                        onChange={(e) =>
+                                          setSettings({ ...settings, ttsVoice: e.target.value })
+                                        }
+                                        placeholder={
+                                          settings.ttsPreset === 'groqcloud' ? 'troy' : 'alloy'
+                                        }
+                                        className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                      />
+                                    </label>
+                                  </div>
+                                  <div>
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      API Key {settings.ttsHasApiKey ? '(configured)' : ''}
+                                      <div className="mt-1 flex gap-1.5">
+                                        <input
+                                          type="password"
+                                          value={ttsApiKeyInput}
+                                          onChange={(e) => setTtsApiKeyInput(e.target.value)}
+                                          placeholder={
+                                            settings.ttsHasApiKey
+                                              ? '•••••••• (leave blank to keep)'
+                                              : 'sk-... / gsk_... (optional for local)'
+                                          }
+                                          className={`${ADMIN_INPUT} font-mono`}
+                                        />
+                                        {settings.ttsHasApiKey && (
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              await handleSaveSettings({ ttsApiKey: '__CLEAR__' });
+                                              setTtsApiKeyInput('');
+                                            }}
+                                            className={ADMIN_BTN.danger}
+                                          >
+                                            Clear
+                                          </button>
+                                        )}
+                                      </div>
+                                    </label>
+                                  </div>
+                                </div>
+                              </SpringCollapse>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              disabled={testingTts}
+                              onClick={async () => {
+                                setTestingTts(true);
+                                try {
+                                  await handleSaveSettings({
+                                    sttMode: settings.sttMode,
+                                    sttPreset: settings.sttPreset,
+                                    sttBaseUrl: settings.sttBaseUrl,
+                                    sttModel: settings.sttModel,
+                                    ...(sttApiKeyInput.trim() ? { sttApiKey: sttApiKeyInput.trim() } : {}),
+                                    ttsMode: settings.ttsMode,
+                                    ttsPreset: settings.ttsPreset,
+                                    ttsBaseUrl: settings.ttsBaseUrl,
+                                    ttsModel: settings.ttsModel,
+                                    ttsVoice: settings.ttsVoice,
+                                    ...(ttsApiKeyInput.trim() ? { ttsApiKey: ttsApiKeyInput.trim() } : {}),
+                                  });
+                                  setSttApiKeyInput('');
+                                  setTtsApiKeyInput('');
+                                  await speakTextWithMode(
+                                    'Ensemble text to speech is working.',
+                                    settings.ttsMode,
+                                    {
+                                      onError: (msg) => notifySaved(msg, 'info'),
+                                    }
+                                  );
+                                } finally {
+                                  setTestingTts(false);
+                                }
+                              }}
+                              className={ADMIN_BTN.secondary}
+                            >
+                              {testingTts ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Sparkles className="h-3.5 w-3.5" />
+                              )}
+                              Test TTS
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await handleSaveSettings({
+                                  sttMode: settings.sttMode,
+                                  sttPreset: settings.sttPreset,
+                                  sttBaseUrl: settings.sttBaseUrl,
+                                  sttModel: settings.sttModel,
+                                  ...(sttApiKeyInput.trim() ? { sttApiKey: sttApiKeyInput.trim() } : {}),
+                                  ttsMode: settings.ttsMode,
+                                  ttsPreset: settings.ttsPreset,
+                                  ttsBaseUrl: settings.ttsBaseUrl,
+                                  ttsModel: settings.ttsModel,
+                                  ttsVoice: settings.ttsVoice,
+                                  ...(ttsApiKeyInput.trim() ? { ttsApiKey: ttsApiKeyInput.trim() } : {}),
+                                });
+                                setSttApiKeyInput('');
+                                setTtsApiKeyInput('');
+                              }}
+                              className={ADMIN_BTN.primary}
+                            >
+                              <Save className="h-3.5 w-3.5" />
+                              Save Voice Settings
                             </button>
                           </div>
                         </div>

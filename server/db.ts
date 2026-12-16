@@ -37,6 +37,8 @@ import type {
   Project,
   ProviderAccount,
   ProviderConfig,
+  SpeechApiPreset,
+  SpeechEngineMode,
   SiteSettings,
   ThinkingLevel,
   UserMcpServerView,
@@ -304,6 +306,17 @@ ensureColumn('site_settings', 'auto_compact_enabled', 'INTEGER NOT NULL DEFAULT 
 ensureColumn('site_settings', 'auto_compact_threshold_percent', 'INTEGER NOT NULL DEFAULT 80');
 ensureColumn('site_settings', 'voice_input_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'tts_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'stt_mode', "TEXT NOT NULL DEFAULT 'web'");
+ensureColumn('site_settings', 'stt_preset', "TEXT NOT NULL DEFAULT 'groqcloud'");
+ensureColumn('site_settings', 'stt_base_url', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('site_settings', 'stt_model', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('site_settings', 'stt_api_key_enc', 'TEXT');
+ensureColumn('site_settings', 'tts_mode', "TEXT NOT NULL DEFAULT 'web'");
+ensureColumn('site_settings', 'tts_preset', "TEXT NOT NULL DEFAULT 'groqcloud'");
+ensureColumn('site_settings', 'tts_base_url', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('site_settings', 'tts_model', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('site_settings', 'tts_voice', "TEXT NOT NULL DEFAULT 'alloy'");
+ensureColumn('site_settings', 'tts_api_key_enc', 'TEXT');
 ensureColumn('site_settings', 'drafts_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'blocked_port_forwards', "TEXT NOT NULL DEFAULT '18080, 22'");
 ensureColumn('conversations', 'project_id', 'TEXT');
@@ -974,6 +987,21 @@ export function getSiteSettings(): SiteSettings {
     voiceInputEnabled:
       row.voice_input_enabled === undefined ? true : Boolean(row.voice_input_enabled),
     ttsEnabled: row.tts_enabled === undefined ? true : Boolean(row.tts_enabled),
+    sttMode: (row.stt_mode === 'openai' ? 'openai' : 'web') as SpeechEngineMode,
+    sttPreset: (row.stt_preset === 'openrouter' || row.stt_preset === 'custom'
+      ? row.stt_preset
+      : 'groqcloud') as SpeechApiPreset,
+    sttBaseUrl: typeof row.stt_base_url === 'string' ? row.stt_base_url : '',
+    sttModel: typeof row.stt_model === 'string' ? row.stt_model : '',
+    sttHasApiKey: Boolean(row.stt_api_key_enc),
+    ttsMode: (row.tts_mode === 'openai' ? 'openai' : 'web') as SpeechEngineMode,
+    ttsPreset: (row.tts_preset === 'openrouter' || row.tts_preset === 'custom'
+      ? row.tts_preset
+      : 'groqcloud') as SpeechApiPreset,
+    ttsBaseUrl: typeof row.tts_base_url === 'string' ? row.tts_base_url : '',
+    ttsModel: typeof row.tts_model === 'string' ? row.tts_model : '',
+    ttsVoice: typeof row.tts_voice === 'string' && row.tts_voice.trim() ? row.tts_voice : 'alloy',
+    ttsHasApiKey: Boolean(row.tts_api_key_enc),
     draftsEnabled: row.drafts_enabled === undefined ? true : Boolean(row.drafts_enabled),
     blockedPortForwards:
       typeof row.blocked_port_forwards === 'string' && row.blocked_port_forwards.trim().length > 0
@@ -982,9 +1010,39 @@ export function getSiteSettings(): SiteSettings {
   };
 }
 
+export function getSpeechSecretsInternal(): { sttApiKey: string; ttsApiKey: string } {
+  const row = db
+    .prepare('SELECT stt_api_key_enc, tts_api_key_enc FROM site_settings WHERE id = 1')
+    .get() as Record<string, unknown> | undefined;
+  return {
+    sttApiKey: decryptSecret(row?.stt_api_key_enc ? String(row.stt_api_key_enc) : null) || '',
+    ttsApiKey: decryptSecret(row?.tts_api_key_enc ? String(row.tts_api_key_enc) : null) || '',
+  };
+}
+
 export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
   const cur = getSiteSettings();
+  const prevSecrets = getSpeechSecretsInternal();
   const next: SiteSettings = { ...cur, ...patch };
+  const nextSttMode: SpeechEngineMode = next.sttMode === 'openai' ? 'openai' : 'web';
+  const nextSttPreset: SpeechApiPreset =
+    next.sttPreset === 'openrouter' || next.sttPreset === 'custom' ? next.sttPreset : 'groqcloud';
+  const nextTtsMode: SpeechEngineMode = next.ttsMode === 'openai' ? 'openai' : 'web';
+  const nextTtsPreset: SpeechApiPreset =
+    next.ttsPreset === 'openrouter' || next.ttsPreset === 'custom' ? next.ttsPreset : 'groqcloud';
+
+  let nextSttKeyEnc: string | null = prevSecrets.sttApiKey ? encryptSecret(prevSecrets.sttApiKey) : null;
+  if (typeof patch.sttApiKey === 'string') {
+    const trimmed = patch.sttApiKey.trim();
+    if (trimmed === '__CLEAR__') nextSttKeyEnc = null;
+    else if (trimmed.length > 0) nextSttKeyEnc = encryptSecret(trimmed);
+  }
+  let nextTtsKeyEnc: string | null = prevSecrets.ttsApiKey ? encryptSecret(prevSecrets.ttsApiKey) : null;
+  if (typeof patch.ttsApiKey === 'string') {
+    const trimmed = patch.ttsApiKey.trim();
+    if (trimmed === '__CLEAR__') nextTtsKeyEnc = null;
+    else if (trimmed.length > 0) nextTtsKeyEnc = encryptSecret(trimmed);
+  }
   const cleanRetention =
     Number.isFinite(Number(next.portForwardRetentionHours)) && Number(next.portForwardRetentionHours) >= 0
       ? Number(next.portForwardRetentionHours)
@@ -1048,6 +1106,17 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       auto_compact_threshold_percent = ?,
       voice_input_enabled = ?,
       tts_enabled = ?,
+      stt_mode = ?,
+      stt_preset = ?,
+      stt_base_url = ?,
+      stt_model = ?,
+      stt_api_key_enc = ?,
+      tts_mode = ?,
+      tts_preset = ?,
+      tts_base_url = ?,
+      tts_model = ?,
+      tts_voice = ?,
+      tts_api_key_enc = ?,
       drafts_enabled = ?,
       blocked_port_forwards = ?
     WHERE id = 1`
@@ -1086,6 +1155,17 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     cleanCompactThreshold,
     next.voiceInputEnabled ? 1 : 0,
     next.ttsEnabled ? 1 : 0,
+    nextSttMode,
+    nextSttPreset,
+    (next.sttBaseUrl || '').trim().replace(/\/+$/, ''),
+    (next.sttModel || '').trim(),
+    nextSttKeyEnc,
+    nextTtsMode,
+    nextTtsPreset,
+    (next.ttsBaseUrl || '').trim().replace(/\/+$/, ''),
+    (next.ttsModel || '').trim(),
+    (next.ttsVoice || 'alloy').trim() || 'alloy',
+    nextTtsKeyEnc,
     next.draftsEnabled ? 1 : 0,
     cleanBlockedPorts
   );

@@ -146,6 +146,10 @@ const {
   maybeAutoCompactConversation,
   resolveContextWindowTokens,
 } = await import('../dist/server/context-manager.js');
+const {
+  synthesizeSpeechWithSettings,
+  transcribeAudioWithSettings,
+} = await import('../dist/server/speech.js');
 const { resolvePublicBaseUrl, setConversationOrigin } = await import('../dist/server/public-url.js');
 const {
   maybeGenerateConversationTitle,
@@ -3470,6 +3474,8 @@ test('context window resolution, breakdown segments, manual & auto-compaction wo
     assert.ok(manualRes);
     assert.equal(manualRes.compacted, true);
     assert.equal(manualRes.conversation.compactedCount, 2);
+    assert.equal(manualRes.usage.isCompacting, false);
+    assert.equal(autoRes.usage.isCompacting, false);
   } finally {
     updateSiteSettings(prevSettings);
     deleteModelEntry(model.id);
@@ -3511,5 +3517,84 @@ test('internal and blocked ports cannot be listed or exposed via validatePortExp
   } finally {
     updateSiteSettings(prevSettings);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('OpenAI-compatible STT and TTS use encrypted admin keys and handle GroqCloud/OpenRouter/Custom endpoints', async () => {
+  const { createServer } = await import('node:http');
+  const prevSettings = getSiteSettings();
+  let seenSttAuth = '';
+  let seenSttMultipart = false;
+  let seenTtsBody = null;
+
+  const srv = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks);
+      if (req.method === 'POST' && req.url === '/v1/audio/transcriptions') {
+        seenSttAuth = String(req.headers.authorization || '');
+        const str = buf.toString('utf8');
+        seenSttMultipart = str.includes('whisper-large-v3-turbo') && str.includes('name="file"');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ text: 'Hello from GroqCloud STT' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/audio/speech') {
+        seenTtsBody = JSON.parse(buf.toString('utf8'));
+        res.writeHead(200, { 'Content-Type': 'audio/wav' });
+        res.end(Buffer.from('RIFF_MOCK_WAV'));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  try {
+    const saved = updateSiteSettings({
+      voiceInputEnabled: true,
+      ttsEnabled: true,
+      sttMode: 'openai',
+      sttPreset: 'groqcloud',
+      sttBaseUrl: `http://127.0.0.1:${port}/v1`,
+      sttModel: 'whisper-large-v3-turbo',
+      sttApiKey: 'gsk_secret_stt_key',
+      ttsMode: 'openai',
+      ttsPreset: 'groqcloud',
+      ttsBaseUrl: `http://127.0.0.1:${port}/v1`,
+      ttsModel: 'canopylabs/orpheus-v1-english',
+      ttsVoice: 'troy',
+      ttsApiKey: 'gsk_secret_tts_key',
+    });
+
+    assert.equal(saved.sttHasApiKey, true);
+    assert.equal(saved.ttsHasApiKey, true);
+    assert.equal('sttApiKey' in saved ? saved.sttApiKey : undefined, undefined);
+
+    const sttRes = await transcribeAudioWithSettings({
+      audioBuffer: Buffer.from('mock-webm-bytes'),
+      mimeType: 'audio/webm',
+    });
+    assert.equal(sttRes.text, 'Hello from GroqCloud STT');
+    assert.equal(seenSttAuth, 'Bearer gsk_secret_stt_key');
+    assert.equal(seenSttMultipart, true);
+
+    const ttsRes = await synthesizeSpeechWithSettings({ text: '**Hello** `world`!' });
+    assert.equal(ttsRes.contentType, 'audio/wav');
+    assert.equal(ttsRes.audioBuffer.toString('utf8'), 'RIFF_MOCK_WAV');
+    assert.equal(seenTtsBody?.model, 'canopylabs/orpheus-v1-english');
+    assert.equal(seenTtsBody?.voice, 'troy');
+    assert.equal(seenTtsBody?.input, 'Hello world!');
+    assert.equal(seenTtsBody?.response_format, 'wav');
+  } finally {
+    updateSiteSettings({
+      ...prevSettings,
+      sttApiKey: '__CLEAR__',
+      ttsApiKey: '__CLEAR__',
+    });
+    srv.close();
   }
 });

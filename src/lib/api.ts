@@ -36,6 +36,7 @@ import type {
   ProviderConfig,
   SessionRuntimeState,
   SiteSettings,
+  SpeechEngineMode,
   ThinkingLevel,
   UserMcpServerView,
   UserModelOption,
@@ -85,9 +86,46 @@ export function fetchAuthStatus(): Promise<{
   autoCompactThresholdPercent?: number;
   voiceInputEnabled?: boolean;
   ttsEnabled?: boolean;
+  sttMode?: SpeechEngineMode;
+  ttsMode?: SpeechEngineMode;
   draftsEnabled?: boolean;
 }> {
   return apiFetch('/api/auth/status');
+}
+
+export async function transcribeAudioBlob(blob: Blob): Promise<string> {
+  const mimeType = blob.type || 'audio/webm';
+  const res = await fetch(
+    `/api/audio/transcribe?mimeType=${encodeURIComponent(mimeType)}`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+      },
+      body: blob,
+    }
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Transcription failed (${res.status})`);
+  }
+  const data = (await res.json()) as { text?: string };
+  return data.text ?? '';
+}
+
+export async function synthesizeSpeechAudio(text: string): Promise<Blob> {
+  const res = await fetch('/api/audio/speech', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Text-to-Speech failed (${res.status})`);
+  }
+  return res.blob();
 }
 
 export function registerAccount(input: {
