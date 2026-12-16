@@ -24,6 +24,7 @@ import {
   type StoredUserMcpCreds,
 } from './db.js';
 import { buildSafeBaseProcessEnv } from './acp-auth.js';
+import { recordMcpToolExecution } from './mcp-tool-history.js';
 
 interface StdioRpcPending {
   resolve: (value: unknown) => void;
@@ -821,6 +822,36 @@ async function sendLegacySseRpc(params: {
 }
 
 export async function forwardCustomMcpRpc(params: {
+  serverId: string;
+  conversationId: string;
+  userId: string | null;
+  cwd: string;
+  rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+}): Promise<Record<string, unknown> | null> {
+  const responsePayload = await forwardCustomMcpRpcInternal(params);
+  if (params.rpc.method === 'tools/call' && responsePayload) {
+    const callParams = params.rpc.params ?? {};
+    const toolName = typeof callParams.name === 'string' ? callParams.name : '';
+    const args =
+      callParams.arguments && typeof callParams.arguments === 'object'
+        ? (callParams.arguments as Record<string, unknown>)
+        : {};
+    if (toolName) {
+      recordMcpToolExecution({
+        conversationId: params.conversationId,
+        serverName: params.serverId,
+        toolName,
+        args,
+        ...(responsePayload.error !== undefined
+          ? { error: responsePayload.error }
+          : { result: responsePayload.result }),
+      });
+    }
+  }
+  return responsePayload;
+}
+
+async function forwardCustomMcpRpcInternal(params: {
   serverId: string;
   conversationId: string;
   userId: string | null;

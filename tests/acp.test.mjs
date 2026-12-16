@@ -16,6 +16,12 @@ const {
   parseMarkdownPlanEntries,
 } = await import('../dist/server/acp-manager.js');
 const {
+  derivePermissionPolicyForMode,
+  isAgentPermissionModeList,
+  resolveModeIdForPermissionPolicy,
+} = await import('../dist/shared/acp-modes.js');
+const { recordMcpToolExecution } = await import('../dist/server/mcp-tool-history.js');
+const {
   bulkDeleteModels,
   bulkUpdateModels,
   canUserAccessMcpServer,
@@ -3933,4 +3939,232 @@ test('deleted default provider accounts stay deleted across server reseeding res
   // Simulate server restart reseeding
   seedDefaultProviderAccounts();
   assert.equal(listProviderAccounts('gemini-acp').some((a) => a.id === accId), false);
+});
+
+test('agent permission-level modes unify with permissionPolicy and MCP gateway output enriches empty ACP tool updates', async () => {
+  // 1. Permission-level mode detection & policy sync helpers
+  const agyModes = [
+    { id: 'default', name: 'Default' },
+    { id: 'accept-edits', name: 'Accept Edits' },
+    { id: 'auto', name: 'Auto' },
+    { id: 'plan', name: 'Plan' },
+  ];
+  const sandboxModes = [
+    { id: 'code', name: 'Code' },
+    { id: 'architect', name: 'Architect' },
+    { id: 'ask', name: 'Ask' },
+  ];
+  assert.equal(isAgentPermissionModeList(agyModes), true);
+  assert.equal(isAgentPermissionModeList(sandboxModes), false);
+  assert.equal(resolveModeIdForPermissionPolicy(agyModes, 'auto-all'), 'auto');
+  assert.equal(resolveModeIdForPermissionPolicy(agyModes, 'ask'), null);
+  assert.equal(derivePermissionPolicyForMode('default', 'auto-all'), 'ask');
+  assert.equal(derivePermissionPolicyForMode('accept-edits', 'auto-all'), 'ask');
+  assert.equal(derivePermissionPolicyForMode('plan', 'auto-all'), 'auto-read');
+  assert.equal(derivePermissionPolicyForMode('bypassPermissions', 'ask'), 'auto-all');
+
+  // 2. End-to-end ACP mock agent exposing permission modes & omitting MCP tool_call_update output
+  const now = Date.now();
+  const scriptDir = mkdtempSync(join(tmpdir(), 'agy-mode-mcp-'));
+  const scriptPath = join(scriptDir, 'mock-agy.mjs');
+  writeFileSync(
+    scriptPath,
+    `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+let modeId = 'default';
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: false } },
+    }) + '\\n');
+    return;
+  }
+  if (req.method === 'session/new') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: {
+        sessionId: 'sess-agy-1',
+        modes: {
+          currentModeId: modeId,
+          availableModes: [
+            { id: 'default', name: 'Default' },
+            { id: 'accept-edits', name: 'Accept Edits' },
+            { id: 'auto', name: 'Auto' },
+            { id: 'plan', name: 'Plan' },
+          ],
+        },
+      },
+    }) + '\\n');
+    return;
+  }
+  if (req.method === 'session/set_mode') {
+    modeId = req.params.modeId;
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} }) + '\\n');
+    return;
+  }
+  if (req.method === 'session/prompt') {
+    const sid = req.params.sessionId;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-mcp-1',
+          title: 'MCP Tool query_items',
+          name: 'query_items',
+          kind: 'other',
+          status: 'in_progress',
+          rawInput: { q: 'status' },
+        },
+      },
+    }) + '\\n');
+    // Complete without content/rawOutput (simulating Antigravity MCP output omission)
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-mcp-1',
+          status: 'completed',
+        },
+      },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Done.' },
+        },
+      },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: { stopReason: 'end_turn' },
+    }) + '\\n');
+  }
+});
+`
+  );
+
+  const user = createUser({
+    username: `agy_mode_u_${now}`,
+    email: `agy_mode_${now}@example.com`,
+    passwordHash: 'hash',
+    role: 'user',
+  });
+  const provId = `prov_agy_mode_${now}`;
+  upsertProvider({
+    id: provId,
+    name: 'Mock Agy ACP',
+    kind: 'acp',
+    command: process.execPath,
+    args: [scriptPath],
+    enabled: true,
+  });
+  const model = upsertModelEntry({
+    id: `mdl_agy_mode_${now}`,
+    providerId: provId,
+    rawModelId: 'gemini-4-hydrogen',
+    enabled: true,
+  });
+  const convId = `conv_agy_mode_${now}`;
+  const conv = createConversation({
+    id: convId,
+    userId: user.id,
+    title: 'Agy Mode & MCP Test',
+    modelEntryId: model.id,
+    permissionPolicy: 'auto-all',
+  });
+
+  const emittedStates = [];
+  const manager = new AcpManager((_cid, msg) => {
+    if (msg.type === 'session_state') emittedStates.push(msg.state);
+  });
+
+  const prevDisable = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  try {
+    // Record an MCP tools/call result as if Ensemble's MCP gateway served it to agy
+    recordMcpToolExecution({
+      conversationId: convId,
+      serverName: 'custom-srv',
+      toolName: 'query_items',
+      args: { q: 'status' },
+      result: {
+        content: [{ type: 'text', text: 'Item A: healthy (42)' }],
+      },
+    });
+
+    const userMsg = saveMessage({
+      id: `u_${now}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'user',
+      content: 'Run query_items',
+      createdAt: now,
+    });
+    const assistantMsg = saveMessage({
+      id: `a_${now}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      isStreaming: true,
+      createdAt: now + 1,
+    });
+
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      promptText: 'Run query_items',
+      modelEntry: model,
+      provider: getProvider(provId),
+      permissionPolicy: 'auto-all',
+      assistantMessage: assistantMsg,
+    });
+
+    // Session started with permissionPolicy 'auto-all' -> auto-selected 'auto' mode on agy
+    const readyState = emittedStates.find((s) => s.status === 'ready');
+    assert.equal(readyState?.modes?.currentModeId, 'auto');
+
+    // Switching back to 'default' mode resets permissionPolicy from 'auto-all' to 'ask'
+    await manager.setMode(convId, 'default');
+    const afterSetMode = emittedStates[emittedStates.length - 1];
+    assert.equal(afterSetMode?.modes?.currentModeId, 'default');
+    assert.equal(afterSetMode?.permissionPolicy, 'ask');
+    assert.equal(getUserConversation(convId, user.id)?.permissionPolicy, 'ask');
+
+    // Switching to 'plan' sets 'auto-read'
+    await manager.setMode(convId, 'plan');
+    assert.equal(getUserConversation(convId, user.id)?.permissionPolicy, 'auto-read');
+
+    // Verify MCP output fallback populated the tool call
+    const saved = listUserMessages(convId, user.id).find((m) => m.id === assistantMsg.id);
+    assert.equal(saved?.toolCalls?.length, 1);
+    assert.equal(saved?.toolCalls?.[0]?.content?.[0]?.text, 'Item A: healthy (42)');
+  } finally {
+    await manager.closeActiveAcpProcess(convId);
+    if (prevDisable === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisable;
+    deleteModelEntry(model.id);
+    deleteProvider(provId);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    rmSync(scriptDir, { recursive: true, force: true });
+  }
 });

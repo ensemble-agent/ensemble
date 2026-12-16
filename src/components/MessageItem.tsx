@@ -123,9 +123,30 @@ function extractRawOutputSummary(rawOutput: unknown): {
     obj.stdout,
     obj.output,
     obj.text,
+    obj.resultString,
+    obj.mcp_tool_output,
+    obj.result,
     obj.preview,
     obj.error,
   ].find((v) => typeof v === 'string' && v.length > 0) as string | undefined;
+
+  if (!textField && Array.isArray(obj.content)) {
+    const mcpTexts = obj.content
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const b = item as Record<string, unknown>;
+        if (typeof b.text === 'string' && b.text.length > 0) return b.text;
+        if (b.resource && typeof b.resource === 'object') {
+          const r = b.resource as Record<string, unknown>;
+          if (typeof r.text === 'string' && r.text.length > 0) return r.text;
+        }
+        return null;
+      })
+      .filter((v): v is string => Boolean(v));
+    if (mcpTexts.length > 0) {
+      return { exitCode, displayText: mcpTexts.join('\n') };
+    }
+  }
 
   const stderrField = typeof obj.stderr === 'string' && obj.stderr.length > 0 ? obj.stderr : null;
 
@@ -139,6 +160,9 @@ function extractRawOutputSummary(rawOutput: unknown): {
       k !== 'stderr' &&
       k !== 'output' &&
       k !== 'text' &&
+      k !== 'resultString' &&
+      k !== 'mcp_tool_output' &&
+      k !== 'result' &&
       k !== 'preview' &&
       k !== 'error'
   );
@@ -168,6 +192,10 @@ function ToolCallRow({
   const contentParts = tool.content ?? [];
   const hasContent = contentParts.length > 0;
   const { exitCode, displayText: rawOutputText } = extractRawOutputSummary(tool.rawOutput);
+  const duplicateRawOutput =
+    hasContent &&
+    Boolean(rawOutputText) &&
+    contentParts.some((p) => p.type === 'text' && p.text?.trim() === rawOutputText?.trim());
 
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/55">
@@ -331,7 +359,7 @@ function ToolCallRow({
                   })}
                 </div>
               )}
-              {rawOutputText && (
+              {rawOutputText && !duplicateRawOutput && (
                 <div>
                   {!hasContent && (
                     <div className="mb-1 text-[10px] font-sans font-semibold uppercase tracking-wider text-[var(--cgpt-text-muted)]">
