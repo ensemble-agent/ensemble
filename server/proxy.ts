@@ -6,6 +6,7 @@ import type { PortForward } from '../shared/types.js';
 import { authenticateCookieHeader, parseCookies } from './auth.js';
 import { getPortForwardById, getSiteSettings } from './db.js';
 import { isDockerAvailable } from './acp-manager.js';
+import { getBlockedInternalPorts } from './port-scanner.js';
 
 const SANDBOX_UID = 10002;
 const SANDBOX_GID = 10002;
@@ -187,6 +188,11 @@ export function handleHttpPortProxy(req: Request, res: Response): void {
     return;
   }
 
+  if (getBlockedInternalPorts().has(forward.containerPort)) {
+    res.status(403).send('Forbidden: internal port cannot be proxied');
+    return;
+  }
+
   if (!authorizeForward(forward, req)) {
     res.status(403).send('Forbidden: port forward is private or disabled');
     return;
@@ -250,7 +256,7 @@ export function handleWsPortProxy(req: http.IncomingMessage, socket: Duplex, hea
 
   const forwardId = match[1];
   const forward = getPortForwardById(forwardId);
-  if (!forward || !authorizeForward(forward, req)) {
+  if (!forward || !authorizeForward(forward, req) || getBlockedInternalPorts().has(forward.containerPort)) {
     socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
     socket.destroy();
     return true;

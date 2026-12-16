@@ -17,6 +17,7 @@ import type {
   ArtifactType,
   ChatMessage,
   Conversation,
+  ConversationContextUsage,
   CustomPrompt,
   CustomSkill,
   DetectedContainerPort,
@@ -78,6 +79,13 @@ export function fetchAuthStatus(): Promise<{
   mcpMarketplaceEnabled?: boolean;
   userCustomMcpEnabled?: boolean;
   allowUserInternalMcpUrls?: boolean;
+  contextIndicatorEnabled?: boolean;
+  defaultContextWindowTokens?: number;
+  autoCompactEnabled?: boolean;
+  autoCompactThresholdPercent?: number;
+  voiceInputEnabled?: boolean;
+  ttsEnabled?: boolean;
+  draftsEnabled?: boolean;
 }> {
   return apiFetch('/api/auth/status');
 }
@@ -341,8 +349,47 @@ export function fetchConversationDetail(id: string): Promise<{
   runtimeState: SessionRuntimeState | null;
   forwards: PortForward[];
   artifacts: ArtifactItem[];
+  contextUsage?: ConversationContextUsage | null;
 }> {
   return apiFetch(`/api/conversations/${id}`);
+}
+
+export async function fetchContextPreview(params: {
+  modelEntryId?: string;
+  projectId?: string | null;
+  mcpServerIds?: string[] | null;
+}): Promise<ConversationContextUsage> {
+  const qs = new URLSearchParams();
+  if (params.modelEntryId) qs.set('modelEntryId', params.modelEntryId);
+  if (params.projectId) qs.set('projectId', params.projectId);
+  if (params.mcpServerIds === null || params.mcpServerIds === undefined) {
+    qs.set('mcpServerIds', '__default__');
+  } else {
+    qs.set('mcpServerIds', params.mcpServerIds.join(','));
+  }
+  const data = await apiFetch<{ usage: ConversationContextUsage }>(
+    `/api/context/preview?${qs.toString()}`
+  );
+  return data.usage;
+}
+
+export async function fetchConversationContext(
+  conversationId: string
+): Promise<ConversationContextUsage> {
+  const data = await apiFetch<{ usage: ConversationContextUsage }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/context`
+  );
+  return data.usage;
+}
+
+export async function compactConversation(conversationId: string): Promise<{
+  compacted: boolean;
+  conversation: Conversation;
+  usage: ConversationContextUsage;
+}> {
+  return apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/compact`, {
+    method: 'POST',
+  });
 }
 
 export async function patchConversation(
@@ -659,6 +706,7 @@ export async function adminBulkUpdateModels(
     accountId?: string | null;
     thinkingLevels?: ThinkingLevel[] | null;
     defaultThinkingLevel?: ThinkingLevel | null;
+    contextWindowTokens?: number | null;
   }
 ): Promise<ModelEntry[]> {
   const data = await apiFetch<{ models: ModelEntry[] }>('/api/admin/models/bulk', {

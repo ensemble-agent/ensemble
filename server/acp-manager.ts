@@ -58,6 +58,11 @@ import {
 } from './agent-runtime.js';
 import { closeConversationMcpTransports, resolveActiveCustomMcpServerIds } from './custom-mcp.js';
 import {
+  clearRuntimeContextUsage,
+  computeConversationContextUsage,
+  recordRuntimeContextUsage,
+} from './context-manager.js';
+import {
   CONTAINER_GATEWAY_PORT,
   CONTAINER_IPC_DIR,
   PROXY_PLACEHOLDER_KEY,
@@ -2071,6 +2076,28 @@ export class AcpManager {
       return;
     }
 
+    const rawUpdate = update as unknown as Record<string, unknown>;
+    if (rawUpdate.sessionUpdate === 'usage_update') {
+      const used = typeof rawUpdate.used === 'number' ? rawUpdate.used : null;
+      const size = typeof rawUpdate.size === 'number' ? rawUpdate.size : null;
+      recordRuntimeContextUsage(session.conversationId, {
+        usedTokens: used,
+        contextWindowTokens: size,
+      });
+      const usage = computeConversationContextUsage({
+        conversationId: session.conversationId,
+        userId: session.userId,
+        userRole: session.userRole,
+      });
+      session.state = { ...session.state, contextUsage: usage };
+      this.broadcast(session.conversationId, {
+        type: 'context_usage',
+        conversationId: session.conversationId,
+        usage,
+      });
+      return;
+    }
+
     if (!turn) return;
 
     if (update.sessionUpdate === 'agent_message_chunk') {
@@ -2115,7 +2142,6 @@ export class AcpManager {
       return;
     }
 
-    const rawUpdate = update as unknown as Record<string, unknown>;
     if (update.sessionUpdate === 'plan_update') {
       const planObj = rawUpdate.plan as Record<string, unknown> | undefined;
       let entries: PlanEntryItem[] | null = null;
@@ -2505,12 +2531,21 @@ export class AcpManager {
           session.state = { ...session.state, status: 'streaming', notice: null, error: null };
           this.emitState(session);
 
+          const convForReplay = getConversationInternal(params.conversationId);
+          const compactedBefore = convForReplay?.compactedBeforeAt ?? 0;
           const priorHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
           if (session.historyNeedsReplay) {
+            if (convForReplay?.compactionSummary?.trim()) {
+              priorHistory.push({
+                role: 'assistant',
+                content: `[Compacted summary of earlier conversation]\n${convForReplay.compactionSummary.trim()}`,
+              });
+            }
             const pastMsgs = listUserMessages(params.conversationId, params.userId).filter(
               (m) =>
                 m.id !== params.assistantMessage.id &&
                 !m.isStreaming &&
+                m.createdAt > compactedBefore &&
                 m.createdAt < params.assistantMessage.createdAt - 1 &&
                 m.content.trim().length > 0
             );
@@ -2623,13 +2658,31 @@ export class AcpManager {
             }
           }
 
+          const rawResUsage = (res as unknown as { usage?: { inputTokens?: number; cachedReadTokens?: number; totalTokens?: number } }).usage;
+          if (rawResUsage && typeof rawResUsage.inputTokens === 'number') {
+            const inputCtx = rawResUsage.inputTokens + (rawResUsage.cachedReadTokens ?? 0);
+            if (inputCtx > 0) {
+              recordRuntimeContextUsage(params.conversationId, { usedTokens: inputCtx });
+            }
+          }
+
           params.assistantMessage.stopReason = res.stopReason;
           params.assistantMessage.isStreaming = false;
           saveMessage(params.assistantMessage);
 
+          const latestUsage = computeConversationContextUsage({
+            conversationId: params.conversationId,
+            userId: params.userId,
+            userRole: session.userRole,
+          });
           session.activeTurn = null;
-          session.state = { ...session.state, status: 'ready' };
+          session.state = { ...session.state, status: 'ready', contextUsage: latestUsage };
           this.emitState(session);
+          this.broadcast(params.conversationId, {
+            type: 'context_usage',
+            conversationId: params.conversationId,
+            usage: latestUsage,
+          });
 
           this.broadcast(params.conversationId, {
             type: 'turn_complete',
@@ -2780,6 +2833,7 @@ export class AcpManager {
    * truncated/regenerated conversation starts a clean context with only remaining messages.
    */
   async resetConversationSession(conversationId: string, userId: string): Promise<void> {
+    clearRuntimeContextUsage(conversationId);
     await this.closeActiveAcpProcess(conversationId);
     const updated = updateConversation(conversationId, userId, { acpSessionId: null });
     if (updated) {

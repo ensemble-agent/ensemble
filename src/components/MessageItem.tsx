@@ -13,6 +13,8 @@ import {
   RotateCcw,
   ShieldAlert,
   Terminal,
+  Volume2,
+  VolumeX,
   Wrench,
   XCircle,
 } from 'lucide-react';
@@ -35,6 +37,9 @@ interface MessageItemProps {
   artifacts?: ArtifactItem[];
   activeArtifactId?: string | null;
   tasksEnabled?: boolean;
+  ttsEnabled?: boolean;
+  isSpeaking?: boolean;
+  onToggleSpeak?: (text: string) => void;
   onOpenArtifact?: (artifact: ArtifactItem) => void;
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
   onCopy: (text: string) => Promise<boolean> | boolean | void;
@@ -467,6 +472,9 @@ export function MessageItem({
   artifacts = [],
   activeArtifactId = null,
   tasksEnabled = true,
+  ttsEnabled = true,
+  isSpeaking = false,
+  onToggleSpeak,
   onOpenArtifact,
   onOpenWorkspaceFile,
   onCopy,
@@ -791,6 +799,25 @@ export function MessageItem({
                 className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
               >
                 {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+              </button>
+            )}
+            {ttsEnabled && onToggleSpeak && copyableContent && (
+              <button
+                type="button"
+                onClick={() => onToggleSpeak(copyableContent)}
+                aria-label={isSpeaking ? 'Stop speaking' : 'Read aloud'}
+                title={isSpeaking ? 'Stop reading' : 'Read aloud'}
+                className={`rounded-lg p-1.5 transition ${
+                  isSpeaking
+                    ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                    : 'text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                }`}
+              >
+                {isSpeaking ? (
+                  <VolumeX className="h-4 w-4 text-sky-400" />
+                ) : (
+                  <Volume2 className="h-4 w-4" />
+                )}
               </button>
             )}
             {onRegenerate && (

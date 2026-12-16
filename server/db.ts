@@ -265,6 +265,7 @@ ensureColumn('providers', 'registry_agent_id', 'TEXT');
 ensureColumn('providers', 'registry_version', 'TEXT');
 ensureColumn('providers', 'installed_tool_dir', 'TEXT');
 ensureColumn('providers', 'cached_commands_json', 'TEXT');
+ensureColumn('providers', 'context_window_tokens', 'INTEGER');
 ensureColumn('provider_accounts', 'auth_state', "TEXT DEFAULT 'unknown'");
 ensureColumn('provider_accounts', 'auth_methods_json', 'TEXT');
 ensureColumn('provider_accounts', 'auth_accounts_json', 'TEXT');
@@ -272,7 +273,12 @@ ensureColumn('models', 'system_prompt', 'TEXT');
 ensureColumn('models', 'temperature', 'REAL');
 ensureColumn('models', 'thinking_levels_json', 'TEXT');
 ensureColumn('models', 'default_thinking_level', 'TEXT');
+ensureColumn('models', 'context_window_tokens', 'INTEGER');
 ensureColumn('conversations', 'thinking_level', 'TEXT');
+ensureColumn('conversations', 'compaction_summary', 'TEXT');
+ensureColumn('conversations', 'compacted_before_at', 'INTEGER');
+ensureColumn('conversations', 'compacted_count', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('conversations', 'last_compacted_at', 'INTEGER');
 ensureColumn('messages', 'blocks_json', 'TEXT');
 ensureColumn('site_settings', 'ensemble_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'workspace_explorer_enabled', 'INTEGER NOT NULL DEFAULT 1');
@@ -292,6 +298,14 @@ ensureColumn('site_settings', 'projects_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'mcp_marketplace_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'user_custom_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'allow_user_internal_mcp_urls', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('site_settings', 'context_indicator_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'default_context_window_tokens', 'INTEGER NOT NULL DEFAULT 128000');
+ensureColumn('site_settings', 'auto_compact_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'auto_compact_threshold_percent', 'INTEGER NOT NULL DEFAULT 80');
+ensureColumn('site_settings', 'voice_input_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'tts_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'drafts_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'blocked_port_forwards', "TEXT NOT NULL DEFAULT '18080, 22'");
 ensureColumn('conversations', 'project_id', 'TEXT');
 ensureColumn('conversations', 'mcp_server_ids_json', 'TEXT');
 ensureColumn('port_forwards', 'expires_at', 'INTEGER');
@@ -945,6 +959,26 @@ export function getSiteSettings(): SiteSettings {
       row.allow_user_internal_mcp_urls === undefined
         ? false
         : Boolean(row.allow_user_internal_mcp_urls),
+    contextIndicatorEnabled:
+      row.context_indicator_enabled === undefined ? true : Boolean(row.context_indicator_enabled),
+    defaultContextWindowTokens:
+      row.default_context_window_tokens === undefined || row.default_context_window_tokens === null
+        ? 128000
+        : Math.max(1024, Number(row.default_context_window_tokens)),
+    autoCompactEnabled:
+      row.auto_compact_enabled === undefined ? true : Boolean(row.auto_compact_enabled),
+    autoCompactThresholdPercent:
+      row.auto_compact_threshold_percent === undefined || row.auto_compact_threshold_percent === null
+        ? 80
+        : Math.max(10, Math.min(99, Number(row.auto_compact_threshold_percent))),
+    voiceInputEnabled:
+      row.voice_input_enabled === undefined ? true : Boolean(row.voice_input_enabled),
+    ttsEnabled: row.tts_enabled === undefined ? true : Boolean(row.tts_enabled),
+    draftsEnabled: row.drafts_enabled === undefined ? true : Boolean(row.drafts_enabled),
+    blockedPortForwards:
+      typeof row.blocked_port_forwards === 'string' && row.blocked_port_forwards.trim().length > 0
+        ? row.blocked_port_forwards
+        : '18080, 22',
   };
 }
 
@@ -956,6 +990,28 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       ? Number(next.portForwardRetentionHours)
       : 6;
   const cleanUploadMb = Math.max(1, Math.min(200, Math.round(Number(next.maxUploadSizeMb || 25))));
+  const cleanContextWindow = Math.max(
+    1024,
+    Math.min(10_000_000, Math.round(Number(next.defaultContextWindowTokens || 128000)))
+  );
+  const cleanCompactThreshold = Math.max(
+    10,
+    Math.min(99, Math.round(Number(next.autoCompactThresholdPercent || 80)))
+  );
+  const cleanBlockedPorts =
+    typeof next.blockedPortForwards === 'string'
+      ? Array.from(
+          new Set(
+            next.blockedPortForwards
+              .split(/[\s,]+/)
+              .map((s) => Number(s.trim()))
+              .filter((n) => Number.isInteger(n) && n >= 1 && n <= 65535)
+              .concat([18080])
+          )
+        )
+          .sort((a, b) => a - b)
+          .join(', ')
+      : '18080, 22';
   db.prepare(
     `UPDATE site_settings SET
       allow_registration = ?,
@@ -985,7 +1041,15 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       projects_enabled = ?,
       mcp_marketplace_enabled = ?,
       user_custom_mcp_enabled = ?,
-      allow_user_internal_mcp_urls = ?
+      allow_user_internal_mcp_urls = ?,
+      context_indicator_enabled = ?,
+      default_context_window_tokens = ?,
+      auto_compact_enabled = ?,
+      auto_compact_threshold_percent = ?,
+      voice_input_enabled = ?,
+      tts_enabled = ?,
+      drafts_enabled = ?,
+      blocked_port_forwards = ?
     WHERE id = 1`
   ).run(
     next.allowRegistration ? 1 : 0,
@@ -1015,7 +1079,15 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.projectsEnabled ? 1 : 0,
     next.mcpMarketplaceEnabled ? 1 : 0,
     next.userCustomMcpEnabled ? 1 : 0,
-    next.allowUserInternalMcpUrls ? 1 : 0
+    next.allowUserInternalMcpUrls ? 1 : 0,
+    next.contextIndicatorEnabled ? 1 : 0,
+    cleanContextWindow,
+    next.autoCompactEnabled ? 1 : 0,
+    cleanCompactThreshold,
+    next.voiceInputEnabled ? 1 : 0,
+    next.ttsEnabled ? 1 : 0,
+    next.draftsEnabled ? 1 : 0,
+    cleanBlockedPorts
   );
   return getSiteSettings();
 }
@@ -1041,6 +1113,10 @@ function mapProvider(r: Record<string, unknown>): ProviderConfig {
     containerCpus: r.container_cpus ? String(r.container_cpus) : '1',
     enabled: Boolean(r.enabled),
     builtIn: Boolean(r.built_in),
+    contextWindowTokens:
+      r.context_window_tokens !== null && r.context_window_tokens !== undefined
+        ? Number(r.context_window_tokens)
+        : null,
     cachedCommands: parseJsonSafe<AcpCommandInfo[]>(r.cached_commands_json, []),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
@@ -1088,6 +1164,12 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
     containerCpus: input.containerCpus !== undefined ? input.containerCpus : existing?.containerCpus ?? '1',
     enabled: input.enabled ?? existing?.enabled ?? true,
     builtIn: existing?.builtIn ?? false,
+    contextWindowTokens:
+      input.contextWindowTokens !== undefined
+        ? input.contextWindowTokens !== null && Number(input.contextWindowTokens) > 0
+          ? Math.round(Number(input.contextWindowTokens))
+          : null
+        : existing?.contextWindowTokens ?? null,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };
@@ -1098,8 +1180,8 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
       registry_agent_id, registry_version, installed_tool_dir,
       auto_scan_models, last_scanned_at, rate_limit_switch_delay_seconds,
       container_image, container_memory, container_cpus,
-      enabled, built_in, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      enabled, built_in, context_window_tokens, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       kind = excluded.kind,
@@ -1117,6 +1199,7 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
       container_memory = excluded.container_memory,
       container_cpus = excluded.container_cpus,
       enabled = excluded.enabled,
+      context_window_tokens = excluded.context_window_tokens,
       updated_at = excluded.updated_at`
   ).run(
     merged.id,
@@ -1137,6 +1220,7 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
     merged.containerCpus ?? '1',
     merged.enabled ? 1 : 0,
     merged.builtIn ? 1 : 0,
+    merged.contextWindowTokens ?? null,
     merged.createdAt,
     merged.updatedAt
   );
@@ -1304,6 +1388,10 @@ function mapModel(r: Record<string, unknown>): ModelEntry {
     temperature: r.temperature !== null && r.temperature !== undefined ? Number(r.temperature) : null,
     thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
     defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
+    contextWindowTokens:
+      r.context_window_tokens !== null && r.context_window_tokens !== undefined
+        ? Number(r.context_window_tokens)
+        : null,
     source: r.source as 'manual' | 'scanned',
     enabled: accessScope !== 'hidden' && enabled,
     accessScope,
@@ -1331,26 +1419,38 @@ export function listAllModels(): ModelEntry[] {
 /** Public list scoped by caller role (hides harness details and enforces model permissions). */
 export function listUserModels(userRole: UserRole = 'user'): UserModelOption[] {
   const roleClause = userRole === 'admin' ? '' : "AND m.access_scope = 'all'";
+  const defaultCtx = getSiteSettings().defaultContextWindowTokens;
   const rows = db
     .prepare(
-      `SELECT m.id, m.display_name, m.icon_key, m.provider_group, m.description, m.thinking_levels_json, m.default_thinking_level, m.access_scope, p.cached_commands_json
+      `SELECT m.id, m.display_name, m.icon_key, m.provider_group, m.description, m.thinking_levels_json, m.default_thinking_level, m.access_scope, m.context_window_tokens AS model_ctx, p.context_window_tokens AS provider_ctx, p.cached_commands_json
        FROM models m
        JOIN providers p ON p.id = m.provider_id
        WHERE m.enabled = 1 AND m.access_scope != 'hidden' AND p.enabled = 1 ${roleClause}
        ORDER BY p.built_in DESC, m.created_at ASC`
     )
     .all() as Array<Record<string, unknown>>;
-  return rows.map((r) => ({
-    id: String(r.id),
-    displayName: String(r.display_name),
-    iconKey: r.icon_key as ModelIconKey,
-    providerGroup: r.provider_group ? String(r.provider_group) : null,
-    description: r.description ? String(r.description) : undefined,
-    thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
-    defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
-    accessScope: normalizeAccessScope(r.access_scope, true),
-    availableCommands: parseJsonSafe<AcpCommandInfo[]>(r.cached_commands_json, []),
-  }));
+  return rows.map((r) => {
+    const mCtx =
+      r.model_ctx !== null && r.model_ctx !== undefined && Number(r.model_ctx) > 0
+        ? Number(r.model_ctx)
+        : null;
+    const pCtx =
+      r.provider_ctx !== null && r.provider_ctx !== undefined && Number(r.provider_ctx) > 0
+        ? Number(r.provider_ctx)
+        : null;
+    return {
+      id: String(r.id),
+      displayName: String(r.display_name),
+      iconKey: r.icon_key as ModelIconKey,
+      providerGroup: r.provider_group ? String(r.provider_group) : null,
+      description: r.description ? String(r.description) : undefined,
+      thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
+      defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
+      accessScope: normalizeAccessScope(r.access_scope, true),
+      contextWindowTokens: mCtx ?? pCtx ?? defaultCtx,
+      availableCommands: parseJsonSafe<AcpCommandInfo[]>(r.cached_commands_json, []),
+    };
+  });
 }
 
 export function getModelEntry(id: string): ModelEntry | null {
@@ -1371,6 +1471,7 @@ export function upsertModelEntry(input: {
   temperature?: number | null;
   thinkingLevels?: ThinkingLevel[] | null;
   defaultThinkingLevel?: ThinkingLevel | null;
+  contextWindowTokens?: number | null;
   source?: 'manual' | 'scanned';
   enabled?: boolean;
   accessScope?: ModelAccessScope;
@@ -1401,6 +1502,12 @@ export function upsertModelEntry(input: {
     input.defaultThinkingLevel !== undefined
       ? input.defaultThinkingLevel
       : existing?.defaultThinkingLevel ?? null;
+  const contextWindowTokens =
+    input.contextWindowTokens !== undefined
+      ? input.contextWindowTokens !== null && Number(input.contextWindowTokens) > 0
+        ? Math.round(Number(input.contextWindowTokens))
+        : null
+      : existing?.contextWindowTokens ?? null;
   const providerGroup =
     input.providerGroup !== undefined
       ? input.providerGroup?.trim() || null
@@ -1420,8 +1527,8 @@ export function upsertModelEntry(input: {
 
   db.prepare(
     `INSERT INTO models (
-      id, raw_model_id, provider_id, account_id, display_name, icon_key, provider_group, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, source, enabled, access_scope, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, raw_model_id, provider_id, account_id, display_name, icon_key, provider_group, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, context_window_tokens, source, enabled, access_scope, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       raw_model_id = excluded.raw_model_id,
       provider_id = excluded.provider_id,
@@ -1434,6 +1541,7 @@ export function upsertModelEntry(input: {
       temperature = excluded.temperature,
       thinking_levels_json = excluded.thinking_levels_json,
       default_thinking_level = excluded.default_thinking_level,
+      context_window_tokens = excluded.context_window_tokens,
       enabled = excluded.enabled,
       access_scope = excluded.access_scope,
       updated_at = excluded.updated_at`
@@ -1450,6 +1558,7 @@ export function upsertModelEntry(input: {
     input.temperature !== undefined ? input.temperature : existing?.temperature ?? null,
     thinkingLevels ? JSON.stringify(thinkingLevels) : null,
     defaultThinkingLevel,
+    contextWindowTokens,
     input.source ?? existing?.source ?? 'manual',
     enabledInt,
     accessScope,
@@ -1471,6 +1580,7 @@ export function bulkUpdateModels(
     accountId?: string | null;
     thinkingLevels?: ThinkingLevel[] | null;
     defaultThinkingLevel?: ThinkingLevel | null;
+    contextWindowTokens?: number | null;
   }
 ): ModelEntry[] {
   const uniqueIds = Array.from(new Set(modelIds.filter((id) => typeof id === 'string' && id.trim())));
@@ -1493,6 +1603,9 @@ export function bulkUpdateModels(
           ...(patch.thinkingLevels !== undefined ? { thinkingLevels: patch.thinkingLevels } : {}),
           ...(patch.defaultThinkingLevel !== undefined
             ? { defaultThinkingLevel: patch.defaultThinkingLevel }
+            : {}),
+          ...(patch.contextWindowTokens !== undefined
+            ? { contextWindowTokens: patch.contextWindowTokens }
             : {}),
         })
       );
@@ -1551,6 +1664,10 @@ function mapConversation(r: Record<string, unknown>): Conversation {
     thinkingLevel: r.thinking_level ? (String(r.thinking_level) as ThinkingLevel) : null,
     mcpServerIds,
     acpSessionId: r.acp_session_id ? String(r.acp_session_id) : null,
+    compactionSummary: r.compaction_summary ? String(r.compaction_summary) : null,
+    compactedBeforeAt: r.compacted_before_at ? Number(r.compacted_before_at) : null,
+    compactedCount: r.compacted_count ? Number(r.compacted_count) : 0,
+    lastCompactedAt: r.last_compacted_at ? Number(r.last_compacted_at) : null,
     containerName: r.container_name ? String(r.container_name) : null,
     containerStatus: (r.container_status as ContainerLifecycleStatus) || 'none',
     endedAt: r.ended_at ? Number(r.ended_at) : null,
@@ -1701,6 +1818,10 @@ export function updateConversation(
       | 'thinkingLevel'
       | 'mcpServerIds'
       | 'acpSessionId'
+      | 'compactionSummary'
+      | 'compactedBeforeAt'
+      | 'compactedCount'
+      | 'lastCompactedAt'
       | 'containerName'
       | 'containerStatus'
       | 'endedAt'
@@ -1726,6 +1847,10 @@ export function updateConversation(
       thinking_level = ?,
       mcp_server_ids_json = ?,
       acp_session_id = ?,
+      compaction_summary = ?,
+      compacted_before_at = ?,
+      compacted_count = ?,
+      last_compacted_at = ?,
       container_name = ?,
       container_status = ?,
       ended_at = ?,
@@ -1741,6 +1866,14 @@ export function updateConversation(
     patch.thinkingLevel !== undefined ? patch.thinkingLevel : existing.thinkingLevel ?? null,
     nextMcpServerIdsJson,
     patch.acpSessionId !== undefined ? patch.acpSessionId : existing.acpSessionId ?? null,
+    patch.compactionSummary !== undefined
+      ? patch.compactionSummary
+      : existing.compactionSummary ?? null,
+    patch.compactedBeforeAt !== undefined
+      ? patch.compactedBeforeAt
+      : existing.compactedBeforeAt ?? null,
+    patch.compactedCount !== undefined ? patch.compactedCount : existing.compactedCount ?? 0,
+    patch.lastCompactedAt !== undefined ? patch.lastCompactedAt : existing.lastCompactedAt ?? null,
     patch.containerName !== undefined ? patch.containerName : existing.containerName ?? null,
     patch.containerStatus ?? existing.containerStatus,
     patch.endedAt !== undefined ? patch.endedAt : existing.endedAt ?? null,
@@ -3089,9 +3222,10 @@ export function listUserModelsAndAgents(
   includeHidden = false
 ): UserModelOption[] {
   const hiddenSet = new Set(listUserHiddenModelIds(userId));
-  const providerCommandMap = new Map(
-    listProviders().map((p) => [p.id, p.cachedCommands ?? []])
-  );
+  const allProviders = listProviders();
+  const providerCommandMap = new Map(allProviders.map((p) => [p.id, p.cachedCommands ?? []]));
+  const providerContextMap = new Map(allProviders.map((p) => [p.id, p.contextWindowTokens ?? null]));
+  const defaultCtx = getSiteSettings().defaultContextWindowTokens;
   const baseModels: UserModelOption[] = listUserModels(userRole).map((m) => ({
     ...m,
     kind: 'model',
@@ -3125,6 +3259,10 @@ export function listUserModelsAndAgents(
       baseModelId: ag.baseModelId,
       isGlobalAgent: ag.isGlobal,
       isHidden: hiddenSet.has(ag.id),
+      contextWindowTokens:
+        check.baseModel.contextWindowTokens ??
+        providerContextMap.get(check.baseModel.providerId) ??
+        defaultCtx,
       availableCommands: providerCommandMap.get(check.baseModel.providerId) ?? [],
     });
   }

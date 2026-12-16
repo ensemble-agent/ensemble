@@ -135,9 +135,17 @@ const { createMcpSessionToken, hashPassword, verifyMcpSessionToken, verifyPasswo
 const { inferModelIcon, resolveModelProviderGroup } = await import('../dist/shared/model-providers.js');
 const { handleEnsembleMcpHttp } = await import('../dist/server/ensemble-mcp.js');
 const {
+  getBlockedInternalPorts,
   isSystemOrHarnessPort,
   scanConversationListeningPorts,
+  validatePortExposable,
 } = await import('../dist/server/port-scanner.js');
+const {
+  compactConversationContext,
+  computeConversationContextUsage,
+  maybeAutoCompactConversation,
+  resolveContextWindowTokens,
+} = await import('../dist/server/context-manager.js');
 const { resolvePublicBaseUrl, setConversationOrigin } = await import('../dist/server/public-url.js');
 const {
   maybeGenerateConversationTitle,
@@ -3336,6 +3344,172 @@ test('probeProviderCommands caches ACP slash commands before first chat message'
     assert.ok((sandboxModel.availableCommands?.length ?? 0) > 0);
   } finally {
     mgr.stopReaper();
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('context window resolution, breakdown segments, manual & auto-compaction work at 80% threshold', async () => {
+  const prevSettings = getSiteSettings();
+  const user = createUser({
+    username: `ctxuser_${Date.now()}`,
+    email: `ctxuser_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const prov = upsertProvider({
+    id: `ctx-prov-${Date.now()}`,
+    name: 'Context Test Provider',
+    kind: 'openai-compatible',
+    description: 'Context test',
+    contextWindowTokens: 4000,
+    enabled: true,
+  });
+  const model = upsertModelEntry({
+    rawModelId: 'ctx-model-1',
+    providerId: prov.id,
+    displayName: 'Context Model 1',
+    source: 'manual',
+    enabled: true,
+  });
+
+  try {
+    // 1. Provider override overrides site default; model override overrides provider
+    assert.equal(resolveContextWindowTokens({ provider: prov, modelEntry: model }), 4000);
+    const modelWithCtx = upsertModelEntry({
+      ...model,
+      contextWindowTokens: 2000,
+    });
+    assert.equal(resolveContextWindowTokens({ provider: prov, modelEntry: modelWithCtx }), 2000);
+
+    // Bulk update contextWindowTokens
+    const bulkUpdated = bulkUpdateModels([modelWithCtx.id], { contextWindowTokens: 2400 });
+    assert.equal(bulkUpdated[0]?.contextWindowTokens, 2400);
+
+    const conv = createConversation({
+      id: `conv_ctx_${Date.now()}`,
+      userId: user.id,
+      modelEntryId: modelWithCtx.id,
+      title: 'Context Test',
+    });
+
+    // Add enough messages (~2100 tokens -> ~87% of 2400) to exceed 80% threshold
+    const bigText = 'word '.repeat(780); // ~3900 chars (~975 tokens each)
+    const t0 = Date.now();
+    saveMessage({
+      id: `m_u1_${t0}`,
+      conversationId: conv.id,
+      userId: user.id,
+      role: 'user',
+      content: bigText,
+      createdAt: t0,
+    });
+    saveMessage({
+      id: `m_a1_${t0}`,
+      conversationId: conv.id,
+      userId: user.id,
+      role: 'assistant',
+      content: bigText,
+      toolCalls: [
+        {
+          toolCallId: 'tc_1',
+          title: 'Read file',
+          status: 'completed',
+          rawInput: { path: '/workspace/app.ts' },
+          rawOutput: { output: 'const x = 1; '.repeat(30) },
+          locations: [{ path: '/workspace/app.ts' }],
+        },
+      ],
+      createdAt: t0 + 10,
+    });
+
+    const beforeUsage = computeConversationContextUsage({
+      conversationId: conv.id,
+      userId: user.id,
+      userRole: 'user',
+    });
+    assert.equal(beforeUsage.contextWindowTokens, 2400);
+    assert.ok(beforeUsage.usedPercent >= 80, `Expected >= 80%, got ${beforeUsage.usedPercent}`);
+    assert.equal(beforeUsage.canCompact, true);
+    assert.ok(beforeUsage.segments.some((s) => s.key === 'messages'));
+    assert.ok(beforeUsage.segments.some((s) => s.key === 'tool_outputs'));
+
+    const events = [];
+    const autoRes = await maybeAutoCompactConversation({
+      conversationId: conv.id,
+      userId: user.id,
+      userRole: 'user',
+      resetSession: async () => {},
+      broadcast: (_cid, msg) => events.push(msg),
+    });
+    assert.ok(autoRes);
+    assert.equal(autoRes.compacted, true);
+    assert.equal(autoRes.conversation.compactedCount, 1);
+    assert.ok(autoRes.conversation.compactionSummary && autoRes.conversation.compactionSummary.length > 10);
+    assert.ok(autoRes.usage.usedTokens < beforeUsage.usedTokens, 'Post-compaction tokens should decrease');
+    assert.ok(autoRes.usage.segments.some((s) => s.key === 'compacted'));
+    assert.ok(events.some((e) => e.type === 'context_usage'));
+
+    // Manual force compact on new messages works too
+    const t1 = Date.now() + 100;
+    saveMessage({
+      id: `m_u2_${t1}`,
+      conversationId: conv.id,
+      userId: user.id,
+      role: 'user',
+      content: 'Follow-up turn',
+      createdAt: t1,
+    });
+    const manualRes = await compactConversationContext({
+      conversationId: conv.id,
+      userId: user.id,
+      userRole: 'user',
+      resetSession: async () => {},
+      broadcast: () => {},
+      force: true,
+    });
+    assert.ok(manualRes);
+    assert.equal(manualRes.compacted, true);
+    assert.equal(manualRes.conversation.compactedCount, 2);
+  } finally {
+    updateSiteSettings(prevSettings);
+    deleteModelEntry(model.id);
+    deleteProvider(prov.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('internal and blocked ports cannot be listed or exposed via validatePortExposable', async () => {
+  const prevSettings = getSiteSettings();
+  const user = createUser({
+    username: `portblock_${Date.now()}`,
+    email: `portblock_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const conv = createConversation({
+    id: `conv_pb_${Date.now()}`,
+    userId: user.id,
+    title: 'Port Block Test',
+  });
+
+  try {
+    updateSiteSettings({ blockedPortForwards: '18080, 22, 9229' });
+    const blocked = getBlockedInternalPorts();
+    assert.equal(blocked.has(18080), true);
+    assert.equal(blocked.has(22), true);
+    assert.equal(blocked.has(9229), true);
+    assert.equal(isSystemOrHarnessPort(9229, 'node', 'node app.js'), true);
+
+    const r18080 = await validatePortExposable(conv.id, user.id, 18080);
+    assert.equal(r18080.allowed, false);
+
+    const r9229 = await validatePortExposable(conv.id, user.id, 9229);
+    assert.equal(r9229.allowed, false);
+
+    const r4173 = await validatePortExposable(conv.id, user.id, 4173);
+    assert.equal(r4173.allowed, true);
+  } finally {
+    updateSiteSettings(prevSettings);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
   }
 });

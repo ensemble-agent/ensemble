@@ -155,9 +155,9 @@ export function PortForwardPopover({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -4, scale: 0.97 }}
             transition={{ type: 'spring', stiffness: 440, damping: 34 }}
-            className="fixed inset-x-3 top-14 z-50 origin-top overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-4 shadow-2xl shadow-black/25 sm:absolute sm:inset-x-auto sm:right-0 sm:top-auto sm:mt-1.5 sm:w-[360px] sm:origin-top-right"
+            className="fixed inset-x-3 top-14 z-50 flex max-h-[min(640px,82dvh)] origin-top flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-4 shadow-2xl shadow-black/25 sm:absolute sm:inset-x-auto sm:right-0 sm:top-auto sm:mt-1.5 sm:w-[420px] sm:origin-top-right"
           >
-            <div className="mb-3 flex items-start justify-between gap-2">
+            <div className="mb-3 flex shrink-0 items-start justify-between gap-2">
               <div>
                 <div className="text-[13.5px] font-semibold text-[var(--cgpt-text)]">
                   Container Port Forwarding
@@ -181,6 +181,7 @@ export function PortForwardPopover({
               </button>
             </div>
 
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5">
             <AnimatePresence initial={false}>
               {detectedPorts.length > 0 && (
                 <motion.div
@@ -190,11 +191,11 @@ export function PortForwardPopover({
                   transition={{ type: 'spring', stiffness: 380, damping: 34 }}
                   className="overflow-hidden"
                 >
-                  <div className="mb-3 space-y-1.5 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/45 p-2.5">
+                  <div className="space-y-1.5 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/45 p-2.5">
                 <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--cgpt-text-muted)]">
                   Detected Running Servers
                 </div>
-                <div className="max-h-32 space-y-1.5 overflow-y-auto">
+                <div className="max-h-56 space-y-1.5 overflow-y-auto">
                   {detectedPorts.map((item) => {
                     const existing = forwards.find(
                       (f) => f.id === item.forwardId || f.containerPort === item.port
@@ -309,9 +310,9 @@ export function PortForwardPopover({
               </AnimatePresence>
             </div>
 
-            <div className="mt-3 max-h-52 space-y-2 overflow-y-auto">
+            <div className="min-h-[120px] max-h-72 space-y-2 overflow-y-auto">
               {forwards.length === 0 ? (
-                <div className="py-4 text-center text-[11.5px] text-[var(--cgpt-text-muted)]">
+                <div className="py-6 text-center text-[11.5px] text-[var(--cgpt-text-muted)]">
                   No forwarded ports yet.
                 </div>
               ) : (
@@ -394,6 +395,7 @@ export function PortForwardPopover({
                   );
                 })
               )}
+            </div>
             </div>
           </motion.div>
         )}

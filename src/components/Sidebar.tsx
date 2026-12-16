@@ -10,6 +10,7 @@ import {
   LogOut,
   Moon,
   PanelLeftClose,
+  PenLine,
   Pin,
   Plus,
   Search,
@@ -19,6 +20,7 @@ import {
   SquareTerminal,
   Sun,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
   Conversation,
@@ -42,6 +44,11 @@ interface SidebarProps {
   activeMainTab: 'chat' | 'workspace' | 'project';
   workspaceExplorerEnabled: boolean;
   darkMode: boolean;
+  draftsByConversation?: Record<string, string>;
+  newChatDraft?: { text: string; projectId: string | null } | null;
+  isNewChatActive?: boolean;
+  onSelectNewChatDraft?: () => void;
+  onDiscardNewChatDraft?: () => void;
   onToggleTheme: () => void;
   onSelectConversation: (id: string) => void;
   onNewChat: (projectId?: string | null) => void;
@@ -128,6 +135,11 @@ export function Sidebar({
   activeMainTab,
   workspaceExplorerEnabled,
   darkMode,
+  draftsByConversation,
+  newChatDraft,
+  isNewChatActive = false,
+  onSelectNewChatDraft,
+  onDiscardNewChatDraft,
   onToggleTheme,
   onSelectConversation,
   onNewChat,
@@ -278,34 +290,110 @@ export function Sidebar({
     });
   };
 
+  const hasNewChatDraft = Boolean(
+    newChatDraft?.text?.trim() &&
+      (!query.trim() || newChatDraft.text.toLowerCase().includes(query.trim().toLowerCase()))
+  );
+  const newChatDraftProjectMatched = Boolean(
+    hasNewChatDraft && newChatDraft?.projectId && projectIdSet.has(newChatDraft.projectId)
+  );
+
+  const renderNewChatDraftRow = () => {
+    if (!hasNewChatDraft || !newChatDraft) return null;
+    const snippet = newChatDraft.text.trim().replace(/\s+/g, ' ');
+    return (
+      <div
+        key="unsent-new-chat-draft"
+        className={`group relative flex items-center rounded-lg border px-2.5 py-2 text-[13.5px] transition ${
+          isNewChatActive
+            ? 'border-amber-500/50 bg-amber-500/15 font-medium text-[var(--cgpt-text)]'
+            : 'border-amber-500/35 bg-amber-500/10 text-[var(--cgpt-text)] hover:bg-amber-500/15'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => onSelectNewChatDraft?.()}
+          className="flex min-w-0 flex-1 items-start gap-2 py-0.5 text-left"
+        >
+          <PenLine className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className="truncate font-medium">Unsent Draft</span>
+              <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-500">
+                Draft
+              </span>
+            </div>
+            <div className="truncate text-[11.5px] text-[var(--cgpt-text-secondary)]">
+              {snippet}
+            </div>
+          </div>
+        </button>
+        {onDiscardNewChatDraft && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDiscardNewChatDraft();
+            }}
+            aria-label="Discard draft"
+            title="Discard draft"
+            className="ml-1 shrink-0 rounded-md p-1.5 text-[var(--cgpt-text-muted)] opacity-80 transition hover:bg-black/10 hover:text-rose-500 dark:hover:bg-white/10 md:opacity-0 md:group-hover:opacity-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
+      </div>
+    );
+  };
+
   const renderConversationRow = (conv: Conversation) => {
     const isActive = activeMainTab === 'chat' && conv.id === activeConversationId;
     const isRunning = Boolean(conv.isRunning || runningConversationIds?.has(conv.id));
+    const draftText = draftsByConversation?.[conv.id]?.trim() ?? '';
+    const hasDraft = draftText.length > 0;
     return (
       <div
         key={conv.id}
         className={`group relative flex items-center rounded-lg px-2.5 py-2 text-[14px] transition md:text-[13.5px] ${
-          isActive
-            ? 'bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
-            : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/70'
+          hasDraft
+            ? isActive
+              ? 'border border-amber-500/45 bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
+              : 'border border-amber-500/35 bg-amber-500/10 text-[var(--cgpt-text)] hover:bg-amber-500/15'
+            : isActive
+              ? 'bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
+              : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/70'
         }`}
       >
         <button
           type="button"
           onClick={() => onSelectConversation(conv.id)}
-          className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
+          className="flex min-w-0 flex-1 items-start gap-2 py-0.5 text-left"
         >
           <ModelIcon
             iconKey={modelIconMap.get(conv.modelEntryId) ?? 'ensemble'}
-            className="h-4 w-4 shrink-0"
+            className="mt-0.5 h-4 w-4 shrink-0"
           />
-          <span className="min-w-0 flex-1 truncate">{conv.title}</span>
-          {isRunning && (
-            <Loader2
-              className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text-secondary)]"
-              aria-label="Running"
-            />
-          )}
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className="min-w-0 flex-1 truncate">{conv.title}</span>
+              {hasDraft && (
+                <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-500">
+                  Draft
+                </span>
+              )}
+              {isRunning && (
+                <Loader2
+                  className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text-secondary)]"
+                  aria-label="Running"
+                />
+              )}
+            </div>
+            {hasDraft && (
+              <div className="truncate text-[11px] text-[var(--cgpt-text-secondary)]">
+                {draftText.replace(/\s+/g, ' ')}
+              </div>
+            )}
+          </div>
         </button>
 
         <div
@@ -517,10 +605,13 @@ export function Sidebar({
                 {projects.map((proj) => {
                   const projChats = filtered.filter((c) => c.projectId === proj.id);
                   const containsActive = projChats.some((c) => c.id === activeConversationId);
+                  const containsNewDraft =
+                    hasNewChatDraft && newChatDraft?.projectId === proj.id;
                   const isExpanded =
                     expandedProjectIds.has(proj.id) ||
                     (query.trim().length > 0 && projChats.length > 0) ||
-                    containsActive;
+                    containsActive ||
+                    containsNewDraft;
                   const isProjViewActive =
                     activeMainTab === 'project' && activeProjectId === proj.id;
 
@@ -585,7 +676,8 @@ export function Sidebar({
                             transition={{ type: 'spring', stiffness: 400, damping: 34 }}
                             className="ml-4 space-y-0.5 overflow-hidden border-l border-[var(--cgpt-border)] pl-2"
                           >
-                            {projChats.length === 0 ? (
+                            {containsNewDraft && renderNewChatDraftRow()}
+                            {projChats.length === 0 && !containsNewDraft ? (
                               <div className="px-2 py-1 text-[11px] text-[var(--cgpt-text-muted)]">
                                 Empty folder
                               </div>
@@ -603,7 +695,16 @@ export function Sidebar({
           </div>
         )}
 
-        {groups.length === 0 && projects.length === 0 ? (
+        {hasNewChatDraft && !newChatDraftProjectMatched && (
+          <div>
+            <div className="mb-1 px-2.5 pt-1 text-[11.5px] font-medium text-amber-500">
+              Draft
+            </div>
+            <div className="space-y-0.5">{renderNewChatDraftRow()}</div>
+          </div>
+        )}
+
+        {groups.length === 0 && projects.length === 0 && !hasNewChatDraft ? (
           <div className="px-3 py-8 text-center text-xs text-[var(--cgpt-text-muted)]">
             No chats yet
           </div>

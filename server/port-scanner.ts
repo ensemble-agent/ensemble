@@ -2,14 +2,33 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import http from 'node:http';
 import type { DetectedContainerPort } from '../shared/types.js';
-import { getUserConversation, listUserPortForwards } from './db.js';
+import { getSiteSettings, getUserConversation, listUserPortForwards } from './db.js';
 import { isDockerAvailable } from './acp-manager.js';
+
+const SANDBOX_UID = 10002;
 
 interface RawSocketEntry {
   port: number;
   address: string;
   loopbackOnly: boolean;
+  uid: number;
   inode: string;
+}
+
+export function getBlockedInternalPorts(): Set<number> {
+  const blocked = new Set<number>([18080, 22]);
+  try {
+    const raw = getSiteSettings().blockedPortForwards || '';
+    for (const part of raw.split(/[\s,]+/)) {
+      const n = Number(part.trim());
+      if (Number.isInteger(n) && n >= 1 && n <= 65535) {
+        blocked.add(n);
+      }
+    }
+  } catch {
+    // ignore if settings unavailable during early boot
+  }
+  return blocked;
 }
 
 function parseProcHexIp(hexIp: string, isV6: boolean): { address: string; loopbackOnly: boolean } {
@@ -44,6 +63,7 @@ function parseProcNetFile(content: string, isV6: boolean): RawSocketEntry[] {
     if (parts.length < 10) continue;
     const localAddr = parts[1];
     const state = parts[3];
+    const uid = Number(parts[7]);
     const inode = parts[9];
     if (state !== '0A' || !localAddr) continue; // 0A = TCP_LISTEN
     const colon = localAddr.indexOf(':');
@@ -57,6 +77,7 @@ function parseProcNetFile(content: string, isV6: boolean): RawSocketEntry[] {
       port,
       address: parsedIp.address,
       loopbackOnly: parsedIp.loopbackOnly,
+      uid: Number.isFinite(uid) ? uid : -1,
       inode: inode || '',
     });
   }
@@ -94,7 +115,7 @@ const HARNESS_BINARY_RE =
 
 /** Returns true when a listening port belongs to internal container plumbing, OS daemons, or ACP harnesses itself. */
 export function isSystemOrHarnessPort(port: number, comm: string, cmdline: string): boolean {
-  if (port === 18080) return true;
+  if (getBlockedInternalPorts().has(port)) return true;
   const lcComm = (comm || '').trim().toLowerCase();
   const lcCmd = (cmdline || '').trim().toLowerCase();
   if (SYSTEM_DAEMON_COMMS.has(lcComm)) return true;
@@ -102,10 +123,12 @@ export function isSystemOrHarnessPort(port: number, comm: string, cmdline: strin
     lcCmd.includes('/opt/acp-sandbox/') ||
     lcCmd.includes('/opt/acp-tools/') ||
     lcCmd.includes('/opt/ensemble-mcp/') ||
+    lcCmd.includes('/var/lib/ensemble-acp/') ||
     lcCmd.includes('container-init.js') ||
     lcCmd.includes('demo-acp-agent') ||
     lcCmd.includes('bridge.mjs') ||
-    lcCmd.includes('acp-exec')
+    lcCmd.includes('acp-exec') ||
+    lcCmd.includes('language_server')
   ) {
     return true;
   }
@@ -183,13 +206,16 @@ function probeHttpLocal(port: number): Promise<{ isHttp: boolean; title: string 
 }
 
 function execDockerScan(containerName: string): Promise<Array<Omit<DetectedContainerPort, 'forwardId'>>> {
+  const blockedList = Array.from(getBlockedInternalPorts());
   const inlineNode = `
 const fs = require('node:fs');
 const http = require('node:http');
 const SYS_COMMS = new Set(${JSON.stringify(Array.from(SYSTEM_DAEMON_COMMS))});
+const BLOCKED_PORTS = new Set(${JSON.stringify(blockedList)});
 const HARNESS_RE = ${HARNESS_BINARY_RE.toString()};
+const SANDBOX_UID = ${SANDBOX_UID};
 function isFiltered(port, comm, cmd) {
-  if (port === 18080) return true;
+  if (BLOCKED_PORTS.has(port)) return true;
   const lcComm = (comm || '').trim().toLowerCase();
   const lcCmd = (cmd || '').trim().toLowerCase();
   if (SYS_COMMS.has(lcComm)) return true;
@@ -197,10 +223,12 @@ function isFiltered(port, comm, cmd) {
     lcCmd.includes('/opt/acp-sandbox/') ||
     lcCmd.includes('/opt/acp-tools/') ||
     lcCmd.includes('/opt/ensemble-mcp/') ||
+    lcCmd.includes('/var/lib/ensemble-acp/') ||
     lcCmd.includes('container-init.js') ||
     lcCmd.includes('demo-acp-agent') ||
     lcCmd.includes('bridge.mjs') ||
-    lcCmd.includes('acp-exec')
+    lcCmd.includes('acp-exec') ||
+    lcCmd.includes('language_server')
   ) return true;
   if (!lcCmd.includes('/workspace/') && (HARNESS_RE.test(lcCmd) || /\\s--acp(?:\\s|$)/.test(lcCmd))) return true;
   return false;
@@ -246,16 +274,21 @@ for (const [p, v6] of [['/proc/net/tcp', false], ['/proc/net/tcp6', true]]) {
       if (idx <= 0) continue;
       const port = parseInt(cols[1].slice(idx + 1), 16);
       if (!port) continue;
+      const socketUid = Number(cols[7]);
+      // Internal ACP harness (10001) and root/system daemons (0) run under non-sandbox UIDs
+      // with PR_SET_DUMPABLE=0 and must never be shown or exposed.
+      if (socketUid !== SANDBOX_UID) continue;
       const info = inodes.get(cols[9]);
-      const procName = info ? info.comm : 'server';
-      const procCmd = info ? info.cmd : '';
+      if (!info) continue;
+      const procName = info.comm;
+      const procCmd = info.cmd;
       if (isFiltered(port, procName, procCmd)) continue;
       const { ip, lo } = parseIp(cols[1].slice(0, idx), v6);
       const prev = found.get(port);
       found.set(port, {
         port,
         address: prev && !prev.loopbackOnly ? prev.address : ip,
-        processName: info ? info.comm : (prev ? prev.processName : 'server'),
+        processName: procName,
         loopbackOnly: prev ? (prev.loopbackOnly && lo) : lo,
       });
     }
@@ -281,7 +314,7 @@ Promise.all(Array.from(found.values()).map((item) => new Promise((res) => {
   return new Promise((resolveScan) => {
     execFile(
       'docker',
-      ['exec', containerName, 'node', '-e', inlineNode],
+      ['exec', '--user', `${SANDBOX_UID}:${SANDBOX_UID}`, containerName, 'node', '-e', inlineNode],
       { timeout: 5000, maxBuffer: 1024 * 1024 },
       (err, stdout) => {
         if (!err && stdout) {
@@ -373,4 +406,162 @@ export async function scanConversationListeningPorts(
     ...d,
     forwardId: forwardByPort.get(d.port) ?? null,
   }));
+}
+
+function checkDockerPortAllowed(containerName: string, targetPort: number): Promise<{ allowed: boolean; reason?: string }> {
+  const blockedList = Array.from(getBlockedInternalPorts());
+  const inlineNode = `
+const fs = require('node:fs');
+const SYS_COMMS = new Set(${JSON.stringify(Array.from(SYSTEM_DAEMON_COMMS))});
+const BLOCKED_PORTS = new Set(${JSON.stringify(blockedList)});
+const HARNESS_RE = ${HARNESS_BINARY_RE.toString()};
+const SANDBOX_UID = ${SANDBOX_UID};
+const TARGET = ${targetPort};
+if (BLOCKED_PORTS.has(TARGET)) {
+  process.stdout.write(JSON.stringify({ allowed: false, reason: 'Port ' + TARGET + ' is a reserved internal port and cannot be exposed.' }));
+  process.exit(0);
+}
+const inodes = new Map();
+try {
+  for (const pid of fs.readdirSync('/proc')) {
+    if (!/^\\d+$/.test(pid)) continue;
+    let comm = 'server';
+    let cmd = '';
+    try { comm = fs.readFileSync('/proc/' + pid + '/comm', 'utf8').trim() || 'server'; } catch { continue; }
+    try { cmd = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').replace(/\\0+/g, ' ').trim(); } catch {}
+    try {
+      for (const fd of fs.readdirSync('/proc/' + pid + '/fd')) {
+        try {
+          const l = fs.readlinkSync('/proc/' + pid + '/fd/' + fd);
+          const m = l.match(/^socket:\\[(\\d+)\\]$/);
+          if (m) inodes.set(m[1], { comm, cmd });
+        } catch {}
+      }
+    } catch {}
+  }
+} catch {}
+let sawListener = false;
+let sawSandboxUserListener = false;
+for (const p of ['/proc/net/tcp', '/proc/net/tcp6']) {
+  try {
+    const lines = fs.readFileSync(p, 'utf8').split('\\n').slice(1);
+    for (const line of lines) {
+      const cols = line.trim().split(/\\s+/);
+      if (cols.length < 10 || cols[3] !== '0A') continue;
+      const idx = cols[1].indexOf(':');
+      if (idx <= 0) continue;
+      const port = parseInt(cols[1].slice(idx + 1), 16);
+      if (port !== TARGET) continue;
+      sawListener = true;
+      const uid = Number(cols[7]);
+      if (uid !== SANDBOX_UID) continue;
+      const info = inodes.get(cols[9]);
+      if (!info) continue;
+      const lcComm = (info.comm || '').trim().toLowerCase();
+      const lcCmd = (info.cmd || '').trim().toLowerCase();
+      if (SYS_COMMS.has(lcComm)) continue;
+      if (
+        lcCmd.includes('/opt/acp-sandbox/') ||
+        lcCmd.includes('/opt/acp-tools/') ||
+        lcCmd.includes('/opt/ensemble-mcp/') ||
+        lcCmd.includes('/var/lib/ensemble-acp/') ||
+        lcCmd.includes('container-init.js') ||
+        lcCmd.includes('demo-acp-agent') ||
+        lcCmd.includes('bridge.mjs') ||
+        lcCmd.includes('acp-exec') ||
+        lcCmd.includes('language_server')
+      ) continue;
+      if (!lcCmd.includes('/workspace/') && (HARNESS_RE.test(lcCmd) || /\\s--acp(?:\\s|$)/.test(lcCmd))) continue;
+      sawSandboxUserListener = true;
+    }
+  } catch {}
+}
+if (sawListener && !sawSandboxUserListener) {
+  process.stdout.write(JSON.stringify({ allowed: false, reason: 'Port ' + TARGET + ' belongs to an internal system or agent service and cannot be exposed.' }));
+} else {
+  process.stdout.write(JSON.stringify({ allowed: true }));
+}
+`;
+
+  return new Promise((resolveCheck) => {
+    execFile(
+      'docker',
+      ['exec', '--user', `${SANDBOX_UID}:${SANDBOX_UID}`, containerName, 'node', '-e', inlineNode],
+      { timeout: 4000, maxBuffer: 256 * 1024 },
+      (err, stdout) => {
+        if (!err && stdout) {
+          try {
+            const parsed = JSON.parse(stdout) as { allowed: boolean; reason?: string };
+            if (typeof parsed.allowed === 'boolean') {
+              resolveCheck(parsed);
+              return;
+            }
+          } catch {
+            // fall through
+          }
+        }
+        resolveCheck({ allowed: true });
+      }
+    );
+  });
+}
+
+/**
+ * Verifies a container port is safe to expose (blocks reserved internal ports, ACP/root listeners,
+ * and system/harness processes).
+ */
+export async function validatePortExposable(
+  conversationId: string,
+  userId: string,
+  port: number
+): Promise<{ allowed: boolean; reason?: string }> {
+  if (getBlockedInternalPorts().has(port)) {
+    return {
+      allowed: false,
+      reason: `Port ${port} is a reserved internal port and cannot be exposed.`,
+    };
+  }
+  const conv = getUserConversation(conversationId, userId);
+  if (!conv) return { allowed: false, reason: 'Conversation not found' };
+
+  if (isDockerAvailable() && conv.containerName && conv.containerStatus === 'ready') {
+    return checkDockerPortAllowed(conv.containerName, port);
+  }
+
+  if (!isDockerAvailable()) {
+    const serverPort = Number(process.env.PORT || 3001);
+    if (port === serverPort) {
+      return {
+        allowed: false,
+        reason: `Port ${port} is an internal server port and cannot be exposed.`,
+      };
+    }
+    const procMap = resolveLocalProcessByInode();
+    let sawListener = false;
+    let sawAllowed = false;
+    for (const [path, isV6] of [
+      ['/proc/net/tcp', false],
+      ['/proc/net/tcp6', true],
+    ] as const) {
+      if (!existsSync(path)) continue;
+      const entries = parseProcNetFile(readFileSync(path, 'utf8'), isV6);
+      for (const e of entries) {
+        if (e.port !== port) continue;
+        sawListener = true;
+        const info = procMap.get(e.inode);
+        if (!info) continue;
+        if (!isSystemOrHarnessPort(e.port, info.comm, info.cmdline)) {
+          sawAllowed = true;
+        }
+      }
+    }
+    if (sawListener && !sawAllowed) {
+      return {
+        allowed: false,
+        reason: `Port ${port} belongs to an internal system or agent service and cannot be exposed.`,
+      };
+    }
+  }
+
+  return { allowed: true };
 }

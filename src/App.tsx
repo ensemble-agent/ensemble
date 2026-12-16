@@ -12,12 +12,15 @@ import {
   Globe,
   ListChecks,
   ListPlus,
+  Mic,
+  MicOff,
   Network,
   PanelLeft,
   Plug,
   Power,
   Shield,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   SquarePen,
@@ -30,6 +33,7 @@ import type {
   ChatMessage,
   ContainerProgress as ContainerProgressType,
   Conversation,
+  ConversationContextUsage,
   CustomPrompt,
   CustomSkill,
   MessageBlock,
@@ -46,11 +50,13 @@ import type {
   WsServerMessage,
 } from '../shared/types';
 import {
+  compactConversation,
   createConversation,
   deleteProject,
   endChatSession,
   fetchArtifactDetail,
   fetchAuthStatus,
+  fetchContextPreview,
   fetchConversationDetail,
   fetchConversations,
   fetchProjects,
@@ -80,8 +86,73 @@ import { WorkspacePanel } from './components/WorkspacePanel';
 import { ProjectView } from './components/ProjectView';
 import { ModelIcon } from './components/ModelIcon';
 import { TaskProgressCard } from './components/TaskProgressCard';
+import { ContextRingPopover } from './components/ContextRingPopover';
 import { TopToast } from './components/TopToast';
 import { copyToClipboard } from './lib/clipboard';
+import { notifySaved } from './lib/toast';
+import { isSpeechSynthesisSupported, speakText, stopSpeaking } from './lib/tts';
+
+interface StoredNewChatDraft {
+  text: string;
+  projectId: string | null;
+  updatedAt: number;
+}
+
+interface StoredDraftsMap {
+  byConversation: Record<string, { text: string; updatedAt: number }>;
+  newChat: StoredNewChatDraft | null;
+}
+
+function readStoredDrafts(userId: string): StoredDraftsMap {
+  if (typeof window === 'undefined') return { byConversation: {}, newChat: null };
+  try {
+    const raw = window.localStorage.getItem(`ensemble.drafts.${userId}`);
+    if (!raw) return { byConversation: {}, newChat: null };
+    const parsed = JSON.parse(raw) as Partial<StoredDraftsMap>;
+    return {
+      byConversation:
+        parsed.byConversation && typeof parsed.byConversation === 'object'
+          ? parsed.byConversation
+          : {},
+      newChat:
+        parsed.newChat && typeof parsed.newChat.text === 'string'
+          ? {
+              text: parsed.newChat.text,
+              projectId: parsed.newChat.projectId ?? null,
+              updatedAt: Number(parsed.newChat.updatedAt || Date.now()),
+            }
+          : null,
+    };
+  } catch {
+    return { byConversation: {}, newChat: null };
+  }
+}
+
+function writeStoredDrafts(userId: string, data: StoredDraftsMap): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`ensemble.drafts.${userId}`, JSON.stringify(data));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+interface SpeechRecognitionInstance {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult:
+    | ((event: {
+        resultIndex: number;
+        results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+      }) => void)
+    | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
 
 function messageCompletenessScore(m: ChatMessage): number {
   return (
@@ -165,6 +236,11 @@ export function App() {
   const [customMcpEnabled, setCustomMcpEnabled] = useState(true);
   const [userMcpServers, setUserMcpServers] = useState<UserMcpServerView[]>([]);
   const [projectsEnabled, setProjectsEnabled] = useState(true);
+  const [contextIndicatorEnabled, setContextIndicatorEnabled] = useState(true);
+  const [autoCompactEnabled, setAutoCompactEnabled] = useState(true);
+  const [voiceInputEnabled, setVoiceInputEnabled] = useState(true);
+  const [ttsEnabled, setTtsEnabled] = useState(true);
+  const [draftsEnabled, setDraftsEnabled] = useState(true);
   const [customPrompts, setCustomPrompts] = useState<CustomPrompt[]>([]);
   const [customSkills, setCustomSkills] = useState<CustomSkill[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -203,6 +279,13 @@ export function App() {
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('ask');
 
   const [input, setInput] = useState('');
+  const [storedDrafts, setStoredDrafts] = useState<StoredDraftsMap>({
+    byConversation: {},
+    newChat: null,
+  });
+  const [contextUsage, setContextUsage] = useState<ConversationContextUsage | null>(null);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [queuedPrompts, setQueuedPrompts] = useState<QueuedPromptItem[]>([]);
   const [ctrlPressed, setCtrlPressed] = useState(false);
   const [loadingConvId, setLoadingConvId] = useState<string | null>(null);
@@ -221,6 +304,11 @@ export function App() {
   const activeIdRef = useRef<string>('');
   const userIdRef = useRef<string | null>(null);
   const conversationsRef = useRef<Conversation[]>([]);
+  const storedDraftsRef = useRef<StoredDraftsMap>(storedDrafts);
+  const draftsEnabledRef = useRef<boolean>(draftsEnabled);
+  const draftProjectIdRef = useRef<string | null>(draftProjectId);
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const voiceBaseInputRef = useRef<string>('');
   const openSeqRef = useRef<number>(0);
   const creatingNewChatRef = useRef<boolean>(false);
   const progressClearTimerRef = useRef<number | null>(null);
@@ -230,6 +318,9 @@ export function App() {
   activeIdRef.current = activeId;
   userIdRef.current = user?.id ?? null;
   conversationsRef.current = conversations;
+  storedDraftsRef.current = storedDrafts;
+  draftsEnabledRef.current = draftsEnabled;
+  draftProjectIdRef.current = draftProjectId;
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -310,6 +401,11 @@ export function App() {
     setCustomPromptsEnabled(st.customPromptsEnabled ?? true);
     setCustomMcpEnabled(st.customMcpEnabled ?? true);
     setProjectsEnabled(st.projectsEnabled ?? true);
+    setContextIndicatorEnabled(st.contextIndicatorEnabled ?? true);
+    setAutoCompactEnabled(st.autoCompactEnabled ?? true);
+    setVoiceInputEnabled(st.voiceInputEnabled ?? true);
+    setTtsEnabled(st.ttsEnabled ?? true);
+    setDraftsEnabled(st.draftsEnabled ?? true);
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
     setAuthChecked(true);
@@ -342,6 +438,8 @@ export function App() {
       const switching = activeIdRef.current !== convId;
       activeIdRef.current = convId;
       setActiveId(convId);
+      stopSpeaking();
+      setSpeakingMessageId(null);
       if (userIdRef.current) {
         try {
           window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, convId);
@@ -358,11 +456,16 @@ export function App() {
         setDraftMcpServerIds(null);
         setPromptPickerOpen(false);
         setMcpPickerOpen(false);
+        const restoredDraft = draftsEnabledRef.current
+          ? (storedDraftsRef.current.byConversation[convId]?.text ?? '')
+          : '';
+        setInput(restoredDraft);
         const knownTarget = conversationsRef.current.find((c) => c.id === convId);
         const expectMessages = !knownTarget || (knownTarget.messageCount ?? 0) > 0;
         setLoadingConvId(expectMessages ? convId : null);
         setMessages([]);
         setRuntimeState(null);
+        setContextUsage(null);
         setQueuedPrompts([]);
       }
       setContainerProgress(null);
@@ -382,6 +485,9 @@ export function App() {
       setArtifacts(detail.artifacts ?? []);
       syncForwardsWithNotification(detail.forwards, false);
       setRuntimeState(detail.runtimeState);
+      if (detail.contextUsage !== undefined) {
+        setContextUsage(detail.contextUsage);
+      }
       if (
         detail.runtimeState?.progress &&
         detail.runtimeState.progress.step !== 'ready' &&
@@ -427,22 +533,29 @@ export function App() {
       setUserMcpServers(mcpRes.servers);
       setCustomMcpEnabled(mcpRes.customMcpEnabled);
       const fallbackModel = modelList[0]?.id || 'model-ensemble-sandbox-pro';
+      const loadedDrafts = readStoredDrafts(user.id);
+      setStoredDrafts(loadedDrafts);
+      storedDraftsRef.current = loadedDrafts;
 
-      if (convList.length > 0) {
+      let savedId: string | null = null;
+      try {
+        savedId = window.localStorage.getItem(`ensemble.activeConversation.${user.id}`);
+      } catch {
+        savedId = null;
+      }
+
+      if (convList.length > 0 && savedId !== '__new__') {
         setConversations(convList);
-        let savedId: string | null = null;
-        try {
-          savedId = window.localStorage.getItem(`ensemble.activeConversation.${user.id}`);
-        } catch {
-          savedId = null;
-        }
         const targetId = savedId && convList.some((c) => c.id === savedId) ? savedId : convList[0].id;
         await openConversation(targetId);
       } else {
-        setConversations([]);
+        setConversations(convList);
         activeIdRef.current = '';
         setActiveId('');
-        setDraftProjectId(null);
+        const restoredNew =
+          draftsEnabledRef.current && loadedDrafts.newChat?.text ? loadedDrafts.newChat : null;
+        setDraftProjectId(restoredNew?.projectId ?? null);
+        setInput(restoredNew?.text ?? '');
         setDraftMcpServerIds(null);
         setSelectedModelId(fallbackModel);
         setThinkingLevel(
@@ -550,6 +663,13 @@ export function App() {
         if (msg.type === 'forwards_updated') {
           if (msg.conversationId === activeIdRef.current) {
             syncForwardsWithNotification(msg.forwards, true);
+          }
+          return;
+        }
+
+        if (msg.type === 'context_usage') {
+          if (msg.conversationId === activeIdRef.current) {
+            setContextUsage(msg.usage);
           }
           return;
         }
@@ -815,33 +935,230 @@ export function App() {
     [activeId]
   );
 
-  const handleNewChat = useCallback((projectId: string | null = null) => {
-    openSeqRef.current += 1;
-    activeIdRef.current = '';
-    setActiveId('');
-    setDraftProjectId(projectId ?? null);
-    setDraftMcpServerIds(null);
-    setMainTab('chat');
-    setMessages([]);
-    setArtifacts([]);
-    setActiveArtifactId(null);
-    setForwards([]);
-    setRuntimeState(null);
-    setQueuedPrompts([]);
-    setContainerProgress(null);
-    setPortNotification(null);
-    setLoadingConvId(null);
-    setPromptPickerOpen(false);
-    setMcpPickerOpen(false);
-    if (userIdRef.current) {
-      try {
-        window.localStorage.removeItem(`ensemble.activeConversation.${userIdRef.current}`);
-      } catch {
-        // ignore storage errors
-      }
+  const persistDraftForTarget = useCallback(
+    (convId: string, nextText: string, projectId: string | null) => {
+      const uid = userIdRef.current;
+      if (!uid || !draftsEnabledRef.current) return;
+      setStoredDrafts((prev) => {
+        const nextByConv = { ...prev.byConversation };
+        let nextNewChat = prev.newChat;
+        if (convId) {
+          if (nextText.trim().length > 0) {
+            nextByConv[convId] = { text: nextText, updatedAt: Date.now() };
+          } else {
+            delete nextByConv[convId];
+          }
+        } else {
+          if (nextText.trim().length > 0) {
+            nextNewChat = { text: nextText, projectId, updatedAt: Date.now() };
+          } else {
+            nextNewChat = null;
+          }
+        }
+        const updated: StoredDraftsMap = { byConversation: nextByConv, newChat: nextNewChat };
+        storedDraftsRef.current = updated;
+        writeStoredDrafts(uid, updated);
+        return updated;
+      });
+    },
+    []
+  );
+
+  const setComposerInput = useCallback(
+    (nextText: string) => {
+      setInput(nextText);
+      persistDraftForTarget(activeIdRef.current, nextText, draftProjectIdRef.current);
+    },
+    [persistDraftForTarget]
+  );
+
+  const discardNewChatDraft = useCallback(() => {
+    const uid = userIdRef.current;
+    if (!uid) return;
+    setStoredDrafts((prev) => {
+      const updated: StoredDraftsMap = { ...prev, newChat: null };
+      storedDraftsRef.current = updated;
+      writeStoredDrafts(uid, updated);
+      return updated;
+    });
+    if (!activeIdRef.current) {
+      setInput('');
     }
-    textareaRef.current?.focus();
   }, []);
+
+  const handleToggleVoice = useCallback(() => {
+    if (isRecordingVoice) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setIsRecordingVoice(false);
+      return;
+    }
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionInstance;
+      webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
+    };
+    const SpeechRecCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechRecCtor) {
+      notifySaved('Voice input requires browser SpeechRecognition (HTTPS or localhost)', 'info');
+      return;
+    }
+    try {
+      const rec = new SpeechRecCtor();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en-US';
+      voiceBaseInputRef.current = input;
+      let finalized = '';
+      rec.onresult = (event) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const r = event.results[i];
+          const transcript = r[0]?.transcript ?? '';
+          if (r.isFinal) finalized += transcript;
+          else interim += transcript;
+        }
+        const spoken = `${finalized}${interim}`.trim();
+        const base = voiceBaseInputRef.current.trimEnd();
+        const combined = base && spoken ? `${base} ${spoken}` : base || spoken;
+        setComposerInput(combined);
+      };
+      rec.onerror = (event) => {
+        setIsRecordingVoice(false);
+        if (event.error && event.error !== 'aborted' && event.error !== 'no-speech') {
+          notifySaved(`Voice input error: ${event.error}`, 'info');
+        }
+      };
+      rec.onend = () => {
+        setIsRecordingVoice(false);
+        recognitionRef.current = null;
+      };
+      recognitionRef.current = rec;
+      rec.start();
+      setIsRecordingVoice(true);
+    } catch {
+      setIsRecordingVoice(false);
+      notifySaved('Unable to start microphone voice input', 'info');
+    }
+  }, [input, isRecordingVoice, setComposerInput]);
+
+  const handleToggleSpeak = useCallback(
+    (messageId: string, text: string) => {
+      if (speakingMessageId === messageId) {
+        stopSpeaking();
+        setSpeakingMessageId(null);
+        return;
+      }
+      if (!isSpeechSynthesisSupported()) {
+        notifySaved('Text-to-Speech is not supported in this browser', 'info');
+        return;
+      }
+      const started = speakText(text, {
+        onStart: () => setSpeakingMessageId(messageId),
+        onEnd: () => setSpeakingMessageId((cur) => (cur === messageId ? null : cur)),
+        onError: () => setSpeakingMessageId((cur) => (cur === messageId ? null : cur)),
+      });
+      if (!started) {
+        notifySaved('Nothing readable in this response', 'info');
+      }
+    },
+    [speakingMessageId]
+  );
+
+  const handleCompactContext = useCallback(async () => {
+    if (!activeIdRef.current) return;
+    const res = await compactConversation(activeIdRef.current);
+    setContextUsage(res.usage);
+    setConversations((prev) =>
+      prev.map((c) => (c.id === res.conversation.id ? res.conversation : c))
+    );
+    if (res.compacted) {
+      notifySaved('Conversation context compacted');
+    } else {
+      notifySaved('Not enough messages to compact yet', 'info');
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
+  }, [input]);
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.abort();
+      } catch {
+        // ignore
+      }
+      stopSpeaking();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user || !contextIndicatorEnabled) return;
+    if (activeId) return;
+    let cancelled = false;
+    fetchContextPreview({
+      modelEntryId: selectedModelId,
+      projectId: draftProjectId,
+      mcpServerIds: draftMcpServerIds,
+    })
+      .then((usage) => {
+        if (!cancelled && !activeIdRef.current) {
+          setContextUsage(usage);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user, contextIndicatorEnabled, activeId, selectedModelId, draftProjectId, draftMcpServerIds]);
+
+  const handleNewChat = useCallback(
+    (projectId: string | null = null, opts?: { restoreDraft?: boolean }) => {
+      openSeqRef.current += 1;
+      activeIdRef.current = '';
+      setActiveId('');
+      stopSpeaking();
+      setSpeakingMessageId(null);
+      const savedNew = draftsEnabledRef.current ? storedDraftsRef.current.newChat : null;
+      if (opts?.restoreDraft && savedNew) {
+        setDraftProjectId(savedNew.projectId ?? null);
+        setInput(savedNew.text);
+      } else {
+        setDraftProjectId(projectId ?? null);
+        setInput('');
+      }
+      setDraftMcpServerIds(null);
+      setMainTab('chat');
+      setMessages([]);
+      setArtifacts([]);
+      setActiveArtifactId(null);
+      setForwards([]);
+      setRuntimeState(null);
+      setContextUsage(null);
+      setQueuedPrompts([]);
+      setContainerProgress(null);
+      setPortNotification(null);
+      setLoadingConvId(null);
+      setPromptPickerOpen(false);
+      setMcpPickerOpen(false);
+      if (userIdRef.current) {
+        try {
+          window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, '__new__');
+        } catch {
+          // ignore storage errors
+        }
+      }
+      textareaRef.current?.focus();
+    },
+    []
+  );
 
   const handleCreateProject = useCallback(async (name: string) => {
     const created = await saveProject({ name });
@@ -876,6 +1193,9 @@ export function App() {
 
   const handleDeleteConversation = async (id: string) => {
     await removeConversation(id);
+    if (userIdRef.current) {
+      persistDraftForTarget(id, '', null);
+    }
     const remaining = conversations.filter((c) => c.id !== id);
     setConversations(remaining);
     if (id === activeId) {
@@ -948,6 +1268,14 @@ export function App() {
   const sendPrompt = async (text: string, deliveryMode: 'steer' | 'queue' = 'steer') => {
     const trimmed = expandCustomPromptText(text);
     if (!trimmed) return;
+    if (isRecordingVoice) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setIsRecordingVoice(false);
+    }
 
     let targetConvId = activeIdRef.current;
     if (!targetConvId) {
@@ -971,6 +1299,7 @@ export function App() {
         setActiveId(created.id);
         setDraftProjectId(null);
         setDraftMcpServerIds(null);
+        persistDraftForTarget('', '', null);
         if (userIdRef.current) {
           try {
             window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, created.id);
@@ -995,6 +1324,7 @@ export function App() {
       }
     } else {
       setInput('');
+      persistDraftForTarget(targetConvId, '', null);
       setPromptPickerOpen(false);
       setMcpPickerOpen(false);
       if (textareaRef.current) textareaRef.current.style.height = 'auto';
@@ -1265,9 +1595,9 @@ export function App() {
                 onClick={() => {
                   if (cmd.kind === 'prompt') {
                     const nextVal = cmd.content.replace(/\{\{\s*input\s*\}\}/gi, '').trim();
-                    setInput(nextVal);
+                    setComposerInput(nextVal);
                   } else {
-                    setInput(cmd.content);
+                    setComposerInput(cmd.content);
                   }
                   textareaRef.current?.focus();
                 }}
@@ -1466,7 +1796,7 @@ export function App() {
                     type="button"
                     onClick={() => {
                       const nextVal = p.content.replace(/\{\{\s*input\s*\}\}/gi, '').trim();
-                      setInput((prev) => (prev.trim() ? `${prev.trim()}\n\n${nextVal}` : nextVal));
+                      setComposerInput(input.trim() ? `${input.trim()}\n\n${nextVal}` : nextVal);
                       setPromptPickerOpen(false);
                       textareaRef.current?.focus();
                     }}
@@ -1587,7 +1917,7 @@ export function App() {
                 : 'keyboard';
           }}
           onChange={(e) => {
-            setInput(e.target.value);
+            setComposerInput(e.target.value);
             e.target.style.height = 'auto';
             e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
           }}
@@ -1685,57 +2015,60 @@ export function App() {
             )}
 
             {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (
-              <>
-                <div className="sm:hidden">
-                  <ThemedSelect
-                    variant="pill"
-                    placement="top"
-                    ariaLabel="Session Mode"
-                    value={runtimeState.modes.currentModeId}
-                    onChange={(modeId) =>
-                      activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
-                    }
-                    menuWidthClass="min-w-[200px]"
-                    options={runtimeState.modes.availableModes.map((m) => ({
-                      value: m.id,
-                      label: m.name,
-                      description: m.description ?? undefined,
-                    }))}
-                  />
-                </div>
-                <div className="hidden items-center gap-0.5 rounded-full border border-[var(--cgpt-border)] p-0.5 sm:inline-flex">
-                  {runtimeState.modes.availableModes.map((mode) => {
-                    const active = runtimeState.modes?.currentModeId === mode.id;
-                    return (
-                      <button
-                        key={mode.id}
-                        type="button"
-                        onClick={() =>
-                          activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId: mode.id })
-                        }
-                        className={`relative rounded-full px-2.5 py-1 text-[11.5px] font-medium transition ${
-                          active
-                            ? 'text-[var(--cgpt-bg)]'
-                            : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
-                        }`}
-                      >
-                        {active && (
-                          <motion.span
-                            layoutId="composerModePill"
-                            transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                            className="absolute inset-0 rounded-full bg-[var(--cgpt-text)]"
-                          />
-                        )}
-                        <span className="relative z-10">{mode.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
+              <ThemedSelect
+                variant="pill"
+                placement="top"
+                ariaLabel="Session Mode"
+                icon={<SlidersHorizontal className="h-3.5 w-3.5" />}
+                value={runtimeState.modes.currentModeId}
+                onChange={(modeId) =>
+                  activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
+                }
+                menuWidthClass="min-w-[210px]"
+                options={runtimeState.modes.availableModes.map((m) => ({
+                  value: m.id,
+                  label: m.name,
+                  description: m.description ?? undefined,
+                }))}
+              />
             )}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {voiceInputEnabled && (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.92 }}
+                onClick={handleToggleVoice}
+                aria-label={isRecordingVoice ? 'Stop voice input' : 'Start voice input'}
+                title={isRecordingVoice ? 'Stop voice dictation' : 'Voice input'}
+                className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full border transition ${
+                  isRecordingVoice
+                    ? 'border-rose-500/60 bg-rose-500/15 text-rose-500'
+                    : 'border-[var(--cgpt-border)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
+                }`}
+              >
+                {isRecordingVoice && (
+                  <span className="absolute inset-0 animate-ping rounded-full bg-rose-500/25" />
+                )}
+                {isRecordingVoice ? (
+                  <MicOff className="relative z-10 h-3.5 w-3.5" />
+                ) : (
+                  <Mic className="relative z-10 h-3.5 w-3.5" />
+                )}
+              </motion.button>
+            )}
+
+            {contextIndicatorEnabled && (
+              <ContextRingPopover
+                usage={contextUsage}
+                draftText={input}
+                autoCompactEnabled={autoCompactEnabled}
+                isStreaming={isStreaming}
+                hasConversation={Boolean(activeId)}
+                onCompact={handleCompactContext}
+              />
+            )}
             <AnimatePresence initial={false} mode="popLayout">
               {isStreaming && input.trim().length > 0 && (
                 <motion.button
@@ -1816,6 +2149,20 @@ export function App() {
         activeMainTab={mainTab}
         workspaceExplorerEnabled={workspaceExplorerEnabled}
         darkMode={darkMode}
+        draftsByConversation={
+          draftsEnabled
+            ? Object.fromEntries(
+                Object.entries(storedDrafts.byConversation).map(([k, v]) => [k, v.text])
+              )
+            : undefined
+        }
+        newChatDraft={draftsEnabled ? storedDrafts.newChat : null}
+        isNewChatActive={mainTab === 'chat' && !activeId}
+        onSelectNewChatDraft={() => {
+          void handleNewChat(storedDrafts.newChat?.projectId ?? null, { restoreDraft: true });
+          if (window.innerWidth < 768) setSidebarOpen(false);
+        }}
+        onDiscardNewChatDraft={discardNewChatDraft}
         onToggleTheme={() => setDarkMode((d) => !d)}
         onSelectConversation={(id) => {
           setMainTab('chat');
@@ -1839,12 +2186,23 @@ export function App() {
         onOpenAdmin={() => setAdminOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onLogout={async () => {
+          stopSpeaking();
+          setSpeakingMessageId(null);
+          try {
+            recognitionRef.current?.abort();
+          } catch {
+            // ignore
+          }
+          setIsRecordingVoice(false);
           await logoutAccount();
           setUser(null);
           setConversations([]);
           setProjects([]);
           setActiveProjectId(null);
           setMessages([]);
+          setContextUsage(null);
+          setStoredDrafts({ byConversation: {}, newChat: null });
+          setInput('');
           setArtifacts([]);
           setActiveArtifactId(null);
           setMainTab('chat');
@@ -2176,6 +2534,13 @@ export function App() {
                         artifacts={artifacts}
                         activeArtifactId={activeArtifactId}
                         tasksEnabled={tasksEnabled}
+                        ttsEnabled={ttsEnabled}
+                        isSpeaking={speakingMessageId === msg.id}
+                        onToggleSpeak={
+                          msg.role === 'assistant'
+                            ? (text) => handleToggleSpeak(msg.id, text)
+                            : undefined
+                        }
                         onOpenArtifact={(art) => setActiveArtifactId(art.id)}
                         onOpenWorkspaceFile={
                           workspaceExplorerEnabled ? handleOpenWorkspaceFile : undefined

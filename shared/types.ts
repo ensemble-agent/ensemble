@@ -80,6 +80,14 @@ export interface SiteSettings {
   mcpMarketplaceEnabled: boolean;
   userCustomMcpEnabled: boolean;
   allowUserInternalMcpUrls: boolean;
+  contextIndicatorEnabled: boolean;
+  defaultContextWindowTokens: number;
+  autoCompactEnabled: boolean;
+  autoCompactThresholdPercent: number;
+  voiceInputEnabled: boolean;
+  ttsEnabled: boolean;
+  draftsEnabled: boolean;
+  blockedPortForwards: string;
 }
 
 export interface ProviderConfig {
@@ -101,6 +109,7 @@ export interface ProviderConfig {
   containerCpus?: string;
   enabled: boolean;
   builtIn?: boolean;
+  contextWindowTokens?: number | null;
   cachedCommands?: AcpCommandInfo[];
   createdAt: number;
   updatedAt: number;
@@ -204,6 +213,7 @@ export interface ModelEntry {
   temperature?: number | null;
   thinkingLevels?: ThinkingLevel[] | null;
   defaultThinkingLevel?: ThinkingLevel | null;
+  contextWindowTokens?: number | null;
   source: 'manual' | 'scanned';
   enabled: boolean;
   accessScope: ModelAccessScope;
@@ -226,6 +236,7 @@ export interface UserModelOption {
   baseModelId?: string;
   isGlobalAgent?: boolean;
   isHidden?: boolean;
+  contextWindowTokens?: number | null;
   availableCommands?: AcpCommandInfo[];
 }
 
@@ -620,6 +631,10 @@ export interface Conversation {
   thinkingLevel?: ThinkingLevel | null;
   mcpServerIds?: string[] | null;
   acpSessionId?: string | null;
+  compactionSummary?: string | null;
+  compactedBeforeAt?: number | null;
+  compactedCount?: number;
+  lastCompactedAt?: number | null;
   containerName?: string | null;
   containerStatus: ContainerLifecycleStatus;
   endedAt?: number | null;
@@ -629,6 +644,34 @@ export interface Conversation {
   isRunning?: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+export type ContextSegmentKey =
+  | 'system'
+  | 'tools'
+  | 'messages'
+  | 'tool_outputs'
+  | 'compacted'
+  | 'harness';
+
+export interface ContextBreakdownSegment {
+  key: ContextSegmentKey;
+  label: string;
+  tokens: number;
+  percent: number;
+}
+
+export interface ConversationContextUsage {
+  usedTokens: number;
+  contextWindowTokens: number;
+  usedPercent: number;
+  thresholdPercent: number;
+  source: 'harness' | 'estimated';
+  compactedCount: number;
+  lastCompactedAt?: number | null;
+  canCompact: boolean;
+  isCompacting?: boolean;
+  segments: ContextBreakdownSegment[];
 }
 
 export interface SessionRuntimeState {
@@ -641,6 +684,7 @@ export interface SessionRuntimeState {
   modes?: AcpModeState | null;
   thinkingLevel?: ThinkingLevel | null;
   availableCommands?: AcpCommandInfo[];
+  contextUsage?: ConversationContextUsage | null;
   notice?: string | null;
   error?: string | null;
 }
@@ -736,6 +780,7 @@ export type WsServerMessage =
   | { type: 'queue_updated'; conversationId: string; queue: QueuedPromptItem[] }
   | { type: 'message_snapshot'; message: ChatMessage; replace?: boolean }
   | { type: 'forwards_updated'; conversationId: string; forwards: PortForward[] }
+  | { type: 'context_usage'; conversationId: string; usage: ConversationContextUsage }
   | {
       type: 'artifact_updated';
       conversationId: string;

@@ -29,6 +29,7 @@ import {
   markAccountUsed,
   selectActiveAccount,
 } from './account-rotator.js';
+import { computeConversationContextUsage, recordRuntimeContextUsage } from './context-manager.js';
 
 function appendBlock(message: ChatMessage, type: 'thought' | 'text', delta: string): void {
   const blocks: MessageBlock[] = message.blocks ? [...message.blocks] : [];
@@ -198,7 +199,19 @@ export async function runDirectApiTurn(params: {
         })
       : [];
 
-  const history = listUserMessages(conversationId, userId).filter((m) => m.id !== assistantMessage.id);
+  const compactedBefore = conv?.compactedBeforeAt ?? 0;
+  const rawHistory = listUserMessages(conversationId, userId).filter(
+    (m) => m.id !== assistantMessage.id && m.createdAt > compactedBefore
+  );
+  const history = conv?.compactionSummary?.trim()
+    ? [
+        {
+          role: 'user' as const,
+          content: `[Compacted summary of earlier conversation]\n${conv.compactionSummary.trim()}`,
+        },
+        ...rawHistory,
+      ]
+    : rawHistory;
   let account = selectActiveAccount(provider.id);
 
   activeApiTurns.set(conversationId, { userId, message: assistantMessage, saveTimer: null });
@@ -276,6 +289,17 @@ export async function runDirectApiTurn(params: {
           let roundText = '';
           const blockTools = new Map<number, { id: string; name: string; argumentsJson: string }>();
           await readSseLines(res.body, (data) => {
+            if (data.type === 'message_start' && data.message?.usage) {
+              const u = data.message.usage;
+              const used =
+                Number(u.input_tokens ?? 0) +
+                Number(u.cache_read_input_tokens ?? 0) +
+                Number(u.cache_creation_input_tokens ?? 0);
+              if (used > 0) recordRuntimeContextUsage(conversationId, { usedTokens: used });
+            } else if (data.type === 'message_delta' && data.usage?.input_tokens) {
+              const used = Number(data.usage.input_tokens ?? 0);
+              if (used > 0) recordRuntimeContextUsage(conversationId, { usedTokens: used });
+            }
             if (data.type === 'content_block_start' && data.content_block?.type === 'tool_use') {
               blockTools.set(Number(data.index ?? 0), {
                 id: String(data.content_block.id || `tc_${Date.now()}`),
@@ -405,6 +429,7 @@ export async function runDirectApiTurn(params: {
             body: JSON.stringify({
               model: modelEntry.rawModelId,
               stream: true,
+              stream_options: { include_usage: true },
               temperature: modelEntry.temperature ?? undefined,
               reasoning_effort: reasoningEffort,
               tools: openaiTools,
@@ -420,6 +445,11 @@ export async function runDirectApiTurn(params: {
           let roundText = '';
           const tcByIndex = new Map<number, { id: string; name: string; argumentsJson: string }>();
           await readSseLines(res.body, (data) => {
+            if (data.usage && typeof data.usage.prompt_tokens === 'number' && data.usage.prompt_tokens > 0) {
+              recordRuntimeContextUsage(conversationId, {
+                usedTokens: Number(data.usage.prompt_tokens) + Number(data.usage.completion_tokens ?? 0),
+              });
+            }
             const delta = data.choices?.[0]?.delta;
             if (!delta) return;
             if (delta.reasoning_content) {
@@ -523,6 +553,16 @@ export async function runDirectApiTurn(params: {
       assistantMessage.stopReason = 'end_turn';
       assistantMessage.isStreaming = false;
       scheduleApiTurnSave(conversationId, true);
+      const latestUsage = computeConversationContextUsage({
+        conversationId,
+        userId,
+        userRole,
+      });
+      broadcast(conversationId, {
+        type: 'context_usage',
+        conversationId,
+        usage: latestUsage,
+      });
       broadcast(conversationId, {
         type: 'turn_complete',
         conversationId,

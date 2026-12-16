@@ -213,6 +213,7 @@ export function AdminPanel({
   const [pAutoScan, setPAutoScan] = useState(true);
   const [pDelaySec, setPDelaySec] = useState(20);
   const [pEnabled, setPEnabled] = useState(true);
+  const [pContextWindow, setPContextWindow] = useState('');
 
   // Add account / API endpoint form
   const [accLabel, setAccLabel] = useState('');
@@ -309,6 +310,9 @@ export function AdminPanel({
       setPAutoScan(currentProvider.autoScanModels);
       setPDelaySec(currentProvider.rateLimitSwitchDelaySeconds);
       setPEnabled(currentProvider.enabled);
+      setPContextWindow(
+        currentProvider.contextWindowTokens ? String(currentProvider.contextWindowTokens) : ''
+      );
     }
   }, [creatingProvider, currentProvider?.id, currentProvider?.updatedAt]);
 
@@ -323,9 +327,11 @@ export function AdminPanel({
     setPAutoScan(true);
     setPDelaySec(20);
     setPEnabled(true);
+    setPContextWindow('');
   };
 
   const handleSaveProvider = async () => {
+    const parsedCtx = pContextWindow.trim() === '' ? null : Number(pContextWindow);
     const saved = await adminSaveProvider({
       id: creatingProvider ? undefined : currentProvider?.id,
       name: pName.trim() || 'Provider',
@@ -336,6 +342,10 @@ export function AdminPanel({
       baseUrl: pKind !== 'acp' ? pBaseUrl.trim() : undefined,
       autoScanModels: pAutoScan,
       rateLimitSwitchDelaySeconds: Number(pDelaySec) || 20,
+      contextWindowTokens:
+        parsedCtx !== null && Number.isFinite(parsedCtx) && parsedCtx > 0
+          ? Math.round(parsedCtx)
+          : null,
       enabled: pEnabled,
     });
     setCreatingProvider(false);
@@ -682,7 +692,11 @@ export function AdminPanel({
             pBaseUrl !== (currentProvider.baseUrl ?? '') ||
             pAutoScan !== currentProvider.autoScanModels ||
             pDelaySec !== currentProvider.rateLimitSwitchDelaySeconds ||
-            pEnabled !== currentProvider.enabled)))
+            pEnabled !== currentProvider.enabled ||
+            pContextWindow !==
+              (currentProvider.contextWindowTokens
+                ? String(currentProvider.contextWindowTokens)
+                : ''))))
   );
 
   const hasUnsavedAdminChanges = settingsDirty || providerDirty || subTabDirty;
@@ -1171,13 +1185,27 @@ export function AdminPanel({
                               </div>
                             )}
 
-                            <div className="sm:col-span-2">
+                            <div>
                               <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
                                 Description
                               </label>
                               <input
                                 value={pDesc}
                                 onChange={(e) => setPDesc(e.target.value)}
+                                className={ADMIN_INPUT}
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                                Context Window Override (tokens, optional)
+                              </label>
+                              <input
+                                type="number"
+                                min={1024}
+                                step={1024}
+                                value={pContextWindow}
+                                onChange={(e) => setPContextWindow(e.target.value)}
+                                placeholder="Use default harness setting"
                                 className={ADMIN_INPUT}
                               />
                             </div>
@@ -2123,6 +2151,25 @@ export function AdminPanel({
                               />
                             </label>
                           </div>
+                          <div>
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Blocked Internal Ports (comma-separated)
+                              <input
+                                value={settings.blockedPortForwards || '18080, 22'}
+                                onChange={(e) =>
+                                  setSettings({
+                                    ...settings,
+                                    blockedPortForwards: e.target.value,
+                                  })
+                                }
+                                placeholder="18080, 22"
+                                className={`${ADMIN_INPUT} mt-1 font-mono`}
+                              />
+                              <span className="mt-1 block text-[10.5px] text-[var(--cgpt-text-muted)]">
+                                Internal ACP harness, root/system daemon, and gateway (18080) ports are always hidden and blocked from exposure.
+                              </span>
+                            </label>
+                          </div>
                           <div className="flex justify-end">
                             <button
                               type="button"
@@ -2131,6 +2178,7 @@ export function AdminPanel({
                                   maxPortForwardsPerUser: settings.maxPortForwardsPerUser,
                                   portForwardRetentionHours: settings.portForwardRetentionHours,
                                   publicBaseUrl: settings.publicBaseUrl,
+                                  blockedPortForwards: settings.blockedPortForwards,
                                 })
                               }
                               className={ADMIN_BTN.primary}
@@ -2309,6 +2357,30 @@ export function AdminPanel({
                               label="Show Harness Task Progress"
                               description="Display live task checklists and progress bars exposed by ACP harnesses"
                             />
+                            <AdminSwitch
+                              checked={settings.voiceInputEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ voiceInputEnabled: checked })
+                              }
+                              label="Enable Voice Input (Microphone)"
+                              description="Show microphone dictation button on the prompt bar"
+                            />
+                            <AdminSwitch
+                              checked={settings.ttsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ ttsEnabled: checked })
+                              }
+                              label="Enable Text-to-Speech (Read Aloud)"
+                              description="Show speaker button under assistant responses"
+                            />
+                            <AdminSwitch
+                              checked={settings.draftsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ draftsEnabled: checked })
+                              }
+                              label="Save Unsent Prompt Drafts"
+                              description="Persist half-written prompts across refreshes and highlight drafts in sidebar"
+                            />
                           </div>
                           <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-3">
                             <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
@@ -2431,6 +2503,84 @@ export function AdminPanel({
                             >
                               <Save className="h-3.5 w-3.5" />
                               Save Limit
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className={`${ADMIN_CARD} space-y-3`}>
+                          <div>
+                            <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
+                              Context Window &amp; Auto-Compaction
+                            </h3>
+                            <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                              Configure the default harness context window size and automatic compaction threshold (overridable per provider or per model).
+                            </p>
+                          </div>
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                            <AdminSwitch
+                              checked={settings.contextIndicatorEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ contextIndicatorEnabled: checked })
+                              }
+                              label="Show Context Usage Indicator"
+                              description="Display the circular context meter and breakdown popover on the prompt bar"
+                            />
+                            <AdminSwitch
+                              checked={settings.autoCompactEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ autoCompactEnabled: checked })
+                              }
+                              label="Auto-Compact Context at Threshold"
+                              description="Automatically summarize older turns once context usage reaches the configured threshold"
+                            />
+                          </div>
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Default Context Window (tokens)
+                              <input
+                                type="number"
+                                min={1024}
+                                step={1024}
+                                value={settings.defaultContextWindowTokens}
+                                onChange={(e) =>
+                                  setSettings({
+                                    ...settings,
+                                    defaultContextWindowTokens: Number(e.target.value),
+                                  })
+                                }
+                                className={`${ADMIN_INPUT} mt-1`}
+                              />
+                            </label>
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Auto-Compact Threshold (%)
+                              <input
+                                type="number"
+                                min={10}
+                                max={99}
+                                value={settings.autoCompactThresholdPercent}
+                                onChange={(e) =>
+                                  setSettings({
+                                    ...settings,
+                                    autoCompactThresholdPercent: Number(e.target.value),
+                                  })
+                                }
+                                className={`${ADMIN_INPUT} mt-1`}
+                              />
+                            </label>
+                          </div>
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSaveSettings({
+                                  defaultContextWindowTokens: settings.defaultContextWindowTokens,
+                                  autoCompactThresholdPercent: settings.autoCompactThresholdPercent,
+                                })
+                              }
+                              className={ADMIN_BTN.primary}
+                            >
+                              <Save className="h-3.5 w-3.5" />
+                              Save Context Settings
                             </button>
                           </div>
                         </div>

@@ -17,7 +17,7 @@ import {
   resolveModelOrAgentForUser,
   upsertConversationArtifact,
 } from './db.js';
-import { scanConversationListeningPorts } from './port-scanner.js';
+import { scanConversationListeningPorts, validatePortExposable } from './port-scanner.js';
 import { resolvePublicBaseUrl } from './public-url.js';
 import { readWorkspaceFileContent, writeWorkspaceTextFile } from './workspace-files.js';
 
@@ -415,6 +415,10 @@ export async function handleEnsembleMcpHttp(
         const port = Number(args.port);
         if (!Number.isInteger(port) || port < 1 || port > 65535) {
           throw new Error('port must be an integer between 1 and 65535.');
+        }
+        const check = await validatePortExposable(conv.id, scoped.userId, port);
+        if (!check.allowed) {
+          throw new Error(check.reason || `Port ${port} is an internal port and cannot be exposed.`);
         }
         const baseUrl = resolvePublicBaseUrl(conv.id);
         const existingForwards = listUserPortForwards(scoped.userId, conv.id);

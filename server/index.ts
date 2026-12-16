@@ -151,7 +151,13 @@ import { recordExternalOrigin, setConversationOrigin } from './public-url.js';
 import { maybeGenerateConversationTitle } from './title-generator.js';
 import { closeAllSocketServers, handleGatewayExpress } from './secret-gateway.js';
 import { PromptQueueCoordinator, type QueuedPromptRequest } from './prompt-queue.js';
-import { scanConversationListeningPorts } from './port-scanner.js';
+import {
+  clearRuntimeContextUsage,
+  compactConversationContext,
+  computeConversationContextUsage,
+  maybeAutoCompactConversation,
+} from './context-manager.js';
+import { scanConversationListeningPorts, validatePortExposable } from './port-scanner.js';
 import {
   getColoredRegistryIconSvg,
   installRegistryAgent,
@@ -339,6 +345,13 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     mcpMarketplaceEnabled: settings.mcpMarketplaceEnabled,
     userCustomMcpEnabled: settings.userCustomMcpEnabled,
     allowUserInternalMcpUrls: settings.allowUserInternalMcpUrls,
+    contextIndicatorEnabled: settings.contextIndicatorEnabled,
+    defaultContextWindowTokens: settings.defaultContextWindowTokens,
+    autoCompactEnabled: settings.autoCompactEnabled,
+    autoCompactThresholdPercent: settings.autoCompactThresholdPercent,
+    voiceInputEnabled: settings.voiceInputEnabled,
+    ttsEnabled: settings.ttsEnabled,
+    draftsEnabled: settings.draftsEnabled,
   });
 });
 
@@ -551,13 +564,85 @@ app.get('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
   const artifacts = listConversationArtifacts(conv.id, req.user!.id).map((a) =>
     refreshArtifactFromWorkspace(a, req.user!.id)
   );
+  const contextUsage = computeConversationContextUsage({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    userRole: req.user!.role,
+  });
   res.json({
     conversation: { ...conv, isRunning: isConversationRunning(conv.id) },
     messages,
     runtimeState,
     forwards,
     artifacts,
+    contextUsage,
   });
+});
+
+app.get('/api/context/preview', requireAuth, (req: AuthedRequest, res) => {
+  const modelEntryId =
+    typeof req.query.modelEntryId === 'string' ? req.query.modelEntryId : undefined;
+  const projectId =
+    typeof req.query.projectId === 'string' && req.query.projectId.trim()
+      ? req.query.projectId.trim()
+      : null;
+  const rawMcp =
+    typeof req.query.mcpServerIds === 'string' ? req.query.mcpServerIds.trim() : null;
+  const mcpServerIds =
+    rawMcp === '__default__' || rawMcp === null
+      ? undefined
+      : rawMcp === ''
+        ? []
+        : rawMcp.split(',').filter(Boolean);
+  const usage = computeConversationContextUsage({
+    userId: req.user!.id,
+    userRole: req.user!.role,
+    modelEntryId,
+    projectId,
+    mcpServerIds,
+  });
+  res.json({ usage });
+});
+
+app.get('/api/conversations/:id/context', requireAuth, (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const usage = computeConversationContextUsage({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    userRole: req.user!.role,
+  });
+  res.json({ usage });
+});
+
+app.post('/api/conversations/:id/compact', requireAuth, async (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  if (isConversationRunning(conv.id)) {
+    res.status(409).json({ error: 'Cannot compact context while a response is streaming.' });
+    return;
+  }
+  const result = await compactConversationContext({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    userRole: req.user!.role,
+    resetSession: (id, uid) => acpManager.resetConversationSession(id, uid),
+    broadcast,
+    force: true,
+  });
+  if (!result) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  res.json(result);
 });
 
 app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
@@ -623,7 +708,18 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
     res.status(404).json({ error: 'Conversation not found' });
     return;
   }
-  broadcast(updated.id, { type: 'conversation_updated', conversation: updated });
+  if (mcpChanged) {
+    clearRuntimeContextUsage(convId);
+  }
+  if (updated) {
+    broadcast(updated.id, { type: 'conversation_updated', conversation: updated });
+    const usage = computeConversationContextUsage({
+      conversationId: updated.id,
+      userId: req.user!.id,
+      userRole: req.user!.role,
+    });
+    broadcast(updated.id, { type: 'context_usage', conversationId: updated.id, usage });
+  }
   res.json({ conversation: updated });
 });
 
@@ -672,7 +768,20 @@ app.post('/api/conversations/:id/truncate', requireAuth, async (req: AuthedReque
   promptQueue.clearConversation(conv.id);
   cancelApiTurn(conv.id);
   deleteUserMessagesFrom(conv.id, req.user!.id, createdAt);
+  if (conv.compactedBeforeAt && createdAt <= conv.compactedBeforeAt) {
+    updateConversation(conv.id, req.user!.id, {
+      compactionSummary: null,
+      compactedBeforeAt: null,
+    });
+  }
+  clearRuntimeContextUsage(conv.id);
   await acpManager.resetConversationSession(conv.id, req.user!.id);
+  const usage = computeConversationContextUsage({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    userRole: req.user!.role,
+  });
+  broadcast(conv.id, { type: 'context_usage', conversationId: conv.id, usage });
   res.json({ ok: true, messages: listUserMessages(conv.id, req.user!.id) });
 });
 
@@ -719,6 +828,14 @@ app.post('/api/conversations/:id/forwards', requireAuth, async (req: AuthedReque
   const port = Number(req.body?.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     res.status(400).json({ error: 'Valid port (1-65535) is required' });
+    return;
+  }
+
+  const portCheck = await validatePortExposable(conv.id, req.user!.id, port);
+  if (!portCheck.allowed) {
+    res.status(403).json({
+      error: portCheck.reason || `Port ${port} is an internal port and cannot be exposed.`,
+    });
     return;
   }
 
@@ -1472,6 +1589,13 @@ app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
     mcpMarketplaceEnabled: settings.mcpMarketplaceEnabled,
     userCustomMcpEnabled: settings.userCustomMcpEnabled,
     allowUserInternalMcpUrls: settings.allowUserInternalMcpUrls,
+    contextIndicatorEnabled: settings.contextIndicatorEnabled,
+    defaultContextWindowTokens: settings.defaultContextWindowTokens,
+    autoCompactEnabled: settings.autoCompactEnabled,
+    autoCompactThresholdPercent: settings.autoCompactThresholdPercent,
+    voiceInputEnabled: settings.voiceInputEnabled,
+    ttsEnabled: settings.ttsEnabled,
+    draftsEnabled: settings.draftsEnabled,
   });
 });
 
@@ -2041,6 +2165,7 @@ app.patch('/api/admin/models/bulk', requireAuth, requireAdmin, (req, res) => {
     accountId: patch.accountId,
     thinkingLevels: patch.thinkingLevels,
     defaultThinkingLevel: patch.defaultThinkingLevel,
+    contextWindowTokens: patch.contextWindowTokens,
   });
   res.json({ models: updated });
 });
@@ -3030,6 +3155,15 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
         assistantMessage: assistantMsg,
       });
       triggerTitleGeneration();
+      if (!assistantMsg.error && assistantMsg.stopReason !== 'cancelled') {
+        await maybeAutoCompactConversation({
+          conversationId: conv.id,
+          userId: item.userId,
+          userRole,
+          resetSession: (id, uid) => acpManager.resetConversationSession(id, uid),
+          broadcast,
+        }).catch(() => {});
+      }
     } catch (err) {
       assistantMsg.error = err instanceof Error ? err.message : String(err);
       assistantMsg.isStreaming = false;
@@ -3055,6 +3189,15 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
       userBroadcast: broadcastUser,
     });
     triggerTitleGeneration();
+    if (!assistantMsg.error && assistantMsg.stopReason !== 'cancelled') {
+      await maybeAutoCompactConversation({
+        conversationId: conv.id,
+        userId: item.userId,
+        userRole,
+        resetSession: (id, uid) => acpManager.resetConversationSession(id, uid),
+        broadcast,
+      }).catch(() => {});
+    }
   }
 }
 
@@ -3125,6 +3268,17 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
           type: 'queue_updated',
           conversationId: conv.id,
           queue: promptQueue.getQueue(conv.id),
+        } satisfies WsServerMessage)
+      );
+      ws.send(
+        JSON.stringify({
+          type: 'context_usage',
+          conversationId: conv.id,
+          usage: computeConversationContextUsage({
+            conversationId: conv.id,
+            userId: clientState.userId,
+            userRole: clientState.role,
+          }),
         } satisfies WsServerMessage)
       );
       return;
