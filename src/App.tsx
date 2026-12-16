@@ -499,7 +499,7 @@ export function App() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 4, scale: 0.98 }}
             transition={{ type: 'spring', stiffness: 440, damping: 34 }}
-            className="mb-2 overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-xl"
+            className="absolute inset-x-0 bottom-full z-30 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-xl"
           >
             {slashSuggestions.map((cmd) => (
               <button

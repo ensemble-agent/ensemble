@@ -470,7 +470,7 @@ export function AdminPanel({
               </button>
             </div>
 
-            {/* Horizontal scrollable Admin Tab bar */}
+            {/* Horizontal scrollable Admin Tab bar with shared spring pill transition (matches AI modes) */}
             <div className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3 py-2 sm:px-5">
               {tabs.map((t) => {
                 const Icon = t.icon;
@@ -480,14 +480,21 @@ export function AdminPanel({
                     key={t.id}
                     type="button"
                     onClick={() => setTab(t.id)}
-                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition ${
+                    className={`relative inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition ${
                       active
-                        ? 'bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
+                        ? 'text-[var(--cgpt-bg)]'
                         : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
                     }`}
                   >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span>{t.label}</span>
+                    {active && (
+                      <motion.span
+                        layoutId="adminTabPill"
+                        transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                        className="absolute inset-0 rounded-xl bg-[var(--cgpt-text)]"
+                      />
+                    )}
+                    <Icon className="relative z-10 h-3.5 w-3.5" />
+                    <span className="relative z-10">{t.label}</span>
                   </button>
                 );
               })}
@@ -495,6 +502,14 @@ export function AdminPanel({
 
             {/* Body */}
             <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+              <AnimatePresence mode="wait">
+                <motion.div
+                  key={tab}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                >
               {(tab === 'providers' || tab === 'accounts') && (
                 <div className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 p-3">
                   <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
@@ -1571,6 +1586,8 @@ export function AdminPanel({
                   </div>
                 </div>
               )}
+                </motion.div>
+              </AnimatePresence>
             </div>
           </motion.div>
 
@@ -1642,14 +1659,21 @@ export function AdminPanel({
                                 );
                                 setActiveAuthFlow(nextFlow);
                               }}
-                              className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                              className={`relative rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
                                 isCurrent
-                                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                                  ? 'border-emerald-500/60 text-emerald-200'
                                   : 'border-[var(--cgpt-border)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)]'
                               }`}
                               title={m.description || m.name}
                             >
-                              {m.name}
+                              {isCurrent && (
+                                <motion.span
+                                  layoutId="authMethodPill"
+                                  transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                                  className="absolute inset-0 rounded-full bg-emerald-500/20"
+                                />
+                              )}
+                              <span className="relative z-10">{m.name}</span>
                             </button>
                           );
                         })}
