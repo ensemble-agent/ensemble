@@ -1,7 +1,14 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { AgentConfig } from '../shared/types.js';
-import { getAgentFileHostPath, getUserWorkspaceDir, listAgentFiles } from './db.js';
+import type { AgentConfig, CustomSkill, UserRole } from '../shared/types.js';
+import {
+  getAgentFileHostPath,
+  getProjectWorkspaceDir,
+  getUserProject,
+  getUserWorkspaceDir,
+  listActiveUserSkills,
+  listAgentFiles,
+} from './db.js';
 
 const TEXT_MIME_PREFIXES = ['text/', 'application/json', 'application/xml', 'application/javascript'];
 const MAX_INLINE_FILE_BYTES = 12 * 1024;
@@ -90,6 +97,150 @@ export function buildAgentContextAddon(params: {
           } catch {
             // ignore
           }
+        }
+      }
+    }
+    sections.push(fileLines.join('\n'));
+  }
+
+  return sections.join('\n\n');
+}
+
+function formatSkillMarkdown(skill: CustomSkill): string {
+  const safeDesc = (skill.description || skill.name).replace(/\r?\n/g, ' ').trim();
+  return `---\nname: ${skill.slug}\ndescription: ${JSON.stringify(safeDesc)}\n---\n\n${skill.instructions.trim()}\n`;
+}
+
+/**
+ * Mirrors active user + server-wide skills into `.agents/skills/<slug>/SKILL.md` and
+ * `.claude/skills/<slug>/SKILL.md` inside the conversation workspace so ACP harnesses and
+ * sandboxed tools discover them automatically.
+ */
+export function syncUserSkillsToWorkspace(params: {
+  userId: string;
+  userRole: UserRole;
+  conversationId: string;
+}): CustomSkill[] {
+  const skills = listActiveUserSkills(params.userId, params.userRole);
+  const wsDir = getUserWorkspaceDir(params.userId, params.conversationId);
+  const roots = [resolve(wsDir, '.agents/skills'), resolve(wsDir, '.claude/skills')];
+  const activeSlugs = new Set(skills.map((s) => s.slug));
+
+  for (const root of roots) {
+    mkdirSync(root, { recursive: true });
+    // Remove previously Ensemble-managed skills that are no longer active
+    try {
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const dirPath = resolve(root, entry.name);
+        if (existsSync(resolve(dirPath, '.ensemble-managed')) && !activeSlugs.has(entry.name)) {
+          rmSync(dirPath, { recursive: true, force: true });
+        }
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+
+    for (const sk of skills) {
+      const skillDir = resolve(root, sk.slug);
+      mkdirSync(skillDir, { recursive: true });
+      writeFileSync(resolve(skillDir, 'SKILL.md'), formatSkillMarkdown(sk), 'utf8');
+      writeFileSync(resolve(skillDir, '.ensemble-managed'), sk.id, 'utf8');
+    }
+  }
+  return skills;
+}
+
+const MAX_INLINE_SKILL_TOTAL_BYTES = 16 * 1024;
+
+export function buildSkillsContextAddon(params: {
+  userId: string;
+  userRole: UserRole;
+  workspaceCwd: string;
+}): string {
+  const skills = listActiveUserSkills(params.userId, params.userRole);
+  if (skills.length === 0) return '';
+  const lines: string[] = [
+    `Enabled skills (installed under ${params.workspaceCwd}/.agents/skills/<slug>/SKILL.md):`,
+  ];
+  let usedBytes = 0;
+  for (const sk of skills) {
+    lines.push(
+      `- ${sk.name} (/${sk.slug}): ${sk.description || 'Custom skill'} — ${params.workspaceCwd}/.agents/skills/${sk.slug}/SKILL.md`
+    );
+    const body = sk.instructions.trim();
+    if (body && usedBytes + body.length <= MAX_INLINE_SKILL_TOTAL_BYTES) {
+      usedBytes += body.length;
+      lines.push(`<skill name="${sk.slug}">\n${body}\n</skill>`);
+    }
+  }
+  return lines.join('\n');
+}
+
+const MAX_INLINE_PROJECT_BYTES = 16 * 1024;
+
+function collectProjectFiles(rootDir: string, relPrefix = '', depth = 0, out: Array<{ rel: string; hostPath: string; size: number }> = []): Array<{ rel: string; hostPath: string; size: number }> {
+  if (!existsSync(rootDir) || depth > 4 || out.length >= 60) return out;
+  try {
+    for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+      if (out.length >= 60) break;
+      const childHost = resolve(rootDir, entry.name);
+      const childRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        collectProjectFiles(childHost, childRel, depth + 1, out);
+      } else if (entry.isFile()) {
+        try {
+          const st = statSync(childHost);
+          out.push({ rel: childRel, hostPath: childHost, size: st.size });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return out;
+}
+
+export function buildProjectContextAddon(params: {
+  userId: string;
+  projectId: string;
+  workspaceCwd: string;
+}): string {
+  const project = getUserProject(params.projectId, params.userId);
+  if (!project) return '';
+
+  const projectRoot = getProjectWorkspaceDir(params.userId, project.id);
+  const projectCwd = `${params.workspaceCwd}/project`;
+  const sections: string[] = [
+    `Active Project: "${project.name}"${project.description ? ` — ${project.description}` : ''}`,
+    `Project Workspace Directory (read-write, shared across all chats in this project): ${projectCwd}. You can read, create, and edit project files, plans, and images directly inside ${projectCwd}/ and any changes persist in the Project folder.`,
+  ];
+
+  if (project.instructions.trim()) {
+    sections.push(`Project Context & Instructions:\n${project.instructions.trim()}`);
+  }
+
+  const files = collectProjectFiles(projectRoot);
+  if (files.length > 0) {
+    const fileLines: string[] = [`Project Files in ${projectCwd}/:`];
+    let usedInlineBytes = 0;
+    for (const f of files) {
+      fileLines.push(`- ${projectCwd}/${f.rel} (${f.size} bytes)`);
+      if (
+        usedInlineBytes < MAX_INLINE_PROJECT_BYTES &&
+        f.size <= MAX_INLINE_FILE_BYTES &&
+        isProbablyTextMime('', f.rel)
+      ) {
+        try {
+          const text = readFileSync(f.hostPath, 'utf8');
+          if (usedInlineBytes + text.length <= MAX_INLINE_PROJECT_BYTES) {
+            usedInlineBytes += text.length;
+            fileLines.push(`\`\`\`${f.rel}\n${text}\n\`\`\``);
+          }
+        } catch {
+          // ignore
         }
       }
     }

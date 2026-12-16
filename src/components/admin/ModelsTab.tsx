@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ChevronDown,
@@ -64,6 +64,7 @@ interface ModelsTabProps {
     label: string;
     run: () => Promise<void>;
   }) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export function ModelsTab({
@@ -73,6 +74,7 @@ export function ModelsTab({
   onReload,
   onModelsUpdated,
   onConfirm,
+  onDirtyChange,
 }: ModelsTabProps) {
   const [providerFilter, setProviderFilter] = useState<string>('all');
   const [accessFilter, setAccessFilter] = useState<ModelAccessScope | 'all_scopes'>('all_scopes');
@@ -92,6 +94,7 @@ export function ModelsTab({
   const [modelAccessScope, setModelAccessScope] = useState<ModelAccessScope>('all');
   const [modelSystemPrompt, setModelSystemPrompt] = useState('');
   const [modelTemperature, setModelTemperature] = useState('');
+  const [modelContextWindow, setModelContextWindow] = useState('');
   const [modelThinkingLevels, setModelThinkingLevels] = useState<ThinkingLevel[]>([
     'low',
     'medium',
@@ -107,6 +110,7 @@ export function ModelsTab({
     providerGroup: string;
     temperature: string;
     systemPrompt: string;
+    contextWindowTokens: string;
     thinkingLevels: ThinkingLevel[];
     defaultThinkingLevel: ThinkingLevel | '';
   } | null>(null);
@@ -118,9 +122,16 @@ export function ModelsTab({
   const [showBulkSpecs, setShowBulkSpecs] = useState(false);
   const [bulkTemperature, setBulkTemperature] = useState('');
   const [bulkSystemPrompt, setBulkSystemPrompt] = useState('');
+  const [bulkContextWindow, setBulkContextWindow] = useState('');
   const [bulkThinkingLevels, setBulkThinkingLevels] = useState<ThinkingLevel[]>([]);
   const [bulkDefaultThinking, setBulkDefaultThinking] = useState<ThinkingLevel | ''>('');
   const [bulkBusy, setBulkBusy] = useState(false);
+
+  useEffect(() => {
+    const dirty = Boolean(editingModel || (showAddDrawer && rawModelId.trim().length > 0));
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [editingModel, showAddDrawer, rawModelId, onDirtyChange]);
 
   const iconOptionsWithIcons = useMemo(
     () =>
@@ -228,6 +239,7 @@ export function ModelsTab({
       providerFilter !== 'all' ? providerFilter : addProviderId || providers[0]?.id;
     if (!targetProviderId || !rawModelId.trim()) return;
     const parsedTemp = modelTemperature.trim() === '' ? undefined : Number(modelTemperature);
+    const parsedCtx = modelContextWindow.trim() === '' ? undefined : Number(modelContextWindow);
     await adminSaveModel({
       rawModelId: rawModelId.trim(),
       providerId: targetProviderId,
@@ -239,6 +251,10 @@ export function ModelsTab({
       enabled: modelAccessScope !== 'hidden',
       systemPrompt: modelSystemPrompt.trim() || undefined,
       temperature: Number.isFinite(parsedTemp) ? parsedTemp : undefined,
+      contextWindowTokens:
+        parsedCtx !== undefined && Number.isFinite(parsedCtx) && parsedCtx > 0
+          ? Math.round(parsedCtx)
+          : undefined,
       thinkingLevels: modelThinkingLevels.length > 0 ? modelThinkingLevels : null,
       defaultThinkingLevel:
         modelDefaultThinking && modelThinkingLevels.includes(modelDefaultThinking)
@@ -253,6 +269,7 @@ export function ModelsTab({
     setModelAccessScope('all');
     setModelSystemPrompt('');
     setModelTemperature('');
+    setModelContextWindow('');
     setModelAccountId('');
     setShowAddDrawer(false);
     await onReload();
@@ -489,6 +506,15 @@ export function ModelsTab({
                   value={modelSystemPrompt}
                   onChange={(e) => setModelSystemPrompt(e.target.value)}
                   placeholder="Optional system prompt"
+                  className={ADMIN_INPUT}
+                />
+                <input
+                  type="number"
+                  min={1024}
+                  step={1024}
+                  value={modelContextWindow}
+                  onChange={(e) => setModelContextWindow(e.target.value)}
+                  placeholder="Context window tokens (optional)"
                   className={ADMIN_INPUT}
                 />
               </div>
@@ -764,6 +790,41 @@ export function ModelsTab({
 
                     <div>
                       <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                        Context Window (tokens)
+                      </label>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="number"
+                          min={1024}
+                          step={1024}
+                          value={bulkContextWindow}
+                          onChange={(e) => setBulkContextWindow(e.target.value)}
+                          placeholder="Inherit (blank clears)"
+                          className={ADMIN_INPUT}
+                        />
+                        <button
+                          type="button"
+                          disabled={bulkBusy}
+                          onClick={() => {
+                            const n =
+                              bulkContextWindow.trim() === '' ? null : Number(bulkContextWindow);
+                            return applyBulkPatch(
+                              {
+                                contextWindowTokens:
+                                  n !== null && Number.isFinite(n) && n > 0 ? Math.round(n) : null,
+                              },
+                              'Applied context window to selected models'
+                            );
+                          }}
+                          className={ADMIN_BTN.primary}
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
                         Thinking Levels
                       </label>
                       <div className="flex flex-wrap items-center gap-1">
@@ -934,6 +995,11 @@ export function ModelsTab({
                                   {typeof m.temperature === 'number' && (
                                     <span className={ADMIN_BADGE.neutral}>temp {m.temperature}</span>
                                   )}
+                                  {typeof m.contextWindowTokens === 'number' && m.contextWindowTokens > 0 && (
+                                    <span className={ADMIN_BADGE.neutral}>
+                                      {Math.round(m.contextWindowTokens / 1000)}k ctx
+                                    </span>
+                                  )}
                                   {m.thinkingLevels && m.thinkingLevels.length > 0 && (
                                     <span className={ADMIN_BADGE.neutral}>
                                       thinking: {m.thinkingLevels.join('/')}
@@ -997,6 +1063,9 @@ export function ModelsTab({
                                               ? String(m.temperature)
                                               : '',
                                           systemPrompt: m.systemPrompt ?? '',
+                                          contextWindowTokens: m.contextWindowTokens
+                                            ? String(m.contextWindowTokens)
+                                            : '',
                                           thinkingLevels: m.thinkingLevels ?? [],
                                           defaultThinkingLevel: m.defaultThinkingLevel ?? '',
                                         }
@@ -1041,7 +1110,7 @@ export function ModelsTab({
                                 className="overflow-hidden"
                               >
                                 <div className="mt-2.5 space-y-2.5 border-t border-[var(--cgpt-border)]/70 pt-2.5">
-                                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
                                     <div>
                                       <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
                                         Display Name
@@ -1090,6 +1159,25 @@ export function ModelsTab({
                                           })
                                         }
                                         placeholder="Default"
+                                        className={ADMIN_INPUT}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                                        Context Window (tokens)
+                                      </label>
+                                      <input
+                                        type="number"
+                                        min={1024}
+                                        step={1024}
+                                        value={editingModel.contextWindowTokens}
+                                        onChange={(e) =>
+                                          setEditingModel({
+                                            ...editingModel,
+                                            contextWindowTokens: e.target.value,
+                                          })
+                                        }
+                                        placeholder="Inherit provider/default"
                                         className={ADMIN_INPUT}
                                       />
                                     </div>
@@ -1165,6 +1253,10 @@ export function ModelsTab({
                                             editingModel.temperature.trim() === ''
                                               ? null
                                               : Number(editingModel.temperature);
+                                          const ctxWin =
+                                            editingModel.contextWindowTokens.trim() === ''
+                                              ? null
+                                              : Number(editingModel.contextWindowTokens);
                                           await adminSaveModel({
                                             ...m,
                                             displayName:
@@ -1172,6 +1264,12 @@ export function ModelsTab({
                                             providerGroup:
                                               editingModel.providerGroup.trim() || null,
                                             temperature: Number.isFinite(temp) ? temp : null,
+                                            contextWindowTokens:
+                                              ctxWin !== null &&
+                                              Number.isFinite(ctxWin) &&
+                                              ctxWin > 0
+                                                ? Math.round(ctxWin)
+                                                : null,
                                             systemPrompt:
                                               editingModel.systemPrompt.trim() || null,
                                             thinkingLevels:

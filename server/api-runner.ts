@@ -10,7 +10,14 @@ import type {
   WsServerMessage,
 } from '../shared/types.js';
 import { getConversationInternal, listUserMessages, saveMessage } from './db.js';
-import { buildAgentContextAddon, syncAgentFilesToWorkspace } from './agent-runtime.js';
+import {
+  buildAgentContextAddon,
+  buildProjectContextAddon,
+  buildSkillsContextAddon,
+  syncAgentFilesToWorkspace,
+  syncUserSkillsToWorkspace,
+} from './agent-runtime.js';
+import { prepareAttachmentContextForPrompt, type PreparedAttachmentBinary } from './attachments.js';
 import {
   callCustomMcpToolDirect,
   closeConversationMcpTransports,
@@ -23,6 +30,7 @@ import {
   markAccountUsed,
   selectActiveAccount,
 } from './account-rotator.js';
+import { computeConversationContextUsage, recordRuntimeContextUsage } from './context-manager.js';
 
 function appendBlock(message: ChatMessage, type: 'thought' | 'text', delta: string): void {
   const blocks: MessageBlock[] = message.blocks ? [...message.blocks] : [];
@@ -60,12 +68,22 @@ const WORKSPACE_VISIBILITY_GUIDANCE =
 
 function buildApiSystemPrompt(
   modelSystemPrompt?: string | null,
-  agent?: AgentConfig | null
+  agent?: AgentConfig | null,
+  userId?: string,
+  userRole: UserRole = 'user',
+  projectId?: string | null
 ): string {
   const agentAddon = agent
     ? buildAgentContextAddon({ agent, workspaceCwd: '/workspace' })
     : '';
-  return [WORKSPACE_VISIBILITY_GUIDANCE, modelSystemPrompt?.trim() || '', agentAddon]
+  const skillsAddon = userId
+    ? buildSkillsContextAddon({ userId, userRole, workspaceCwd: '/workspace' })
+    : '';
+  const projectAddon =
+    userId && projectId
+      ? buildProjectContextAddon({ userId, projectId, workspaceCwd: '/workspace' })
+      : '';
+  return [WORKSPACE_VISIBILITY_GUIDANCE, modelSystemPrompt?.trim() || '', agentAddon, skillsAddon, projectAddon]
     .filter(Boolean)
     .join('\n\n');
 }
@@ -142,9 +160,10 @@ export async function runDirectApiTurn(params: {
 }): Promise<void> {
   const { conversationId, userId, provider, modelEntry, agent, assistantMessage, broadcast, userBroadcast } = params;
   const userRole: UserRole = params.userRole ?? 'user';
+  const conv = getConversationInternal(conversationId);
   const effectiveThinking =
     params.thinkingLevel ??
-    getConversationInternal(conversationId)?.thinkingLevel ??
+    conv?.thinkingLevel ??
     modelEntry.defaultThinkingLevel ??
     null;
   const baseUrl = (provider.baseUrl ?? '').replace(/\/$/, '');
@@ -161,6 +180,7 @@ export async function runDirectApiTurn(params: {
     return;
   }
 
+  syncUserSkillsToWorkspace({ userId, userRole, conversationId });
   if (agent) {
     syncAgentFilesToWorkspace({ agentId: agent.id, userId, conversationId });
   }
@@ -169,6 +189,7 @@ export async function runDirectApiTurn(params: {
     userId,
     userRole,
     explicitAgentServerIds: agent?.enabledTools.mcpServerIds ?? null,
+    explicitConversationServerIds: conv?.mcpServerIds ?? null,
   });
   const mcpTools =
     activeMcpServerIds.length > 0
@@ -179,7 +200,44 @@ export async function runDirectApiTurn(params: {
         })
       : [];
 
-  const history = listUserMessages(conversationId, userId).filter((m) => m.id !== assistantMessage.id);
+  const compactedBefore = conv?.compactedBeforeAt ?? 0;
+  const rawHistory = listUserMessages(conversationId, userId).filter(
+    (m) => m.id !== assistantMessage.id && m.createdAt > compactedBefore
+  );
+  const preparedByIndex = rawHistory.map((m) =>
+    m.role === 'user' && m.attachments && m.attachments.length > 0
+      ? prepareAttachmentContextForPrompt({ userId, conversationId, attachments: m.attachments })
+      : null
+  );
+  const attachmentIndices = preparedByIndex
+    .map((p, idx) => (p && p.binaries.some((b) => Boolean(b.base64Data)) ? idx : -1))
+    .filter((idx) => idx >= 0);
+  const keepBinarySet = new Set(attachmentIndices.slice(-2));
+  const preparedHistory: Array<{
+    role: 'user' | 'assistant';
+    content: string;
+    binaries?: PreparedAttachmentBinary[];
+  }> = rawHistory.map((m, idx) => {
+    const prep = preparedByIndex[idx];
+    const combined = prep
+      ? [m.content, prep.textSection].filter(Boolean).join('\n\n') || 'Please examine the attached file(s).'
+      : m.content;
+    return {
+      role: m.role,
+      content: combined,
+      binaries: prep && keepBinarySet.has(idx) ? prep.binaries.filter((b) => Boolean(b.base64Data)) : undefined,
+    };
+  });
+  const history = conv?.compactionSummary?.trim()
+    ? [
+        {
+          role: 'user' as const,
+          content: `[Compacted summary of earlier conversation]\n${conv.compactionSummary.trim()}`,
+          binaries: undefined,
+        },
+        ...preparedHistory,
+      ]
+    : preparedHistory;
   let account = selectActiveAccount(provider.id);
 
   activeApiTurns.set(conversationId, { userId, message: assistantMessage, saveTimer: null });
@@ -193,7 +251,14 @@ export async function runDirectApiTurn(params: {
     try {
       const apiKey = account?.apiKey ?? '';
       const isOpenCodeEndpoint = /^https:\/\/([^/]+\.)?opencode\.ai(\/|$)/i.test(baseUrl);
-      const systemPromptText = buildApiSystemPrompt(modelEntry.systemPrompt, agent);
+      const convRecord = getConversationInternal(conversationId);
+      const systemPromptText = buildApiSystemPrompt(
+        modelEntry.systemPrompt,
+        agent,
+        userId,
+        userRole,
+        convRecord?.projectId ?? null
+      );
 
       if (provider.kind === 'anthropic') {
         const budgetByLevel: Record<string, number> = {
@@ -213,10 +278,28 @@ export async function runDirectApiTurn(params: {
         if (isOpenCodeEndpoint) {
           headers['x-opencode-session'] = conversationId;
         }
-        const anthropicMessages: Array<Record<string, unknown>> = history.map((m) => ({
-          role: m.role,
-          content: m.content,
-        }));
+        const anthropicMessages: Array<Record<string, unknown>> = history.map((m) => {
+          if (m.role === 'user' && m.binaries && m.binaries.length > 0) {
+            const blocks: Array<Record<string, unknown>> = [];
+            for (const att of m.binaries) {
+              if (!att.base64Data) continue;
+              if (att.category === 'image') {
+                blocks.push({
+                  type: 'image',
+                  source: { type: 'base64', media_type: att.mimeType || 'image/png', data: att.base64Data },
+                });
+              } else if (att.category === 'doc' && att.mimeType === 'application/pdf') {
+                blocks.push({
+                  type: 'document',
+                  source: { type: 'base64', media_type: 'application/pdf', data: att.base64Data },
+                });
+              }
+            }
+            if (m.content) blocks.push({ type: 'text', text: m.content });
+            return { role: m.role, content: blocks.length > 0 ? blocks : m.content };
+          }
+          return { role: m.role, content: m.content };
+        });
         const anthropicTools =
           mcpTools.length > 0
             ? mcpTools.map((t) => ({
@@ -250,6 +333,17 @@ export async function runDirectApiTurn(params: {
           let roundText = '';
           const blockTools = new Map<number, { id: string; name: string; argumentsJson: string }>();
           await readSseLines(res.body, (data) => {
+            if (data.type === 'message_start' && data.message?.usage) {
+              const u = data.message.usage;
+              const used =
+                Number(u.input_tokens ?? 0) +
+                Number(u.cache_read_input_tokens ?? 0) +
+                Number(u.cache_creation_input_tokens ?? 0);
+              if (used > 0) recordRuntimeContextUsage(conversationId, { usedTokens: used });
+            } else if (data.type === 'message_delta' && data.usage?.input_tokens) {
+              const used = Number(data.usage.input_tokens ?? 0);
+              if (used > 0) recordRuntimeContextUsage(conversationId, { usedTokens: used });
+            }
             if (data.type === 'content_block_start' && data.content_block?.type === 'tool_use') {
               blockTools.set(Number(data.index ?? 0), {
                 id: String(data.content_block.id || `tc_${Date.now()}`),
@@ -352,9 +446,35 @@ export async function runDirectApiTurn(params: {
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
         if (isOpenCodeEndpoint) headers['x-opencode-session'] = conversationId;
 
+        const isFilePartGateway =
+          baseUrl.includes('openrouter.ai') || baseUrl.includes('api.openai.com');
         const apiMessages: Array<Record<string, unknown>> = [
           { role: 'system', content: systemPromptText },
-          ...history.map((m) => ({ role: m.role, content: m.content })),
+          ...history.map((m) => {
+            if (m.role === 'user' && m.binaries && m.binaries.length > 0) {
+              const parts: Array<Record<string, unknown>> = [];
+              if (m.content) parts.push({ type: 'text', text: m.content });
+              for (const att of m.binaries) {
+                if (!att.base64Data) continue;
+                if (att.category === 'image') {
+                  parts.push({
+                    type: 'image_url',
+                    image_url: { url: `data:${att.mimeType || 'image/png'};base64,${att.base64Data}` },
+                  });
+                } else if (att.category === 'doc' && att.mimeType === 'application/pdf' && isFilePartGateway) {
+                  parts.push({
+                    type: 'file',
+                    file: {
+                      filename: att.name,
+                      file_data: `data:application/pdf;base64,${att.base64Data}`,
+                    },
+                  });
+                }
+              }
+              return { role: m.role, content: parts.length > 0 ? parts : m.content };
+            }
+            return { role: m.role, content: m.content };
+          }),
         ];
 
         const reasoningEffort =
@@ -379,6 +499,7 @@ export async function runDirectApiTurn(params: {
             body: JSON.stringify({
               model: modelEntry.rawModelId,
               stream: true,
+              stream_options: { include_usage: true },
               temperature: modelEntry.temperature ?? undefined,
               reasoning_effort: reasoningEffort,
               tools: openaiTools,
@@ -394,6 +515,11 @@ export async function runDirectApiTurn(params: {
           let roundText = '';
           const tcByIndex = new Map<number, { id: string; name: string; argumentsJson: string }>();
           await readSseLines(res.body, (data) => {
+            if (data.usage && typeof data.usage.prompt_tokens === 'number' && data.usage.prompt_tokens > 0) {
+              recordRuntimeContextUsage(conversationId, {
+                usedTokens: Number(data.usage.prompt_tokens) + Number(data.usage.completion_tokens ?? 0),
+              });
+            }
             const delta = data.choices?.[0]?.delta;
             if (!delta) return;
             if (delta.reasoning_content) {
@@ -497,6 +623,16 @@ export async function runDirectApiTurn(params: {
       assistantMessage.stopReason = 'end_turn';
       assistantMessage.isStreaming = false;
       scheduleApiTurnSave(conversationId, true);
+      const latestUsage = computeConversationContextUsage({
+        conversationId,
+        userId,
+        userRole,
+      });
+      broadcast(conversationId, {
+        type: 'context_usage',
+        conversationId,
+        usage: latestUsage,
+      });
       broadcast(conversationId, {
         type: 'turn_complete',
         conversationId,

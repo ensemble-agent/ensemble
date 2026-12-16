@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Globe,
@@ -35,6 +35,7 @@ import {
   ADMIN_TEXTAREA,
   AdminSwitch,
   MODEL_ACCESS_OPTIONS,
+  SpringCollapse,
 } from './adminUi';
 
 interface McpServersTabProps {
@@ -46,6 +47,7 @@ interface McpServersTabProps {
     label: string;
     run: () => Promise<void>;
   }) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 const AUTH_MODE_OPTIONS: Array<{ value: McpServerAuthMode; label: string; description: string }> = [
@@ -70,11 +72,16 @@ const AUTH_MODE_OPTIONS: Array<{ value: McpServerAuthMode; label: string; descri
 const TRANSPORT_OPTIONS: Array<{ value: McpServerTransport; label: string }> = [
   { value: 'http', label: 'Streamable HTTP' },
   { value: 'sse', label: 'SSE / HTTP' },
-  { value: 'stdio', label: 'Stdio Command' },
+  { value: 'stdio', label: 'Stdio Command (Local)' },
 ];
 
-export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabProps) {
+export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: McpServersTabProps) {
   const [editingId, setEditingId] = useState<string | 'new' | null>(null);
+
+  useEffect(() => {
+    onDirtyChange?.(Boolean(editingId));
+    return () => onDirtyChange?.(false);
+  }, [editingId, onDirtyChange]);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testNote, setTestNote] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -92,6 +99,7 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
   const [accessScope, setAccessScope] = useState<ModelAccessScope>('all');
   const [enabled, setEnabled] = useState(true);
   const [defaultEnabled, setDefaultEnabled] = useState(true);
+  const [publishedToMarketplace, setPublishedToMarketplace] = useState(true);
 
   // Pre-auth fields
   const [sharedBearer, setSharedBearer] = useState('');
@@ -141,6 +149,7 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
     setAccessScope(srv?.accessScope ?? 'all');
     setEnabled(srv?.enabled ?? true);
     setDefaultEnabled(srv?.defaultEnabled ?? true);
+    setPublishedToMarketplace(srv?.publishedToMarketplace ?? true);
     setSharedBearer('');
     setSharedApiKey('');
     setSharedHeaderName(srv?.sharedSecret?.headerName || 'X-API-Key');
@@ -171,15 +180,16 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
   const applyPlaywrightPreset = () => {
     setEditingId('new');
     setName('Playwright Browser');
-    setDescription('Pre-authenticated headless browser automation via @playwright/mcp');
-    setTransport('stdio');
-    setUrl('');
-    setCommand('npx');
-    setArgsText('-y @playwright/mcp@latest --headless');
-    setAuthMode('pre_authenticated');
+    setDescription('Headless browser automation via external or internal Playwright MCP HTTP server');
+    setTransport('http');
+    setUrl('http://playwright-mcp:8931/mcp');
+    setCommand('');
+    setArgsText('');
+    setAuthMode('none');
     setAccessScope('all');
     setEnabled(true);
     setDefaultEnabled(true);
+    setPublishedToMarketplace(true);
     setSharedBearer('');
     setSharedApiKey('');
     setSharedEnvText('');
@@ -188,6 +198,10 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
+    if (transport !== 'stdio' && !url.trim()) {
+      setTestNote('MCP Endpoint URL is required for HTTP/SSE servers.');
+      return;
+    }
     setSaving(true);
     setTestNote(null);
     try {
@@ -250,6 +264,7 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
         accessScope,
         enabled,
         defaultEnabled,
+        publishedToMarketplace,
       });
 
       setEditingId(null);
@@ -293,7 +308,7 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
             Custom MCP Servers ({servers.length})
           </h3>
           <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-            Connect pre-authenticated tools (such as Playwright) or per-user credential &amp; OAuth MCP servers securely through the host gateway.
+            Connect external or internal HTTP/SSE MCP servers (such as Playwright) with no-auth, shared pre-auth, per-user credentials, or OAuth 2.0.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -324,7 +339,7 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
         </div>
       )}
 
-      {editingId && (
+      <SpringCollapse open={Boolean(editingId)} itemKey={editingId ?? undefined}>
         <form onSubmit={handleSave} className={`${ADMIN_CARD} space-y-4`}>
           <div className="flex items-center justify-between">
             <h4 className="text-xs font-semibold text-[var(--cgpt-text)]">
@@ -382,11 +397,11 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
 
             {transport !== 'stdio' ? (
               <label className="text-[11px] font-medium text-[var(--cgpt-text-secondary)] sm:col-span-2 lg:col-span-3">
-                MCP Endpoint URL
+                MCP Endpoint URL (External HTTPS/HTTP or Internal HTTP)
                 <input
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
-                  placeholder="https://mcp.example.com/mcp"
+                  placeholder="https://mcp.example.com/mcp or http://playwright-mcp:8931/mcp or http://host.docker.internal:8931/mcp"
                   className={`${ADMIN_INPUT} mt-1 font-mono`}
                 />
               </label>
@@ -434,7 +449,7 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
             </div>
           </div>
 
-          {authMode === 'pre_authenticated' && (
+          <SpringCollapse open={authMode === 'pre_authenticated'} itemKey="pre_authenticated">
             <div className="space-y-3 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/50 p-3">
               <div className="text-[11px] font-semibold text-[var(--cgpt-text)]">
                 Shared Pre-Authenticated Secrets (encrypted at rest)
@@ -489,9 +504,9 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
                 </label>
               )}
             </div>
-          )}
+          </SpringCollapse>
 
-          {authMode === 'user_credentials' && (
+          <SpringCollapse open={authMode === 'user_credentials'} itemKey="user_credentials">
             <div className="space-y-2.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/50 p-3">
               <div className="flex items-center justify-between">
                 <div className="text-[11px] font-semibold text-[var(--cgpt-text)]">
@@ -602,9 +617,9 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
                 </div>
               ))}
             </div>
-          )}
+          </SpringCollapse>
 
-          {authMode === 'user_oauth' && (
+          <SpringCollapse open={authMode === 'user_oauth'} itemKey="user_oauth">
             <div className="space-y-3 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/50 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[11px] font-semibold text-[var(--cgpt-text)]">
@@ -679,7 +694,7 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
                 </label>
               </div>
             </div>
-          )}
+          </SpringCollapse>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {transport !== 'stdio' ? (
@@ -708,11 +723,18 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <AdminSwitch
-              checked={enabled}
-              onChange={setEnabled}
-              label="Server Enabled"
-            />
+            <div className="flex flex-wrap items-center gap-4">
+              <AdminSwitch
+                checked={enabled}
+                onChange={setEnabled}
+                label="Server Enabled"
+              />
+              <AdminSwitch
+                checked={publishedToMarketplace}
+                onChange={setPublishedToMarketplace}
+                label="Publish to MCP Marketplace"
+              />
+            </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -728,7 +750,7 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
             </div>
           </div>
         </form>
-      )}
+      </SpringCollapse>
 
       {servers.length === 0 ? (
         <div className={`${ADMIN_CARD} py-10 text-center text-xs text-[var(--cgpt-text-muted)]`}>
@@ -768,6 +790,9 @@ export function McpServersTab({ servers, onReload, onConfirm }: McpServersTabPro
                           ? 'User OAuth'
                           : 'No Auth'}
                   </span>
+                  {srv.publishedToMarketplace !== false && (
+                    <span className={ADMIN_BADGE.info}>Marketplace</span>
+                  )}
                   {srv.accessScope !== 'all' && (
                     <span className={ADMIN_BADGE.warning}>
                       {srv.accessScope === 'admin_only' ? 'Admins Only' : 'Hidden'}

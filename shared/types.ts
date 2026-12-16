@@ -56,6 +56,7 @@ export interface SiteSettings {
   defaultContainerImage: string;
   defaultContainerMemory: string;
   defaultContainerCpus: string;
+  containerIdleTimeoutMinutes: number;
   containerRetentionHours: number;
   autoScanIntervalMinutes: number;
   portForwardingEnabled: boolean;
@@ -73,7 +74,39 @@ export interface SiteSettings {
   accountResetCheckMinutes: number;
   customAgentsEnabled: boolean;
   customMcpEnabled: boolean;
+  tasksEnabled: boolean;
+  customPromptsEnabled: boolean;
+  customSkillsEnabled: boolean;
+  projectsEnabled: boolean;
+  mcpMarketplaceEnabled: boolean;
+  userCustomMcpEnabled: boolean;
+  allowUserInternalMcpUrls: boolean;
+  contextIndicatorEnabled: boolean;
+  defaultContextWindowTokens: number;
+  autoCompactEnabled: boolean;
+  autoCompactThresholdPercent: number;
+  voiceInputEnabled: boolean;
+  ttsEnabled: boolean;
+  sttMode: SpeechEngineMode;
+  sttPreset: SpeechApiPreset;
+  sttBaseUrl: string;
+  sttModel: string;
+  sttHasApiKey?: boolean;
+  sttApiKey?: string;
+  ttsMode: SpeechEngineMode;
+  ttsPreset: SpeechApiPreset;
+  ttsBaseUrl: string;
+  ttsModel: string;
+  ttsVoice: string;
+  ttsHasApiKey?: boolean;
+  ttsApiKey?: string;
+  draftsEnabled: boolean;
+  blockedPortForwards: string;
+  fileUploadsEnabled: boolean;
 }
+
+export type SpeechEngineMode = 'web' | 'openai';
+export type SpeechApiPreset = 'openrouter' | 'groqcloud' | 'custom';
 
 export interface ProviderConfig {
   id: string;
@@ -94,6 +127,8 @@ export interface ProviderConfig {
   containerCpus?: string;
   enabled: boolean;
   builtIn?: boolean;
+  contextWindowTokens?: number | null;
+  cachedCommands?: AcpCommandInfo[];
   createdAt: number;
   updatedAt: number;
 }
@@ -196,6 +231,7 @@ export interface ModelEntry {
   temperature?: number | null;
   thinkingLevels?: ThinkingLevel[] | null;
   defaultThinkingLevel?: ThinkingLevel | null;
+  contextWindowTokens?: number | null;
   source: 'manual' | 'scanned';
   enabled: boolean;
   accessScope: ModelAccessScope;
@@ -218,6 +254,8 @@ export interface UserModelOption {
   baseModelId?: string;
   isGlobalAgent?: boolean;
   isHidden?: boolean;
+  contextWindowTokens?: number | null;
+  availableCommands?: AcpCommandInfo[];
 }
 
 export type McpServerTransport = 'http' | 'sse' | 'stdio';
@@ -262,6 +300,8 @@ export interface McpSharedSecretInput {
 
 export interface McpServerConfig {
   id: string;
+  ownerUserId?: string | null;
+  publishedToMarketplace?: boolean;
   name: string;
   description: string;
   transport: McpServerTransport;
@@ -287,6 +327,10 @@ export interface McpServerConfig {
 
 export interface UserMcpServerView {
   id: string;
+  ownerUserId?: string | null;
+  isPersonal?: boolean;
+  installed?: boolean;
+  url?: string | null;
   name: string;
   description: string;
   transport: McpServerTransport;
@@ -297,6 +341,20 @@ export interface UserMcpServerView {
   accountLabel?: string | null;
   userDisabled?: boolean;
   tools: McpToolSummary[];
+  lastError?: string | null;
+}
+
+export interface McpMarketplaceItem {
+  id: string;
+  name: string;
+  description: string;
+  transport: McpServerTransport;
+  authMode: McpServerAuthMode;
+  credentialFields: McpCredentialField[];
+  tools: McpToolSummary[];
+  installed: boolean;
+  accessScope: ModelAccessScope;
+  lastStatus?: 'unknown' | 'connected' | 'error';
   lastError?: string | null;
 }
 
@@ -349,6 +407,35 @@ export interface AgentConfig {
   enabledTools: AgentToolsConfig;
   enabled: boolean;
   files?: AgentFileInfo[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CustomPrompt {
+  id: string;
+  ownerUserId: string;
+  isGlobal: boolean;
+  accessScope: ModelAccessScope;
+  name: string;
+  slug: string;
+  description: string;
+  content: string;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CustomSkill {
+  id: string;
+  ownerUserId: string;
+  isGlobal: boolean;
+  accessScope: ModelAccessScope;
+  name: string;
+  slug: string;
+  description: string;
+  instructions: string;
+  enabled: boolean;
+  userDisabled?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -410,10 +497,15 @@ export interface AcpCommandInfo {
   inputHint?: string | null;
 }
 
+export type PlanEntryStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'failed';
+
 export interface PlanEntryItem {
+  id?: string;
   content: string;
   priority: 'high' | 'medium' | 'low';
-  status: 'pending' | 'in_progress' | 'completed';
+  status: PlanEntryStatus;
+  activeForm?: string;
+  planId?: string;
 }
 
 export interface ToolCallContentPart {
@@ -438,10 +530,25 @@ export interface ToolCallItem {
   locations?: Array<{ path: string; line?: number | null }>;
 }
 
+export type AttachmentCategory = 'image' | 'video' | 'text' | 'doc' | 'database' | 'binary';
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  /** Workspace-relative path under /workspace, always starting with "uploads/". */
+  workspacePath: string;
+  mimeType: string;
+  size: number;
+  category: AttachmentCategory;
+  /** True when the file's contents/media are attached to model context; false for disk-only files like databases. */
+  attachedToContext: boolean;
+}
+
 export interface QueuedPromptItem {
   id: string;
   conversationId: string;
   content: string;
+  attachments?: ChatAttachment[];
   modelEntryId: string;
   permissionPolicy?: PermissionPolicy;
   thinkingLevel?: ThinkingLevel | null;
@@ -521,6 +628,7 @@ export interface ChatMessage {
   userId: string;
   role: 'user' | 'assistant';
   content: string;
+  attachments?: ChatAttachment[];
   thought?: string;
   blocks?: MessageBlock[];
   toolCalls?: ToolCallItem[];
@@ -535,14 +643,32 @@ export interface ChatMessage {
   createdAt: number;
 }
 
+export interface Project {
+  id: string;
+  userId: string;
+  name: string;
+  description: string;
+  instructions: string;
+  chatCount?: number;
+  fileCount?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface Conversation {
   id: string;
   userId: string;
+  projectId?: string | null;
   title: string;
   modelEntryId: string;
   permissionPolicy: PermissionPolicy;
   thinkingLevel?: ThinkingLevel | null;
+  mcpServerIds?: string[] | null;
   acpSessionId?: string | null;
+  compactionSummary?: string | null;
+  compactedBeforeAt?: number | null;
+  compactedCount?: number;
+  lastCompactedAt?: number | null;
   containerName?: string | null;
   containerStatus: ContainerLifecycleStatus;
   endedAt?: number | null;
@@ -552,6 +678,34 @@ export interface Conversation {
   isRunning?: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+export type ContextSegmentKey =
+  | 'system'
+  | 'tools'
+  | 'messages'
+  | 'tool_outputs'
+  | 'compacted'
+  | 'harness';
+
+export interface ContextBreakdownSegment {
+  key: ContextSegmentKey;
+  label: string;
+  tokens: number;
+  percent: number;
+}
+
+export interface ConversationContextUsage {
+  usedTokens: number;
+  contextWindowTokens: number;
+  usedPercent: number;
+  thresholdPercent: number;
+  source: 'harness' | 'estimated';
+  compactedCount: number;
+  lastCompactedAt?: number | null;
+  canCompact: boolean;
+  isCompacting?: boolean;
+  segments: ContextBreakdownSegment[];
 }
 
 export interface SessionRuntimeState {
@@ -564,6 +718,7 @@ export interface SessionRuntimeState {
   modes?: AcpModeState | null;
   thinkingLevel?: ThinkingLevel | null;
   availableCommands?: AcpCommandInfo[];
+  contextUsage?: ConversationContextUsage | null;
   notice?: string | null;
   error?: string | null;
 }
@@ -585,6 +740,7 @@ export type WsClientMessage =
       type: 'send_prompt';
       conversationId: string;
       content: string;
+      attachments?: ChatAttachment[];
       modelEntryId: string;
       permissionPolicy?: PermissionPolicy;
       thinkingLevel?: ThinkingLevel;
@@ -659,6 +815,7 @@ export type WsServerMessage =
   | { type: 'queue_updated'; conversationId: string; queue: QueuedPromptItem[] }
   | { type: 'message_snapshot'; message: ChatMessage; replace?: boolean }
   | { type: 'forwards_updated'; conversationId: string; forwards: PortForward[] }
+  | { type: 'context_usage'; conversationId: string; usage: ConversationContextUsage }
   | {
       type: 'artifact_updated';
       conversationId: string;

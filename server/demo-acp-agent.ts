@@ -27,9 +27,18 @@ interface McpToolDef {
   inputSchema: Record<string, unknown>;
 }
 
+interface HarnessAttachment {
+  name: string;
+  mimeType: string;
+  category: string;
+  containerPath?: string;
+  base64Data: string;
+}
+
 interface HarnessMessage {
   role: 'user' | 'assistant' | 'tool';
   content: string;
+  attachments?: HarnessAttachment[];
   toolCallId?: string;
   toolName?: string;
   toolCalls?: Array<{ id: string; name: string; argumentsJson: string }>;
@@ -639,7 +648,30 @@ async function callModelRound(params: {
     const anthropicMessages: Array<Record<string, unknown>> = [];
     for (const m of history) {
       if (m.role === 'user') {
-        anthropicMessages.push({ role: 'user', content: m.content });
+        if (m.attachments && m.attachments.length > 0) {
+          const blocks: Array<Record<string, unknown>> = [];
+          for (const att of m.attachments) {
+            if (!att.base64Data) continue;
+            if (att.category === 'image') {
+              blocks.push({
+                type: 'image',
+                source: { type: 'base64', media_type: att.mimeType || 'image/png', data: att.base64Data },
+              });
+            } else if (att.category === 'doc' && att.mimeType === 'application/pdf') {
+              blocks.push({
+                type: 'document',
+                source: { type: 'base64', media_type: 'application/pdf', data: att.base64Data },
+              });
+            }
+          }
+          if (m.content) blocks.push({ type: 'text', text: m.content });
+          anthropicMessages.push({
+            role: 'user',
+            content: blocks.length > 0 ? blocks : m.content || '',
+          });
+        } else {
+          anthropicMessages.push({ role: 'user', content: m.content });
+        }
       } else if (m.role === 'assistant') {
         const contentBlocks: Array<Record<string, unknown>> = [];
         if (m.content) contentBlocks.push({ type: 'text', text: m.content });
@@ -731,7 +763,17 @@ async function callModelRound(params: {
     const contents: Array<Record<string, unknown>> = [];
     for (const m of history) {
       if (m.role === 'user') {
-        contents.push({ role: 'user', parts: [{ text: m.content }] });
+        const parts: Array<Record<string, unknown>> = [];
+        for (const att of m.attachments ?? []) {
+          if (!att.base64Data) continue;
+          if (att.category === 'image' || att.category === 'video' || att.mimeType === 'application/pdf') {
+            parts.push({ inlineData: { mimeType: att.mimeType, data: att.base64Data } });
+          }
+        }
+        if (m.content || parts.length === 0) {
+          parts.push({ text: m.content || 'Please examine the attached file(s).' });
+        }
+        contents.push({ role: 'user', parts });
       } else if (m.role === 'assistant') {
         const parts: Array<Record<string, unknown>> = [];
         if (m.content) parts.push({ text: m.content });
@@ -823,9 +865,37 @@ async function callModelRound(params: {
   if (systemPrompt) {
     openaiMessages.push({ role: 'system', content: systemPrompt });
   }
+  const isFilePartGateway =
+    base.includes('openrouter.ai') || base.includes('api.openai.com');
   for (const m of history) {
     if (m.role === 'user') {
-      openaiMessages.push({ role: 'user', content: m.content });
+      if (m.attachments && m.attachments.length > 0) {
+        const parts: Array<Record<string, unknown>> = [];
+        if (m.content) parts.push({ type: 'text', text: m.content });
+        for (const att of m.attachments) {
+          if (!att.base64Data) continue;
+          if (att.category === 'image') {
+            parts.push({
+              type: 'image_url',
+              image_url: { url: `data:${att.mimeType || 'image/png'};base64,${att.base64Data}` },
+            });
+          } else if (att.category === 'doc' && att.mimeType === 'application/pdf' && isFilePartGateway) {
+            parts.push({
+              type: 'file',
+              file: {
+                filename: att.name,
+                file_data: `data:application/pdf;base64,${att.base64Data}`,
+              },
+            });
+          }
+        }
+        openaiMessages.push({
+          role: 'user',
+          content: parts.length > 0 ? parts : m.content || '',
+        });
+      } else {
+        openaiMessages.push({ role: 'user', content: m.content });
+      }
     } else if (m.role === 'assistant') {
       openaiMessages.push({
         role: 'assistant',
@@ -1085,6 +1155,7 @@ const app = agent({ name: 'Ensemble Harness' })
               systemPrompt?: string;
               temperature?: number;
               rawUserPrompt?: string;
+              attachments?: HarnessAttachment[];
               history?: Array<{ role?: string; content?: string }>;
               agentTools?: AgentToolFlags;
             };
@@ -1122,7 +1193,14 @@ const app = agent({ name: 'Ensemble Harness' })
     if (gatewayUrl && !isBuiltInDemoModel) {
       const ctrl = new AbortController();
       session.abortController = ctrl;
-      session.history.push({ role: 'user', content: rawUserText });
+      const metaAttachments = Array.isArray(metaEnsemble?.attachments)
+        ? metaEnsemble.attachments.filter((a) => Boolean(a && a.base64Data))
+        : undefined;
+      session.history.push({
+        role: 'user',
+        content: rawUserText,
+        attachments: metaAttachments && metaAttachments.length > 0 ? metaAttachments : undefined,
+      });
 
       const hasArtifactTool = session.mcpTools.some((t) => t.name === 'present_artifact');
       const baseSystem = [

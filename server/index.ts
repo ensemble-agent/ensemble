@@ -1,11 +1,17 @@
 import { createServer } from 'node:http';
-import { readFileSync, existsSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { readFileSync, existsSync, statSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { ChatMessage, Conversation, WsClientMessage, WsServerMessage } from '../shared/types.js';
+import type {
+  ChatAttachment,
+  ChatMessage,
+  Conversation,
+  WsClientMessage,
+  WsServerMessage,
+} from '../shared/types.js';
 import {
   bulkDeleteModels,
   bulkUpdateModels,
@@ -22,34 +28,46 @@ import {
   deleteAgent,
   deleteAgentFile,
   deleteConversationArtifact,
+  deleteCustomPrompt,
   deleteMcpServer,
   deleteModelEntry,
   deletePortForward,
   deleteProvider,
   deleteProviderAccount,
+  deleteSkill,
   deleteUserConversation,
   deleteUserMcpCredential,
   deleteUserMessagesFrom,
+  deleteUserProject,
   findEmptyUserConversation,
   getAgentById,
   getConversationArtifact,
+  getConversationByContainerName,
   getConversationInternal,
+  getCustomPromptById,
   getMcpServer,
   getModelEntry,
   getPortForwardById,
   getProvider,
   getProviderAccount,
   getSiteSettings,
+  getSkillById,
   getUserByEmailOrUsername,
   getUserById,
   getUserConversation,
+  getUserProject,
   getUserWorkspaceDir,
+  installMarketplaceMcpServer,
+  isUserMcpInstalled,
   listAdminUsers,
+  listAdminPrompts,
+  listAdminSkills,
   listAllMcpServers,
   listAllModels,
   listAllPortForwards,
   listConversationArtifacts,
   listGlobalAgents,
+  listMarketplaceMcpServers,
   listProviderAccounts,
   listProviders,
   listUserConversations,
@@ -59,11 +77,16 @@ import {
   listUserModelsAndAgents,
   listUserOwnedAgents,
   listUserPortForwards,
+  listUserProjects,
+  listUserPrompts,
+  listUserSkills,
   resolveModelOrAgentForUser,
   saveAgentFile,
   saveMessage,
   setUserHiddenModelIds,
   setUserModelHidden,
+  setUserSkillEnabled,
+  uninstallMarketplaceMcpServer,
   updateConversation,
   updatePortForward,
   updateSiteSettings,
@@ -72,10 +95,13 @@ import {
   updateUserRole,
   upsertAgent,
   upsertConversationArtifact,
+  upsertCustomPrompt,
   upsertMcpServer,
   upsertModelEntry,
+  upsertProject,
   upsertProvider,
   upsertProviderAccount,
+  upsertSkill,
   upsertUserMcpCredential,
 } from './db.js';
 import {
@@ -90,7 +116,7 @@ import {
   verifyPassword,
   type AuthedRequest,
 } from './auth.js';
-import { AcpManager, isDockerAvailable } from './acp-manager.js';
+import { AcpManager, isDockerAvailable, mapContainerPathToHost, recordConversationContainerActivity } from './acp-manager.js';
 import {
   cancelApiTurn,
   getActiveApiTurnMessage,
@@ -105,25 +131,45 @@ import {
   completeMcpOAuthFlow,
   getMcpOAuthFlowForUser,
   handleCustomMcpHttp,
+  isSafeOutboundUrl,
+  isSafeUserMcpUrl,
   probeMcpServer,
   startMcpOAuthFlow,
 } from './custom-mcp.js';
 import {
+  classifyAttachmentCategory,
+  createProjectDirectory,
   createWorkspaceDirectory,
+  deleteProjectEntry,
   deleteWorkspaceEntry,
   detectMimeType,
+  isAttachmentCategoryAttachedToContext,
+  listProjectDirectory,
   listWorkspaceDirectory,
+  readProjectFileContent,
   readWorkspaceFileContent,
+  resolveProjectDownloadFile,
   resolveWorkspaceDownloadFile,
+  uploadConversationAttachment,
+  writeProjectTextFile,
+  writeProjectUploadedFile,
   writeWorkspaceTextFile,
   writeWorkspaceUploadedFile,
 } from './workspace-files.js';
+import { sanitizeAttachmentWorkspacePath } from './attachments.js';
 import { handleWorkspaceTerminalWs } from './workspace-terminal.js';
 import { recordExternalOrigin, setConversationOrigin } from './public-url.js';
 import { maybeGenerateConversationTitle } from './title-generator.js';
 import { closeAllSocketServers, handleGatewayExpress } from './secret-gateway.js';
 import { PromptQueueCoordinator, type QueuedPromptRequest } from './prompt-queue.js';
-import { scanConversationListeningPorts } from './port-scanner.js';
+import {
+  clearRuntimeContextUsage,
+  compactConversationContext,
+  computeConversationContextUsage,
+  maybeAutoCompactConversation,
+} from './context-manager.js';
+import { scanConversationListeningPorts, validatePortExposable } from './port-scanner.js';
+import { synthesizeSpeechWithSettings, transcribeAudioWithSettings } from './speech.js';
 import {
   getColoredRegistryIconSvg,
   installRegistryAgent,
@@ -226,6 +272,7 @@ function broadcastUser(userId: string, msg: WsServerMessage): void {
 }
 
 const acpManager = new AcpManager(broadcast, internalIpcApp, broadcastUser);
+acpManager.registerBusyChecker((conversationId) => isApiTurnRunning(conversationId));
 acpManager.startReaper();
 
 function isConversationRunning(conversationId: string): boolean {
@@ -304,7 +351,84 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     modelPickerSplitByProvider: settings.modelPickerSplitByProvider,
     customAgentsEnabled: settings.customAgentsEnabled,
     customMcpEnabled: settings.customMcpEnabled,
+    tasksEnabled: settings.tasksEnabled,
+    customPromptsEnabled: settings.customPromptsEnabled,
+    customSkillsEnabled: settings.customSkillsEnabled,
+    projectsEnabled: settings.projectsEnabled,
+    mcpMarketplaceEnabled: settings.mcpMarketplaceEnabled,
+    userCustomMcpEnabled: settings.userCustomMcpEnabled,
+    allowUserInternalMcpUrls: settings.allowUserInternalMcpUrls,
+    contextIndicatorEnabled: settings.contextIndicatorEnabled,
+    defaultContextWindowTokens: settings.defaultContextWindowTokens,
+    autoCompactEnabled: settings.autoCompactEnabled,
+    autoCompactThresholdPercent: settings.autoCompactThresholdPercent,
+    voiceInputEnabled: settings.voiceInputEnabled,
+    ttsEnabled: settings.ttsEnabled,
+    sttMode: settings.sttMode,
+    ttsMode: settings.ttsMode,
+    draftsEnabled: settings.draftsEnabled,
+    fileUploadsEnabled: settings.fileUploadsEnabled,
   });
+});
+
+// ---- Audio Speech-to-Text & Text-to-Speech ----
+app.post(
+  '/api/audio/transcribe',
+  requireAuth,
+  express.raw({ type: ['audio/*', 'application/octet-stream', 'video/webm'], limit: '26mb' }),
+  async (req: AuthedRequest, res) => {
+    try {
+      let audioBuffer: Buffer;
+      let mimeType =
+        (typeof req.query.mimeType === 'string' && req.query.mimeType) ||
+        (typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : 'audio/webm');
+      const filename = typeof req.query.filename === 'string' ? req.query.filename : undefined;
+
+      if (Buffer.isBuffer(req.body)) {
+        audioBuffer = req.body;
+      } else if (req.body && typeof req.body.audioBase64 === 'string') {
+        audioBuffer = Buffer.from(req.body.audioBase64, 'base64');
+        if (typeof req.body.mimeType === 'string') mimeType = req.body.mimeType;
+      } else {
+        res.status(400).json({ error: 'Audio payload is required' });
+        return;
+      }
+
+      if (audioBuffer.length === 0) {
+        res.status(400).json({ error: 'Recorded audio is empty' });
+        return;
+      }
+
+      const result = await transcribeAudioWithSettings({
+        audioBuffer,
+        mimeType,
+        filename,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Transcription failed',
+      });
+    }
+  }
+);
+
+app.post('/api/audio/speech', requireAuth, async (req: AuthedRequest, res) => {
+  const text = typeof req.body?.text === 'string' ? req.body.text : '';
+  if (!text.trim()) {
+    res.status(400).json({ error: 'text is required' });
+    return;
+  }
+  try {
+    const { audioBuffer, contentType } = await synthesizeSpeechWithSettings({ text });
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(audioBuffer);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Text-to-Speech failed',
+    });
+  }
 });
 
 app.post('/api/auth/register', authRateLimit, (req, res) => {
@@ -372,6 +496,23 @@ app.get('/api/models', requireAuth, (req: AuthedRequest, res) => {
   res.json({ models, hiddenIds });
 });
 
+app.get('/api/models/:id/commands', requireAuth, async (req: AuthedRequest, res) => {
+  const resolved = resolveModelOrAgentForUser(
+    String(req.params.id),
+    req.user!.id,
+    req.user!.role
+  );
+  if (!resolved) {
+    res.status(404).json({ error: 'Model not found' });
+    return;
+  }
+  const commands =
+    resolved.provider.cachedCommands && resolved.provider.cachedCommands.length > 0
+      ? resolved.provider.cachedCommands
+      : await acpManager.probeProviderCommands(resolved.provider.id);
+  res.json({ commands });
+});
+
 app.get('/api/user/hidden-models', requireAuth, (req: AuthedRequest, res) => {
   res.json({ hiddenIds: listUserHiddenModelIds(req.user!.id) });
 });
@@ -418,14 +559,39 @@ app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
     requestedModel = req.body.modelEntryId.trim();
   }
   const requestedPolicy = req.body?.permissionPolicy || 'ask';
+  let requestedProjectId: string | null = null;
+  if (typeof req.body?.projectId === 'string' && req.body.projectId.trim()) {
+    const project = getUserProject(req.body.projectId.trim(), req.user!.id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    requestedProjectId = project.id;
+  }
+
+  let nextMcpServerIds: string[] | null | undefined;
+  if (req.body?.mcpServerIds !== undefined) {
+    if (req.body.mcpServerIds === null) {
+      nextMcpServerIds = null;
+    } else if (Array.isArray(req.body.mcpServerIds)) {
+      nextMcpServerIds = Array.from(
+        new Set(
+          (req.body.mcpServerIds as unknown[])
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim())
+        )
+      );
+    }
+  }
 
   if (req.body?.reuseEmpty === true) {
-    const emptyExisting = findEmptyUserConversation(req.user!.id);
+    const emptyExisting = findEmptyUserConversation(req.user!.id, requestedProjectId);
     if (emptyExisting) {
       const synced =
         updateConversation(emptyExisting.id, req.user!.id, {
           modelEntryId: requestedModel,
           permissionPolicy: requestedPolicy,
+          projectId: requestedProjectId,
         }) || emptyExisting;
       res.json({ conversation: synced, reused: true });
       return;
@@ -436,9 +602,12 @@ app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
   const conv = createConversation({
     id,
     userId: req.user!.id,
+    projectId: requestedProjectId,
     title: typeof req.body?.title === 'string' ? req.body.title : 'New chat',
     modelEntryId: requestedModel,
     permissionPolicy: requestedPolicy,
+    thinkingLevel: typeof req.body?.thinkingLevel === 'string' ? req.body.thinkingLevel : null,
+    mcpServerIds: nextMcpServerIds ?? null,
   });
   res.json({ conversation: conv, reused: false });
 });
@@ -471,13 +640,85 @@ app.get('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
   const artifacts = listConversationArtifacts(conv.id, req.user!.id).map((a) =>
     refreshArtifactFromWorkspace(a, req.user!.id)
   );
+  const contextUsage = computeConversationContextUsage({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    userRole: req.user!.role,
+  });
   res.json({
     conversation: { ...conv, isRunning: isConversationRunning(conv.id) },
     messages,
     runtimeState,
     forwards,
     artifacts,
+    contextUsage,
   });
+});
+
+app.get('/api/context/preview', requireAuth, (req: AuthedRequest, res) => {
+  const modelEntryId =
+    typeof req.query.modelEntryId === 'string' ? req.query.modelEntryId : undefined;
+  const projectId =
+    typeof req.query.projectId === 'string' && req.query.projectId.trim()
+      ? req.query.projectId.trim()
+      : null;
+  const rawMcp =
+    typeof req.query.mcpServerIds === 'string' ? req.query.mcpServerIds.trim() : null;
+  const mcpServerIds =
+    rawMcp === '__default__' || rawMcp === null
+      ? undefined
+      : rawMcp === ''
+        ? []
+        : rawMcp.split(',').filter(Boolean);
+  const usage = computeConversationContextUsage({
+    userId: req.user!.id,
+    userRole: req.user!.role,
+    modelEntryId,
+    projectId,
+    mcpServerIds,
+  });
+  res.json({ usage });
+});
+
+app.get('/api/conversations/:id/context', requireAuth, (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const usage = computeConversationContextUsage({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    userRole: req.user!.role,
+  });
+  res.json({ usage });
+});
+
+app.post('/api/conversations/:id/compact', requireAuth, async (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  if (isConversationRunning(conv.id)) {
+    res.status(409).json({ error: 'Cannot compact context while a response is streaming.' });
+    return;
+  }
+  const result = await compactConversationContext({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    userRole: req.user!.role,
+    resetSession: (id, uid) => acpManager.resetConversationSession(id, uid),
+    broadcast,
+    force: true,
+  });
+  if (!result) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  res.json(result);
 });
 
 app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
@@ -495,19 +736,66 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
     }
     nextModelId = req.body.modelEntryId.trim();
   }
+  let nextProjectId: string | null | undefined;
+  if (req.body?.projectId !== undefined) {
+    if (req.body.projectId === null || req.body.projectId === '') {
+      nextProjectId = null;
+    } else if (typeof req.body.projectId === 'string') {
+      const project = getUserProject(req.body.projectId.trim(), req.user!.id);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      nextProjectId = project.id;
+    }
+  }
+  let nextMcpServerIds: string[] | null | undefined;
+  if (req.body?.mcpServerIds !== undefined) {
+    if (req.body.mcpServerIds === null) {
+      nextMcpServerIds = null;
+    } else if (Array.isArray(req.body.mcpServerIds)) {
+      nextMcpServerIds = Array.from(
+        new Set(
+          (req.body.mcpServerIds as unknown[])
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim())
+        )
+      );
+    }
+  }
+  const existingConv = nextMcpServerIds !== undefined ? getUserConversation(convId, req.user!.id) : null;
+  const mcpChanged =
+    Boolean(existingConv) &&
+    nextMcpServerIds !== undefined &&
+    JSON.stringify(existingConv?.mcpServerIds ?? null) !== JSON.stringify(nextMcpServerIds ?? null);
+
   const updated = updateConversation(convId, req.user!.id, {
+    projectId: nextProjectId,
     title: typeof req.body?.title === 'string' ? req.body.title : undefined,
     modelEntryId: nextModelId,
     permissionPolicy: req.body?.permissionPolicy,
     thinkingLevel:
       req.body?.thinkingLevel !== undefined ? req.body.thinkingLevel : undefined,
+    mcpServerIds: nextMcpServerIds,
+    ...(mcpChanged ? { acpSessionId: null } : {}),
     pinned: typeof req.body?.pinned === 'boolean' ? req.body.pinned : undefined,
   });
   if (!updated) {
     res.status(404).json({ error: 'Conversation not found' });
     return;
   }
-  broadcast(updated.id, { type: 'conversation_updated', conversation: updated });
+  if (mcpChanged) {
+    clearRuntimeContextUsage(convId);
+  }
+  if (updated) {
+    broadcast(updated.id, { type: 'conversation_updated', conversation: updated });
+    const usage = computeConversationContextUsage({
+      conversationId: updated.id,
+      userId: req.user!.id,
+      userRole: req.user!.role,
+    });
+    broadcast(updated.id, { type: 'context_usage', conversationId: updated.id, usage });
+  }
   res.json({ conversation: updated });
 });
 
@@ -556,7 +844,20 @@ app.post('/api/conversations/:id/truncate', requireAuth, async (req: AuthedReque
   promptQueue.clearConversation(conv.id);
   cancelApiTurn(conv.id);
   deleteUserMessagesFrom(conv.id, req.user!.id, createdAt);
+  if (conv.compactedBeforeAt && createdAt <= conv.compactedBeforeAt) {
+    updateConversation(conv.id, req.user!.id, {
+      compactionSummary: null,
+      compactedBeforeAt: null,
+    });
+  }
+  clearRuntimeContextUsage(conv.id);
   await acpManager.resetConversationSession(conv.id, req.user!.id);
+  const usage = computeConversationContextUsage({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    userRole: req.user!.role,
+  });
+  broadcast(conv.id, { type: 'context_usage', conversationId: conv.id, usage });
   res.json({ ok: true, messages: listUserMessages(conv.id, req.user!.id) });
 });
 
@@ -603,6 +904,14 @@ app.post('/api/conversations/:id/forwards', requireAuth, async (req: AuthedReque
   const port = Number(req.body?.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     res.status(400).json({ error: 'Valid port (1-65535) is required' });
+    return;
+  }
+
+  const portCheck = await validatePortExposable(conv.id, req.user!.id, port);
+  if (!portCheck.allowed) {
+    res.status(403).json({
+      error: portCheck.reason || `Port ${port} is an internal port and cannot be exposed.`,
+    });
     return;
   }
 
@@ -782,6 +1091,45 @@ app.post('/api/conversations/:id/files/mkdir', requireAuth, (req: AuthedRequest,
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create folder' });
   }
 });
+
+app.post(
+  '/api/conversations/:id/attachments',
+  requireAuth,
+  express.raw({ type: ['application/octet-stream', '*/*'], limit: '205mb' }),
+  (req: AuthedRequest, res) => {
+    const settings = getSiteSettings();
+    if (!settings.fileUploadsEnabled) {
+      res.status(403).json({ error: 'File uploads are disabled by administrator' });
+      return;
+    }
+    const conv = getUserConversation(String(req.params.id), req.user!.id);
+    if (!conv) {
+      res.status(404).json({ error: 'Conversation not found' });
+      return;
+    }
+    const filename = typeof req.query.filename === 'string' ? req.query.filename : '';
+    const mimeType = typeof req.query.mimeType === 'string' ? req.query.mimeType : '';
+    const payload = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!filename.trim()) {
+      res.status(400).json({ error: 'filename query parameter is required' });
+      return;
+    }
+    try {
+      const attachment = uploadConversationAttachment({
+        userId: req.user!.id,
+        conversationId: conv.id,
+        filename,
+        mimeType,
+        data: payload,
+        maxBytes: settings.maxUploadSizeMb * 1024 * 1024,
+      });
+      recordConversationContainerActivity(conv.id);
+      res.status(201).json({ attachment });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Attachment upload failed' });
+    }
+  }
+);
 
 app.post(
   '/api/conversations/:id/files/upload',
@@ -1057,18 +1405,500 @@ app.delete('/api/agents/:id/files/:fileId', requireAuth, (req: AuthedRequest, re
   res.json({ ok: deleteAgentFile(String(req.params.fileId), existing.id) });
 });
 
-// ---- User Custom MCP Servers, Credentials & OAuth ----
+// ---- User Custom Prompts (personal to req.user.id + optionally server-wide admin prompts) ----
+app.get('/api/prompts', requireAuth, (req: AuthedRequest, res) => {
+  res.json({
+    prompts: listUserPrompts(req.user!.id, req.user!.role),
+    customPromptsEnabled: getSiteSettings().customPromptsEnabled,
+  });
+});
+
+app.post('/api/prompts', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().customPromptsEnabled && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Custom prompts are disabled by administrator.' });
+    return;
+  }
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const content = typeof body.content === 'string' ? body.content : '';
+  if (!name || !content.trim()) {
+    res.status(400).json({ error: 'name and content are required' });
+    return;
+  }
+  if (typeof body.id === 'string' && body.id.trim()) {
+    const existing = getCustomPromptById(body.id.trim());
+    if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+      res.status(404).json({ error: 'Prompt not found' });
+      return;
+    }
+  }
+  const prompt = upsertCustomPrompt({
+    id: typeof body.id === 'string' ? body.id : undefined,
+    ownerUserId: req.user!.id,
+    isGlobal: false,
+    accessScope: 'all',
+    name,
+    slug: typeof body.slug === 'string' ? body.slug : undefined,
+    description: typeof body.description === 'string' ? body.description : '',
+    content,
+    enabled: body.enabled !== false,
+  });
+  res.json({ prompt });
+});
+
+app.delete('/api/prompts/:id', requireAuth, (req: AuthedRequest, res) => {
+  const existing = getCustomPromptById(String(req.params.id));
+  if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+    res.status(404).json({ error: 'Prompt not found' });
+    return;
+  }
+  res.json({ ok: deleteCustomPrompt(existing.id) });
+});
+
+// ---- User Skills (personal to req.user.id + optionally server-wide admin skills) ----
+app.get('/api/skills', requireAuth, (req: AuthedRequest, res) => {
+  res.json({
+    skills: listUserSkills(req.user!.id, req.user!.role),
+    customSkillsEnabled: getSiteSettings().customSkillsEnabled,
+  });
+});
+
+app.post('/api/skills', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().customSkillsEnabled && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Custom skills are disabled by administrator.' });
+    return;
+  }
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const instructions = typeof body.instructions === 'string' ? body.instructions : '';
+  if (!name || !instructions.trim()) {
+    res.status(400).json({ error: 'name and instructions are required' });
+    return;
+  }
+  if (typeof body.id === 'string' && body.id.trim()) {
+    const existing = getSkillById(body.id.trim());
+    if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+      res.status(404).json({ error: 'Skill not found' });
+      return;
+    }
+  }
+  const skill = upsertSkill({
+    id: typeof body.id === 'string' ? body.id : undefined,
+    ownerUserId: req.user!.id,
+    isGlobal: false,
+    accessScope: 'all',
+    name,
+    slug: typeof body.slug === 'string' ? body.slug : undefined,
+    description: typeof body.description === 'string' ? body.description : '',
+    instructions,
+    enabled: body.enabled !== false,
+  });
+  res.json({ skill });
+});
+
+app.put('/api/skills/:id/toggle', requireAuth, (req: AuthedRequest, res) => {
+  const skill = getSkillById(String(req.params.id));
+  if (
+    !skill ||
+    (!skill.isGlobal && skill.ownerUserId !== req.user!.id) ||
+    (skill.isGlobal && (!skill.enabled || skill.accessScope === 'hidden' || (skill.accessScope === 'admin_only' && req.user!.role !== 'admin')))
+  ) {
+    res.status(404).json({ error: 'Skill not found' });
+    return;
+  }
+  setUserSkillEnabled(req.user!.id, skill.id, Boolean(req.body?.enabled));
+  res.json({ ok: true, skills: listUserSkills(req.user!.id, req.user!.role) });
+});
+
+app.delete('/api/skills/:id', requireAuth, (req: AuthedRequest, res) => {
+  const existing = getSkillById(String(req.params.id));
+  if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+    res.status(404).json({ error: 'Skill not found' });
+    return;
+  }
+  res.json({ ok: deleteSkill(existing.id) });
+});
+
+// ---- User Projects / Folders (strictly scoped by req.user.id) ----
+app.get('/api/projects', requireAuth, (req: AuthedRequest, res) => {
+  res.json({
+    projects: listUserProjects(req.user!.id),
+    projectsEnabled: getSiteSettings().projectsEnabled,
+  });
+});
+
+app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().projectsEnabled && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Projects are disabled by administrator.' });
+    return;
+  }
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!name) {
+    res.status(400).json({ error: 'name is required' });
+    return;
+  }
+  try {
+    const project = upsertProject({
+      id: typeof body.id === 'string' ? body.id : undefined,
+      userId: req.user!.id,
+      name,
+      description: typeof body.description === 'string' ? body.description : '',
+      instructions: typeof body.instructions === 'string' ? body.instructions : '',
+    });
+    res.json({ project });
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Project not found' });
+  }
+});
+
+app.delete('/api/projects/:id', requireAuth, (req: AuthedRequest, res) => {
+  const deleteChats = req.query.deleteChats === '1';
+  const ok = deleteUserProject(String(req.params.id), req.user!.id, deleteChats);
+  if (!ok) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  try {
+    const dirPath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json(listProjectDirectory(req.user!.id, project.id, dirPath));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to list files' });
+  }
+});
+
+app.get('/api/projects/:id/files/content', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json(readProjectFileContent(req.user!.id, project.id, filePath));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to read file' });
+  }
+});
+
+app.get('/api/projects/:id/files/download', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    const info = resolveProjectDownloadFile(req.user!.id, project.id, filePath);
+    const wantsInline = req.query.inline === '1';
+    const safeInlineMime = info.mimeType.startsWith('image/') && !info.mimeType.includes('svg');
+    res.setHeader('Content-Type', info.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', 'sandbox');
+    if (wantsInline && safeInlineMime) {
+      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(info.name)}"`);
+    } else {
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(info.name)}"`);
+    }
+    res.sendFile(info.hostPath);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to download file' });
+  }
+});
+
+app.put('/api/projects/:id/files/content', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const filePath = typeof req.body?.path === 'string' ? req.body.path : '';
+  const content = typeof req.body?.content === 'string' ? req.body.content : null;
+  if (!filePath || content === null) {
+    res.status(400).json({ error: 'path and string content are required' });
+    return;
+  }
+  try {
+    const entry = writeProjectTextFile(req.user!.id, project.id, filePath, content);
+    res.json({ entry });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save file' });
+  }
+});
+
+app.post('/api/projects/:id/files/mkdir', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const dirPath = typeof req.body?.path === 'string' ? req.body.path : '';
+  try {
+    const entry = createProjectDirectory(req.user!.id, project.id, dirPath);
+    res.json({ entry });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create folder' });
+  }
+});
+
+app.post(
+  '/api/projects/:id/files/upload',
+  requireAuth,
+  express.raw({ type: ['application/octet-stream', '*/*'], limit: '205mb' }),
+  (req: AuthedRequest, res) => {
+    const settings = getSiteSettings();
+    const project = getUserProject(String(req.params.id), req.user!.id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    const targetDir = typeof req.query.dir === 'string' ? req.query.dir : '';
+    const filename = typeof req.query.filename === 'string' ? req.query.filename : '';
+    const payload = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    try {
+      const entry = writeProjectUploadedFile(
+        req.user!.id,
+        project.id,
+        targetDir,
+        filename,
+        payload,
+        settings.maxUploadSizeMb * 1024 * 1024
+      );
+      res.json({ entry });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed' });
+    }
+  }
+);
+
+app.delete('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json(deleteProjectEntry(req.user!.id, project.id, filePath));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete entry' });
+  }
+});
+
+// ---- User Custom MCP Servers, Marketplace, Credentials & OAuth ----
 app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
+  const settings = getSiteSettings();
   res.json({
     servers: listUserMcpServers(req.user!.id, req.user!.role),
-    customMcpEnabled: getSiteSettings().customMcpEnabled,
+    marketplace: listMarketplaceMcpServers(req.user!.id, req.user!.role),
+    customMcpEnabled: settings.customMcpEnabled,
+    mcpMarketplaceEnabled: settings.mcpMarketplaceEnabled,
+    userCustomMcpEnabled: settings.userCustomMcpEnabled,
+    allowUserInternalMcpUrls: settings.allowUserInternalMcpUrls,
+    contextIndicatorEnabled: settings.contextIndicatorEnabled,
+    defaultContextWindowTokens: settings.defaultContextWindowTokens,
+    autoCompactEnabled: settings.autoCompactEnabled,
+    autoCompactThresholdPercent: settings.autoCompactThresholdPercent,
+    voiceInputEnabled: settings.voiceInputEnabled,
+    ttsEnabled: settings.ttsEnabled,
+    sttMode: settings.sttMode,
+    ttsMode: settings.ttsMode,
+    draftsEnabled: settings.draftsEnabled,
+    fileUploadsEnabled: settings.fileUploadsEnabled,
+  });
+});
+
+// ---- Audio Speech-to-Text & Text-to-Speech ----
+app.post(
+  '/api/audio/transcribe',
+  requireAuth,
+  express.raw({ type: ['audio/*', 'application/octet-stream', 'video/webm'], limit: '26mb' }),
+  async (req: AuthedRequest, res) => {
+    try {
+      let audioBuffer: Buffer;
+      let mimeType =
+        (typeof req.query.mimeType === 'string' && req.query.mimeType) ||
+        (typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : 'audio/webm');
+      const filename = typeof req.query.filename === 'string' ? req.query.filename : undefined;
+
+      if (Buffer.isBuffer(req.body)) {
+        audioBuffer = req.body;
+      } else if (req.body && typeof req.body.audioBase64 === 'string') {
+        audioBuffer = Buffer.from(req.body.audioBase64, 'base64');
+        if (typeof req.body.mimeType === 'string') mimeType = req.body.mimeType;
+      } else {
+        res.status(400).json({ error: 'Audio payload is required' });
+        return;
+      }
+
+      if (audioBuffer.length === 0) {
+        res.status(400).json({ error: 'Recorded audio is empty' });
+        return;
+      }
+
+      const result = await transcribeAudioWithSettings({
+        audioBuffer,
+        mimeType,
+        filename,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Transcription failed',
+      });
+    }
+  }
+);
+
+app.post('/api/audio/speech', requireAuth, async (req: AuthedRequest, res) => {
+  const text = typeof req.body?.text === 'string' ? req.body.text : '';
+  if (!text.trim()) {
+    res.status(400).json({ error: 'text is required' });
+    return;
+  }
+  try {
+    const { audioBuffer, contentType } = await synthesizeSpeechWithSettings({ text });
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(audioBuffer);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Text-to-Speech failed',
+    });
+  }
+});
+
+app.post('/api/mcp/marketplace/:id/install', requireAuth, (req: AuthedRequest, res) => {
+  const settings = getSiteSettings();
+  if (!settings.customMcpEnabled || !settings.mcpMarketplaceEnabled) {
+    res.status(403).json({ error: 'MCP Marketplace is disabled by administrator.' });
+    return;
+  }
+  const serverId = String(req.params.id);
+  const server = getMcpServer(serverId, false);
+  if (
+    !server ||
+    server.ownerUserId ||
+    server.publishedToMarketplace === false ||
+    !canUserAccessMcpServer(req.user!.role, server, req.user!.id)
+  ) {
+    res.status(404).json({ error: 'Marketplace MCP server not found' });
+    return;
+  }
+  installMarketplaceMcpServer(req.user!.id, server.id);
+  res.json({
+    ok: true,
+    servers: listUserMcpServers(req.user!.id, req.user!.role),
+    marketplace: listMarketplaceMcpServers(req.user!.id, req.user!.role),
+  });
+});
+
+app.delete('/api/mcp/marketplace/:id/install', requireAuth, (req: AuthedRequest, res) => {
+  const serverId = String(req.params.id);
+  uninstallMarketplaceMcpServer(req.user!.id, serverId);
+  res.json({
+    ok: true,
+    servers: listUserMcpServers(req.user!.id, req.user!.role),
+    marketplace: listMarketplaceMcpServers(req.user!.id, req.user!.role),
+  });
+});
+
+app.post('/api/mcp/personal', requireAuth, (req: AuthedRequest, res) => {
+  const settings = getSiteSettings();
+  if ((!settings.customMcpEnabled || !settings.userCustomMcpEnabled) && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Personal MCP servers are disabled by administrator.' });
+    return;
+  }
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const url = typeof body.url === 'string' ? body.url.trim() : '';
+  const transport = body.transport === 'sse' ? 'sse' : 'http';
+  if (!name || !url) {
+    res.status(400).json({ error: 'name and remote HTTP/SSE url are required' });
+    return;
+  }
+  const allowInternal = req.user!.role === 'admin' || settings.allowUserInternalMcpUrls;
+  const urlValid = allowInternal ? isSafeOutboundUrl(url) : isSafeUserMcpUrl(url);
+  if (!urlValid) {
+    res.status(400).json({
+      error: allowInternal
+        ? 'URL must be a valid http:// or https:// MCP endpoint (cloud metadata and self-loopback ports are blocked).'
+        : 'URL must be a public http:// or https:// endpoint (localhost and private LAN addresses are blocked unless enabled by an administrator).',
+    });
+    return;
+  }
+  if (typeof body.id === 'string' && body.id.trim()) {
+    const existing = getMcpServer(body.id.trim(), false);
+    if (!existing || existing.ownerUserId !== req.user!.id) {
+      res.status(404).json({ error: 'Personal MCP server not found' });
+      return;
+    }
+  }
+  const bearerToken = typeof body.bearerToken === 'string' ? body.bearerToken.trim() : '';
+  const hasBearer = bearerToken.length > 0;
+  const server = upsertMcpServer({
+    id: typeof body.id === 'string' ? body.id : undefined,
+    ownerUserId: req.user!.id,
+    publishedToMarketplace: false,
+    name,
+    description: typeof body.description === 'string' ? body.description.trim() : '',
+    transport,
+    url,
+    headers:
+      body.headers && typeof body.headers === 'object' ? (body.headers as Record<string, string>) : {},
+    authMode: hasBearer ? 'pre_authenticated' : 'none',
+    sharedSecret: hasBearer ? { bearerToken } : body.clearSecret ? null : undefined,
+    accessScope: 'all',
+    enabled: body.enabled !== false,
+    defaultEnabled: true,
+  });
+  res.json({
+    server,
+    servers: listUserMcpServers(req.user!.id, req.user!.role),
+  });
+});
+
+app.post('/api/mcp/personal/:id/test', requireAuth, async (req: AuthedRequest, res) => {
+  const existing = getMcpServer(String(req.params.id), false);
+  if (!existing || existing.ownerUserId !== req.user!.id) {
+    res.status(404).json({ error: 'Personal MCP server not found' });
+    return;
+  }
+  const result = await probeMcpServer(existing.id, req.user!.id);
+  res.json({
+    ...result,
+    servers: listUserMcpServers(req.user!.id, req.user!.role),
+  });
+});
+
+app.delete('/api/mcp/personal/:id', requireAuth, (req: AuthedRequest, res) => {
+  const existing = getMcpServer(String(req.params.id), false);
+  if (!existing || existing.ownerUserId !== req.user!.id) {
+    res.status(404).json({ error: 'Personal MCP server not found' });
+    return;
+  }
+  res.json({
+    ok: deleteMcpServer(existing.id),
+    servers: listUserMcpServers(req.user!.id, req.user!.role),
   });
 });
 
 app.put('/api/mcp/servers/:id/toggle', requireAuth, (req: AuthedRequest, res) => {
   const serverId = String(req.params.id);
   const server = getMcpServer(serverId, false);
-  if (!canUserAccessMcpServer(req.user!.role, server)) {
+  if (
+    !canUserAccessMcpServer(req.user!.role, server, req.user!.id) ||
+    (!server!.ownerUserId && !isUserMcpInstalled(req.user!.id, server!.id))
+  ) {
     res.status(404).json({ error: 'MCP server not found' });
     return;
   }
@@ -1084,7 +1914,10 @@ app.put('/api/mcp/servers/:id/toggle', requireAuth, (req: AuthedRequest, res) =>
 app.post('/api/mcp/servers/:id/credentials', requireAuth, (req: AuthedRequest, res) => {
   const serverId = String(req.params.id);
   const server = getMcpServer(serverId, false);
-  if (!canUserAccessMcpServer(req.user!.role, server)) {
+  if (
+    !canUserAccessMcpServer(req.user!.role, server, req.user!.id) ||
+    (!server!.ownerUserId && !isUserMcpInstalled(req.user!.id, server!.id))
+  ) {
     res.status(404).json({ error: 'MCP server not found' });
     return;
   }
@@ -1510,6 +2343,7 @@ app.patch('/api/admin/models/bulk', requireAuth, requireAdmin, (req, res) => {
     accountId: patch.accountId,
     thinkingLevels: patch.thinkingLevels,
     defaultThinkingLevel: patch.defaultThinkingLevel,
+    contextWindowTokens: patch.contextWindowTokens,
   });
   res.json({ models: updated });
 });
@@ -1539,7 +2373,14 @@ app.get('/api/admin/containers', requireAuth, requireAdmin, (_req, res) => {
 });
 
 app.post('/api/admin/containers/:name/stop', requireAuth, requireAdmin, async (req, res) => {
-  const ok = await acpManager.stopContainerByName(String(req.params.name));
+  const containerName = String(req.params.name);
+  const conv = getConversationByContainerName(containerName);
+  if (conv) {
+    await acpManager.endChatSession(conv.id, conv.userId);
+    res.json({ ok: true });
+    return;
+  }
+  const ok = await acpManager.stopContainerByName(containerName);
   res.json({ ok });
 });
 
@@ -1723,34 +2564,67 @@ app.post('/api/admin/mcp/servers', requireAuth, requireAdmin, (req, res) => {
     res.status(400).json({ error: 'name is required' });
     return;
   }
-  const server = upsertMcpServer(body);
+  const transport = body.transport === 'sse' || body.transport === 'stdio' ? body.transport : 'http';
+  if (transport !== 'stdio') {
+    const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+    if (!rawUrl || !isSafeOutboundUrl(rawUrl)) {
+      res.status(400).json({
+        error: 'A valid http:// or https:// URL is required for HTTP/SSE MCP servers.',
+      });
+      return;
+    }
+  }
+  const server = upsertMcpServer({
+    ...body,
+    transport,
+    ownerUserId: null,
+  });
   res.json({ server });
 });
 
 app.put('/api/admin/mcp/servers/:id', requireAuth, requireAdmin, (req, res) => {
   const id = String(req.params.id);
   const existing = getMcpServer(id, false);
-  if (!existing) {
+  if (!existing || existing.ownerUserId) {
     res.status(404).json({ error: 'MCP server not found' });
     return;
+  }
+  const nextTransport =
+    req.body?.transport === 'sse' || req.body?.transport === 'stdio' || req.body?.transport === 'http'
+      ? req.body.transport
+      : existing.transport;
+  if (nextTransport !== 'stdio') {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : existing.url ?? '';
+    if (!rawUrl || !isSafeOutboundUrl(rawUrl)) {
+      res.status(400).json({
+        error: 'A valid http:// or https:// URL is required for HTTP/SSE MCP servers.',
+      });
+      return;
+    }
   }
   const server = upsertMcpServer({
     ...existing,
     ...req.body,
     id,
+    ownerUserId: null,
     name: req.body?.name ?? existing.name,
   });
   res.json({ server });
 });
 
 app.delete('/api/admin/mcp/servers/:id', requireAuth, requireAdmin, (req, res) => {
-  res.json({ ok: deleteMcpServer(String(req.params.id)) });
+  const existing = getMcpServer(String(req.params.id), false);
+  if (!existing || existing.ownerUserId) {
+    res.status(404).json({ error: 'MCP server not found' });
+    return;
+  }
+  res.json({ ok: deleteMcpServer(existing.id) });
 });
 
 app.post('/api/admin/mcp/servers/:id/test', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
   const id = String(req.params.id);
   const existing = getMcpServer(id, false);
-  if (!existing) {
+  if (!existing || existing.ownerUserId) {
     res.status(404).json({ error: 'MCP server not found' });
     return;
   }
@@ -1845,6 +2719,92 @@ app.delete('/api/admin/agents/:id', requireAuth, requireAdmin, (req, res) => {
   res.json({ ok: deleteAgent(existing.id) });
 });
 
+// ---- Admin Custom Prompts ----
+app.get('/api/admin/prompts', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  res.json({ prompts: listAdminPrompts(req.user!.id) });
+});
+
+app.post('/api/admin/prompts', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const content = typeof body.content === 'string' ? body.content : '';
+  if (!name || !content.trim()) {
+    res.status(400).json({ error: 'name and content are required' });
+    return;
+  }
+  if (typeof body.id === 'string' && body.id.trim()) {
+    const existing = getCustomPromptById(body.id.trim());
+    if (!existing || (!existing.isGlobal && existing.ownerUserId !== req.user!.id)) {
+      res.status(404).json({ error: 'Prompt not found' });
+      return;
+    }
+  }
+  const prompt = upsertCustomPrompt({
+    id: typeof body.id === 'string' ? body.id : undefined,
+    ownerUserId: req.user!.id,
+    isGlobal: Boolean(body.isGlobal),
+    accessScope: body.accessScope,
+    name,
+    slug: typeof body.slug === 'string' ? body.slug : undefined,
+    description: typeof body.description === 'string' ? body.description : '',
+    content,
+    enabled: body.enabled !== false,
+  });
+  res.json({ prompt });
+});
+
+app.delete('/api/admin/prompts/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const existing = getCustomPromptById(String(req.params.id));
+  if (!existing || (!existing.isGlobal && existing.ownerUserId !== req.user!.id)) {
+    res.status(404).json({ error: 'Prompt not found' });
+    return;
+  }
+  res.json({ ok: deleteCustomPrompt(existing.id) });
+});
+
+// ---- Admin Skills ----
+app.get('/api/admin/skills', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  res.json({ skills: listAdminSkills(req.user!.id) });
+});
+
+app.post('/api/admin/skills', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const instructions = typeof body.instructions === 'string' ? body.instructions : '';
+  if (!name || !instructions.trim()) {
+    res.status(400).json({ error: 'name and instructions are required' });
+    return;
+  }
+  if (typeof body.id === 'string' && body.id.trim()) {
+    const existing = getSkillById(body.id.trim());
+    if (!existing || (!existing.isGlobal && existing.ownerUserId !== req.user!.id)) {
+      res.status(404).json({ error: 'Skill not found' });
+      return;
+    }
+  }
+  const skill = upsertSkill({
+    id: typeof body.id === 'string' ? body.id : undefined,
+    ownerUserId: req.user!.id,
+    isGlobal: Boolean(body.isGlobal),
+    accessScope: body.accessScope,
+    name,
+    slug: typeof body.slug === 'string' ? body.slug : undefined,
+    description: typeof body.description === 'string' ? body.description : '',
+    instructions,
+    enabled: body.enabled !== false,
+  });
+  res.json({ skill });
+});
+
+app.delete('/api/admin/skills/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const existing = getSkillById(String(req.params.id));
+  if (!existing || (!existing.isGlobal && existing.ownerUserId !== req.user!.id)) {
+    res.status(404).json({ error: 'Skill not found' });
+    return;
+  }
+  res.json({ ok: deleteSkill(existing.id) });
+});
+
 app.post(
   '/api/admin/agents/:id/files',
   requireAuth,
@@ -1884,6 +2844,295 @@ app.delete('/api/admin/agents/:id/files/:fileId', requireAuth, requireAdmin, (re
     return;
   }
   res.json({ ok: deleteAgentFile(String(req.params.fileId), existing.id) });
+});
+
+// ---- User Custom Prompts (personal to req.user.id + optionally server-wide admin prompts) ----
+app.get('/api/prompts', requireAuth, (req: AuthedRequest, res) => {
+  res.json({
+    prompts: listUserPrompts(req.user!.id, req.user!.role),
+    customPromptsEnabled: getSiteSettings().customPromptsEnabled,
+  });
+});
+
+app.post('/api/prompts', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().customPromptsEnabled && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Custom prompts are disabled by administrator.' });
+    return;
+  }
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const content = typeof body.content === 'string' ? body.content : '';
+  if (!name || !content.trim()) {
+    res.status(400).json({ error: 'name and content are required' });
+    return;
+  }
+  if (typeof body.id === 'string' && body.id.trim()) {
+    const existing = getCustomPromptById(body.id.trim());
+    if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+      res.status(404).json({ error: 'Prompt not found' });
+      return;
+    }
+  }
+  const prompt = upsertCustomPrompt({
+    id: typeof body.id === 'string' ? body.id : undefined,
+    ownerUserId: req.user!.id,
+    isGlobal: false,
+    accessScope: 'all',
+    name,
+    slug: typeof body.slug === 'string' ? body.slug : undefined,
+    description: typeof body.description === 'string' ? body.description : '',
+    content,
+    enabled: body.enabled !== false,
+  });
+  res.json({ prompt });
+});
+
+app.delete('/api/prompts/:id', requireAuth, (req: AuthedRequest, res) => {
+  const existing = getCustomPromptById(String(req.params.id));
+  if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+    res.status(404).json({ error: 'Prompt not found' });
+    return;
+  }
+  res.json({ ok: deleteCustomPrompt(existing.id) });
+});
+
+// ---- User Skills (personal to req.user.id + optionally server-wide admin skills) ----
+app.get('/api/skills', requireAuth, (req: AuthedRequest, res) => {
+  res.json({
+    skills: listUserSkills(req.user!.id, req.user!.role),
+    customSkillsEnabled: getSiteSettings().customSkillsEnabled,
+  });
+});
+
+app.post('/api/skills', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().customSkillsEnabled && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Custom skills are disabled by administrator.' });
+    return;
+  }
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const instructions = typeof body.instructions === 'string' ? body.instructions : '';
+  if (!name || !instructions.trim()) {
+    res.status(400).json({ error: 'name and instructions are required' });
+    return;
+  }
+  if (typeof body.id === 'string' && body.id.trim()) {
+    const existing = getSkillById(body.id.trim());
+    if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+      res.status(404).json({ error: 'Skill not found' });
+      return;
+    }
+  }
+  const skill = upsertSkill({
+    id: typeof body.id === 'string' ? body.id : undefined,
+    ownerUserId: req.user!.id,
+    isGlobal: false,
+    accessScope: 'all',
+    name,
+    slug: typeof body.slug === 'string' ? body.slug : undefined,
+    description: typeof body.description === 'string' ? body.description : '',
+    instructions,
+    enabled: body.enabled !== false,
+  });
+  res.json({ skill });
+});
+
+app.put('/api/skills/:id/toggle', requireAuth, (req: AuthedRequest, res) => {
+  const skill = getSkillById(String(req.params.id));
+  if (
+    !skill ||
+    (!skill.isGlobal && skill.ownerUserId !== req.user!.id) ||
+    (skill.isGlobal && (!skill.enabled || skill.accessScope === 'hidden' || (skill.accessScope === 'admin_only' && req.user!.role !== 'admin')))
+  ) {
+    res.status(404).json({ error: 'Skill not found' });
+    return;
+  }
+  setUserSkillEnabled(req.user!.id, skill.id, Boolean(req.body?.enabled));
+  res.json({ ok: true, skills: listUserSkills(req.user!.id, req.user!.role) });
+});
+
+app.delete('/api/skills/:id', requireAuth, (req: AuthedRequest, res) => {
+  const existing = getSkillById(String(req.params.id));
+  if (!existing || existing.isGlobal || existing.ownerUserId !== req.user!.id) {
+    res.status(404).json({ error: 'Skill not found' });
+    return;
+  }
+  res.json({ ok: deleteSkill(existing.id) });
+});
+
+// ---- User Projects / Folders (strictly scoped by req.user.id) ----
+app.get('/api/projects', requireAuth, (req: AuthedRequest, res) => {
+  res.json({
+    projects: listUserProjects(req.user!.id),
+    projectsEnabled: getSiteSettings().projectsEnabled,
+  });
+});
+
+app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().projectsEnabled && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Projects are disabled by administrator.' });
+    return;
+  }
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!name) {
+    res.status(400).json({ error: 'name is required' });
+    return;
+  }
+  try {
+    const project = upsertProject({
+      id: typeof body.id === 'string' ? body.id : undefined,
+      userId: req.user!.id,
+      name,
+      description: typeof body.description === 'string' ? body.description : '',
+      instructions: typeof body.instructions === 'string' ? body.instructions : '',
+    });
+    res.json({ project });
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Project not found' });
+  }
+});
+
+app.delete('/api/projects/:id', requireAuth, (req: AuthedRequest, res) => {
+  const deleteChats = req.query.deleteChats === '1';
+  const ok = deleteUserProject(String(req.params.id), req.user!.id, deleteChats);
+  if (!ok) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  try {
+    const dirPath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json(listProjectDirectory(req.user!.id, project.id, dirPath));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to list files' });
+  }
+});
+
+app.get('/api/projects/:id/files/content', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json(readProjectFileContent(req.user!.id, project.id, filePath));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to read file' });
+  }
+});
+
+app.get('/api/projects/:id/files/download', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    const info = resolveProjectDownloadFile(req.user!.id, project.id, filePath);
+    const wantsInline = req.query.inline === '1';
+    const safeInlineMime = info.mimeType.startsWith('image/') && !info.mimeType.includes('svg');
+    res.setHeader('Content-Type', info.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', 'sandbox');
+    if (wantsInline && safeInlineMime) {
+      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(info.name)}"`);
+    } else {
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(info.name)}"`);
+    }
+    res.sendFile(info.hostPath);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to download file' });
+  }
+});
+
+app.put('/api/projects/:id/files/content', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const filePath = typeof req.body?.path === 'string' ? req.body.path : '';
+  const content = typeof req.body?.content === 'string' ? req.body.content : null;
+  if (!filePath || content === null) {
+    res.status(400).json({ error: 'path and string content are required' });
+    return;
+  }
+  try {
+    const entry = writeProjectTextFile(req.user!.id, project.id, filePath, content);
+    res.json({ entry });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save file' });
+  }
+});
+
+app.post('/api/projects/:id/files/mkdir', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const dirPath = typeof req.body?.path === 'string' ? req.body.path : '';
+  try {
+    const entry = createProjectDirectory(req.user!.id, project.id, dirPath);
+    res.json({ entry });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create folder' });
+  }
+});
+
+app.post(
+  '/api/projects/:id/files/upload',
+  requireAuth,
+  express.raw({ type: ['application/octet-stream', '*/*'], limit: '205mb' }),
+  (req: AuthedRequest, res) => {
+    const settings = getSiteSettings();
+    const project = getUserProject(String(req.params.id), req.user!.id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    const targetDir = typeof req.query.dir === 'string' ? req.query.dir : '';
+    const filename = typeof req.query.filename === 'string' ? req.query.filename : '';
+    const payload = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    try {
+      const entry = writeProjectUploadedFile(
+        req.user!.id,
+        project.id,
+        targetDir,
+        filename,
+        payload,
+        settings.maxUploadSizeMb * 1024 * 1024
+      );
+      res.json({ entry });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed' });
+    }
+  }
+);
+
+app.delete('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
+  const project = getUserProject(String(req.params.id), req.user!.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  try {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json(deleteProjectEntry(req.user!.id, project.id, filePath));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete entry' });
+  }
 });
 
 // ---- Built-in Scoped Ensemble MCP Endpoint (HTTP Streamable JSON-RPC) ----
@@ -1985,6 +3234,61 @@ server.on('upgrade', (req, socket, head) => {
   socket.destroy();
 });
 
+function sanitizeSubmittedAttachments(
+  userId: string,
+  conversationId: string,
+  rawAttachments: unknown
+): ChatAttachment[] | undefined {
+  if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) return undefined;
+  const settings = getSiteSettings();
+  if (!settings.fileUploadsEnabled) return undefined;
+
+  const workspaceHostDir = getUserWorkspaceDir(userId, conversationId);
+  const sanitized: ChatAttachment[] = [];
+  for (const raw of rawAttachments.slice(0, 20)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Record<string, unknown>;
+    if (typeof item.workspacePath !== 'string') continue;
+    let relPath: string;
+    try {
+      relPath = sanitizeAttachmentWorkspacePath(item.workspacePath);
+    } catch {
+      continue;
+    }
+    let hostPath: string;
+    try {
+      hostPath = mapContainerPathToHost('/workspace', workspaceHostDir, `/workspace/${relPath}`);
+    } catch {
+      continue;
+    }
+    if (!existsSync(hostPath)) continue;
+    const st = statSync(hostPath);
+    if (!st.isFile()) continue;
+
+    const name = basename(relPath);
+    const detected = detectMimeType(name).split(';')[0].trim();
+    const fallbackMime =
+      typeof item.mimeType === 'string' && item.mimeType.trim()
+        ? item.mimeType.split(';')[0].trim()
+        : 'application/octet-stream';
+    const mimeType = detected !== 'application/octet-stream' ? detected : fallbackMime;
+    const category = classifyAttachmentCategory(name, mimeType);
+    sanitized.push({
+      id:
+        typeof item.id === 'string' && item.id.trim()
+          ? item.id.trim().slice(0, 80)
+          : `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      workspacePath: relPath,
+      mimeType,
+      size: st.size,
+      category,
+      attachedToContext: isAttachmentCategoryAttachedToContext(category),
+    });
+  }
+  return sanitized.length > 0 ? sanitized : undefined;
+}
+
 async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
   const conv = getUserConversation(item.conversationId, item.userId);
   if (!conv) return;
@@ -2015,8 +3319,12 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
       : conv.thinkingLevel ?? modelEntry.defaultThinkingLevel ?? null;
   const existingMessages = listUserMessages(conv.id, item.userId);
   const shouldUpdateTitle = existingMessages.length === 0 || conv.title === 'New chat';
+  const fallbackAttachmentTitle =
+    item.attachments && item.attachments.length > 0
+      ? item.attachments.map((a) => a.name).join(', ').slice(0, 52)
+      : '';
   const autoTitle = shouldUpdateTitle
-    ? item.content.trim().replace(/\s+/g, ' ').slice(0, 52) || 'New chat'
+    ? item.content.trim().replace(/\s+/g, ' ').slice(0, 52) || fallbackAttachmentTitle || 'New chat'
     : conv.title;
 
   const updatedConv = updateConversation(conv.id, item.userId, {
@@ -2036,6 +3344,7 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
     userId: item.userId,
     role: 'user',
     content: item.content,
+    attachments: item.attachments && item.attachments.length > 0 ? item.attachments : undefined,
     modelEntryId: selectedEntryId,
     modelDisplayName: modelEntry.displayName,
     createdAt: now,
@@ -2063,14 +3372,19 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
   broadcast(conv.id, { type: 'message_created', message: assistantMsg });
 
   const triggerTitleGeneration = () => {
-    if (!shouldUpdateTitle || assistantMsg.error || !assistantMsg.content.trim()) return;
+    const titleSeedText =
+      item.content.trim() ||
+      (item.attachments && item.attachments.length > 0
+        ? `User attached files: ${item.attachments.map((a) => a.name).join(', ')}`
+        : '');
+    if (!shouldUpdateTitle || assistantMsg.error || !assistantMsg.content.trim() || !titleSeedText) return;
     void maybeGenerateConversationTitle({
       conversationId: conv.id,
       userId: item.userId,
       expectedProvisionalTitle: autoTitle,
       chatProvider: provider,
       chatModelEntry: modelEntry,
-      userText: item.content,
+      userText: titleSeedText,
       assistantText: assistantMsg.content,
       broadcast,
     });
@@ -2088,9 +3402,19 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
         permissionPolicy,
         thinkingLevel,
         promptText: item.content,
+        attachments: item.attachments,
         assistantMessage: assistantMsg,
       });
       triggerTitleGeneration();
+      if (!assistantMsg.error && assistantMsg.stopReason !== 'cancelled') {
+        await maybeAutoCompactConversation({
+          conversationId: conv.id,
+          userId: item.userId,
+          userRole,
+          resetSession: (id, uid) => acpManager.resetConversationSession(id, uid),
+          broadcast,
+        }).catch(() => {});
+      }
     } catch (err) {
       assistantMsg.error = err instanceof Error ? err.message : String(err);
       assistantMsg.isStreaming = false;
@@ -2103,19 +3427,33 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
       });
     }
   } else {
-    await runDirectApiTurn({
-      conversationId: conv.id,
-      userId: item.userId,
-      userRole,
-      provider,
-      modelEntry,
-      agent,
-      thinkingLevel,
-      assistantMessage: assistantMsg,
-      broadcast,
-      userBroadcast: broadcastUser,
-    });
+    recordConversationContainerActivity(conv.id);
+    try {
+      await runDirectApiTurn({
+        conversationId: conv.id,
+        userId: item.userId,
+        userRole,
+        provider,
+        modelEntry,
+        agent,
+        thinkingLevel,
+        assistantMessage: assistantMsg,
+        broadcast,
+        userBroadcast: broadcastUser,
+      });
+    } finally {
+      recordConversationContainerActivity(conv.id);
+    }
     triggerTitleGeneration();
+    if (!assistantMsg.error && assistantMsg.stopReason !== 'cancelled') {
+      await maybeAutoCompactConversation({
+        conversationId: conv.id,
+        userId: item.userId,
+        userRole,
+        resetSession: (id, uid) => acpManager.resetConversationSession(id, uid),
+        broadcast,
+      }).catch(() => {});
+    }
   }
 }
 
@@ -2186,6 +3524,17 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
           type: 'queue_updated',
           conversationId: conv.id,
           queue: promptQueue.getQueue(conv.id),
+        } satisfies WsServerMessage)
+      );
+      ws.send(
+        JSON.stringify({
+          type: 'context_usage',
+          conversationId: conv.id,
+          usage: computeConversationContextUsage({
+            conversationId: conv.id,
+            userId: clientState.userId,
+            userRole: clientState.role,
+          }),
         } satisfies WsServerMessage)
       );
       return;
@@ -2278,11 +3627,17 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
         return;
       }
 
+      const attachments = sanitizeSubmittedAttachments(clientState.userId, conv.id, msg.attachments);
+      if (!msg.content?.trim() && (!attachments || attachments.length === 0)) {
+        return;
+      }
+
       await promptQueue.submit(
         {
           conversationId: conv.id,
           userId: clientState.userId,
-          content: msg.content,
+          content: msg.content || '',
+          attachments,
           modelEntryId: resolved.agent ? resolved.agent.id : resolved.modelEntry.id,
           permissionPolicy: msg.permissionPolicy || conv.permissionPolicy || 'ask',
           thinkingLevel:

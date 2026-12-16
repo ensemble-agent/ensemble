@@ -8,7 +8,12 @@ import { join } from 'node:path';
 const tempDataDir = mkdtempSync(join(tmpdir(), 'ensemble-acp-test-'));
 process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 
-const { AcpManager, mapContainerPathToHost } = await import('../dist/server/acp-manager.js');
+const {
+  AcpManager,
+  extractTasksFromToolCall,
+  mapContainerPathToHost,
+  parseMarkdownPlanEntries,
+} = await import('../dist/server/acp-manager.js');
 const {
   bulkDeleteModels,
   bulkUpdateModels,
@@ -20,60 +25,94 @@ const {
   db,
   deleteAgent,
   deleteAgentFile,
+  deleteCustomPrompt,
   deleteMcpServer,
   deleteModelEntry,
   deleteProvider,
   deleteProviderAccount,
+  deleteSkill,
   deleteUserConversation,
   deleteUserMcpCredential,
   deleteUserMessagesFrom,
+  deleteUserProject,
   findEmptyUserConversation,
   getMcpServer,
   getModelEntry,
   getPortForwardById,
+  getProjectWorkspaceDir,
   getProvider,
   getProviderAccount,
   getSiteSettings,
   getUserByEmailOrUsername,
   getUserConversation,
+  getUserProject,
   getUserWorkspaceDir,
+  installMarketplaceMcpServer,
   listAdminUsers,
   listAgentFiles,
+  listAdminPrompts,
+  listAllMcpServers,
   listConversationArtifacts,
+  listMarketplaceMcpServers,
   listUserMcpServers,
   listUserMessages,
   listUserModels,
   listUserModelsAndAgents,
+  listUserProjects,
+  listUserPrompts,
+  listUserSkills,
   pruneExpiredPortForwards,
   resolveModelOrAgentForUser,
   saveAgentFile,
   saveMessage,
   setUserHiddenModelIds,
   setUserModelHidden,
+  setUserSkillEnabled,
+  uninstallMarketplaceMcpServer,
   updateConversation,
   updateSiteSettings,
   updateUserEmail,
   updateUserPassword,
   upsertAgent,
+  upsertCustomPrompt,
   upsertMcpServer,
   upsertModelEntry,
   upsertProvider,
   upsertProviderAccount,
+  upsertProject,
+  upsertSkill,
   upsertUserMcpCredential,
 } = await import('../dist/server/db.js');
 const {
   buildAgentContextAddon,
+  buildProjectContextAddon,
+  buildSkillsContextAddon,
   syncAgentFilesToWorkspace,
+  syncUserSkillsToWorkspace,
 } = await import('../dist/server/agent-runtime.js');
 const {
+  createProjectDirectory,
   createWorkspaceDirectory,
+  deleteProjectEntry,
   deleteWorkspaceEntry,
+  listProjectDirectory,
   listWorkspaceDirectory,
   normalizeWorkspaceRelPath,
+  readProjectFileContent,
   readWorkspaceFileContent,
+  writeProjectTextFile,
+  writeProjectUploadedFile,
   writeWorkspaceTextFile,
   writeWorkspaceUploadedFile,
 } = await import('../dist/server/workspace-files.js');
+const {
+  closeConversationMcpTransports,
+  forwardCustomMcpRpc,
+  isSafeOutboundUrl,
+  isSafeUserMcpUrl,
+  probeMcpServer,
+  resolveActiveCustomMcpServerIds,
+} = await import('../dist/server/custom-mcp.js');
 const {
   buildIsolatedAccountEnv,
   completeManualAccountAuth,
@@ -96,9 +135,26 @@ const { createMcpSessionToken, hashPassword, verifyMcpSessionToken, verifyPasswo
 const { inferModelIcon, resolveModelProviderGroup } = await import('../dist/shared/model-providers.js');
 const { handleEnsembleMcpHttp } = await import('../dist/server/ensemble-mcp.js');
 const {
+  getBlockedInternalPorts,
   isSystemOrHarnessPort,
   scanConversationListeningPorts,
+  validatePortExposable,
 } = await import('../dist/server/port-scanner.js');
+const {
+  compactConversationContext,
+  computeConversationContextUsage,
+  maybeAutoCompactConversation,
+  resolveContextWindowTokens,
+} = await import('../dist/server/context-manager.js');
+const {
+  synthesizeSpeechWithSettings,
+  transcribeAudioWithSettings,
+} = await import('../dist/server/speech.js');
+const { uploadConversationAttachment } = await import('../dist/server/workspace-files.js');
+const {
+  prepareAttachmentContextForPrompt,
+  sanitizeAttachmentWorkspacePath,
+} = await import('../dist/server/attachments.js');
 const { resolvePublicBaseUrl, setConversationOrigin } = await import('../dist/server/public-url.js');
 const {
   maybeGenerateConversationTitle,
@@ -2322,15 +2378,37 @@ test('custom MCP servers support pre_authenticated and per-user credentials with
     const privShared = getMcpServer(sharedSrv.id, true);
     assert.equal(privShared?._decryptedSharedSecret?.bearerToken, 'super-secret-shared-token');
 
-    // User A sees shared & user-cred servers, NOT admin_only
+    // User A does NOT see admin-configured servers until installed from the MCP Marketplace
+    const listA0 = listUserMcpServers(userA.id, 'user');
+    assert.equal(listA0.some((s) => s.id === sharedSrv.id), false);
+    assert.equal(listA0.some((s) => s.id === userCredSrv.id), false);
+    assert.equal(listA0.some((s) => s.id === adminOnlySrv.id), false);
+    assert.equal(
+      resolveActiveCustomMcpServerIds({ userId: userA.id, userRole: 'user' }).includes(sharedSrv.id),
+      false
+    );
+
+    // Marketplace exposes eligible published servers to User A (not admin_only)
+    const mktA1 = listMarketplaceMcpServers(userA.id, 'user');
+    assert.equal(mktA1.some((s) => s.id === sharedSrv.id && !s.installed), true);
+    assert.equal(mktA1.some((s) => s.id === userCredSrv.id && !s.installed), true);
+    assert.equal(mktA1.some((s) => s.id === adminOnlySrv.id), false);
+    assert.equal(canUserAccessMcpServer('user', adminOnlySrv, userA.id), false);
+    assert.equal(canUserAccessMcpServer('admin', adminOnlySrv, adminU.id), true);
+
+    // User A installs shared & user-cred servers from Marketplace
+    installMarketplaceMcpServer(userA.id, sharedSrv.id);
+    installMarketplaceMcpServer(userA.id, userCredSrv.id);
+
     const listA1 = listUserMcpServers(userA.id, 'user');
     assert.equal(listA1.some((s) => s.id === sharedSrv.id && s.userStatus === 'ready_shared'), true);
     assert.equal(listA1.some((s) => s.id === userCredSrv.id && s.userStatus === 'needs_setup'), true);
-    assert.equal(listA1.some((s) => s.id === adminOnlySrv.id), false);
-    assert.equal(canUserAccessMcpServer('user', adminOnlySrv), false);
-    assert.equal(canUserAccessMcpServer('admin', adminOnlySrv), true);
+    assert.equal(
+      resolveActiveCustomMcpServerIds({ userId: userA.id, userRole: 'user' }).includes(sharedSrv.id),
+      true
+    );
 
-    // User A sets up per-user credentials; Admin still sees needs_setup for their own account
+    // User A sets up per-user credentials; Admin still has NOT installed them and sees adminOnly in Marketplace
     upsertUserMcpCredential({
       userId: userA.id,
       serverId: userCredSrv.id,
@@ -2344,14 +2422,88 @@ test('custom MCP servers support pre_authenticated and per-user credentials with
     assert.equal(aUserSrv?.userStatus, 'connected');
     assert.equal(aUserSrv?.accountLabel, 'userA-pat');
 
+    const mktAdm = listMarketplaceMcpServers(adminU.id, 'admin');
+    assert.equal(mktAdm.some((s) => s.id === adminOnlySrv.id && !s.installed), true);
+    installMarketplaceMcpServer(adminU.id, userCredSrv.id);
+    installMarketplaceMcpServer(adminU.id, adminOnlySrv.id);
     const listAdm = listUserMcpServers(adminU.id, 'admin');
-    const admUserSrv = listAdm.find((s) => s.id === userCredSrv.id);
-    assert.equal(admUserSrv?.userStatus, 'needs_setup');
+    assert.equal(listAdm.find((s) => s.id === userCredSrv.id)?.userStatus, 'needs_setup');
     assert.equal(listAdm.some((s) => s.id === adminOnlySrv.id), true);
 
+    // Personal user MCP server is strictly isolated to ownerUserId and absent from admin listAllMcpServers
+    const personalSrv = upsertMcpServer({
+      ownerUserId: userA.id,
+      name: 'User A Private MCP',
+      transport: 'http',
+      url: 'https://mcp.example.com/v1',
+      authMode: 'none',
+      enabled: true,
+      defaultEnabled: true,
+    });
+    assert.equal(listAllMcpServers(false).some((s) => s.id === personalSrv.id), false);
+    assert.equal(listUserMcpServers(userA.id, 'user').some((s) => s.id === personalSrv.id && s.isPersonal), true);
+    assert.equal(listUserMcpServers(adminU.id, 'admin').some((s) => s.id === personalSrv.id), false);
+    assert.equal(canUserAccessMcpServer('admin', personalSrv, adminU.id), false);
+    assert.equal(isSafeUserMcpUrl('https://mcp.example.com/v1'), true);
+    assert.equal(isSafeUserMcpUrl('http://127.0.0.1:3001/mcp'), false);
+    assert.equal(isSafeUserMcpUrl('http://localhost:8080/mcp'), false);
+    assert.equal(isSafeUserMcpUrl('http://192.168.1.10/mcp'), false);
+
+    // Default enables both personalSrv and sharedSrv; Settings default can disable sharedSrv
+    const defaultActive = resolveActiveCustomMcpServerIds({ userId: userA.id, userRole: 'user' });
+    assert.equal(defaultActive.includes(sharedSrv.id), true);
+    assert.equal(defaultActive.includes(personalSrv.id), true);
+    upsertUserMcpCredential({ userId: userA.id, serverId: sharedSrv.id, disabled: true });
+    const afterSettingsDisable = resolveActiveCustomMcpServerIds({ userId: userA.id, userRole: 'user' });
+    assert.equal(afterSettingsDisable.includes(sharedSrv.id), false);
+    assert.equal(afterSettingsDisable.includes(personalSrv.id), true);
+
+    // Per-chat override can re-enable sharedSrv and disable personalSrv for that chat only
+    const chatConv = createConversation({
+      id: `conv_mcp_${Date.now()}`,
+      userId: userA.id,
+      title: 'Per Chat MCP',
+      mcpServerIds: [sharedSrv.id],
+    });
+    assert.deepEqual(chatConv.mcpServerIds, [sharedSrv.id]);
+    assert.deepEqual(
+      resolveActiveCustomMcpServerIds({
+        userId: userA.id,
+        userRole: 'user',
+        explicitConversationServerIds: chatConv.mcpServerIds,
+      }),
+      [sharedSrv.id]
+    );
+    // Empty array disables all custom MCP servers for that chat
+    const mutedChat = updateConversation(chatConv.id, userA.id, { mcpServerIds: [] });
+    assert.deepEqual(
+      resolveActiveCustomMcpServerIds({
+        userId: userA.id,
+        userRole: 'user',
+        explicitConversationServerIds: mutedChat?.mcpServerIds ?? null,
+      }),
+      []
+    );
+    // Resetting to null falls back to Settings defaults
+    const resetChat = updateConversation(chatConv.id, userA.id, { mcpServerIds: null });
+    assert.equal(resetChat?.mcpServerIds, null);
+    assert.equal(
+      resolveActiveCustomMcpServerIds({
+        userId: userA.id,
+        userRole: 'user',
+        explicitConversationServerIds: resetChat?.mcpServerIds ?? null,
+      }).includes(personalSrv.id),
+      true
+    );
+    deleteUserConversation(chatConv.id, userA.id);
+
+    deleteMcpServer(personalSrv.id);
     deleteUserMcpCredential(userA.id, userCredSrv.id);
     const listA3 = listUserMcpServers(userA.id, 'user');
     assert.equal(listA3.find((s) => s.id === userCredSrv.id)?.userStatus, 'needs_setup');
+
+    uninstallMarketplaceMcpServer(userA.id, sharedSrv.id);
+    assert.equal(listUserMcpServers(userA.id, 'user').some((s) => s.id === sharedSrv.id), false);
   } finally {
     deleteMcpServer(sharedSrv.id);
     deleteMcpServer(userCredSrv.id);
@@ -2659,5 +2811,985 @@ rl.on('line', (line) => {
     deleteUserConversation(convId, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
     rmSync(scriptDir, { recursive: true, force: true });
+  }
+});
+
+test('extractTasksFromToolCall and parseMarkdownPlanEntries normalize agy and ACP task updates', () => {
+  const stepTasks = extractTasksFromToolCall('update_steps', {
+    steps: [
+      { title: 'Inspect codebase', status: 'done' },
+      { title: 'Implement tasks UI', status: 'in_progress' },
+      { title: 'Run tests', status: 'pending' },
+      { title: 'Optional check', status: 'skipped' },
+    ],
+  });
+  assert.ok(stepTasks);
+  assert.equal(stepTasks.length, 4);
+  assert.deepEqual(
+    stepTasks.map((t) => [t.content, t.status]),
+    [
+      ['Inspect codebase', 'completed'],
+      ['Implement tasks UI', 'in_progress'],
+      ['Run tests', 'pending'],
+      ['Optional check', 'cancelled'],
+    ]
+  );
+
+  const todoTasks = extractTasksFromToolCall('TodoWrite', {
+    todos: [
+      { content: 'Build API', status: 'in_progress', activeForm: 'Building API routes', priority: 'high' },
+      { content: 'Write docs', status: 'pending', priority: 'low' },
+    ],
+  });
+  assert.ok(todoTasks);
+  assert.equal(todoTasks[0]?.activeForm, 'Building API routes');
+  assert.equal(todoTasks[0]?.priority, 'high');
+
+  const tb1 = extractTasksFromToolCall(
+    'task_boundary',
+    { TaskName: 'Researching files', TaskStatus: 'Scanning server/' },
+    []
+  );
+  assert.ok(tb1);
+  assert.equal(tb1[0]?.status, 'in_progress');
+  const tb2 = extractTasksFromToolCall(
+    'task_boundary',
+    { TaskName: 'Editing UI', TaskStatus: 'Updating components' },
+    tb1
+  );
+  assert.ok(tb2);
+  assert.equal(tb2[0]?.status, 'completed');
+  assert.equal(tb2[1]?.status, 'in_progress');
+
+  const mdTasks = parseMarkdownPlanEntries(
+    '- [x] Step 1\n- [/] Step 2\n- [ ] Step 3\n- [-] Step 4',
+    'plan-1'
+  );
+  assert.deepEqual(
+    mdTasks.map((t) => [t.content, t.status, t.planId]),
+    [
+      ['Step 1', 'completed', 'plan-1'],
+      ['Step 2', 'in_progress', 'plan-1'],
+      ['Step 3', 'pending', 'plan-1'],
+      ['Step 4', 'cancelled', 'plan-1'],
+    ]
+  );
+
+  const prevTasksEnabled = getSiteSettings().tasksEnabled;
+  assert.equal(typeof prevTasksEnabled, 'boolean');
+  updateSiteSettings({ tasksEnabled: false });
+  assert.equal(getSiteSettings().tasksEnabled, false);
+  updateSiteSettings({ tasksEnabled: prevTasksEnabled });
+});
+
+test('custom prompts isolate personal user prompts while sharing server-wide admin prompts', () => {
+  const adm = createUser({
+    username: `prm_adm_${Date.now()}`,
+    email: `prm_adm_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'admin',
+  });
+  const u1 = createUser({
+    username: `prm_u1_${Date.now()}`,
+    email: `prm_u1_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const u2 = createUser({
+    username: `prm_u2_${Date.now()}`,
+    email: `prm_u2_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+
+  const serverWide = upsertCustomPrompt({
+    ownerUserId: adm.id,
+    isGlobal: true,
+    accessScope: 'all',
+    name: 'Code Review',
+    description: 'Server-wide review prompt',
+    content: 'Review: {{input}}',
+    enabled: true,
+  });
+  const adminOnly = upsertCustomPrompt({
+    ownerUserId: adm.id,
+    isGlobal: true,
+    accessScope: 'admin_only',
+    name: 'Admin Audit',
+    content: 'Audit ops',
+    enabled: true,
+  });
+  const admPrivate = upsertCustomPrompt({
+    ownerUserId: adm.id,
+    isGlobal: false,
+    name: 'Admin Personal',
+    content: 'Private admin note',
+    enabled: true,
+  });
+  const u1Private = upsertCustomPrompt({
+    ownerUserId: u1.id,
+    isGlobal: false,
+    name: 'U1 Secret Prompt',
+    content: 'User 1 prompt',
+    enabled: true,
+  });
+
+  try {
+    assert.equal(serverWide.slug, 'code-review');
+
+    const u1List = listUserPrompts(u1.id, 'user');
+    assert.equal(u1List.some((p) => p.id === serverWide.id), true);
+    assert.equal(u1List.some((p) => p.id === u1Private.id), true);
+    assert.equal(u1List.some((p) => p.id === adminOnly.id), false);
+    assert.equal(u1List.some((p) => p.id === admPrivate.id), false);
+
+    const u2List = listUserPrompts(u2.id, 'user');
+    assert.equal(u2List.some((p) => p.id === serverWide.id), true);
+    assert.equal(u2List.some((p) => p.id === u1Private.id), false);
+
+    const admList = listUserPrompts(adm.id, 'admin');
+    assert.equal(admList.some((p) => p.id === adminOnly.id), true);
+    assert.equal(admList.some((p) => p.id === admPrivate.id), true);
+    assert.equal(admList.some((p) => p.id === u1Private.id), false);
+
+    assert.equal(listAdminPrompts(adm.id).some((p) => p.id === u1Private.id), false);
+  } finally {
+    deleteCustomPrompt(serverWide.id);
+    deleteCustomPrompt(adminOnly.id);
+    deleteCustomPrompt(admPrivate.id);
+    deleteCustomPrompt(u1Private.id);
+    db.prepare('DELETE FROM users WHERE id IN (?, ?, ?)').run(adm.id, u1.id, u2.id);
+  }
+});
+
+test('skills support server-wide vs personal isolation, per-user toggling, and SKILL.md workspace syncing', () => {
+  const adm = createUser({
+    username: `sk_adm_${Date.now()}`,
+    email: `sk_adm_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'admin',
+  });
+  const u1 = createUser({
+    username: `sk_u1_${Date.now()}`,
+    email: `sk_u1_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const u2 = createUser({
+    username: `sk_u2_${Date.now()}`,
+    email: `sk_u2_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const convId = `conv_sk_${Date.now()}`;
+  createConversation({
+    id: convId,
+    userId: u1.id,
+    title: 'Skill Test',
+    modelEntryId: 'model-ensemble-sandbox-pro',
+  });
+
+  const serverSkill = upsertSkill({
+    ownerUserId: adm.id,
+    isGlobal: true,
+    accessScope: 'all',
+    name: 'TS Hardening',
+    description: 'Strict TypeScript patterns',
+    instructions: '# TS Hardening\nAlways validate inputs.',
+    enabled: true,
+  });
+  const adminSkill = upsertSkill({
+    ownerUserId: adm.id,
+    isGlobal: true,
+    accessScope: 'admin_only',
+    name: 'Infra Playbook',
+    instructions: 'Admin infra only',
+    enabled: true,
+  });
+  const u1Skill = upsertSkill({
+    ownerUserId: u1.id,
+    isGlobal: false,
+    name: 'My Skill',
+    instructions: 'Personal user skill rules',
+    enabled: true,
+  });
+
+  try {
+    const u1Skills = listUserSkills(u1.id, 'user');
+    assert.equal(u1Skills.some((s) => s.id === serverSkill.id), true);
+    assert.equal(u1Skills.some((s) => s.id === u1Skill.id), true);
+    assert.equal(u1Skills.some((s) => s.id === adminSkill.id), false);
+
+    const u2Skills = listUserSkills(u2.id, 'user');
+    assert.equal(u2Skills.some((s) => s.id === serverSkill.id), true);
+    assert.equal(u2Skills.some((s) => s.id === u1Skill.id), false);
+
+    // Sync into u1 workspace and verify SKILL.md + context addon
+    const synced = syncUserSkillsToWorkspace({
+      userId: u1.id,
+      userRole: 'user',
+      conversationId: convId,
+    });
+    assert.equal(synced.length >= 2, true);
+    const wsDir = getUserWorkspaceDir(u1.id, convId);
+    const agentsSkillMd = readFileSync(
+      join(wsDir, '.agents', 'skills', serverSkill.slug, 'SKILL.md'),
+      'utf8'
+    );
+    const claudeSkillMd = readFileSync(
+      join(wsDir, '.claude', 'skills', u1Skill.slug, 'SKILL.md'),
+      'utf8'
+    );
+    assert.ok(agentsSkillMd.includes('Always validate inputs.'));
+    assert.ok(claudeSkillMd.includes('Personal user skill rules'));
+
+    const addon = buildSkillsContextAddon({
+      userId: u1.id,
+      userRole: 'user',
+      workspaceCwd: '/workspace',
+    });
+    assert.ok(addon.includes(serverSkill.slug));
+    assert.ok(addon.includes(u1Skill.slug));
+
+    // User 1 disables serverSkill; User 2 still has it active and u1 workspace cleans it up
+    setUserSkillEnabled(u1.id, serverSkill.id, false);
+    assert.equal(listUserSkills(u1.id, 'user').find((s) => s.id === serverSkill.id)?.userDisabled, true);
+    assert.equal(listUserSkills(u2.id, 'user').find((s) => s.id === serverSkill.id)?.userDisabled, false);
+    syncUserSkillsToWorkspace({ userId: u1.id, userRole: 'user', conversationId: convId });
+    assert.equal(existsSync(join(wsDir, '.agents', 'skills', serverSkill.slug)), false);
+  } finally {
+    deleteSkill(serverSkill.id);
+    deleteSkill(adminSkill.id);
+    deleteSkill(u1Skill.id);
+    deleteUserConversation(convId, u1.id);
+    db.prepare('DELETE FROM users WHERE id IN (?, ?, ?)').run(adm.id, u1.id, u2.id);
+  }
+});
+
+test('projects isolate user folders, mount /workspace/project read-write for nested chats, and inject context', () => {
+  const u1 = createUser({
+    username: `prj_u1_${Date.now()}`,
+    email: `prj_u1_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const u2 = createUser({
+    username: `prj_u2_${Date.now()}`,
+    email: `prj_u2_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+
+  const proj = upsertProject({
+    userId: u1.id,
+    name: 'Apollo Launch',
+    description: 'Launch website & roadmap',
+    instructions: 'Always follow brand colors and keep plan.md updated.',
+  });
+  const convId = `conv_prj_${Date.now()}`;
+  const conv = createConversation({
+    id: convId,
+    userId: u1.id,
+    projectId: proj.id,
+    title: 'Design Discussion',
+    modelEntryId: 'model-ensemble-sandbox-pro',
+  });
+
+  try {
+    // Tenant separation: u2 cannot see or overwrite u1's project
+    assert.equal(getUserProject(proj.id, u2.id), null);
+    assert.equal(listUserProjects(u2.id).some((p) => p.id === proj.id), false);
+    assert.throws(() =>
+      upsertProject({ id: proj.id, userId: u2.id, name: 'Hijack' })
+    );
+
+    // Add plan, image, and folder inside project
+    writeProjectTextFile(u1.id, proj.id, 'plan.md', '# Launch Plan\n- [ ] Ship v1');
+    createProjectDirectory(u1.id, proj.id, 'assets');
+    writeProjectUploadedFile(
+      u1.id,
+      proj.id,
+      'assets',
+      'logo.png',
+      Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      1024 * 1024
+    );
+
+    assert.equal(listProjectDirectory(u1.id, proj.id).entries.length, 2);
+    assert.equal(readProjectFileContent(u1.id, proj.id, 'plan.md').content.includes('Ship v1'), true);
+
+    // Nested chat sees project/ at /workspace root and can read & edit /workspace/project/plan.md
+    const wsRoot = listWorkspaceDirectory(u1.id, conv.id);
+    assert.equal(wsRoot.entries.some((e) => e.name === 'project' && e.isDirectory), true);
+    writeWorkspaceTextFile(u1.id, conv.id, 'project/plan.md', '# Launch Plan\n- [x] Ship v1');
+    assert.equal(
+      readProjectFileContent(u1.id, proj.id, 'plan.md').content.includes('[x] Ship v1'),
+      true
+    );
+
+    // mapContainerPathToHost resolves /workspace/project safely and blocks traversal
+    const projHostDir = getProjectWorkspaceDir(u1.id, proj.id);
+    const wsHostDir = getUserWorkspaceDir(u1.id, conv.id);
+    const mappedPlan = mapContainerPathToHost('/workspace', wsHostDir, '/workspace/project/plan.md', {
+      containerPath: '/workspace/project',
+      hostDir: projHostDir,
+    });
+    assert.equal(readFileSync(mappedPlan, 'utf8').includes('[x] Ship v1'), true);
+    assert.throws(() =>
+      mapContainerPathToHost('/workspace', wsHostDir, '/workspace/project/../../etc/passwd', {
+        containerPath: '/workspace/project',
+        hostDir: projHostDir,
+      })
+    );
+
+    // Context addon includes instructions and project files
+    const addon = buildProjectContextAddon({
+      userId: u1.id,
+      projectId: proj.id,
+      workspaceCwd: '/workspace',
+    });
+    assert.ok(addon.includes('Apollo Launch'));
+    assert.ok(addon.includes('Always follow brand colors'));
+    assert.ok(addon.includes('/workspace/project/plan.md'));
+
+    deleteProjectEntry(u1.id, proj.id, 'assets/logo.png');
+    assert.equal(listProjectDirectory(u1.id, proj.id, 'assets').entries.length, 0);
+  } finally {
+    deleteUserProject(proj.id, u1.id, true);
+    db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(u1.id, u2.id);
+  }
+});
+
+test('custom MCP connects over Streamable HTTP (with session recovery) and legacy HTTP+SSE without commands', async () => {
+  const { createServer } = await import('node:http');
+  const selfPort = String(process.env.PORT || '3001');
+  assert.equal(isSafeOutboundUrl('https://mcp.example.com/mcp'), true);
+  assert.equal(isSafeOutboundUrl('http://playwright-mcp:8931/mcp'), true);
+  assert.equal(isSafeOutboundUrl('http://host.docker.internal:8931/mcp'), true);
+  assert.equal(isSafeOutboundUrl('http://127.0.0.1:8931/mcp'), true);
+  assert.equal(isSafeOutboundUrl('http://169.254.169.254/latest/meta-data'), false);
+  assert.equal(isSafeOutboundUrl(`http://127.0.0.1:${selfPort}/api/mcp/ensemble`), false);
+  assert.equal(isSafeUserMcpUrl('https://mcp.example.com/mcp'), true);
+  assert.equal(isSafeUserMcpUrl('http://playwright-mcp:8931/mcp'), false);
+  assert.equal(isSafeUserMcpUrl('http://127.0.0.1:8931/mcp'), false);
+  assert.equal(isSafeUserMcpUrl('http://host.docker.internal:8931/mcp'), false);
+
+  // 1) Streamable HTTP mock MCP server requiring Mcp-Session-Id + notifications/initialized
+  let currentSid = 'sid-1';
+  let sawInitialized = false;
+  const httpSrv = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (body.method === 'initialize') {
+        sawInitialized = false;
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Mcp-Session-Id': currentSid,
+        });
+        res.end(
+          `event: message\ndata: ${JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'http-mock' } },
+          })}\n\n`
+        );
+        return;
+      }
+      if (req.headers['mcp-session-id'] !== currentSid) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id ?? null, error: { code: -32000, message: 'Session expired' } }));
+        return;
+      }
+      if (body.method === 'notifications/initialized') {
+        sawInitialized = true;
+        res.writeHead(202).end();
+        return;
+      }
+      if (!sawInitialized) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Not initialized' }));
+        return;
+      }
+      if (body.method === 'tools/list') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { tools: [{ name: 'http_ping', description: 'Ping over Streamable HTTP' }] },
+          })
+        );
+        return;
+      }
+      if (body.method === 'tools/call') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { content: [{ type: 'text', text: `pong:${body.params?.name}` }] },
+          })
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((r) => httpSrv.listen(0, '127.0.0.1', r));
+  const httpAddr = httpSrv.address();
+  const httpPort = typeof httpAddr === 'object' && httpAddr ? httpAddr.port : 0;
+
+  // 2) Legacy HTTP + SSE mock MCP server
+  let sseStreamRes = null;
+  const sseSrv = createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/sse') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      sseStreamRes = res;
+      res.write('event: endpoint\ndata: /messages?sessionId=sse1\n\n');
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/messages?sessionId=sse1') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        res.writeHead(202).end();
+        if (body.id === undefined || body.id === null) return;
+        const result =
+          body.method === 'initialize'
+            ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'sse-mock' } }
+            : body.method === 'tools/list'
+              ? { tools: [{ name: 'sse_echo', description: 'Echo over legacy SSE' }] }
+              : { content: [{ type: 'text', text: 'sse-ok' }] };
+        sseStreamRes?.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result })}\n\n`);
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => sseSrv.listen(0, '127.0.0.1', r));
+  const sseAddr = sseSrv.address();
+  const ssePort = typeof sseAddr === 'object' && sseAddr ? sseAddr.port : 0;
+
+  const streamRec = upsertMcpServer({
+    ownerUserId: null,
+    name: 'Internal Streamable HTTP MCP',
+    transport: 'http',
+    url: `http://127.0.0.1:${httpPort}/mcp`,
+    authMode: 'none',
+    enabled: true,
+    defaultEnabled: true,
+  });
+  const sseRec = upsertMcpServer({
+    ownerUserId: null,
+    name: 'Internal Legacy SSE MCP',
+    transport: 'sse',
+    url: `http://127.0.0.1:${ssePort}/sse`,
+    authMode: 'none',
+    enabled: true,
+    defaultEnabled: true,
+  });
+
+  try {
+    const httpProbe = await probeMcpServer(streamRec.id, null);
+    assert.equal(httpProbe.ok, true);
+    assert.equal(httpProbe.tools[0]?.name, 'http_ping');
+
+    // Simulate direct call without prior initialize + session expiration recovery
+    const convId = 'conv_http_recovery';
+    const firstCall = await forwardCustomMcpRpc({
+      serverId: streamRec.id,
+      conversationId: convId,
+      userId: null,
+      cwd: process.cwd(),
+      rpc: { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'http_ping', arguments: {} } },
+    });
+    assert.equal(firstCall?.result?.content?.[0]?.text, 'pong:http_ping');
+
+    // Expire upstream session id -> client should auto-reinitialize and retry seamlessly
+    currentSid = 'sid-2';
+    const recoveredCall = await forwardCustomMcpRpc({
+      serverId: streamRec.id,
+      conversationId: convId,
+      userId: null,
+      cwd: process.cwd(),
+      rpc: { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'http_ping', arguments: {} } },
+    });
+    assert.equal(recoveredCall?.result?.content?.[0]?.text, 'pong:http_ping');
+    closeConversationMcpTransports(convId);
+
+    const sseProbe = await probeMcpServer(sseRec.id, null);
+    assert.equal(sseProbe.ok, true);
+    assert.equal(sseProbe.tools[0]?.name, 'sse_echo');
+  } finally {
+    closeConversationMcpTransports('conv_http_recovery');
+    deleteMcpServer(streamRec.id);
+    deleteMcpServer(sseRec.id);
+    sseStreamRes?.end();
+    httpSrv.close();
+    sseSrv.close();
+  }
+});
+
+test('probeProviderCommands caches ACP slash commands before first chat message', async () => {
+  const user = createUser({
+    username: `cmdprobe_${Date.now()}`,
+    email: `cmdprobe_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const mgr = new AcpManager(() => {});
+  try {
+    db.prepare('UPDATE providers SET cached_commands_json = NULL WHERE id = ?').run('ensemble-sandbox');
+    const cmds = await mgr.probeProviderCommands('ensemble-sandbox');
+    assert.ok(cmds.length > 0);
+    assert.equal(cmds.some((c) => c.name === 'help' || c.name === 'inspect' || c.name === 'plan'), true);
+
+    const models = listUserModelsAndAgents(user.id, 'user', false);
+    const sandboxModel = models.find((m) => m.id === 'model-ensemble-sandbox-pro');
+    assert.ok(sandboxModel);
+    assert.ok((sandboxModel.availableCommands?.length ?? 0) > 0);
+  } finally {
+    mgr.stopReaper();
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('context window resolution, breakdown segments, manual & auto-compaction work at 80% threshold', async () => {
+  const prevSettings = getSiteSettings();
+  const user = createUser({
+    username: `ctxuser_${Date.now()}`,
+    email: `ctxuser_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const prov = upsertProvider({
+    id: `ctx-prov-${Date.now()}`,
+    name: 'Context Test Provider',
+    kind: 'openai-compatible',
+    description: 'Context test',
+    contextWindowTokens: 4000,
+    enabled: true,
+  });
+  const model = upsertModelEntry({
+    rawModelId: 'ctx-model-1',
+    providerId: prov.id,
+    displayName: 'Context Model 1',
+    source: 'manual',
+    enabled: true,
+  });
+
+  try {
+    // 1. Provider override overrides site default; model override overrides provider
+    assert.equal(resolveContextWindowTokens({ provider: prov, modelEntry: model }), 4000);
+    const modelWithCtx = upsertModelEntry({
+      ...model,
+      contextWindowTokens: 2000,
+    });
+    assert.equal(resolveContextWindowTokens({ provider: prov, modelEntry: modelWithCtx }), 2000);
+
+    // Bulk update contextWindowTokens
+    const bulkUpdated = bulkUpdateModels([modelWithCtx.id], { contextWindowTokens: 2400 });
+    assert.equal(bulkUpdated[0]?.contextWindowTokens, 2400);
+
+    const conv = createConversation({
+      id: `conv_ctx_${Date.now()}`,
+      userId: user.id,
+      modelEntryId: modelWithCtx.id,
+      title: 'Context Test',
+    });
+
+    // Add enough messages (~2100 tokens -> ~87% of 2400) to exceed 80% threshold
+    const bigText = 'word '.repeat(780); // ~3900 chars (~975 tokens each)
+    const t0 = Date.now();
+    saveMessage({
+      id: `m_u1_${t0}`,
+      conversationId: conv.id,
+      userId: user.id,
+      role: 'user',
+      content: bigText,
+      createdAt: t0,
+    });
+    saveMessage({
+      id: `m_a1_${t0}`,
+      conversationId: conv.id,
+      userId: user.id,
+      role: 'assistant',
+      content: bigText,
+      toolCalls: [
+        {
+          toolCallId: 'tc_1',
+          title: 'Read file',
+          status: 'completed',
+          rawInput: { path: '/workspace/app.ts' },
+          rawOutput: { output: 'const x = 1; '.repeat(30) },
+          locations: [{ path: '/workspace/app.ts' }],
+        },
+      ],
+      createdAt: t0 + 10,
+    });
+
+    const beforeUsage = computeConversationContextUsage({
+      conversationId: conv.id,
+      userId: user.id,
+      userRole: 'user',
+    });
+    assert.equal(beforeUsage.contextWindowTokens, 2400);
+    assert.ok(beforeUsage.usedPercent >= 80, `Expected >= 80%, got ${beforeUsage.usedPercent}`);
+    assert.equal(beforeUsage.canCompact, true);
+    assert.ok(beforeUsage.segments.some((s) => s.key === 'messages'));
+    assert.ok(beforeUsage.segments.some((s) => s.key === 'tool_outputs'));
+
+    const events = [];
+    const autoRes = await maybeAutoCompactConversation({
+      conversationId: conv.id,
+      userId: user.id,
+      userRole: 'user',
+      resetSession: async () => {},
+      broadcast: (_cid, msg) => events.push(msg),
+    });
+    assert.ok(autoRes);
+    assert.equal(autoRes.compacted, true);
+    assert.equal(autoRes.conversation.compactedCount, 1);
+    assert.ok(autoRes.conversation.compactionSummary && autoRes.conversation.compactionSummary.length > 10);
+    assert.ok(autoRes.usage.usedTokens < beforeUsage.usedTokens, 'Post-compaction tokens should decrease');
+    assert.ok(autoRes.usage.segments.some((s) => s.key === 'compacted'));
+    assert.ok(events.some((e) => e.type === 'context_usage'));
+
+    // Manual force compact on new messages works too
+    const t1 = Date.now() + 100;
+    saveMessage({
+      id: `m_u2_${t1}`,
+      conversationId: conv.id,
+      userId: user.id,
+      role: 'user',
+      content: 'Follow-up turn',
+      createdAt: t1,
+    });
+    const manualRes = await compactConversationContext({
+      conversationId: conv.id,
+      userId: user.id,
+      userRole: 'user',
+      resetSession: async () => {},
+      broadcast: () => {},
+      force: true,
+    });
+    assert.ok(manualRes);
+    assert.equal(manualRes.compacted, true);
+    assert.equal(manualRes.conversation.compactedCount, 2);
+    assert.equal(manualRes.usage.isCompacting, false);
+    assert.equal(autoRes.usage.isCompacting, false);
+  } finally {
+    updateSiteSettings(prevSettings);
+    deleteModelEntry(model.id);
+    deleteProvider(prov.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('internal and blocked ports cannot be listed or exposed via validatePortExposable', async () => {
+  const prevSettings = getSiteSettings();
+  const user = createUser({
+    username: `portblock_${Date.now()}`,
+    email: `portblock_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const conv = createConversation({
+    id: `conv_pb_${Date.now()}`,
+    userId: user.id,
+    title: 'Port Block Test',
+  });
+
+  try {
+    updateSiteSettings({ blockedPortForwards: '18080, 22, 9229' });
+    const blocked = getBlockedInternalPorts();
+    assert.equal(blocked.has(18080), true);
+    assert.equal(blocked.has(22), true);
+    assert.equal(blocked.has(9229), true);
+    assert.equal(isSystemOrHarnessPort(9229, 'node', 'node app.js'), true);
+
+    const r18080 = await validatePortExposable(conv.id, user.id, 18080);
+    assert.equal(r18080.allowed, false);
+
+    const r9229 = await validatePortExposable(conv.id, user.id, 9229);
+    assert.equal(r9229.allowed, false);
+
+    const r4173 = await validatePortExposable(conv.id, user.id, 4173);
+    assert.equal(r4173.allowed, true);
+  } finally {
+    updateSiteSettings(prevSettings);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('OpenAI-compatible STT and TTS use encrypted admin keys and handle GroqCloud/OpenRouter/Custom endpoints', async () => {
+  const { createServer } = await import('node:http');
+  const prevSettings = getSiteSettings();
+  let seenSttAuth = '';
+  let seenSttMultipart = false;
+  let seenTtsBody = null;
+
+  const srv = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks);
+      if (req.method === 'POST' && req.url === '/v1/audio/transcriptions') {
+        seenSttAuth = String(req.headers.authorization || '');
+        const str = buf.toString('utf8');
+        seenSttMultipart = str.includes('whisper-large-v3-turbo') && str.includes('name="file"');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ text: 'Hello from GroqCloud STT' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/audio/speech') {
+        seenTtsBody = JSON.parse(buf.toString('utf8'));
+        res.writeHead(200, { 'Content-Type': 'audio/wav' });
+        res.end(Buffer.from('RIFF_MOCK_WAV'));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  try {
+    const saved = updateSiteSettings({
+      voiceInputEnabled: true,
+      ttsEnabled: true,
+      sttMode: 'openai',
+      sttPreset: 'groqcloud',
+      sttBaseUrl: `http://127.0.0.1:${port}/v1`,
+      sttModel: 'whisper-large-v3-turbo',
+      sttApiKey: 'gsk_secret_stt_key',
+      ttsMode: 'openai',
+      ttsPreset: 'groqcloud',
+      ttsBaseUrl: `http://127.0.0.1:${port}/v1`,
+      ttsModel: 'canopylabs/orpheus-v1-english',
+      ttsVoice: 'troy',
+      ttsApiKey: 'gsk_secret_tts_key',
+    });
+
+    assert.equal(saved.sttHasApiKey, true);
+    assert.equal(saved.ttsHasApiKey, true);
+    assert.equal('sttApiKey' in saved ? saved.sttApiKey : undefined, undefined);
+
+    const sttRes = await transcribeAudioWithSettings({
+      audioBuffer: Buffer.from('mock-webm-bytes'),
+      mimeType: 'audio/webm',
+    });
+    assert.equal(sttRes.text, 'Hello from GroqCloud STT');
+    assert.equal(seenSttAuth, 'Bearer gsk_secret_stt_key');
+    assert.equal(seenSttMultipart, true);
+
+    const ttsRes = await synthesizeSpeechWithSettings({ text: '**Hello** `world`!' });
+    assert.equal(ttsRes.contentType, 'audio/wav');
+    assert.equal(ttsRes.audioBuffer.toString('utf8'), 'RIFF_MOCK_WAV');
+    assert.equal(seenTtsBody?.model, 'canopylabs/orpheus-v1-english');
+    assert.equal(seenTtsBody?.voice, 'troy');
+    assert.equal(seenTtsBody?.input, 'Hello world!');
+    assert.equal(seenTtsBody?.response_format, 'wav');
+  } finally {
+    updateSiteSettings({
+      ...prevSettings,
+      sttApiKey: '__CLEAR__',
+      ttsApiKey: '__CLEAR__',
+    });
+    srv.close();
+  }
+});
+
+test('file input uploads save all types under /workspace/uploads and attach text/image/video/doc context while keeping databases disk-only', () => {
+  const prevSettings = getSiteSettings();
+  const owner = createUser({
+    username: `upload_u_${Date.now()}`,
+    email: `upload_u_${Date.now()}@example.com`,
+    passwordHash: hashPassword('Password123!'),
+    role: 'user',
+  });
+  const conv = createConversation({
+    id: `conv_att_${Date.now()}`,
+    userId: owner.id,
+    title: 'File Attachment Test',
+  });
+
+  try {
+    const toggledOff = updateSiteSettings({ fileUploadsEnabled: false });
+    assert.equal(toggledOff.fileUploadsEnabled, false);
+    const toggledOn = updateSiteSettings({ fileUploadsEnabled: true });
+    assert.equal(toggledOn.fileUploadsEnabled, true);
+
+    const maxBytes = 10 * 1024 * 1024;
+    const txtAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'notes.md',
+      mimeType: 'text/markdown',
+      data: Buffer.from('# Hello\nSecret context line\n', 'utf8'),
+      maxBytes,
+    });
+    const txtCollisionAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'notes.md',
+      mimeType: 'text/markdown',
+      data: Buffer.from('# Second copy\n', 'utf8'),
+      maxBytes,
+    });
+    const imgAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'diagram.png',
+      mimeType: 'image/png',
+      data: Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'),
+      maxBytes,
+    });
+    const vidAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'clip.mp4',
+      mimeType: 'video/mp4',
+      data: Buffer.from('00000018667479706d703432', 'hex'),
+      maxBytes,
+    });
+    const pdfAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'spec.pdf',
+      mimeType: 'application/pdf',
+      data: Buffer.from('%PDF-1.4\n%%EOF\n', 'utf8'),
+      maxBytes,
+    });
+    const dbAtt = uploadConversationAttachment({
+      userId: owner.id,
+      conversationId: conv.id,
+      filename: 'analytics.sqlite',
+      mimeType: 'application/octet-stream',
+      data: Buffer.from('SQLite format 3\0mock_db_payload', 'utf8'),
+      maxBytes,
+    });
+
+    assert.equal(txtAtt.workspacePath, 'uploads/notes.md');
+    assert.notEqual(txtCollisionAtt.workspacePath, 'uploads/notes.md');
+    assert.ok(txtCollisionAtt.workspacePath.startsWith('uploads/notes-'));
+    assert.equal(txtAtt.attachedToContext, true);
+    assert.equal(imgAtt.category, 'image');
+    assert.equal(imgAtt.attachedToContext, true);
+    assert.equal(vidAtt.category, 'video');
+    assert.equal(vidAtt.attachedToContext, true);
+    assert.equal(pdfAtt.category, 'doc');
+    assert.equal(pdfAtt.attachedToContext, true);
+    assert.equal(dbAtt.category, 'database');
+    assert.equal(dbAtt.attachedToContext, false);
+
+    const wsDir = getUserWorkspaceDir(owner.id, conv.id);
+    for (const att of [txtAtt, txtCollisionAtt, imgAtt, vidAtt, pdfAtt, dbAtt]) {
+      assert.equal(existsSync(join(wsDir, att.workspacePath)), true);
+    }
+
+    assert.throws(() => sanitizeAttachmentWorkspacePath('../etc/passwd'));
+    assert.throws(() => sanitizeAttachmentWorkspacePath('other/file.txt'));
+
+    const allAtts = [txtAtt, imgAtt, vidAtt, pdfAtt, dbAtt];
+    const prep = prepareAttachmentContextForPrompt({
+      userId: owner.id,
+      conversationId: conv.id,
+      attachments: allAtts,
+    });
+    assert.ok(prep.textSection.includes('# Hello'));
+    assert.ok(prep.textSection.includes('/workspace/uploads/analytics.sqlite'));
+    assert.ok(!prep.textSection.includes('SQLite format 3'));
+    assert.equal(prep.binaries.some((b) => b.name === 'diagram.png' && Boolean(b.base64Data)), true);
+    assert.equal(prep.binaries.some((b) => b.name === 'clip.mp4' && Boolean(b.base64Data)), true);
+    assert.equal(prep.binaries.some((b) => b.name === 'spec.pdf' && Boolean(b.base64Data)), true);
+    assert.equal(prep.binaries.some((b) => b.name === 'analytics.sqlite'), false);
+
+    const msgId = `msg_att_${Date.now()}`;
+    saveMessage({
+      id: msgId,
+      conversationId: conv.id,
+      userId: owner.id,
+      role: 'user',
+      content: 'Check attached files',
+      attachments: allAtts,
+      createdAt: Date.now(),
+    });
+    const stored = listUserMessages(conv.id, owner.id).find((m) => m.id === msgId);
+    assert.equal(stored?.attachments?.length, 5);
+    assert.equal(stored?.attachments?.[4]?.workspacePath, 'uploads/analytics.sqlite');
+
+    const usage = computeConversationContextUsage({
+      conversationId: conv.id,
+      userId: owner.id,
+      userRole: 'user',
+    });
+    assert.ok(usage.usedTokens > 3000);
+  } finally {
+    updateSiteSettings(prevSettings);
+  }
+});
+
+test('reapExpiredContainers auto-stops idle chat containers after containerIdleTimeoutMinutes and skips busy ones', async () => {
+  const prevSettings = getSiteSettings();
+  const user = createUser({
+    username: `idle_u_${Date.now()}`,
+    email: `idle_u_${Date.now()}@example.com`,
+    passwordHash: hashPassword('Password123!'),
+    role: 'user',
+  });
+  const mgr = new AcpManager(() => {});
+  let busyId = '';
+  mgr.registerBusyChecker((id) => id === busyId);
+
+  try {
+    updateSiteSettings({ containerIdleTimeoutMinutes: 30, containerRetentionHours: 6 });
+
+    const idleConv = createConversation({
+      id: `conv_idle_${Date.now()}`,
+      userId: user.id,
+      title: 'Idle Container Chat',
+    });
+    const activeConv = createConversation({
+      id: `conv_busy_${Date.now()}`,
+      userId: user.id,
+      title: 'Busy Container Chat',
+    });
+    busyId = activeConv.id;
+
+    updateConversation(idleConv.id, user.id, {
+      containerName: `ensemble-chat-${idleConv.id}`,
+      containerStatus: 'ready',
+    });
+    updateConversation(activeConv.id, user.id, {
+      containerName: `ensemble-chat-${activeConv.id}`,
+      containerStatus: 'ready',
+    });
+
+    // Not idle yet (5 minutes later)
+    const now = Date.now();
+    await mgr.reapExpiredContainers(now + 5 * 60_000);
+    assert.equal(getUserConversation(idleConv.id, user.id)?.containerStatus, 'ready');
+    assert.equal(getUserConversation(activeConv.id, user.id)?.containerStatus, 'ready');
+
+    // Past 30-minute idle threshold: idleConv stops, busy activeConv stays ready
+    await mgr.reapExpiredContainers(now + 35 * 60_000);
+    const stoppedIdle = getUserConversation(idleConv.id, user.id);
+    assert.equal(stoppedIdle?.containerStatus, 'stopped');
+    assert.ok(typeof stoppedIdle?.removeAfterAt === 'number' && stoppedIdle.removeAfterAt > Date.now());
+    assert.equal(getUserConversation(activeConv.id, user.id)?.containerStatus, 'ready');
+
+    // Past 6-hour retention after stop: idleConv transitions to none
+    await mgr.reapExpiredContainers(Date.now() + 7 * 3_600_000);
+    const cleanedIdle = getUserConversation(idleConv.id, user.id);
+    assert.equal(cleanedIdle?.containerStatus, 'none');
+    assert.equal(cleanedIdle?.containerName, null);
+  } finally {
+    mgr.stopReaper();
+    updateSiteSettings(prevSettings);
   }
 });

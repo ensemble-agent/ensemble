@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, motion } from 'framer-motion';
 import {
+  BookOpen,
   Bot,
   Box,
   Check,
@@ -26,6 +27,7 @@ import {
   Search,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Trash2,
   Users,
@@ -38,6 +40,8 @@ import type {
   AdminUserSummary,
   AgentConfig,
   ApiFormat,
+  CustomPrompt,
+  CustomSkill,
   ManagedContainerInfo,
   McpServerConfig,
   ModelEntry,
@@ -46,6 +50,8 @@ import type {
   ProviderConfig,
   ProviderKind,
   SiteSettings,
+  SpeechApiPreset,
+  SpeechEngineMode,
 } from '../../shared/types';
 import {
   adminCompleteManualAccountAuth,
@@ -59,9 +65,11 @@ import {
   adminFetchForwards,
   adminFetchMcpServers,
   adminFetchModels,
+  adminFetchPrompts,
   adminFetchProviders,
   adminFetchRegistry,
   adminFetchSettings,
+  adminFetchSkills,
   adminFetchUsers,
   adminInstallRegistryAgent,
   adminLogoutAccount,
@@ -80,6 +88,7 @@ import {
 } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { notifySaved } from '../lib/toast';
+import { speakTextWithMode } from '../lib/tts';
 import { AuthShellTerminal } from './AuthShellTerminal';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ModelIcon } from './ModelIcon';
@@ -87,6 +96,8 @@ import { ThemedSelect } from './ThemedSelect';
 import { AgentsTab } from './admin/AgentsTab';
 import { McpServersTab } from './admin/McpServersTab';
 import { ModelsTab } from './admin/ModelsTab';
+import { PromptsTab } from './admin/PromptsTab';
+import { SkillsTab } from './admin/SkillsTab';
 import { UsersTab } from './admin/UsersTab';
 import {
   ADMIN_BADGE,
@@ -95,12 +106,15 @@ import {
   ADMIN_INPUT,
   ADMIN_TEXTAREA,
   AdminSwitch,
+  SpringCollapse,
   formatAuthMethodTypeLabel,
 } from './admin/adminUi';
 
 type AdminTab =
   | 'models'
   | 'agents'
+  | 'prompts'
+  | 'skills'
   | 'mcp'
   | 'providers'
   | 'accounts'
@@ -115,6 +129,8 @@ interface AdminPanelProps {
   onClose: () => void;
   onModelsUpdated: () => Promise<void>;
   onSettingsUpdated: () => Promise<void>;
+  onPromptsUpdated?: () => Promise<void>;
+  onSkillsUpdated?: () => Promise<void>;
   currentUserId?: string;
 }
 
@@ -169,18 +185,24 @@ export function AdminPanel({
   onClose,
   onModelsUpdated,
   onSettingsUpdated,
+  onPromptsUpdated,
+  onSkillsUpdated,
   currentUserId,
 }: AdminPanelProps) {
   const [tab, setTab] = useState<AdminTab>('models');
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [models, setModels] = useState<ModelEntry[]>([]);
   const [agents, setAgents] = useState<AgentConfig[]>([]);
+  const [prompts, setPrompts] = useState<CustomPrompt[]>([]);
+  const [skills, setSkills] = useState<CustomSkill[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
   const [accounts, setAccounts] = useState<ProviderAccount[]>([]);
   const [containers, setContainers] = useState<ManagedContainerInfo[]>([]);
   const [forwards, setForwards] = useState<PortForward[]>([]);
   const [users, setUsers] = useState<AdminUserSummary[]>([]);
   const [settings, setSettings] = useState<SiteSettings | null>(null);
+  const [savedSettingsSnapshot, setSavedSettingsSnapshot] = useState<SiteSettings | null>(null);
+  const [subTabDirty, setSubTabDirty] = useState(false);
 
   const [selectedProviderId, setSelectedProviderId] = useState('ensemble-sandbox');
   const [creatingProvider, setCreatingProvider] = useState(false);
@@ -195,6 +217,7 @@ export function AdminPanel({
   const [pAutoScan, setPAutoScan] = useState(true);
   const [pDelaySec, setPDelaySec] = useState(20);
   const [pEnabled, setPEnabled] = useState(true);
+  const [pContextWindow, setPContextWindow] = useState('');
 
   // Add account / API endpoint form
   const [accLabel, setAccLabel] = useState('');
@@ -223,6 +246,9 @@ export function AdminPanel({
   const [submittingAuthInput, setSubmittingAuthInput] = useState(false);
   const [showFullAuthUrl, setShowFullAuthUrl] = useState(false);
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+  const [sttApiKeyInput, setSttApiKeyInput] = useState('');
+  const [ttsApiKeyInput, setTtsApiKeyInput] = useState('');
+  const [testingTts, setTestingTts] = useState(false);
   const authSwitchSeqRef = useRef(0);
 
   // Confirmations
@@ -238,10 +264,12 @@ export function AdminPanel({
   } | null>(null);
 
   const loadAll = useCallback(async () => {
-    const [p, m, ag, mcp, a, c, f, u, s] = await Promise.all([
+    const [p, m, ag, pr, sk, mcp, a, c, f, u, s] = await Promise.all([
       adminFetchProviders(),
       adminFetchModels(),
       adminFetchAgents(),
+      adminFetchPrompts(),
+      adminFetchSkills(),
       adminFetchMcpServers(),
       adminFetchAccounts(),
       adminFetchContainers(),
@@ -252,12 +280,15 @@ export function AdminPanel({
     setProviders(p);
     setModels(m);
     setAgents(ag);
+    setPrompts(pr);
+    setSkills(sk);
     setMcpServers(mcp);
     setAccounts(a);
     setContainers(c);
     setForwards(f);
     setUsers(u);
     setSettings(s);
+    setSavedSettingsSnapshot(s);
   }, []);
 
   useEffect(() => {
@@ -286,6 +317,9 @@ export function AdminPanel({
       setPAutoScan(currentProvider.autoScanModels);
       setPDelaySec(currentProvider.rateLimitSwitchDelaySeconds);
       setPEnabled(currentProvider.enabled);
+      setPContextWindow(
+        currentProvider.contextWindowTokens ? String(currentProvider.contextWindowTokens) : ''
+      );
     }
   }, [creatingProvider, currentProvider?.id, currentProvider?.updatedAt]);
 
@@ -300,9 +334,11 @@ export function AdminPanel({
     setPAutoScan(true);
     setPDelaySec(20);
     setPEnabled(true);
+    setPContextWindow('');
   };
 
   const handleSaveProvider = async () => {
+    const parsedCtx = pContextWindow.trim() === '' ? null : Number(pContextWindow);
     const saved = await adminSaveProvider({
       id: creatingProvider ? undefined : currentProvider?.id,
       name: pName.trim() || 'Provider',
@@ -313,6 +349,10 @@ export function AdminPanel({
       baseUrl: pKind !== 'acp' ? pBaseUrl.trim() : undefined,
       autoScanModels: pAutoScan,
       rateLimitSwitchDelaySeconds: Number(pDelaySec) || 20,
+      contextWindowTokens:
+        parsedCtx !== null && Number.isFinite(parsedCtx) && parsedCtx > 0
+          ? Math.round(parsedCtx)
+          : null,
       enabled: pEnabled,
     });
     setCreatingProvider(false);
@@ -543,6 +583,7 @@ export function AdminPanel({
   const handleSaveSettings = async (patch: Partial<SiteSettings>) => {
     const updated = await adminUpdateSettings(patch);
     setSettings(updated);
+    setSavedSettingsSnapshot(updated);
     await onSettingsUpdated();
     notifySaved('Settings saved');
   };
@@ -567,6 +608,20 @@ export function AdminPanel({
       subtitle: 'Create shared custom agents with prompts, tools, reasoning levels & files',
       icon: Bot,
       badge: agents.length,
+    },
+    {
+      id: 'prompts',
+      label: 'Prompts',
+      subtitle: 'Create personal or server-wide slash prompts for your users',
+      icon: BookOpen,
+      badge: prompts.length,
+    },
+    {
+      id: 'skills',
+      label: 'Skills',
+      subtitle: 'Create reusable SKILL.md instruction packages synced into sessions',
+      icon: Sparkles,
+      badge: skills.length,
     },
     {
       id: 'mcp',
@@ -626,30 +681,108 @@ export function AdminPanel({
 
   const activeTabMeta = tabs.find((t) => t.id === tab) ?? tabs[0];
 
-  const requestCloseAdminPanel = () => {
+  const settingsDirty = Boolean(
+    settings &&
+      savedSettingsSnapshot &&
+      JSON.stringify(settings) !== JSON.stringify(savedSettingsSnapshot)
+  );
+
+  const providerDirty = Boolean(
+    tab === 'providers' &&
+      (creatingProvider ||
+        (currentProvider &&
+          (pName !== currentProvider.name ||
+            pKind !== currentProvider.kind ||
+            pDesc !== currentProvider.description ||
+            pCmd !== (currentProvider.command ?? '') ||
+            pArgs !== (currentProvider.args ?? []).join(' ') ||
+            pBaseUrl !== (currentProvider.baseUrl ?? '') ||
+            pAutoScan !== currentProvider.autoScanModels ||
+            pDelaySec !== currentProvider.rateLimitSwitchDelaySeconds ||
+            pEnabled !== currentProvider.enabled ||
+            pContextWindow !==
+              (currentProvider.contextWindowTokens
+                ? String(currentProvider.contextWindowTokens)
+                : ''))))
+  );
+
+  const hasUnsavedAdminChanges = settingsDirty || providerDirty || subTabDirty;
+
+  const requestCloseAdminPanel = useCallback(() => {
     if (activeAuthFlow) {
       requestCloseAuthFlow();
       return;
     }
+    if (!hasUnsavedAdminChanges) {
+      onClose();
+      return;
+    }
+    const pendingItems: string[] = [];
+    if (settingsDirty) pendingItems.push('site or container settings');
+    if (providerDirty) pendingItems.push('provider configuration');
+    if (subTabDirty) pendingItems.push('the open editor form');
+    const summary = pendingItems.join(', ');
+
+    if (settingsDirty || providerDirty) {
+      setConfirmAction({
+        title: 'Save or discard admin changes?',
+        description: `You have unsaved changes to ${summary}. Save before exiting, or discard and close?`,
+        label: 'Save & Exit',
+        secondaryLabel: 'Discard & Exit',
+        cancelLabel: 'Keep Open',
+        destructive: false,
+        run: async () => {
+          if (settingsDirty && settings) {
+            await handleSaveSettings(settings);
+          }
+          if (providerDirty) {
+            await handleSaveProvider();
+          }
+          setSubTabDirty(false);
+          onClose();
+        },
+        onSecondary: () => {
+          if (savedSettingsSnapshot) setSettings(savedSettingsSnapshot);
+          setCreatingProvider(false);
+          setSubTabDirty(false);
+          onClose();
+        },
+      });
+      return;
+    }
+
     setConfirmAction({
-      title: 'Save or exit Admin Panel?',
-      description:
-        'You clicked outside the Admin Panel. Save any pending site settings before closing, or discard and exit?',
-      label: 'Save & Exit',
-      secondaryLabel: 'Discard & Exit',
-      cancelLabel: 'Keep Open',
-      destructive: false,
-      run: async () => {
-        if (settings) {
-          await handleSaveSettings(settings);
-        }
-        onClose();
-      },
-      onSecondary: () => {
+      title: 'Discard unsaved editor changes?',
+      description: `You have an open editor in the Admin Panel (${summary}). Discard your changes and exit?`,
+      label: 'Discard & Exit',
+      cancelLabel: 'Keep Editing',
+      destructive: true,
+      run: () => {
+        setSubTabDirty(false);
         onClose();
       },
     });
-  };
+  }, [
+    activeAuthFlow,
+    hasUnsavedAdminChanges,
+    settingsDirty,
+    providerDirty,
+    subTabDirty,
+    settings,
+    savedSettingsSnapshot,
+    onClose,
+  ]);
+
+  useEffect(() => {
+    if (!open || confirmAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        requestCloseAdminPanel();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, confirmAction, requestCloseAdminPanel]);
 
   const requestCloseAuthFlow = () => {
     if (!activeAuthFlow || activeAuthFlow.phase === 'completed') {
@@ -793,7 +926,7 @@ export function AdminPanel({
               </div>
               <button
                 type="button"
-                onClick={onClose}
+                onClick={requestCloseAdminPanel}
                 aria-label="Close Admin Panel"
                 className={ADMIN_BTN.icon}
               >
@@ -896,6 +1029,7 @@ export function AdminPanel({
                         accounts={accounts}
                         onReload={loadAll}
                         onModelsUpdated={onModelsUpdated}
+                        onDirtyChange={setSubTabDirty}
                         onConfirm={({ title, description, label, run }) =>
                           setConfirmAction({
                             title,
@@ -915,6 +1049,47 @@ export function AdminPanel({
                         mcpServers={mcpServers}
                         onReload={loadAll}
                         onModelsUpdated={onModelsUpdated}
+                        onDirtyChange={setSubTabDirty}
+                        onConfirm={({ title, description, label, run }) =>
+                          setConfirmAction({
+                            title,
+                            description,
+                            label,
+                            run,
+                          })
+                        }
+                      />
+                    )}
+
+                    {/* TAB: CUSTOM PROMPTS */}
+                    {tab === 'prompts' && (
+                      <PromptsTab
+                        prompts={prompts}
+                        onReload={async () => {
+                          await loadAll();
+                          if (onPromptsUpdated) await onPromptsUpdated();
+                        }}
+                        onDirtyChange={setSubTabDirty}
+                        onConfirm={({ title, description, label, run }) =>
+                          setConfirmAction({
+                            title,
+                            description,
+                            label,
+                            run,
+                          })
+                        }
+                      />
+                    )}
+
+                    {/* TAB: SKILLS */}
+                    {tab === 'skills' && (
+                      <SkillsTab
+                        skills={skills}
+                        onReload={async () => {
+                          await loadAll();
+                          if (onSkillsUpdated) await onSkillsUpdated();
+                        }}
+                        onDirtyChange={setSubTabDirty}
                         onConfirm={({ title, description, label, run }) =>
                           setConfirmAction({
                             title,
@@ -931,6 +1106,7 @@ export function AdminPanel({
                       <McpServersTab
                         servers={mcpServers}
                         onReload={loadAll}
+                        onDirtyChange={setSubTabDirty}
                         onConfirm={({ title, description, label, run }) =>
                           setConfirmAction({
                             title,
@@ -1016,13 +1192,27 @@ export function AdminPanel({
                               </div>
                             )}
 
-                            <div className="sm:col-span-2">
+                            <div>
                               <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
                                 Description
                               </label>
                               <input
                                 value={pDesc}
                                 onChange={(e) => setPDesc(e.target.value)}
+                                className={ADMIN_INPUT}
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                                Context Window Override (tokens, optional)
+                              </label>
+                              <input
+                                type="number"
+                                min={1024}
+                                step={1024}
+                                value={pContextWindow}
+                                onChange={(e) => setPContextWindow(e.target.value)}
+                                placeholder="Use default harness setting"
                                 className={ADMIN_INPUT}
                               />
                             </div>
@@ -1749,7 +1939,7 @@ export function AdminPanel({
                               Each chat runs in its own isolated container. Stopped containers are cleaned up after retention while persistent workspace files remain.
                             </p>
                           </div>
-                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
                             <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
                               Default Session Image
                               <input
@@ -1778,6 +1968,23 @@ export function AdminPanel({
                                   setSettings({ ...settings, defaultContainerCpus: e.target.value })
                                 }
                                 className={`${ADMIN_INPUT} mt-1 font-mono`}
+                              />
+                            </label>
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Idle Auto-Stop (mins)
+                              <input
+                                type="number"
+                                min={0}
+                                step={5}
+                                title="Minutes of inactivity before a chat container automatically stops (0 = never)"
+                                value={settings.containerIdleTimeoutMinutes}
+                                onChange={(e) =>
+                                  setSettings({
+                                    ...settings,
+                                    containerIdleTimeoutMinutes: Number(e.target.value),
+                                  })
+                                }
+                                className={`${ADMIN_INPUT} mt-1`}
                               />
                             </label>
                             <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
@@ -1968,6 +2175,25 @@ export function AdminPanel({
                               />
                             </label>
                           </div>
+                          <div>
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Blocked Internal Ports (comma-separated)
+                              <input
+                                value={settings.blockedPortForwards || '18080, 22'}
+                                onChange={(e) =>
+                                  setSettings({
+                                    ...settings,
+                                    blockedPortForwards: e.target.value,
+                                  })
+                                }
+                                placeholder="18080, 22"
+                                className={`${ADMIN_INPUT} mt-1 font-mono`}
+                              />
+                              <span className="mt-1 block text-[10.5px] text-[var(--cgpt-text-muted)]">
+                                Internal ACP harness, root/system daemon, and gateway (18080) ports are always hidden and blocked from exposure.
+                              </span>
+                            </label>
+                          </div>
                           <div className="flex justify-end">
                             <button
                               type="button"
@@ -1976,6 +2202,7 @@ export function AdminPanel({
                                   maxPortForwardsPerUser: settings.maxPortForwardsPerUser,
                                   portForwardRetentionHours: settings.portForwardRetentionHours,
                                   publicBaseUrl: settings.publicBaseUrl,
+                                  blockedPortForwards: settings.blockedPortForwards,
                                 })
                               }
                               className={ADMIN_BTN.primary}
@@ -2091,12 +2318,92 @@ export function AdminPanel({
                               description="Let signed-in users build private agents under Your Agents"
                             />
                             <AdminSwitch
+                              checked={settings.customPromptsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ customPromptsEnabled: checked })
+                              }
+                              label="Allow Personal Custom Prompts"
+                              description="Let signed-in users create private slash prompts and view server-wide prompts"
+                            />
+                            <AdminSwitch
+                              checked={settings.customSkillsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ customSkillsEnabled: checked })
+                              }
+                              label="Allow Personal Custom Skills"
+                              description="Let signed-in users create personal skills and enable server-wide skills"
+                            />
+                            <AdminSwitch
+                              checked={settings.projectsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ projectsEnabled: checked })
+                              }
+                              label="Enable Projects & Folders"
+                              description="Let users organize chats in project folders with shared context and files"
+                            />
+                            <AdminSwitch
                               checked={settings.customMcpEnabled}
                               onChange={(checked) =>
                                 handleSaveSettings({ customMcpEnabled: checked })
                               }
                               label="Enable Custom MCP Servers"
-                              description="Expose admin-configured custom MCP servers to user sessions"
+                              description="Master toggle for custom MCP tool server integration"
+                            />
+                            <AdminSwitch
+                              checked={settings.mcpMarketplaceEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ mcpMarketplaceEnabled: checked })
+                              }
+                              label="Enable MCP Marketplace"
+                              description="Allow users to browse and install admin-published MCP servers"
+                            />
+                            <AdminSwitch
+                              checked={settings.userCustomMcpEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ userCustomMcpEnabled: checked })
+                              }
+                              label="Allow User Personal MCP Servers"
+                              description="Let users connect their own HTTP/SSE MCP servers"
+                            />
+                            <AdminSwitch
+                              checked={settings.allowUserInternalMcpUrls}
+                              onChange={(checked) =>
+                                handleSaveSettings({ allowUserInternalMcpUrls: checked })
+                              }
+                              label="Allow Users to Connect Internal / LAN MCP URLs"
+                              description="Permit non-admin personal MCP connections to localhost, Docker internal hostnames, and private LAN IPs"
+                            />
+                            <AdminSwitch
+                              checked={settings.tasksEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ tasksEnabled: checked })
+                              }
+                              label="Show Harness Task Progress"
+                              description="Display live task checklists and progress bars exposed by ACP harnesses"
+                            />
+                            <AdminSwitch
+                              checked={settings.voiceInputEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ voiceInputEnabled: checked })
+                              }
+                              label="Enable Voice Input (Microphone)"
+                              description="Show microphone dictation button on the prompt bar"
+                            />
+                            <AdminSwitch
+                              checked={settings.ttsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ ttsEnabled: checked })
+                              }
+                              label="Enable Text-to-Speech (Read Aloud)"
+                              description="Show speaker button under assistant responses"
+                            />
+                            <AdminSwitch
+                              checked={settings.draftsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ draftsEnabled: checked })
+                              }
+                              label="Save Unsent Prompt Drafts"
+                              description="Persist half-written prompts across refreshes and highlight drafts in sidebar"
                             />
                           </div>
                           <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-3">
@@ -2191,6 +2498,14 @@ export function AdminPanel({
                               label="Enable Workspace Artifacts"
                               description="Allow agents to present live artifacts via show_artifact"
                             />
+                            <AdminSwitch
+                              checked={settings.fileUploadsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ fileUploadsEnabled: checked })
+                              }
+                              label="Enable Chat File Uploads"
+                              description="Allow attaching images, videos, docs, text, and databases into /workspace/uploads"
+                            />
                           </div>
                           <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
                             <label className="w-56 text-[11px] text-[var(--cgpt-text-secondary)]">
@@ -2220,6 +2535,444 @@ export function AdminPanel({
                             >
                               <Save className="h-3.5 w-3.5" />
                               Save Limit
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className={`${ADMIN_CARD} space-y-3`}>
+                          <div>
+                            <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
+                              Context Window &amp; Auto-Compaction
+                            </h3>
+                            <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                              Configure the default harness context window size and automatic compaction threshold (overridable per provider or per model).
+                            </p>
+                          </div>
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                            <AdminSwitch
+                              checked={settings.contextIndicatorEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ contextIndicatorEnabled: checked })
+                              }
+                              label="Show Context Usage Indicator"
+                              description="Display the circular context meter and breakdown popover on the prompt bar"
+                            />
+                            <AdminSwitch
+                              checked={settings.autoCompactEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ autoCompactEnabled: checked })
+                              }
+                              label="Auto-Compact Context at Threshold"
+                              description="Automatically summarize older turns once context usage reaches the configured threshold"
+                            />
+                          </div>
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Default Context Window (tokens)
+                              <input
+                                type="number"
+                                min={1024}
+                                step={1024}
+                                value={settings.defaultContextWindowTokens}
+                                onChange={(e) =>
+                                  setSettings({
+                                    ...settings,
+                                    defaultContextWindowTokens: Number(e.target.value),
+                                  })
+                                }
+                                className={`${ADMIN_INPUT} mt-1`}
+                              />
+                            </label>
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Auto-Compact Threshold (%)
+                              <input
+                                type="number"
+                                min={10}
+                                max={99}
+                                value={settings.autoCompactThresholdPercent}
+                                onChange={(e) =>
+                                  setSettings({
+                                    ...settings,
+                                    autoCompactThresholdPercent: Number(e.target.value),
+                                  })
+                                }
+                                className={`${ADMIN_INPUT} mt-1`}
+                              />
+                            </label>
+                          </div>
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSaveSettings({
+                                  defaultContextWindowTokens: settings.defaultContextWindowTokens,
+                                  autoCompactThresholdPercent: settings.autoCompactThresholdPercent,
+                                })
+                              }
+                              className={ADMIN_BTN.primary}
+                            >
+                              <Save className="h-3.5 w-3.5" />
+                              Save Context Settings
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className={`${ADMIN_CARD} space-y-3`}>
+                          <div>
+                            <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
+                              Voice: Speech-to-Text (STT) &amp; Text-to-Speech (TTS)
+                            </h3>
+                            <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                              Choose browser-native Web Speech or OpenAI-compatible audio endpoints (GroqCloud, OpenRouter, or custom servers).
+                            </p>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div className="space-y-2.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/50 p-3">
+                              <div className="text-[11.5px] font-semibold text-[var(--cgpt-text)]">
+                                Speech-to-Text (STT)
+                              </div>
+                              <div>
+                                <label className="mb-1 block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                  STT Engine
+                                </label>
+                                <ThemedSelect<SpeechEngineMode>
+                                  size="sm"
+                                  value={settings.sttMode}
+                                  onChange={(val) =>
+                                    setSettings({ ...settings, sttMode: val })
+                                  }
+                                  options={[
+                                    { value: 'web', label: 'Web Browser (SpeechRecognition)' },
+                                    { value: 'openai', label: 'OpenAI-Compatible API' },
+                                  ]}
+                                />
+                              </div>
+
+                              <SpringCollapse open={settings.sttMode === 'openai'}>
+                                <div className="space-y-2.5 pt-1">
+                                  <div>
+                                    <label className="mb-1 block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      Provider Preset
+                                    </label>
+                                    <ThemedSelect<SpeechApiPreset>
+                                      size="sm"
+                                      value={settings.sttPreset}
+                                      onChange={(preset) => {
+                                        const defaults: Record<
+                                          SpeechApiPreset,
+                                          { baseUrl: string; model: string }
+                                        > = {
+                                          groqcloud: {
+                                            baseUrl: 'https://api.groq.com/openai/v1',
+                                            model: 'whisper-large-v3-turbo',
+                                          },
+                                          openrouter: {
+                                            baseUrl: 'https://openrouter.ai/api/v1',
+                                            model: 'openai/whisper-large-v3',
+                                          },
+                                          custom: {
+                                            baseUrl: settings.sttBaseUrl || 'https://api.openai.com/v1',
+                                            model: settings.sttModel || 'whisper-1',
+                                          },
+                                        };
+                                        setSettings({
+                                          ...settings,
+                                          sttPreset: preset,
+                                          sttBaseUrl: defaults[preset].baseUrl,
+                                          sttModel: defaults[preset].model,
+                                        });
+                                      }}
+                                      options={[
+                                        { value: 'groqcloud', label: 'GroqCloud' },
+                                        { value: 'openrouter', label: 'OpenRouter' },
+                                        { value: 'custom', label: 'Custom OpenAI-Compatible' },
+                                      ]}
+                                    />
+                                  </div>
+                                  <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                    API Base URL
+                                    <input
+                                      value={settings.sttBaseUrl}
+                                      onChange={(e) =>
+                                        setSettings({ ...settings, sttBaseUrl: e.target.value })
+                                      }
+                                      placeholder={
+                                        settings.sttPreset === 'openrouter'
+                                          ? 'https://openrouter.ai/api/v1'
+                                          : settings.sttPreset === 'groqcloud'
+                                            ? 'https://api.groq.com/openai/v1'
+                                            : 'https://api.openai.com/v1'
+                                      }
+                                      className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                    />
+                                  </label>
+                                  <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                    STT Model
+                                    <input
+                                      value={settings.sttModel}
+                                      onChange={(e) =>
+                                        setSettings({ ...settings, sttModel: e.target.value })
+                                      }
+                                      placeholder={
+                                        settings.sttPreset === 'openrouter'
+                                          ? 'openai/whisper-large-v3'
+                                          : settings.sttPreset === 'groqcloud'
+                                            ? 'whisper-large-v3-turbo'
+                                            : 'whisper-1'
+                                      }
+                                      className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                    />
+                                  </label>
+                                  <div>
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      API Key {settings.sttHasApiKey ? '(configured)' : ''}
+                                      <div className="mt-1 flex gap-1.5">
+                                        <input
+                                          type="password"
+                                          value={sttApiKeyInput}
+                                          onChange={(e) => setSttApiKeyInput(e.target.value)}
+                                          placeholder={
+                                            settings.sttHasApiKey
+                                              ? '•••••••• (leave blank to keep)'
+                                              : 'sk-... / gsk_... (optional for local)'
+                                          }
+                                          className={`${ADMIN_INPUT} font-mono`}
+                                        />
+                                        {settings.sttHasApiKey && (
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              await handleSaveSettings({ sttApiKey: '__CLEAR__' });
+                                              setSttApiKeyInput('');
+                                            }}
+                                            className={ADMIN_BTN.danger}
+                                          >
+                                            Clear
+                                          </button>
+                                        )}
+                                      </div>
+                                    </label>
+                                  </div>
+                                </div>
+                              </SpringCollapse>
+                            </div>
+
+                            <div className="space-y-2.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/50 p-3">
+                              <div className="text-[11.5px] font-semibold text-[var(--cgpt-text)]">
+                                Text-to-Speech (TTS)
+                              </div>
+                              <div>
+                                <label className="mb-1 block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                  TTS Engine
+                                </label>
+                                <ThemedSelect<SpeechEngineMode>
+                                  size="sm"
+                                  value={settings.ttsMode}
+                                  onChange={(val) =>
+                                    setSettings({ ...settings, ttsMode: val })
+                                  }
+                                  options={[
+                                    { value: 'web', label: 'Web Browser (SpeechSynthesis)' },
+                                    { value: 'openai', label: 'OpenAI-Compatible API' },
+                                  ]}
+                                />
+                              </div>
+
+                              <SpringCollapse open={settings.ttsMode === 'openai'}>
+                                <div className="space-y-2.5 pt-1">
+                                  <div>
+                                    <label className="mb-1 block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      Provider Preset
+                                    </label>
+                                    <ThemedSelect<SpeechApiPreset>
+                                      size="sm"
+                                      value={settings.ttsPreset}
+                                      onChange={(preset) => {
+                                        const defaults: Record<
+                                          SpeechApiPreset,
+                                          { baseUrl: string; model: string; voice: string }
+                                        > = {
+                                          groqcloud: {
+                                            baseUrl: 'https://api.groq.com/openai/v1',
+                                            model: 'canopylabs/orpheus-v1-english',
+                                            voice: 'troy',
+                                          },
+                                          openrouter: {
+                                            baseUrl: 'https://openrouter.ai/api/v1',
+                                            model: 'openai/gpt-4o-mini-tts',
+                                            voice: 'alloy',
+                                          },
+                                          custom: {
+                                            baseUrl: settings.ttsBaseUrl || 'https://api.openai.com/v1',
+                                            model: settings.ttsModel || 'tts-1',
+                                            voice: settings.ttsVoice || 'alloy',
+                                          },
+                                        };
+                                        setSettings({
+                                          ...settings,
+                                          ttsPreset: preset,
+                                          ttsBaseUrl: defaults[preset].baseUrl,
+                                          ttsModel: defaults[preset].model,
+                                          ttsVoice: defaults[preset].voice,
+                                        });
+                                      }}
+                                      options={[
+                                        { value: 'groqcloud', label: 'GroqCloud' },
+                                        { value: 'openrouter', label: 'OpenRouter' },
+                                        { value: 'custom', label: 'Custom OpenAI-Compatible' },
+                                      ]}
+                                    />
+                                  </div>
+                                  <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                    API Base URL
+                                    <input
+                                      value={settings.ttsBaseUrl}
+                                      onChange={(e) =>
+                                        setSettings({ ...settings, ttsBaseUrl: e.target.value })
+                                      }
+                                      placeholder={
+                                        settings.ttsPreset === 'openrouter'
+                                          ? 'https://openrouter.ai/api/v1'
+                                          : settings.ttsPreset === 'groqcloud'
+                                            ? 'https://api.groq.com/openai/v1'
+                                            : 'https://api.openai.com/v1'
+                                      }
+                                      className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                    />
+                                  </label>
+                                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      TTS Model
+                                      <input
+                                        value={settings.ttsModel}
+                                        onChange={(e) =>
+                                          setSettings({ ...settings, ttsModel: e.target.value })
+                                        }
+                                        placeholder={
+                                          settings.ttsPreset === 'openrouter'
+                                            ? 'openai/gpt-4o-mini-tts'
+                                            : settings.ttsPreset === 'groqcloud'
+                                              ? 'canopylabs/orpheus-v1-english'
+                                              : 'tts-1'
+                                        }
+                                        className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                      />
+                                    </label>
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      Voice
+                                      <input
+                                        value={settings.ttsVoice}
+                                        onChange={(e) =>
+                                          setSettings({ ...settings, ttsVoice: e.target.value })
+                                        }
+                                        placeholder={
+                                          settings.ttsPreset === 'groqcloud' ? 'troy' : 'alloy'
+                                        }
+                                        className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                      />
+                                    </label>
+                                  </div>
+                                  <div>
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      API Key {settings.ttsHasApiKey ? '(configured)' : ''}
+                                      <div className="mt-1 flex gap-1.5">
+                                        <input
+                                          type="password"
+                                          value={ttsApiKeyInput}
+                                          onChange={(e) => setTtsApiKeyInput(e.target.value)}
+                                          placeholder={
+                                            settings.ttsHasApiKey
+                                              ? '•••••••• (leave blank to keep)'
+                                              : 'sk-... / gsk_... (optional for local)'
+                                          }
+                                          className={`${ADMIN_INPUT} font-mono`}
+                                        />
+                                        {settings.ttsHasApiKey && (
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              await handleSaveSettings({ ttsApiKey: '__CLEAR__' });
+                                              setTtsApiKeyInput('');
+                                            }}
+                                            className={ADMIN_BTN.danger}
+                                          >
+                                            Clear
+                                          </button>
+                                        )}
+                                      </div>
+                                    </label>
+                                  </div>
+                                </div>
+                              </SpringCollapse>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              disabled={testingTts}
+                              onClick={async () => {
+                                setTestingTts(true);
+                                try {
+                                  await handleSaveSettings({
+                                    sttMode: settings.sttMode,
+                                    sttPreset: settings.sttPreset,
+                                    sttBaseUrl: settings.sttBaseUrl,
+                                    sttModel: settings.sttModel,
+                                    ...(sttApiKeyInput.trim() ? { sttApiKey: sttApiKeyInput.trim() } : {}),
+                                    ttsMode: settings.ttsMode,
+                                    ttsPreset: settings.ttsPreset,
+                                    ttsBaseUrl: settings.ttsBaseUrl,
+                                    ttsModel: settings.ttsModel,
+                                    ttsVoice: settings.ttsVoice,
+                                    ...(ttsApiKeyInput.trim() ? { ttsApiKey: ttsApiKeyInput.trim() } : {}),
+                                  });
+                                  setSttApiKeyInput('');
+                                  setTtsApiKeyInput('');
+                                  await speakTextWithMode(
+                                    'Ensemble text to speech is working.',
+                                    settings.ttsMode,
+                                    {
+                                      onError: (msg) => notifySaved(msg, 'info'),
+                                    }
+                                  );
+                                } finally {
+                                  setTestingTts(false);
+                                }
+                              }}
+                              className={ADMIN_BTN.secondary}
+                            >
+                              {testingTts ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Sparkles className="h-3.5 w-3.5" />
+                              )}
+                              Test TTS
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await handleSaveSettings({
+                                  sttMode: settings.sttMode,
+                                  sttPreset: settings.sttPreset,
+                                  sttBaseUrl: settings.sttBaseUrl,
+                                  sttModel: settings.sttModel,
+                                  ...(sttApiKeyInput.trim() ? { sttApiKey: sttApiKeyInput.trim() } : {}),
+                                  ttsMode: settings.ttsMode,
+                                  ttsPreset: settings.ttsPreset,
+                                  ttsBaseUrl: settings.ttsBaseUrl,
+                                  ttsModel: settings.ttsModel,
+                                  ttsVoice: settings.ttsVoice,
+                                  ...(ttsApiKeyInput.trim() ? { ttsApiKey: ttsApiKeyInput.trim() } : {}),
+                                });
+                                setSttApiKeyInput('');
+                                setTtsApiKeyInput('');
+                              }}
+                              className={ADMIN_BTN.primary}
+                            >
+                              <Save className="h-3.5 w-3.5" />
+                              Save Voice Settings
                             </button>
                           </div>
                         </div>

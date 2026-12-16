@@ -6,20 +6,25 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
-  Circle,
   Copy,
+  Database,
+  File as FileIcon,
+  FileCode2,
   FileText,
-  ListChecks,
+  Film,
   Loader2,
   Pencil,
   RotateCcw,
   ShieldAlert,
   Terminal,
+  Volume2,
+  VolumeX,
   Wrench,
   XCircle,
 } from 'lucide-react';
 import type {
   ArtifactItem,
+  ChatAttachment,
   ChatMessage,
   ModelIconKey,
   PermissionRequestItem,
@@ -29,12 +34,18 @@ import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
 import { artifactIcon } from './ArtifactViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelIcon } from './ModelIcon';
+import { TaskProgressCard } from './TaskProgressCard';
 
 interface MessageItemProps {
   message: ChatMessage;
   modelIcon?: ModelIconKey;
   artifacts?: ArtifactItem[];
   activeArtifactId?: string | null;
+  tasksEnabled?: boolean;
+  ttsEnabled?: boolean;
+  isSpeaking?: boolean;
+  isSpeakLoading?: boolean;
+  onToggleSpeak?: (text: string) => void;
   onOpenArtifact?: (artifact: ArtifactItem) => void;
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
   onCopy: (text: string) => Promise<boolean> | boolean | void;
@@ -466,6 +477,11 @@ export function MessageItem({
   modelIcon = 'spark',
   artifacts = [],
   activeArtifactId = null,
+  tasksEnabled = true,
+  ttsEnabled = true,
+  isSpeaking = false,
+  isSpeakLoading = false,
+  onToggleSpeak,
   onOpenArtifact,
   onOpenWorkspaceFile,
   onCopy,
@@ -547,9 +563,116 @@ export function MessageItem({
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 transition={{ duration: 0.14 }}
-                className="rounded-[24px] bg-[var(--cgpt-surface)] px-5 py-2.5 text-[15.5px] leading-[1.6] text-[var(--cgpt-text)]"
+                className="flex flex-col items-end gap-2"
               >
-                <div className="whitespace-pre-wrap">{message.content}</div>
+                {message.attachments && message.attachments.length > 0 && (
+                  <div className="flex max-w-full flex-wrap justify-end gap-2">
+                    {message.attachments.map((att: ChatAttachment) => {
+                      const downloadUrl = `/api/conversations/${encodeURIComponent(
+                        message.conversationId
+                      )}/files/download?path=${encodeURIComponent(att.workspacePath)}`;
+                      const openAttachment = () => {
+                        if (onOpenWorkspaceFile) {
+                          onOpenWorkspaceFile(att.workspacePath);
+                        } else {
+                          window.open(downloadUrl, '_blank', 'noopener,noreferrer');
+                        }
+                      };
+                      const sizeLabel =
+                        att.size < 1024
+                          ? `${att.size} B`
+                          : att.size < 1024 * 1024
+                            ? `${(att.size / 1024).toFixed(1)} KB`
+                            : `${(att.size / (1024 * 1024)).toFixed(1)} MB`;
+
+                      if (att.category === 'image') {
+                        return (
+                          <button
+                            key={att.id}
+                            type="button"
+                            onClick={openAttachment}
+                            title={`${att.name} (/workspace/${att.workspacePath})`}
+                            className="group/att relative overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-left transition hover:border-[var(--cgpt-text-muted)]"
+                          >
+                            <img
+                              src={downloadUrl}
+                              alt={att.name}
+                              loading="lazy"
+                              className="max-h-56 max-w-[260px] object-cover"
+                            />
+                            <div className="flex items-center justify-between gap-2 px-2.5 py-1 text-[11px] text-[var(--cgpt-text-secondary)]">
+                              <span className="truncate font-medium text-[var(--cgpt-text)]">{att.name}</span>
+                              <span className="shrink-0 opacity-75">{sizeLabel}</span>
+                            </div>
+                          </button>
+                        );
+                      }
+
+                      if (att.category === 'video') {
+                        return (
+                          <div
+                            key={att.id}
+                            className="overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]"
+                          >
+                            <video
+                              src={downloadUrl}
+                              controls
+                              preload="metadata"
+                              className="max-h-56 max-w-[300px] bg-black"
+                            />
+                            <button
+                              type="button"
+                              onClick={openAttachment}
+                              className="flex w-full items-center justify-between gap-2 px-2.5 py-1 text-left text-[11px] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)]"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5 font-medium text-[var(--cgpt-text)]">
+                                <Film className="h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                                <span className="truncate">{att.name}</span>
+                              </span>
+                              <span className="shrink-0 opacity-75">{sizeLabel}</span>
+                            </button>
+                          </div>
+                        );
+                      }
+
+                      const CategoryIcon =
+                        att.category === 'database'
+                          ? Database
+                          : att.category === 'text'
+                            ? FileCode2
+                            : att.category === 'doc'
+                              ? FileText
+                              : FileIcon;
+
+                      return (
+                        <button
+                          key={att.id}
+                          type="button"
+                          onClick={openAttachment}
+                          title={`Open /workspace/${att.workspacePath}`}
+                          className="flex max-w-[260px] items-center gap-2.5 rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-3 py-2 text-left transition hover:bg-[var(--cgpt-surface-hover)]"
+                        >
+                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)]">
+                            <CategoryIcon className="h-4 w-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-medium text-[var(--cgpt-text)]">
+                              {att.name}
+                            </div>
+                            <div className="text-[10.5px] text-[var(--cgpt-text-muted)]">
+                              {sizeLabel} · {att.attachedToContext ? 'In context' : 'In /workspace/uploads'}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {message.content.trim().length > 0 && (
+                  <div className="rounded-[24px] bg-[var(--cgpt-surface)] px-5 py-2.5 text-[15.5px] leading-[1.6] text-[var(--cgpt-text)]">
+                    <div className="whitespace-pre-wrap">{message.content}</div>
+                  </div>
+                )}
               </motion.div>
             )}
           </AnimatePresence>
@@ -617,9 +740,9 @@ export function MessageItem({
       </div>
 
       <div className="min-w-0 flex-1 space-y-3">
-        {/* Execution Plan */}
+        {/* Execution Plan / Tasks */}
         <AnimatePresence initial={false}>
-          {hasPlan && (
+          {tasksEnabled && hasPlan && (
             <motion.div
               initial={{ height: 0, opacity: 0, y: 4 }}
               animate={{ height: 'auto', opacity: 1, y: 0 }}
@@ -627,34 +750,11 @@ export function MessageItem({
               transition={{ type: 'spring', stiffness: 380, damping: 34 }}
               className="overflow-hidden"
             >
-              <div className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 p-3.5">
-                <div className="mb-2 flex items-center gap-2 text-[12.5px] font-semibold text-[var(--cgpt-text)]">
-                  <ListChecks className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
-                  <span>Plan</span>
-                </div>
-                <div className="space-y-1.5">
-                  {message.plan!.map((step, i) => (
-                    <div key={i} className="flex items-start gap-2 text-[13px]">
-                      {step.status === 'completed' ? (
-                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                      ) : step.status === 'in_progress' ? (
-                        <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text)]" />
-                      ) : (
-                        <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-muted)]" />
-                      )}
-                      <span
-                        className={
-                          step.status === 'completed'
-                            ? 'text-[var(--cgpt-text-muted)] line-through'
-                            : 'text-[var(--cgpt-text)]'
-                        }
-                      >
-                        {step.content}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <TaskProgressCard
+                entries={message.plan!}
+                isStreaming={Boolean(message.isStreaming)}
+                variant="card"
+              />
             </motion.div>
           )}
         </AnimatePresence>
@@ -813,6 +913,27 @@ export function MessageItem({
                 className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
               >
                 {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+              </button>
+            )}
+            {ttsEnabled && onToggleSpeak && copyableContent && (
+              <button
+                type="button"
+                onClick={() => onToggleSpeak(copyableContent)}
+                aria-label={isSpeaking ? 'Stop speaking' : 'Read aloud'}
+                title={isSpeaking ? 'Stop reading' : 'Read aloud'}
+                className={`rounded-lg p-1.5 transition ${
+                  isSpeaking || isSpeakLoading
+                    ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                    : 'text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                }`}
+              >
+                {isSpeakLoading ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                ) : isSpeaking ? (
+                  <VolumeX className="h-4 w-4 text-sky-400" />
+                ) : (
+                  <Volume2 className="h-4 w-4" />
+                )}
               </button>
             )}
             {onRegenerate && (

@@ -2,19 +2,31 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowUp,
+  BookOpen,
   Check,
   Copy,
   CornerDownRight,
+  Database,
   ExternalLink,
+  File as FileIcon,
   FileSearch,
+  FileText,
+  Film,
+  Folder,
   Globe,
   ListChecks,
   ListPlus,
+  Loader2,
+  Mic,
+  MicOff,
   Network,
   PanelLeft,
+  Paperclip,
+  Plug,
   Power,
   Shield,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   SquarePen,
@@ -22,33 +34,52 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AcpCommandInfo,
   ArtifactItem,
+  ChatAttachment,
   ChatMessage,
   ContainerProgress as ContainerProgressType,
   Conversation,
+  ConversationContextUsage,
+  CustomPrompt,
+  CustomSkill,
   MessageBlock,
   PermissionPolicy,
   PortForward,
+  Project,
   QueuedPromptItem,
   SessionRuntimeState,
+  SpeechEngineMode,
   ThinkingLevel,
+  UserMcpServerView,
   UserModelOption,
   UserPublic,
   WsClientMessage,
   WsServerMessage,
 } from '../shared/types';
 import {
+  compactConversation,
   createConversation,
+  deleteProject,
   endChatSession,
   fetchArtifactDetail,
   fetchAuthStatus,
+  fetchContextPreview,
   fetchConversationDetail,
   fetchConversations,
+  fetchProjects,
+  fetchModelCommands,
+  fetchUserMcpServers,
   fetchUserModels,
+  fetchUserPrompts,
+  fetchUserSkills,
   logoutAccount,
   patchConversation,
   removeConversation,
+  saveProject,
+  transcribeAudioBlob,
   truncateConversationMessages,
+  uploadConversationAttachment,
 } from './lib/api';
 import { Sidebar } from './components/Sidebar';
 import { ModelPicker } from './components/ModelPicker';
@@ -62,10 +93,88 @@ import { AdminPanel } from './components/AdminPanel';
 import { UserSettingsModal, type UserSettingsTab } from './components/UserSettingsModal';
 import { ArtifactViewer } from './components/ArtifactViewer';
 import { WorkspacePanel } from './components/WorkspacePanel';
+import { ProjectView } from './components/ProjectView';
 import { ModelIcon } from './components/ModelIcon';
+import { TaskProgressCard } from './components/TaskProgressCard';
+import { ContextRingPopover } from './components/ContextRingPopover';
 import { TopToast } from './components/TopToast';
 import { copyToClipboard } from './lib/clipboard';
 import { notifySaved } from './lib/toast';
+import { speakTextWithMode, stopSpeaking } from './lib/tts';
+
+interface PendingComposerAttachment {
+  localId: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  status: 'staged' | 'uploading' | 'ready' | 'error';
+  error?: string;
+  previewUrl?: string;
+  file?: File;
+  attachment?: ChatAttachment;
+}
+
+interface StoredNewChatDraft {
+  text: string;
+  projectId: string | null;
+  updatedAt: number;
+}
+
+interface StoredDraftsMap {
+  byConversation: Record<string, { text: string; updatedAt: number }>;
+  newChat: StoredNewChatDraft | null;
+}
+
+function readStoredDrafts(userId: string): StoredDraftsMap {
+  if (typeof window === 'undefined') return { byConversation: {}, newChat: null };
+  try {
+    const raw = window.localStorage.getItem(`ensemble.drafts.${userId}`);
+    if (!raw) return { byConversation: {}, newChat: null };
+    const parsed = JSON.parse(raw) as Partial<StoredDraftsMap>;
+    return {
+      byConversation:
+        parsed.byConversation && typeof parsed.byConversation === 'object'
+          ? parsed.byConversation
+          : {},
+      newChat:
+        parsed.newChat && typeof parsed.newChat.text === 'string'
+          ? {
+              text: parsed.newChat.text,
+              projectId: parsed.newChat.projectId ?? null,
+              updatedAt: Number(parsed.newChat.updatedAt || Date.now()),
+            }
+          : null,
+    };
+  } catch {
+    return { byConversation: {}, newChat: null };
+  }
+}
+
+function writeStoredDrafts(userId: string, data: StoredDraftsMap): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`ensemble.drafts.${userId}`, JSON.stringify(data));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+interface SpeechRecognitionInstance {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult:
+    | ((event: {
+        resultIndex: number;
+        results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+      }) => void)
+    | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
 
 function messageCompletenessScore(m: ChatMessage): number {
   return (
@@ -144,8 +253,30 @@ export function App() {
   const [artifactsEnabled, setArtifactsEnabled] = useState(true);
   const [maxUploadSizeMb, setMaxUploadSizeMb] = useState(25);
   const [modelPickerSplitByProvider, setModelPickerSplitByProvider] = useState(true);
+  const [tasksEnabled, setTasksEnabled] = useState(true);
+  const [customPromptsEnabled, setCustomPromptsEnabled] = useState(true);
+  const [customMcpEnabled, setCustomMcpEnabled] = useState(true);
+  const [userMcpServers, setUserMcpServers] = useState<UserMcpServerView[]>([]);
+  const [projectsEnabled, setProjectsEnabled] = useState(true);
+  const [contextIndicatorEnabled, setContextIndicatorEnabled] = useState(true);
+  const [autoCompactEnabled, setAutoCompactEnabled] = useState(true);
+  const [voiceInputEnabled, setVoiceInputEnabled] = useState(true);
+  const [ttsEnabled, setTtsEnabled] = useState(true);
+  const [sttMode, setSttMode] = useState<SpeechEngineMode>('web');
+  const [ttsMode, setTtsMode] = useState<SpeechEngineMode>('web');
+  const [draftsEnabled, setDraftsEnabled] = useState(true);
+  const [fileUploadsEnabled, setFileUploadsEnabled] = useState(true);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingComposerAttachment[]>([]);
+  const [composerDragOver, setComposerDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [customPrompts, setCustomPrompts] = useState<CustomPrompt[]>([]);
+  const [customSkills, setCustomSkills] = useState<CustomSkill[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [promptPickerOpen, setPromptPickerOpen] = useState(false);
+  const [mcpPickerOpen, setMcpPickerOpen] = useState(false);
 
-  const [mainTab, setMainTab] = useState<'chat' | 'workspace'>('chat');
+  const [mainTab, setMainTab] = useState<'chat' | 'workspace' | 'project'>('chat');
   const [requestedWorkspaceFile, setRequestedWorkspaceFile] = useState<{
     path: string;
     line?: number;
@@ -156,8 +287,14 @@ export function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
   const [models, setModels] = useState<UserModelOption[]>([]);
+  const [probedCommandsByModel, setProbedCommandsByModel] = useState<
+    Record<string, AcpCommandInfo[]>
+  >({});
+  const probingCommandModelsRef = useRef<Set<string>>(new Set());
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string>('');
+  const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
+  const [draftMcpServerIds, setDraftMcpServerIds] = useState<string[] | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
   const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
@@ -170,6 +307,15 @@ export function App() {
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('ask');
 
   const [input, setInput] = useState('');
+  const [storedDrafts, setStoredDrafts] = useState<StoredDraftsMap>({
+    byConversation: {},
+    newChat: null,
+  });
+  const [contextUsage, setContextUsage] = useState<ConversationContextUsage | null>(null);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [transcribingVoice, setTranscribingVoice] = useState(false);
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [loadingSpeakMessageId, setLoadingSpeakMessageId] = useState<string | null>(null);
   const [queuedPrompts, setQueuedPrompts] = useState<QueuedPromptItem[]>([]);
   const [ctrlPressed, setCtrlPressed] = useState(false);
   const [loadingConvId, setLoadingConvId] = useState<string | null>(null);
@@ -178,7 +324,6 @@ export function App() {
   const [adminOpen, setAdminOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<UserSettingsTab>('general');
-  const [pendingCloseSettings, setPendingCloseSettings] = useState(false);
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
   const [portNotification, setPortNotification] = useState<PortForward | null>(null);
@@ -189,7 +334,16 @@ export function App() {
   const activeIdRef = useRef<string>('');
   const userIdRef = useRef<string | null>(null);
   const conversationsRef = useRef<Conversation[]>([]);
+  const storedDraftsRef = useRef<StoredDraftsMap>(storedDrafts);
+  const draftsEnabledRef = useRef<boolean>(draftsEnabled);
+  const draftProjectIdRef = useRef<string | null>(draftProjectId);
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const voiceBaseInputRef = useRef<string>('');
   const openSeqRef = useRef<number>(0);
+  const creatingNewChatRef = useRef<boolean>(false);
   const progressClearTimerRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -197,6 +351,9 @@ export function App() {
   activeIdRef.current = activeId;
   userIdRef.current = user?.id ?? null;
   conversationsRef.current = conversations;
+  storedDraftsRef.current = storedDrafts;
+  draftsEnabledRef.current = draftsEnabled;
+  draftProjectIdRef.current = draftProjectId;
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -234,6 +391,35 @@ export function App() {
     }
   }, [selectedModelId]);
 
+  const refreshPrompts = useCallback(async () => {
+    try {
+      const res = await fetchUserPrompts();
+      setCustomPrompts(res.prompts);
+      setCustomPromptsEnabled(res.customPromptsEnabled);
+    } catch {
+      // ignore if unauthenticated
+    }
+  }, []);
+
+  const refreshSkills = useCallback(async () => {
+    try {
+      const res = await fetchUserSkills();
+      setCustomSkills(res.skills);
+    } catch {
+      // ignore if unauthenticated
+    }
+  }, []);
+
+  const refreshMcpServers = useCallback(async () => {
+    try {
+      const res = await fetchUserMcpServers();
+      setUserMcpServers(res.servers);
+      setCustomMcpEnabled(res.customMcpEnabled);
+    } catch {
+      // ignore if unauthenticated
+    }
+  }, []);
+
   const refreshAuth = useCallback(async () => {
     const st = await fetchAuthStatus();
     setUser(st.user);
@@ -244,6 +430,18 @@ export function App() {
     setArtifactsEnabled(st.artifactsEnabled);
     setMaxUploadSizeMb(st.maxUploadSizeMb);
     setModelPickerSplitByProvider(st.modelPickerSplitByProvider);
+    setTasksEnabled(st.tasksEnabled ?? true);
+    setCustomPromptsEnabled(st.customPromptsEnabled ?? true);
+    setCustomMcpEnabled(st.customMcpEnabled ?? true);
+    setProjectsEnabled(st.projectsEnabled ?? true);
+    setContextIndicatorEnabled(st.contextIndicatorEnabled ?? true);
+    setAutoCompactEnabled(st.autoCompactEnabled ?? true);
+    setVoiceInputEnabled(st.voiceInputEnabled ?? true);
+    setTtsEnabled(st.ttsEnabled ?? true);
+    setSttMode(st.sttMode ?? 'web');
+    setTtsMode(st.ttsMode ?? 'web');
+    setDraftsEnabled(st.draftsEnabled ?? true);
+    setFileUploadsEnabled(st.fileUploadsEnabled ?? true);
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
     setAuthChecked(true);
@@ -270,12 +468,103 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [portNotification]);
 
+  const clearPendingAttachments = useCallback(() => {
+    setPendingAttachments((prev) => {
+      for (const item of prev) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+      return [];
+    });
+  }, []);
+
+  const removePendingAttachment = useCallback((localId: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((p) => p.localId === localId);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((p) => p.localId !== localId);
+    });
+  }, []);
+
+  const handleFilesSelected = useCallback(
+    async (fileList: FileList | File[]) => {
+      if (!fileUploadsEnabled) {
+        notifySaved('File uploads are disabled by administrator.', 'info');
+        return;
+      }
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+      const maxBytes = maxUploadSizeMb * 1024 * 1024;
+      const currentConvId = activeIdRef.current;
+
+      const added: PendingComposerAttachment[] = files.map((file) => {
+        const localId = `att_loc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const previewUrl = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined;
+        if (file.size > maxBytes) {
+          return {
+            localId,
+            name: file.name,
+            size: file.size,
+            mimeType: file.type || 'application/octet-stream',
+            status: 'error',
+            error: `Exceeds ${maxUploadSizeMb} MB limit`,
+            previewUrl,
+          };
+        }
+        return {
+          localId,
+          name: file.name,
+          size: file.size,
+          mimeType: file.type || 'application/octet-stream',
+          status: currentConvId ? 'uploading' : 'staged',
+          previewUrl,
+          file,
+        };
+      });
+
+      setPendingAttachments((prev) => [...prev, ...added]);
+
+      if (!currentConvId) return;
+
+      await Promise.all(
+        added
+          .filter((item) => item.status === 'uploading' && item.file)
+          .map(async (item) => {
+            try {
+              const { attachment } = await uploadConversationAttachment(currentConvId, item.file!);
+              setPendingAttachments((prev) =>
+                prev.map((p) =>
+                  p.localId === item.localId
+                    ? { ...p, status: 'ready', attachment, file: undefined }
+                    : p
+                )
+              );
+            } catch (err) {
+              setPendingAttachments((prev) =>
+                prev.map((p) =>
+                  p.localId === item.localId
+                    ? {
+                        ...p,
+                        status: 'error',
+                        error: err instanceof Error ? err.message : 'Upload failed',
+                      }
+                    : p
+                )
+              );
+            }
+          })
+      );
+    },
+    [fileUploadsEnabled, maxUploadSizeMb]
+  );
+
   const openConversation = useCallback(
     async (convId: string) => {
       const seq = ++openSeqRef.current;
       const switching = activeIdRef.current !== convId;
       activeIdRef.current = convId;
       setActiveId(convId);
+      stopSpeaking();
+      setSpeakingMessageId(null);
       if (userIdRef.current) {
         try {
           window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, convId);
@@ -288,11 +577,21 @@ export function App() {
         progressClearTimerRef.current = null;
       }
       if (switching) {
+        setDraftProjectId(null);
+        setDraftMcpServerIds(null);
+        setPromptPickerOpen(false);
+        setMcpPickerOpen(false);
+        clearPendingAttachments();
+        const restoredDraft = draftsEnabledRef.current
+          ? (storedDraftsRef.current.byConversation[convId]?.text ?? '')
+          : '';
+        setInput(restoredDraft);
         const knownTarget = conversationsRef.current.find((c) => c.id === convId);
         const expectMessages = !knownTarget || (knownTarget.messageCount ?? 0) > 0;
         setLoadingConvId(expectMessages ? convId : null);
         setMessages([]);
         setRuntimeState(null);
+        setContextUsage(null);
         setQueuedPrompts([]);
       }
       setContainerProgress(null);
@@ -312,6 +611,9 @@ export function App() {
       setArtifacts(detail.artifacts ?? []);
       syncForwardsWithNotification(detail.forwards, false);
       setRuntimeState(detail.runtimeState);
+      if (detail.contextUsage !== undefined) {
+        setContextUsage(detail.contextUsage);
+      }
       if (
         detail.runtimeState?.progress &&
         detail.runtimeState.progress.step !== 'ready' &&
@@ -339,26 +641,52 @@ export function App() {
     if (!user) return;
     let mounted = true;
     (async () => {
-      const [modelList, convList] = await Promise.all([fetchUserModels(), fetchConversations()]);
+      const [modelList, convList, promptRes, skillRes, projectRes, mcpRes] = await Promise.all([
+        fetchUserModels(),
+        fetchConversations(),
+        fetchUserPrompts().catch(() => ({ prompts: [], customPromptsEnabled: true })),
+        fetchUserSkills().catch(() => ({ skills: [], customSkillsEnabled: true })),
+        fetchProjects().catch(() => ({ projects: [], projectsEnabled: true })),
+        fetchUserMcpServers().catch(() => ({ servers: [], customMcpEnabled: true })),
+      ]);
       if (!mounted) return;
       setModels(modelList);
+      setCustomPrompts(promptRes.prompts);
+      setCustomPromptsEnabled(promptRes.customPromptsEnabled);
+      setCustomSkills(skillRes.skills);
+      setProjects(projectRes.projects);
+      setProjectsEnabled(projectRes.projectsEnabled);
+      setUserMcpServers(mcpRes.servers);
+      setCustomMcpEnabled(mcpRes.customMcpEnabled);
       const fallbackModel = modelList[0]?.id || 'model-ensemble-sandbox-pro';
+      const loadedDrafts = readStoredDrafts(user.id);
+      setStoredDrafts(loadedDrafts);
+      storedDraftsRef.current = loadedDrafts;
 
-      if (convList.length > 0) {
+      let savedId: string | null = null;
+      try {
+        savedId = window.localStorage.getItem(`ensemble.activeConversation.${user.id}`);
+      } catch {
+        savedId = null;
+      }
+
+      if (convList.length > 0 && savedId !== '__new__') {
         setConversations(convList);
-        let savedId: string | null = null;
-        try {
-          savedId = window.localStorage.getItem(`ensemble.activeConversation.${user.id}`);
-        } catch {
-          savedId = null;
-        }
         const targetId = savedId && convList.some((c) => c.id === savedId) ? savedId : convList[0].id;
         await openConversation(targetId);
       } else {
-        const created = await createConversation({ modelEntryId: fallbackModel });
-        if (!mounted) return;
-        setConversations([created]);
-        await openConversation(created.id);
+        setConversations(convList);
+        activeIdRef.current = '';
+        setActiveId('');
+        const restoredNew =
+          draftsEnabledRef.current && loadedDrafts.newChat?.text ? loadedDrafts.newChat : null;
+        setDraftProjectId(restoredNew?.projectId ?? null);
+        setInput(restoredNew?.text ?? '');
+        setDraftMcpServerIds(null);
+        setSelectedModelId(fallbackModel);
+        setThinkingLevel(
+          modelList[0]?.defaultThinkingLevel ?? modelList[0]?.thinkingLevels?.[0] ?? null
+        );
       }
     })();
     return () => {
@@ -461,6 +789,13 @@ export function App() {
         if (msg.type === 'forwards_updated') {
           if (msg.conversationId === activeIdRef.current) {
             syncForwardsWithNotification(msg.forwards, true);
+          }
+          return;
+        }
+
+        if (msg.type === 'context_usage') {
+          if (msg.conversationId === activeIdRef.current) {
+            setContextUsage(msg.usage);
           }
           return;
         }
@@ -726,59 +1061,362 @@ export function App() {
     [activeId]
   );
 
-  const handleNewChat = useCallback(async () => {
-    setMainTab('chat');
-    setActiveArtifactId(null);
+  const persistDraftForTarget = useCallback(
+    (convId: string, nextText: string, projectId: string | null) => {
+      const uid = userIdRef.current;
+      if (!uid || !draftsEnabledRef.current) return;
+      setStoredDrafts((prev) => {
+        const nextByConv = { ...prev.byConversation };
+        let nextNewChat = prev.newChat;
+        if (convId) {
+          if (nextText.trim().length > 0) {
+            nextByConv[convId] = { text: nextText, updatedAt: Date.now() };
+          } else {
+            delete nextByConv[convId];
+          }
+        } else {
+          if (nextText.trim().length > 0) {
+            nextNewChat = { text: nextText, projectId, updatedAt: Date.now() };
+          } else {
+            nextNewChat = null;
+          }
+        }
+        const updated: StoredDraftsMap = { byConversation: nextByConv, newChat: nextNewChat };
+        storedDraftsRef.current = updated;
+        writeStoredDrafts(uid, updated);
+        return updated;
+      });
+    },
+    []
+  );
 
-    if (
-      activeConversation &&
-      activeConversation.title === 'New chat' &&
-      messages.length === 0 &&
-      !isStreaming &&
-      activeConversation.containerStatus === 'none' &&
-      artifacts.length === 0 &&
-      forwards.length === 0
-    ) {
-      textareaRef.current?.focus();
+  const setComposerInput = useCallback(
+    (nextText: string) => {
+      setInput(nextText);
+      persistDraftForTarget(activeIdRef.current, nextText, draftProjectIdRef.current);
+    },
+    [persistDraftForTarget]
+  );
+
+  const discardNewChatDraft = useCallback(() => {
+    const uid = userIdRef.current;
+    if (!uid) return;
+    setStoredDrafts((prev) => {
+      const updated: StoredDraftsMap = { ...prev, newChat: null };
+      storedDraftsRef.current = updated;
+      writeStoredDrafts(uid, updated);
+      return updated;
+    });
+    if (!activeIdRef.current) {
+      setInput('');
+    }
+  }, []);
+
+  const handleToggleVoice = useCallback(async () => {
+    if (transcribingVoice) return;
+    if (isRecordingVoice) {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      setIsRecordingVoice(false);
       return;
     }
 
-    const created = await createConversation({
-      modelEntryId: selectedModelId || models[0]?.id,
-      permissionPolicy,
-      reuseEmpty: true,
-    });
-    setConversations((prev) => {
-      const next = prev.some((c) => c.id === created.id)
-        ? prev.map((c) => (c.id === created.id ? created : c))
-        : [created, ...prev];
-      return [...next].sort(
-        (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
-      );
-    });
-    await openConversation(created.id);
-    textareaRef.current?.focus();
-  }, [
-    activeConversation,
-    artifacts.length,
-    forwards.length,
-    messages.length,
-    isStreaming,
-    selectedModelId,
-    models,
-    permissionPolicy,
-    openConversation,
-  ]);
+    if (sttMode === 'openai') {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices?.getUserMedia ||
+        typeof MediaRecorder === 'undefined'
+      ) {
+        notifySaved('Audio recording requires microphone access over HTTPS or localhost', 'info');
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaStreamRef.current = stream;
+        const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find(
+          (m) => MediaRecorder.isTypeSupported?.(m)
+        );
+        const recorder = preferredMime
+          ? new MediaRecorder(stream, { mimeType: preferredMime })
+          : new MediaRecorder(stream);
+        audioChunksRef.current = [];
+        voiceBaseInputRef.current = input;
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) audioChunksRef.current.push(ev.data);
+        };
+        recorder.onstop = async () => {
+          setIsRecordingVoice(false);
+          for (const track of stream.getTracks()) track.stop();
+          mediaStreamRef.current = null;
+          mediaRecorderRef.current = null;
+          const chunks = audioChunksRef.current;
+          audioChunksRef.current = [];
+          if (chunks.length === 0) return;
+          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+          if (blob.size < 128) return;
+          setTranscribingVoice(true);
+          try {
+            const transcript = await transcribeAudioBlob(blob);
+            const clean = transcript.trim();
+            if (clean) {
+              const base = voiceBaseInputRef.current.trimEnd();
+              const combined = base ? `${base} ${clean}` : clean;
+              setComposerInput(combined);
+            } else {
+              notifySaved('No speech detected in recording', 'info');
+            }
+          } catch (err) {
+            notifySaved(err instanceof Error ? err.message : 'Transcription failed', 'info');
+          } finally {
+            setTranscribingVoice(false);
+          }
+        };
+        mediaRecorderRef.current = recorder;
+        recorder.start();
+        setIsRecordingVoice(true);
+      } catch {
+        setIsRecordingVoice(false);
+        notifySaved('Microphone permission denied or unavailable', 'info');
+      }
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionInstance;
+      webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
+    };
+    const SpeechRecCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechRecCtor) {
+      notifySaved('Voice input requires browser SpeechRecognition (HTTPS or localhost)', 'info');
+      return;
+    }
+    try {
+      const rec = new SpeechRecCtor();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en-US';
+      voiceBaseInputRef.current = input;
+      let finalized = '';
+      rec.onresult = (event) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const r = event.results[i];
+          const transcript = r[0]?.transcript ?? '';
+          if (r.isFinal) finalized += transcript;
+          else interim += transcript;
+        }
+        const spoken = `${finalized}${interim}`.trim();
+        const base = voiceBaseInputRef.current.trimEnd();
+        const combined = base && spoken ? `${base} ${spoken}` : base || spoken;
+        setComposerInput(combined);
+      };
+      rec.onerror = (event) => {
+        setIsRecordingVoice(false);
+        if (event.error && event.error !== 'aborted' && event.error !== 'no-speech') {
+          notifySaved(`Voice input error: ${event.error}`, 'info');
+        }
+      };
+      rec.onend = () => {
+        setIsRecordingVoice(false);
+        recognitionRef.current = null;
+      };
+      recognitionRef.current = rec;
+      rec.start();
+      setIsRecordingVoice(true);
+    } catch {
+      setIsRecordingVoice(false);
+      notifySaved('Unable to start microphone voice input', 'info');
+    }
+  }, [input, isRecordingVoice, setComposerInput, sttMode, transcribingVoice]);
+
+  const handleToggleSpeak = useCallback(
+    (messageId: string, text: string) => {
+      if (speakingMessageId === messageId || loadingSpeakMessageId === messageId) {
+        stopSpeaking();
+        setSpeakingMessageId(null);
+        setLoadingSpeakMessageId(null);
+        return;
+      }
+      void speakTextWithMode(text, ttsMode, {
+        onLoading: () => {
+          setSpeakingMessageId(null);
+          setLoadingSpeakMessageId(messageId);
+        },
+        onStart: () => {
+          setLoadingSpeakMessageId((cur) => (cur === messageId ? null : cur));
+          setSpeakingMessageId(messageId);
+        },
+        onEnd: () => {
+          setLoadingSpeakMessageId((cur) => (cur === messageId ? null : cur));
+          setSpeakingMessageId((cur) => (cur === messageId ? null : cur));
+        },
+        onError: (msg) => {
+          setLoadingSpeakMessageId((cur) => (cur === messageId ? null : cur));
+          setSpeakingMessageId((cur) => (cur === messageId ? null : cur));
+          notifySaved(msg, 'info');
+        },
+      });
+    },
+    [loadingSpeakMessageId, speakingMessageId, ttsMode]
+  );
+
+  const handleCompactContext = useCallback(async () => {
+    if (!activeIdRef.current) return;
+    const res = await compactConversation(activeIdRef.current);
+    setContextUsage({ ...res.usage, isCompacting: false });
+    setConversations((prev) =>
+      prev.map((c) => (c.id === res.conversation.id ? res.conversation : c))
+    );
+    if (res.compacted) {
+      notifySaved('Conversation context compacted');
+    } else {
+      notifySaved('Not enough messages to compact yet', 'info');
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
+  }, [input]);
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.abort();
+      } catch {
+        // ignore
+      }
+      try {
+        mediaRecorderRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      if (mediaStreamRef.current) {
+        for (const t of mediaStreamRef.current.getTracks()) t.stop();
+      }
+      stopSpeaking();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user || !contextIndicatorEnabled) return;
+    if (activeId) return;
+    let cancelled = false;
+    fetchContextPreview({
+      modelEntryId: selectedModelId,
+      projectId: draftProjectId,
+      mcpServerIds: draftMcpServerIds,
+    })
+      .then((usage) => {
+        if (!cancelled && !activeIdRef.current) {
+          setContextUsage(usage);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user, contextIndicatorEnabled, activeId, selectedModelId, draftProjectId, draftMcpServerIds]);
+
+  const handleNewChat = useCallback(
+    (projectId: string | null = null, opts?: { restoreDraft?: boolean }) => {
+      openSeqRef.current += 1;
+      activeIdRef.current = '';
+      setActiveId('');
+      stopSpeaking();
+      setSpeakingMessageId(null);
+      const savedNew = draftsEnabledRef.current ? storedDraftsRef.current.newChat : null;
+      if (opts?.restoreDraft && savedNew) {
+        setDraftProjectId(savedNew.projectId ?? null);
+        setInput(savedNew.text);
+      } else {
+        setDraftProjectId(projectId ?? null);
+        setInput('');
+      }
+      setDraftMcpServerIds(null);
+      clearPendingAttachments();
+      setMainTab('chat');
+      setMessages([]);
+      setArtifacts([]);
+      setActiveArtifactId(null);
+      setForwards([]);
+      setRuntimeState(null);
+      setContextUsage(null);
+      setQueuedPrompts([]);
+      setContainerProgress(null);
+      setPortNotification(null);
+      setLoadingConvId(null);
+      setPromptPickerOpen(false);
+      setMcpPickerOpen(false);
+      if (userIdRef.current) {
+        try {
+          window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, '__new__');
+        } catch {
+          // ignore storage errors
+        }
+      }
+      textareaRef.current?.focus();
+    },
+    []
+  );
+
+  const handleCreateProject = useCallback(async (name: string) => {
+    const created = await saveProject({ name });
+    setProjects((prev) => [created, ...prev]);
+    setActiveProjectId(created.id);
+    setMainTab('project');
+  }, []);
+
+  const handleDeleteProject = useCallback(
+    async (proj: Project, deleteChats: boolean) => {
+      await deleteProject(proj.id, deleteChats);
+      setProjects((prev) => prev.filter((p) => p.id !== proj.id));
+      if (deleteChats) {
+        setConversations((prev) => prev.filter((c) => c.projectId !== proj.id));
+        if (activeConversation?.projectId === proj.id || draftProjectId === proj.id) {
+          const fallback = conversations.find((c) => c.projectId !== proj.id);
+          if (fallback) await openConversation(fallback.id);
+          else handleNewChat();
+        }
+      } else {
+        setConversations((prev) =>
+          prev.map((c) => (c.projectId === proj.id ? { ...c, projectId: null } : c))
+        );
+      }
+      if (activeProjectId === proj.id) {
+        setActiveProjectId(null);
+        setMainTab('chat');
+      }
+    },
+    [activeConversation?.projectId, activeProjectId, conversations, draftProjectId, handleNewChat, openConversation]
+  );
 
   const handleDeleteConversation = async (id: string) => {
     await removeConversation(id);
+    if (userIdRef.current) {
+      persistDraftForTarget(id, '', null);
+    }
     const remaining = conversations.filter((c) => c.id !== id);
     setConversations(remaining);
     if (id === activeId) {
       if (remaining.length > 0) {
         await openConversation(remaining[0].id);
       } else {
-        await handleNewChat();
+        handleNewChat();
       }
     }
   };
@@ -824,16 +1462,125 @@ export function App() {
     }
   };
 
-  const sendPrompt = (text: string, deliveryMode: 'steer' | 'queue' = 'steer') => {
-    const trimmed = text.trim();
-    if (!trimmed || !activeId) return;
-    setInput('');
-    if (textareaRef.current) textareaRef.current.style.height = 'auto';
+  const expandCustomPromptText = useCallback(
+    (rawText: string): string => {
+      const trimmed = rawText.trim();
+      if (!trimmed.startsWith('/')) return trimmed;
+      const spaceIdx = trimmed.search(/\s/);
+      const cmdSlug = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).toLowerCase();
+      const trailing = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
+      const matched = customPrompts.find((p) => p.enabled && p.slug.toLowerCase() === cmdSlug);
+      if (!matched) return trimmed;
+      if (/\{\{\s*input\s*\}\}/i.test(matched.content)) {
+        return matched.content.replace(/\{\{\s*input\s*\}\}/gi, trailing).trim();
+      }
+      return trailing ? `${matched.content}\n\n${trailing}` : matched.content;
+    },
+    [customPrompts]
+  );
+
+  const sendPrompt = async (text: string, deliveryMode: 'steer' | 'queue' = 'steer') => {
+    const trimmed = expandCustomPromptText(text);
+    const readyItems = pendingAttachments.filter((p) => p.status === 'ready' && p.attachment);
+    const stagedItems = pendingAttachments.filter((p) => p.status === 'staged' && p.file);
+    const uploadingNow = pendingAttachments.some((p) => p.status === 'uploading');
+    if (uploadingNow) return;
+    if (!trimmed && readyItems.length === 0 && stagedItems.length === 0) return;
+    if (isRecordingVoice) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setIsRecordingVoice(false);
+    }
+
+    let targetConvId = activeIdRef.current;
+    if (!targetConvId) {
+      if (creatingNewChatRef.current) return;
+      creatingNewChatRef.current = true;
+      setInput('');
+      setPromptPickerOpen(false);
+      setMcpPickerOpen(false);
+      if (textareaRef.current) textareaRef.current.style.height = 'auto';
+      try {
+        const created = await createConversation({
+          modelEntryId: selectedModelId || models[0]?.id,
+          permissionPolicy,
+          thinkingLevel,
+          projectId: draftProjectId ?? null,
+          mcpServerIds: draftMcpServerIds,
+          reuseEmpty: false,
+        });
+        targetConvId = created.id;
+        activeIdRef.current = created.id;
+        setActiveId(created.id);
+        setDraftProjectId(null);
+        setDraftMcpServerIds(null);
+        persistDraftForTarget('', '', null);
+        if (userIdRef.current) {
+          try {
+            window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, created.id);
+          } catch {
+            // ignore storage errors
+          }
+        }
+        setConversations((prev) => {
+          const next = prev.some((c) => c.id === created.id)
+            ? prev.map((c) => (c.id === created.id ? created : c))
+            : [created, ...prev];
+          return [...next].sort(
+            (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
+          );
+        });
+        sendWs({ type: 'subscribe', conversationId: created.id });
+      } catch (err) {
+        setInput(text);
+        throw err;
+      } finally {
+        creatingNewChatRef.current = false;
+      }
+    } else {
+      setInput('');
+      persistDraftForTarget(targetConvId, '', null);
+      setPromptPickerOpen(false);
+      setMcpPickerOpen(false);
+      if (textareaRef.current) textareaRef.current.style.height = 'auto';
+    }
+
+    const uploadedStaged: ChatAttachment[] = [];
+    if (stagedItems.length > 0) {
+      setPendingAttachments((prev) =>
+        prev.map((p) => (p.status === 'staged' ? { ...p, status: 'uploading' } : p))
+      );
+      try {
+        for (const item of stagedItems) {
+          if (!item.file) continue;
+          const { attachment } = await uploadConversationAttachment(targetConvId, item.file);
+          uploadedStaged.push(attachment);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Attachment upload failed';
+        notifySaved(msg, 'info');
+        setInput(text);
+        setPendingAttachments((prev) =>
+          prev.map((p) => (p.status === 'uploading' ? { ...p, status: 'staged' } : p))
+        );
+        return;
+      }
+    }
+
+    const finalAttachments: ChatAttachment[] = [
+      ...readyItems.map((p) => p.attachment!),
+      ...uploadedStaged,
+    ];
+    clearPendingAttachments();
 
     sendWs({
       type: 'send_prompt',
-      conversationId: activeId,
+      conversationId: targetConvId,
       content: trimmed,
+      attachments: finalAttachments.length > 0 ? finalAttachments : undefined,
       modelEntryId: selectedModelId,
       permissionPolicy,
       thinkingLevel: thinkingLevel ?? undefined,
@@ -887,12 +1634,147 @@ export function App() {
     sendPrompt(newText);
   };
 
+  useEffect(() => {
+    if (!user || !selectedModelId) return;
+    const liveCmds = runtimeState?.availableCommands;
+    if (liveCmds && liveCmds.length > 0) return;
+    const model = models.find((m) => m.id === selectedModelId);
+    if (!model) return;
+    if ((model.availableCommands && model.availableCommands.length > 0) || probedCommandsByModel[selectedModelId]) {
+      return;
+    }
+    if (probingCommandModelsRef.current.has(selectedModelId)) return;
+    probingCommandModelsRef.current.add(selectedModelId);
+    let cancelled = false;
+    fetchModelCommands(selectedModelId)
+      .then((res) => {
+        if (cancelled) return;
+        const cmds = res.commands ?? [];
+        setProbedCommandsByModel((prev) => ({ ...prev, [selectedModelId]: cmds }));
+        if (cmds.length > 0) {
+          setModels((prev) =>
+            prev.map((m) => (m.id === selectedModelId ? { ...m, availableCommands: cmds } : m))
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setProbedCommandsByModel((prev) => ({ ...prev, [selectedModelId]: [] }));
+        }
+      })
+      .finally(() => {
+        probingCommandModelsRef.current.delete(selectedModelId);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, selectedModelId, models, runtimeState?.availableCommands, probedCommandsByModel]);
+
   const slashSuggestions = useMemo(() => {
-    if (!input.startsWith('/')) return [];
-    const commands = runtimeState?.availableCommands ?? [];
+    if (!input.startsWith('/') || /\s/.test(input)) return [];
     const term = input.slice(1).toLowerCase();
-    return commands.filter((c) => c.name.toLowerCase().startsWith(term));
-  }, [input, runtimeState?.availableCommands]);
+    const selectedModel = modelMap.get(selectedModelId);
+    const liveCommands = runtimeState?.availableCommands ?? [];
+    const rawAcpCommands =
+      liveCommands.length > 0
+        ? liveCommands
+        : (probedCommandsByModel[selectedModelId] ?? selectedModel?.availableCommands ?? []);
+    const acpItems = rawAcpCommands
+      .filter((c) => c.name.toLowerCase().startsWith(term))
+      .map((c) => ({
+        key: `acp:${c.name}`,
+        slug: c.name,
+        description: c.description,
+        badge: null as string | null,
+        kind: 'acp' as const,
+        content: `/${c.name} `,
+      }));
+    const promptItems = customPrompts
+      .filter((p) => p.enabled && (p.slug.toLowerCase().startsWith(term) || p.name.toLowerCase().includes(term)))
+      .map((p) => ({
+        key: `prompt:${p.id}`,
+        slug: p.slug,
+        description: p.description || p.name,
+        badge: p.isGlobal ? 'Server Prompt' : 'My Prompt',
+        kind: 'prompt' as const,
+        content: p.content,
+      }));
+    const skillItems = customSkills
+      .filter(
+        (s) =>
+          s.enabled &&
+          !s.userDisabled &&
+          (s.slug.toLowerCase().startsWith(term) || s.name.toLowerCase().includes(term))
+      )
+      .map((s) => ({
+        key: `skill:${s.id}`,
+        slug: s.slug,
+        description: s.description || s.name,
+        badge: s.isGlobal ? 'Server Skill' : 'My Skill',
+        kind: 'skill' as const,
+        content: `Use the "${s.name}" skill (.agents/skills/${s.slug}/SKILL.md): `,
+      }));
+    return [...promptItems, ...skillItems, ...acpItems];
+  }, [
+    input,
+    runtimeState?.availableCommands,
+    probedCommandsByModel,
+    selectedModelId,
+    modelMap,
+    customPrompts,
+    customSkills,
+  ]);
+
+  const activeTaskState = useMemo(() => {
+    if (!tasksEnabled) return null;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role === 'assistant' && m.plan && m.plan.length > 0) {
+        const hasPending = m.plan.some((p) => p.status === 'pending' || p.status === 'in_progress');
+        if (m.isStreaming || hasPending) {
+          return { plan: m.plan, isStreaming: Boolean(m.isStreaming) };
+        }
+        break;
+      }
+    }
+    return null;
+  }, [messages, tasksEnabled]);
+
+  const chatMcpOverride = activeConversation
+    ? (activeConversation.mcpServerIds ?? null)
+    : draftMcpServerIds;
+  const defaultEnabledMcpIds = useMemo(
+    () => userMcpServers.filter((s) => !s.userDisabled).map((s) => s.id),
+    [userMcpServers]
+  );
+  const effectiveChatMcpSet = useMemo(() => {
+    const ids = chatMcpOverride !== null ? chatMcpOverride : defaultEnabledMcpIds;
+    const readyIds = ids.filter((id) => {
+      const srv = userMcpServers.find((s) => s.id === id);
+      if (!srv) return false;
+      if (srv.authMode === 'user_credentials' || srv.authMode === 'user_oauth') {
+        return srv.userStatus === 'connected';
+      }
+      return true;
+    });
+    return new Set(readyIds);
+  }, [chatMcpOverride, defaultEnabledMcpIds, userMcpServers]);
+
+  const handleUpdateChatMcp = useCallback(
+    async (nextIds: string[] | null) => {
+      const curActiveId = activeIdRef.current;
+      if (!curActiveId) {
+        setDraftMcpServerIds(nextIds);
+        return;
+      }
+      setConversations((prev) =>
+        prev.map((c) => (c.id === curActiveId ? { ...c, mcpServerIds: nextIds } : c))
+      );
+      const updated = await patchConversation(curActiveId, { mcpServerIds: nextIds });
+      setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+    },
+    []
+  );
 
   if (!authChecked) {
     return (
@@ -926,6 +1808,24 @@ export function App() {
 
   const composerElement = (
     <div className="relative mx-auto w-full max-w-[48rem]">
+      <AnimatePresence initial={false}>
+        {activeTaskState && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+            className="mb-2 overflow-hidden"
+          >
+            <TaskProgressCard
+              entries={activeTaskState.plan}
+              isStreaming={activeTaskState.isStreaming}
+              variant="banner"
+              defaultExpanded={false}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
       <AnimatePresence>
         {slashSuggestions.length > 0 && (
           <motion.div
@@ -937,18 +1837,236 @@ export function App() {
           >
             {slashSuggestions.map((cmd) => (
               <button
-                key={cmd.name}
+                key={cmd.key}
                 type="button"
                 onClick={() => {
-                  setInput(`/${cmd.name} `);
+                  if (cmd.kind === 'prompt') {
+                    const nextVal = cmd.content.replace(/\{\{\s*input\s*\}\}/gi, '').trim();
+                    setComposerInput(nextVal);
+                  } else {
+                    setComposerInput(cmd.content);
+                  }
                   textareaRef.current?.focus();
                 }}
-                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]"
+                className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]"
               >
-                <span className="font-mono font-semibold text-[var(--cgpt-text)]">/{cmd.name}</span>
-                <span className="text-[var(--cgpt-text-secondary)]">{cmd.description}</span>
+                <div className="flex max-w-[48%] shrink-0 items-center gap-2">
+                  <span className="truncate font-mono font-semibold text-[var(--cgpt-text)]">
+                    /{cmd.slug}
+                  </span>
+                  {cmd.badge && (
+                    <span className="shrink-0 rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cgpt-text-muted)]">
+                      {cmd.badge}
+                    </span>
+                  )}
+                </div>
+                <span className="min-w-0 flex-1 truncate text-right text-[var(--cgpt-text-secondary)]">
+                  {cmd.description}
+                </span>
               </button>
             ))}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {mcpPickerOpen && slashSuggestions.length === 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 6, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 4, scale: 0.98 }}
+            transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+            className="absolute inset-x-0 bottom-full z-30 mb-2 max-h-80 overflow-y-auto rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-2 shadow-xl"
+          >
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 px-2 py-1 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+              <div className="flex items-center gap-1.5">
+                <span>MCP Servers for This Chat</span>
+                <span className="rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px]">
+                  {chatMcpOverride !== null ? 'Custom' : 'Default'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {chatMcpOverride !== null && (
+                  <button
+                    type="button"
+                    onClick={() => void handleUpdateChatMcp(null)}
+                    className="text-[11px] font-medium text-sky-400 hover:underline"
+                  >
+                    Use Defaults
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMcpPickerOpen(false);
+                    setSettingsTab('mcp');
+                    setSettingsOpen(true);
+                  }}
+                  className="text-[11px] font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+                >
+                  Settings
+                </button>
+              </div>
+            </div>
+            <div className="space-y-1">
+              {userMcpServers.map((srv) => {
+                const needsAuth =
+                  (srv.authMode === 'user_credentials' || srv.authMode === 'user_oauth') &&
+                  srv.userStatus !== 'connected';
+                const isSelected = effectiveChatMcpSet.has(srv.id);
+                return (
+                  <div
+                    key={srv.id}
+                    className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    <button
+                      type="button"
+                      disabled={needsAuth}
+                      onClick={() => {
+                        const base = chatMcpOverride !== null ? chatMcpOverride : defaultEnabledMcpIds;
+                        const next = base.includes(srv.id)
+                          ? base.filter((id) => id !== srv.id)
+                          : [...base, srv.id];
+                        void handleUpdateChatMcp(next);
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      <span
+                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
+                          isSelected
+                            ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
+                            : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]'
+                        }`}
+                      >
+                        {isSelected && <Check className="h-3 w-3 stroke-[2.6]" />}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[13px] font-medium text-[var(--cgpt-text)]">
+                            {srv.name}
+                          </span>
+                          <span className="shrink-0 rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
+                            {srv.isPersonal ? 'Personal' : 'Marketplace'}
+                          </span>
+                        </div>
+                        {srv.description && (
+                          <div className="truncate text-[11px] text-[var(--cgpt-text-muted)]">
+                            {srv.description}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                    {needsAuth && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMcpPickerOpen(false);
+                          setSettingsTab('mcp');
+                          setSettingsOpen(true);
+                        }}
+                        className="shrink-0 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10.5px] font-medium text-amber-400 hover:bg-amber-500/20"
+                      >
+                        Setup
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="mt-1.5 flex items-center justify-between border-t border-[var(--cgpt-border)] px-2 pt-1.5 text-[11px]">
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleUpdateChatMcp(
+                      userMcpServers
+                        .filter(
+                          (s) =>
+                            s.authMode !== 'user_credentials' && s.authMode !== 'user_oauth' ||
+                            s.userStatus === 'connected'
+                        )
+                        .map((s) => s.id)
+                    )
+                  }
+                  className="font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+                >
+                  Enable all
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleUpdateChatMcp([])}
+                  className="font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+                >
+                  Disable all
+                </button>
+              </div>
+              <span className="text-[var(--cgpt-text-muted)]">
+                {effectiveChatMcpSet.size}/{userMcpServers.length} active
+              </span>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {promptPickerOpen && slashSuggestions.length === 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 6, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 4, scale: 0.98 }}
+            transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+            className="absolute inset-x-0 bottom-full z-30 mb-2 max-h-72 overflow-y-auto rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-2 shadow-xl"
+          >
+            <div className="mb-1.5 flex items-center justify-between px-2 py-1 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+              <span>Custom Prompts</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPromptPickerOpen(false);
+                  setSettingsTab('prompts');
+                  setSettingsOpen(true);
+                }}
+                className="text-[11px] font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+              >
+                Manage Prompts
+              </button>
+            </div>
+            {customPrompts.length === 0 ? (
+              <div className="px-3 py-5 text-center text-xs text-[var(--cgpt-text-muted)]">
+                No prompts yet. Click Manage Prompts to create one.
+              </div>
+            ) : (
+              <div className="space-y-0.5">
+                {customPrompts.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      const nextVal = p.content.replace(/\{\{\s*input\s*\}\}/gi, '').trim();
+                      setComposerInput(input.trim() ? `${input.trim()}\n\n${nextVal}` : nextVal);
+                      setPromptPickerOpen(false);
+                      textareaRef.current?.focus();
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-[var(--cgpt-text)]">{p.name}</span>
+                        <span className="font-mono text-[11px] text-[var(--cgpt-text-muted)]">/{p.slug}</span>
+                        <span className="rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
+                          {p.isGlobal ? 'Server-Wide' : 'Personal'}
+                        </span>
+                      </div>
+                      {p.description && (
+                        <div className="truncate text-[11px] text-[var(--cgpt-text-secondary)]">
+                          {p.description}
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -1027,11 +2145,149 @@ export function App() {
         )}
       </AnimatePresence>
 
-      <div className="rounded-[28px] border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-3.5 pb-2.5 pt-2 shadow-sm transition focus-within:border-black/20 dark:focus-within:border-white/20">
+      <div
+        onDragEnter={(e) => {
+          if (!fileUploadsEnabled) return;
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault();
+            setComposerDragOver(true);
+          }
+        }}
+        onDragOver={(e) => {
+          if (!fileUploadsEnabled) return;
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault();
+            setComposerDragOver(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+          setComposerDragOver(false);
+        }}
+        onDrop={(e) => {
+          setComposerDragOver(false);
+          if (!fileUploadsEnabled) return;
+          if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+            e.preventDefault();
+            void handleFilesSelected(e.dataTransfer.files);
+          }
+        }}
+        className={`rounded-[28px] border bg-[var(--cgpt-surface)] px-3.5 pb-2.5 pt-2 shadow-sm transition ${
+          composerDragOver
+            ? 'border-sky-500 ring-2 ring-sky-500/20'
+            : 'border-[var(--cgpt-border)] focus-within:border-black/20 dark:focus-within:border-white/20'
+        }`}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void handleFilesSelected(e.target.files);
+            }
+            e.target.value = '';
+          }}
+        />
+        <AnimatePresence initial={false}>
+          {pendingAttachments.length > 0 && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              className="overflow-hidden"
+            >
+              <div className="flex flex-wrap gap-2 px-1 pb-2 pt-1">
+                {pendingAttachments.map((item) => {
+                  const thumbSrc =
+                    item.previewUrl ||
+                    (item.attachment?.category === 'image' && activeId
+                      ? `/api/conversations/${encodeURIComponent(
+                          activeId
+                        )}/files/download?path=${encodeURIComponent(item.attachment.workspacePath)}`
+                      : undefined);
+                  const category = item.attachment?.category;
+                  const ChipIcon =
+                    category === 'database' || /\.(db|sqlite|sqlite3|duckdb|parquet)$/i.test(item.name)
+                      ? Database
+                      : category === 'video' || item.mimeType.startsWith('video/')
+                        ? Film
+                        : category === 'doc' || /\.(pdf|docx|xlsx|pptx)$/i.test(item.name)
+                          ? FileText
+                          : FileIcon;
+
+                  return (
+                    <motion.div
+                      key={item.localId}
+                      layout
+                      initial={{ opacity: 0, scale: 0.92 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={{ opacity: 0, scale: 0.9 }}
+                      transition={{ type: 'spring', stiffness: 460, damping: 32 }}
+                      className={`group relative flex items-center gap-2 rounded-2xl border px-2.5 py-1.5 text-xs ${
+                        item.status === 'error'
+                          ? 'border-rose-500/40 bg-rose-500/10 text-rose-400'
+                          : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)]'
+                      }`}
+                    >
+                      {thumbSrc ? (
+                        <img
+                          src={thumbSrc}
+                          alt={item.name}
+                          className="h-9 w-9 shrink-0 rounded-xl object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)]">
+                          <ChipIcon className="h-4 w-4" />
+                        </div>
+                      )}
+                      <div className="min-w-0 max-w-[160px]">
+                        <div className="truncate font-medium">{item.name}</div>
+                        <div className="truncate text-[10px] text-[var(--cgpt-text-muted)]">
+                          {item.status === 'uploading'
+                            ? 'Uploading...'
+                            : item.status === 'error'
+                              ? item.error || 'Error'
+                              : item.attachment
+                                ? item.attachment.attachedToContext
+                                  ? 'Context + /workspace/uploads'
+                                  : '/workspace/uploads only'
+                                : 'Ready to upload'}
+                        </div>
+                      </div>
+                      {item.status === 'uploading' ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text-muted)]" />
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => removePendingAttachment(item.localId)}
+                          aria-label={`Remove ${item.name}`}
+                          className="ml-0.5 rounded-full p-1 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </motion.div>
+                  );
+                })}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
         <textarea
           ref={textareaRef}
           value={input}
           rows={1}
+          onPaste={(e) => {
+            if (!fileUploadsEnabled) return;
+            const files = e.clipboardData?.files;
+            if (files && files.length > 0) {
+              e.preventDefault();
+              void handleFilesSelected(files);
+            }
+          }}
           enterKeyHint={
             typeof window !== 'undefined' &&
             window.matchMedia?.('(any-pointer: fine)').matches &&
@@ -1046,7 +2302,7 @@ export function App() {
                 : 'keyboard';
           }}
           onChange={(e) => {
-            setInput(e.target.value);
+            setComposerInput(e.target.value);
             e.target.style.height = 'auto';
             e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
           }}
@@ -1085,6 +2341,18 @@ export function App() {
 
         <div className="mt-1 flex items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
+            {fileUploadsEnabled && (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.92 }}
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="Attach files"
+                title="Attach images, videos, docs, text, or databases (saved to /workspace/uploads)"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+              >
+                <Paperclip className="h-4 w-4" />
+              </motion.button>
+            )}
             <ThemedSelect<PermissionPolicy>
               variant="pill"
               placement="top"
@@ -1100,60 +2368,123 @@ export function App() {
               ]}
             />
 
+            {(customPromptsEnabled || customPrompts.length > 0) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMcpPickerOpen(false);
+                  setPromptPickerOpen((v) => !v);
+                }}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition ${
+                  promptPickerOpen
+                    ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
+                    : 'border-[var(--cgpt-border)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
+                }`}
+                title="Insert a custom prompt (or type /slug)"
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Prompts</span>
+              </button>
+            )}
+
+            {customMcpEnabled && userMcpServers.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPromptPickerOpen(false);
+                  setMcpPickerOpen((v) => !v);
+                }}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition ${
+                  mcpPickerOpen
+                    ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
+                    : chatMcpOverride !== null
+                      ? 'border-sky-500/45 bg-sky-500/10 text-sky-400 hover:bg-sky-500/15'
+                      : 'border-[var(--cgpt-border)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
+                }`}
+                title="Select MCP servers enabled for this chat"
+              >
+                <Plug className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">MCP</span>
+                <span className="rounded-full bg-[var(--cgpt-bg)]/50 px-1.5 py-0.2 text-[10.5px] tabular-nums">
+                  {effectiveChatMcpSet.size}/{userMcpServers.length}
+                </span>
+              </button>
+            )}
+
             {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (
-              <>
-                <div className="sm:hidden">
-                  <ThemedSelect
-                    variant="pill"
-                    placement="top"
-                    ariaLabel="Session Mode"
-                    value={runtimeState.modes.currentModeId}
-                    onChange={(modeId) =>
-                      activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
-                    }
-                    menuWidthClass="min-w-[200px]"
-                    options={runtimeState.modes.availableModes.map((m) => ({
-                      value: m.id,
-                      label: m.name,
-                      description: m.description ?? undefined,
-                    }))}
-                  />
-                </div>
-                <div className="hidden items-center gap-0.5 rounded-full border border-[var(--cgpt-border)] p-0.5 sm:inline-flex">
-                  {runtimeState.modes.availableModes.map((mode) => {
-                    const active = runtimeState.modes?.currentModeId === mode.id;
-                    return (
-                      <button
-                        key={mode.id}
-                        type="button"
-                        onClick={() =>
-                          activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId: mode.id })
-                        }
-                        className={`relative rounded-full px-2.5 py-1 text-[11.5px] font-medium transition ${
-                          active
-                            ? 'text-[var(--cgpt-bg)]'
-                            : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
-                        }`}
-                      >
-                        {active && (
-                          <motion.span
-                            layoutId="composerModePill"
-                            transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                            className="absolute inset-0 rounded-full bg-[var(--cgpt-text)]"
-                          />
-                        )}
-                        <span className="relative z-10">{mode.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
+              <ThemedSelect
+                variant="pill"
+                placement="top"
+                ariaLabel="Session Mode"
+                icon={<SlidersHorizontal className="h-3.5 w-3.5" />}
+                value={runtimeState.modes.currentModeId}
+                onChange={(modeId) =>
+                  activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
+                }
+                menuWidthClass="min-w-[210px]"
+                options={runtimeState.modes.availableModes.map((m) => ({
+                  value: m.id,
+                  label: m.name,
+                  description: m.description ?? undefined,
+                }))}
+              />
             )}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {voiceInputEnabled && (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.92 }}
+                disabled={transcribingVoice}
+                onClick={() => void handleToggleVoice()}
+                aria-label={
+                  transcribingVoice
+                    ? 'Transcribing audio'
+                    : isRecordingVoice
+                      ? 'Stop voice input'
+                      : 'Start voice input'
+                }
+                title={
+                  transcribingVoice
+                    ? 'Transcribing audio...'
+                    : isRecordingVoice
+                      ? 'Stop voice dictation'
+                      : 'Voice input'
+                }
+                className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition disabled:opacity-60 ${
+                  isRecordingVoice
+                    ? 'bg-rose-500/15 text-rose-500'
+                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
+                }`}
+              >
+                {isRecordingVoice && (
+                  <span className="absolute inset-0 animate-ping rounded-full bg-rose-500/25" />
+                )}
+                {transcribingVoice ? (
+                  <Loader2 className="relative z-10 h-[18px] w-[18px] animate-spin" />
+                ) : isRecordingVoice ? (
+                  <MicOff className="relative z-10 h-[18px] w-[18px]" />
+                ) : (
+                  <Mic className="relative z-10 h-[18px] w-[18px]" />
+                )}
+              </motion.button>
+            )}
+
+            {contextIndicatorEnabled && (
+              <ContextRingPopover
+                usage={contextUsage}
+                draftText={input}
+                autoCompactEnabled={autoCompactEnabled}
+                isStreaming={isStreaming}
+                hasConversation={Boolean(activeId)}
+                onCompact={handleCompactContext}
+              />
+            )}
             <AnimatePresence initial={false} mode="popLayout">
-              {isStreaming && input.trim().length > 0 && (
+              {isStreaming &&
+                (input.trim().length > 0 ||
+                  pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged')) && (
                 <motion.button
                   key={ctrlPressed ? 'queue-btn' : 'steer-btn'}
                   type="button"
@@ -1203,7 +2534,11 @@ export function App() {
               <motion.button
                 type="button"
                 whileTap={{ scale: 0.92 }}
-                disabled={!input.trim()}
+                disabled={
+                  pendingAttachments.some((p) => p.status === 'uploading') ||
+                  (!input.trim() &&
+                    !pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged'))
+                }
                 onClick={(e) => sendPrompt(input, e.ctrlKey || ctrlPressed ? 'queue' : 'steer')}
                 aria-label="Send message"
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
@@ -1224,18 +2559,42 @@ export function App() {
         user={user}
         models={models}
         conversations={conversations}
+        projects={projects}
+        projectsEnabled={projectsEnabled}
         activeConversationId={activeId}
+        activeProjectId={activeProjectId}
         runningConversationIds={runningConversationIds}
         activeMainTab={mainTab}
         workspaceExplorerEnabled={workspaceExplorerEnabled}
         darkMode={darkMode}
+        draftsByConversation={
+          draftsEnabled
+            ? Object.fromEntries(
+                Object.entries(storedDrafts.byConversation).map(([k, v]) => [k, v.text])
+              )
+            : undefined
+        }
+        newChatDraft={draftsEnabled ? storedDrafts.newChat : null}
+        isNewChatActive={mainTab === 'chat' && !activeId}
+        onSelectNewChatDraft={() => {
+          void handleNewChat(storedDrafts.newChat?.projectId ?? null, { restoreDraft: true });
+          if (window.innerWidth < 768) setSidebarOpen(false);
+        }}
+        onDiscardNewChatDraft={discardNewChatDraft}
         onToggleTheme={() => setDarkMode((d) => !d)}
         onSelectConversation={(id) => {
           setMainTab('chat');
           openConversation(id);
           if (window.innerWidth < 768) setSidebarOpen(false);
         }}
-        onNewChat={handleNewChat}
+        onNewChat={(projectId) => {
+          void handleNewChat(projectId ?? null);
+        }}
+        onSelectProject={(projectId) => {
+          setActiveProjectId(projectId);
+          setMainTab('project');
+        }}
+        onCreateProject={handleCreateProject}
         onOpenWorkspace={() => setMainTab('workspace')}
         onDeleteConversation={(id) => {
           const target = conversations.find((c) => c.id === id) ?? null;
@@ -1245,10 +2604,23 @@ export function App() {
         onOpenAdmin={() => setAdminOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onLogout={async () => {
+          stopSpeaking();
+          setSpeakingMessageId(null);
+          try {
+            recognitionRef.current?.abort();
+          } catch {
+            // ignore
+          }
+          setIsRecordingVoice(false);
           await logoutAccount();
           setUser(null);
           setConversations([]);
+          setProjects([]);
+          setActiveProjectId(null);
           setMessages([]);
+          setContextUsage(null);
+          setStoredDrafts({ byConversation: {}, newChat: null });
+          setInput('');
           setArtifacts([]);
           setActiveArtifactId(null);
           setMainTab('chat');
@@ -1304,7 +2676,7 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={handleNewChat}
+                      onClick={() => handleNewChat()}
                       aria-label="New chat"
                       className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
                     >
@@ -1331,6 +2703,27 @@ export function App() {
                 setSettingsOpen(true);
               }}
             />
+
+            {(() => {
+              const headerProjId = activeConversation?.projectId ?? draftProjectId;
+              if (!headerProjId) return null;
+              const proj = projects.find((p) => p.id === headerProjId);
+              if (!proj) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveProjectId(proj.id);
+                    setMainTab('project');
+                  }}
+                  className="ml-1 hidden items-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/70 px-2.5 py-1 text-xs font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)] sm:inline-flex"
+                  title={`Open project "${proj.name}"`}
+                >
+                  <Folder className="h-3.5 w-3.5" />
+                  <span className="max-w-[140px] truncate">{proj.name}</span>
+                </button>
+              );
+            })()}
           </div>
 
           <div className="flex items-center gap-1 pr-1">
@@ -1457,7 +2850,35 @@ export function App() {
         </AnimatePresence>
 
         <AnimatePresence mode="wait" initial={false}>
-        {mainTab === 'workspace' && workspaceExplorerEnabled && activeId ? (
+        {mainTab === 'project' && activeProjectId && projects.some((p) => p.id === activeProjectId) ? (
+          <motion.div
+            key={`main-project-tab-${activeProjectId}`}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.16, ease: 'easeOut' }}
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
+          >
+            <ProjectView
+              project={projects.find((p) => p.id === activeProjectId)!}
+              conversations={conversations}
+              models={models}
+              maxUploadSizeMb={maxUploadSizeMb}
+              onBackToChat={() => setMainTab('chat')}
+              onSelectConversation={(convId) => {
+                setMainTab('chat');
+                void openConversation(convId);
+              }}
+              onNewChatInProject={(projId) => {
+                void handleNewChat(projId);
+              }}
+              onProjectUpdated={(updated) =>
+                setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
+              }
+              onDeleteProject={handleDeleteProject}
+            />
+          </motion.div>
+        ) : mainTab === 'workspace' && workspaceExplorerEnabled && activeId ? (
           <motion.div
             key="main-workspace-tab"
             initial={{ opacity: 0, y: 6 }}
@@ -1530,6 +2951,15 @@ export function App() {
                         modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
                         artifacts={artifacts}
                         activeArtifactId={activeArtifactId}
+                        tasksEnabled={tasksEnabled}
+                        ttsEnabled={ttsEnabled}
+                        isSpeaking={speakingMessageId === msg.id}
+                        isSpeakLoading={loadingSpeakMessageId === msg.id}
+                        onToggleSpeak={
+                          msg.role === 'assistant'
+                            ? (text) => handleToggleSpeak(msg.id, text)
+                            : undefined
+                        }
                         onOpenArtifact={(art) => setActiveArtifactId(art.id)}
                         onOpenWorkspaceFile={
                           workspaceExplorerEnabled ? handleOpenWorkspaceFile : undefined
@@ -1642,7 +3072,14 @@ export function App() {
           open={adminOpen}
           onClose={() => setAdminOpen(false)}
           onModelsUpdated={refreshModels}
-          onSettingsUpdated={refreshAuth}
+          onSettingsUpdated={async () => {
+            await refreshAuth();
+            await refreshPrompts();
+            await refreshSkills();
+            await refreshMcpServers();
+          }}
+          onPromptsUpdated={refreshPrompts}
+          onSkillsUpdated={refreshSkills}
           currentUserId={user.id}
         />
       )}
@@ -1657,25 +3094,13 @@ export function App() {
         permissionPolicy={permissionPolicy}
         onChangePermissionPolicy={handleChangePermissionPolicy}
         onModelsUpdated={refreshModels}
+        onPromptsUpdated={refreshPrompts}
+        onSkillsUpdated={refreshSkills}
+        onMcpUpdated={refreshMcpServers}
         onClose={() => {
           setSettingsOpen(false);
           setSettingsTab('general');
-        }}
-        onRequestBackdropClose={() => setPendingCloseSettings(true)}
-      />
-
-      <ConfirmDialog
-        open={pendingCloseSettings}
-        title="Exit Settings?"
-        description="You clicked outside the Settings window. Your theme and permission policy changes are already saved."
-        confirmLabel="Save & Exit"
-        cancelLabel="Keep Open"
-        onCancel={() => setPendingCloseSettings(false)}
-        onConfirm={() => {
-          setPendingCloseSettings(false);
-          setSettingsOpen(false);
-          setSettingsTab('general');
-          notifySaved('Settings saved');
+          void refreshMcpServers();
         }}
       />
 

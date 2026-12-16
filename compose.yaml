@@ -7,6 +7,8 @@ services:
     restart: unless-stopped
     security_opt:
       - label=disable
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "3001:3001"
     environment:

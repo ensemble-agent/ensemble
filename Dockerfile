@@ -1,6 +1,8 @@
-FROM docker:cli AS docker-cli
+ARG NODE_IMAGE=node:24-bookworm-slim
+ARG DOCKER_CLI_IMAGE=docker:cli
+FROM ${DOCKER_CLI_IMAGE} AS docker-cli
 
-FROM node:24-bookworm-slim AS builder
+FROM ${NODE_IMAGE} AS builder
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
@@ -11,7 +13,7 @@ COPY server ./server
 COPY src ./src
 RUN npm run build
 
-FROM node:24-bookworm-slim AS runner
+FROM ${NODE_IMAGE} AS runner
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tar \

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { motion } from 'framer-motion';
+import { AnimatePresence, motion } from 'framer-motion';
 import { Check, EyeOff, ShieldCheck, Users } from 'lucide-react';
 import type { ModelAccessScope } from '../../../shared/types';
 
@@ -159,5 +159,37 @@ export function AdminCheckbox({
         <span className="h-0.5 w-2 rounded-full bg-current" />
       ) : null}
     </button>
+  );
+}
+
+/**
+ * Spring-driven collapsible wrapper for add/edit drawers and conditional config panels.
+ */
+export function SpringCollapse({
+  open,
+  itemKey,
+  className = '',
+  children,
+}: {
+  open: boolean;
+  itemKey?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <AnimatePresence initial={false} mode="wait">
+      {open && (
+        <motion.div
+          key={itemKey ?? 'open'}
+          initial={{ height: 0, opacity: 0, y: -6, scale: 0.99 }}
+          animate={{ height: 'auto', opacity: 1, y: 0, scale: 1 }}
+          exit={{ height: 0, opacity: 0, y: -6, scale: 0.99 }}
+          transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+          className={`overflow-hidden ${className}`.trim()}
+        >
+          {children}
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }

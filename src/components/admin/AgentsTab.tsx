@@ -1,11 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Bot, FileText, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { AgentConfig, McpServerConfig, ModelEntry } from '../../../shared/types';
 import { adminDeleteAgent, adminDeleteAgentFile, adminSaveAgent, adminUploadAgentFile } from '../../lib/api';
 import { notifySaved } from '../../lib/toast';
 import { ModelIcon } from '../ModelIcon';
 import { AgentEditorForm } from './AgentEditorForm';
-import { ADMIN_BADGE, ADMIN_BTN, ADMIN_CARD } from './adminUi';
+import { ADMIN_BADGE, ADMIN_BTN, ADMIN_CARD, SpringCollapse } from './adminUi';
 
 interface AgentsTabProps {
   agents: AgentConfig[];
@@ -19,6 +19,7 @@ interface AgentsTabProps {
     label: string;
     run: () => Promise<void>;
   }) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export function AgentsTab({
@@ -28,8 +29,14 @@ export function AgentsTab({
   onReload,
   onModelsUpdated,
   onConfirm,
+  onDirtyChange,
 }: AgentsTabProps) {
   const [editingId, setEditingId] = useState<string | 'new' | null>(null);
+
+  useEffect(() => {
+    onDirtyChange?.(Boolean(editingId));
+    return () => onDirtyChange?.(false);
+  }, [editingId, onDirtyChange]);
 
   const activeModels = useMemo(
     () =>
@@ -77,9 +84,9 @@ export function AgentsTab({
         </button>
       </div>
 
-      {editingId && (
+      <SpringCollapse open={Boolean(editingId)} itemKey={editingId ?? undefined}>
         <AgentEditorForm
-          key={editingId}
+          key={editingId ?? 'closed'}
           initialAgent={editingAgent}
           baseModels={activeModels}
           mcpOptions={mcpOptions}
@@ -93,7 +100,7 @@ export function AgentsTab({
             await onModelsUpdated();
           }}
         />
-      )}
+      </SpringCollapse>
 
       {agents.length === 0 ? (
         <div className={`${ADMIN_CARD} py-10 text-center text-xs text-[var(--cgpt-text-muted)]`}>
