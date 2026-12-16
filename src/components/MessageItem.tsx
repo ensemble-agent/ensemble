@@ -6,10 +6,8 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
-  Circle,
   Copy,
   FileText,
-  ListChecks,
   Loader2,
   Pencil,
   RotateCcw,
@@ -29,12 +27,14 @@ import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
 import { artifactIcon } from './ArtifactViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelIcon } from './ModelIcon';
+import { TaskProgressCard } from './TaskProgressCard';
 
 interface MessageItemProps {
   message: ChatMessage;
   modelIcon?: ModelIconKey;
   artifacts?: ArtifactItem[];
   activeArtifactId?: string | null;
+  tasksEnabled?: boolean;
   onOpenArtifact?: (artifact: ArtifactItem) => void;
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
   onCopy: (text: string) => Promise<boolean> | boolean | void;
@@ -466,6 +466,7 @@ export function MessageItem({
   modelIcon = 'spark',
   artifacts = [],
   activeArtifactId = null,
+  tasksEnabled = true,
   onOpenArtifact,
   onOpenWorkspaceFile,
   onCopy,
@@ -617,9 +618,9 @@ export function MessageItem({
       </div>
 
       <div className="min-w-0 flex-1 space-y-3">
-        {/* Execution Plan */}
+        {/* Execution Plan / Tasks */}
         <AnimatePresence initial={false}>
-          {hasPlan && (
+          {tasksEnabled && hasPlan && (
             <motion.div
               initial={{ height: 0, opacity: 0, y: 4 }}
               animate={{ height: 'auto', opacity: 1, y: 0 }}
@@ -627,34 +628,11 @@ export function MessageItem({
               transition={{ type: 'spring', stiffness: 380, damping: 34 }}
               className="overflow-hidden"
             >
-              <div className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 p-3.5">
-                <div className="mb-2 flex items-center gap-2 text-[12.5px] font-semibold text-[var(--cgpt-text)]">
-                  <ListChecks className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
-                  <span>Plan</span>
-                </div>
-                <div className="space-y-1.5">
-                  {message.plan!.map((step, i) => (
-                    <div key={i} className="flex items-start gap-2 text-[13px]">
-                      {step.status === 'completed' ? (
-                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                      ) : step.status === 'in_progress' ? (
-                        <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text)]" />
-                      ) : (
-                        <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-muted)]" />
-                      )}
-                      <span
-                        className={
-                          step.status === 'completed'
-                            ? 'text-[var(--cgpt-text-muted)] line-through'
-                            : 'text-[var(--cgpt-text)]'
-                        }
-                      >
-                        {step.content}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <TaskProgressCard
+                entries={message.plan!}
+                isStreaming={Boolean(message.isStreaming)}
+                variant="card"
+              />
             </motion.div>
           )}
         </AnimatePresence>

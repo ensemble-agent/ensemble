@@ -16,8 +16,11 @@ import type {
   ArtifactType,
   ChatMessage,
   Conversation,
+  CustomPrompt,
+  CustomSkill,
   DetectedContainerPort,
   ManagedContainerInfo,
+  McpMarketplaceItem,
   McpOAuthFlowState,
   McpServerConfig,
   McpToolSummary,
@@ -26,6 +29,7 @@ import type {
   ModelIconKey,
   PermissionPolicy,
   PortForward,
+  Project,
   ProviderAccount,
   ProviderConfig,
   SessionRuntimeState,
@@ -66,6 +70,12 @@ export function fetchAuthStatus(): Promise<{
   modelPickerSplitByProvider: boolean;
   customAgentsEnabled?: boolean;
   customMcpEnabled?: boolean;
+  tasksEnabled?: boolean;
+  customPromptsEnabled?: boolean;
+  customSkillsEnabled?: boolean;
+  projectsEnabled?: boolean;
+  mcpMarketplaceEnabled?: boolean;
+  userCustomMcpEnabled?: boolean;
 }> {
   return apiFetch('/api/auth/status');
 }
@@ -180,9 +190,66 @@ export function deleteUserAgentFile(agentId: string, fileId: string): Promise<{ 
 
 export async function fetchUserMcpServers(): Promise<{
   servers: UserMcpServerView[];
+  marketplace: McpMarketplaceItem[];
   customMcpEnabled: boolean;
+  mcpMarketplaceEnabled: boolean;
+  userCustomMcpEnabled: boolean;
 }> {
   return apiFetch('/api/mcp/servers');
+}
+
+export async function installMarketplaceMcpServer(serverId: string): Promise<{
+  servers: UserMcpServerView[];
+  marketplace: McpMarketplaceItem[];
+}> {
+  return apiFetch(`/api/mcp/marketplace/${encodeURIComponent(serverId)}/install`, {
+    method: 'POST',
+  });
+}
+
+export async function uninstallMarketplaceMcpServer(serverId: string): Promise<{
+  servers: UserMcpServerView[];
+  marketplace: McpMarketplaceItem[];
+}> {
+  return apiFetch(`/api/mcp/marketplace/${encodeURIComponent(serverId)}/install`, {
+    method: 'DELETE',
+  });
+}
+
+export async function saveUserPersonalMcpServer(input: {
+  id?: string;
+  name: string;
+  description?: string;
+  transport: 'http' | 'sse';
+  url: string;
+  bearerToken?: string;
+  clearSecret?: boolean;
+  enabled?: boolean;
+}): Promise<{ server: McpServerConfig; servers: UserMcpServerView[] }> {
+  return apiFetch('/api/mcp/personal', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function testUserPersonalMcpServer(serverId: string): Promise<{
+  ok: boolean;
+  tools: McpToolSummary[];
+  error?: string;
+  servers: UserMcpServerView[];
+}> {
+  return apiFetch(`/api/mcp/personal/${encodeURIComponent(serverId)}/test`, {
+    method: 'POST',
+  });
+}
+
+export async function deleteUserPersonalMcpServer(serverId: string): Promise<{
+  ok: boolean;
+  servers: UserMcpServerView[];
+}> {
+  return apiFetch(`/api/mcp/personal/${encodeURIComponent(serverId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function toggleUserMcpServer(
@@ -250,6 +317,7 @@ export async function createConversation(input?: {
   modelEntryId?: string;
   permissionPolicy?: PermissionPolicy;
   thinkingLevel?: ThinkingLevel | null;
+  projectId?: string | null;
   reuseEmpty?: boolean;
 }): Promise<Conversation> {
   const data = await apiFetch<{ conversation: Conversation }>('/api/conversations', {
@@ -271,7 +339,9 @@ export function fetchConversationDetail(id: string): Promise<{
 
 export async function patchConversation(
   id: string,
-  patch: Partial<Pick<Conversation, 'title' | 'modelEntryId' | 'permissionPolicy' | 'thinkingLevel' | 'pinned'>>
+  patch: Partial<
+    Pick<Conversation, 'title' | 'modelEntryId' | 'permissionPolicy' | 'thinkingLevel' | 'pinned' | 'projectId'>
+  >
 ): Promise<Conversation> {
   const data = await apiFetch<{ conversation: Conversation }>(`/api/conversations/${id}`, {
     method: 'PATCH',
@@ -905,6 +975,229 @@ export function adminDeleteAgentFile(agentId: string, fileId: string): Promise<{
     `/api/admin/agents/${encodeURIComponent(agentId)}/files/${encodeURIComponent(fileId)}`,
     { method: 'DELETE' }
   );
+}
+
+// ---- Custom Prompts ----
+export function fetchUserPrompts(): Promise<{
+  prompts: CustomPrompt[];
+  customPromptsEnabled: boolean;
+}> {
+  return apiFetch('/api/prompts');
+}
+
+export async function saveUserPrompt(input: {
+  id?: string;
+  name: string;
+  slug?: string;
+  description?: string;
+  content: string;
+  enabled?: boolean;
+}): Promise<CustomPrompt> {
+  const data = await apiFetch<{ prompt: CustomPrompt }>('/api/prompts', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return data.prompt;
+}
+
+export function deleteUserPrompt(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/prompts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function adminFetchPrompts(): Promise<CustomPrompt[]> {
+  const data = await apiFetch<{ prompts: CustomPrompt[] }>('/api/admin/prompts');
+  return data.prompts;
+}
+
+export async function adminSavePrompt(input: {
+  id?: string;
+  isGlobal?: boolean;
+  accessScope?: ModelAccessScope;
+  name: string;
+  slug?: string;
+  description?: string;
+  content: string;
+  enabled?: boolean;
+}): Promise<CustomPrompt> {
+  const data = await apiFetch<{ prompt: CustomPrompt }>('/api/admin/prompts', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return data.prompt;
+}
+
+export function adminDeletePrompt(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/prompts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ---- Skills ----
+export function fetchUserSkills(): Promise<{
+  skills: CustomSkill[];
+  customSkillsEnabled: boolean;
+}> {
+  return apiFetch('/api/skills');
+}
+
+export async function saveUserSkill(input: {
+  id?: string;
+  name: string;
+  slug?: string;
+  description?: string;
+  instructions: string;
+  enabled?: boolean;
+}): Promise<CustomSkill> {
+  const data = await apiFetch<{ skill: CustomSkill }>('/api/skills', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return data.skill;
+}
+
+export async function toggleUserSkill(id: string, enabled: boolean): Promise<CustomSkill[]> {
+  const data = await apiFetch<{ skills: CustomSkill[] }>(`/api/skills/${encodeURIComponent(id)}/toggle`, {
+    method: 'PUT',
+    body: JSON.stringify({ enabled }),
+  });
+  return data.skills;
+}
+
+export function deleteUserSkill(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/skills/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function adminFetchSkills(): Promise<CustomSkill[]> {
+  const data = await apiFetch<{ skills: CustomSkill[] }>('/api/admin/skills');
+  return data.skills;
+}
+
+export async function adminSaveSkill(input: {
+  id?: string;
+  isGlobal?: boolean;
+  accessScope?: ModelAccessScope;
+  name: string;
+  slug?: string;
+  description?: string;
+  instructions: string;
+  enabled?: boolean;
+}): Promise<CustomSkill> {
+  const data = await apiFetch<{ skill: CustomSkill }>('/api/admin/skills', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return data.skill;
+}
+
+export function adminDeleteSkill(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/skills/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ---- Projects / Folders ----
+export function fetchProjects(): Promise<{
+  projects: Project[];
+  projectsEnabled: boolean;
+}> {
+  return apiFetch('/api/projects');
+}
+
+export async function saveProject(input: {
+  id?: string;
+  name: string;
+  description?: string;
+  instructions?: string;
+}): Promise<Project> {
+  const data = await apiFetch<{ project: Project }>('/api/projects', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return data.project;
+}
+
+export function deleteProject(id: string, deleteChats = false): Promise<{ ok: boolean }> {
+  return apiFetch(
+    `/api/projects/${encodeURIComponent(id)}${deleteChats ? '?deleteChats=1' : ''}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function fetchProjectFiles(
+  projectId: string,
+  path = ''
+): Promise<{ path: string; entries: WorkspaceFileEntry[] }> {
+  const qs = path ? `?path=${encodeURIComponent(path)}` : '';
+  return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/files${qs}`);
+}
+
+export function fetchProjectFileContent(
+  projectId: string,
+  path: string
+): Promise<{
+  path: string;
+  name: string;
+  size: number;
+  modifiedAt: number;
+  mimeType: string;
+  isBinary: boolean;
+  tooLarge: boolean;
+  content: string;
+}> {
+  return apiFetch(
+    `/api/projects/${encodeURIComponent(projectId)}/files/content?path=${encodeURIComponent(path)}`
+  );
+}
+
+export function saveProjectFileContent(
+  projectId: string,
+  path: string,
+  content: string
+): Promise<{ entry: WorkspaceFileEntry }> {
+  return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/files/content`, {
+    method: 'PUT',
+    body: JSON.stringify({ path, content }),
+  });
+}
+
+export function createProjectFolder(
+  projectId: string,
+  path: string
+): Promise<{ entry: WorkspaceFileEntry }> {
+  return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/files/mkdir`, {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+  });
+}
+
+export async function uploadProjectFile(
+  projectId: string,
+  dir: string,
+  file: File
+): Promise<{ entry: WorkspaceFileEntry }> {
+  const qs = new URLSearchParams({ dir, filename: file.name }).toString();
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/files/upload?${qs}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: file,
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Upload failed (${res.status})`);
+  }
+  return res.json() as Promise<{ entry: WorkspaceFileEntry }>;
+}
+
+export function deleteProjectFile(
+  projectId: string,
+  path: string
+): Promise<{ deletedPath: string }> {
+  return apiFetch(
+    `/api/projects/${encodeURIComponent(projectId)}/files?path=${encodeURIComponent(path)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function projectFileDownloadUrl(projectId: string, path: string, inline = false): string {
+  const qs = new URLSearchParams({ path, ...(inline ? { inline: '1' } : {}) }).toString();
+  return `/api/projects/${encodeURIComponent(projectId)}/files/download?${qs}`;
 }
 
 // Client preview helper mirroring shared model-providers

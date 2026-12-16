@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Bot, FileText, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { AgentConfig, McpServerConfig, ModelEntry } from '../../../shared/types';
 import { adminDeleteAgent, adminDeleteAgentFile, adminSaveAgent, adminUploadAgentFile } from '../../lib/api';
@@ -19,6 +19,7 @@ interface AgentsTabProps {
     label: string;
     run: () => Promise<void>;
   }) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export function AgentsTab({
@@ -28,8 +29,14 @@ export function AgentsTab({
   onReload,
   onModelsUpdated,
   onConfirm,
+  onDirtyChange,
 }: AgentsTabProps) {
   const [editingId, setEditingId] = useState<string | 'new' | null>(null);
+
+  useEffect(() => {
+    onDirtyChange?.(Boolean(editingId));
+    return () => onDirtyChange?.(false);
+  }, [editingId, onDirtyChange]);
 
   const activeModels = useMemo(
     () =>

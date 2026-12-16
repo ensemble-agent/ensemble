@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, motion } from 'framer-motion';
 import {
+  BookOpen,
   Bot,
   Box,
   Check,
@@ -26,6 +27,7 @@ import {
   Search,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Trash2,
   Users,
@@ -38,6 +40,8 @@ import type {
   AdminUserSummary,
   AgentConfig,
   ApiFormat,
+  CustomPrompt,
+  CustomSkill,
   ManagedContainerInfo,
   McpServerConfig,
   ModelEntry,
@@ -59,9 +63,11 @@ import {
   adminFetchForwards,
   adminFetchMcpServers,
   adminFetchModels,
+  adminFetchPrompts,
   adminFetchProviders,
   adminFetchRegistry,
   adminFetchSettings,
+  adminFetchSkills,
   adminFetchUsers,
   adminInstallRegistryAgent,
   adminLogoutAccount,
@@ -87,6 +93,8 @@ import { ThemedSelect } from './ThemedSelect';
 import { AgentsTab } from './admin/AgentsTab';
 import { McpServersTab } from './admin/McpServersTab';
 import { ModelsTab } from './admin/ModelsTab';
+import { PromptsTab } from './admin/PromptsTab';
+import { SkillsTab } from './admin/SkillsTab';
 import { UsersTab } from './admin/UsersTab';
 import {
   ADMIN_BADGE,
@@ -101,6 +109,8 @@ import {
 type AdminTab =
   | 'models'
   | 'agents'
+  | 'prompts'
+  | 'skills'
   | 'mcp'
   | 'providers'
   | 'accounts'
@@ -115,6 +125,8 @@ interface AdminPanelProps {
   onClose: () => void;
   onModelsUpdated: () => Promise<void>;
   onSettingsUpdated: () => Promise<void>;
+  onPromptsUpdated?: () => Promise<void>;
+  onSkillsUpdated?: () => Promise<void>;
   currentUserId?: string;
 }
 
@@ -169,18 +181,24 @@ export function AdminPanel({
   onClose,
   onModelsUpdated,
   onSettingsUpdated,
+  onPromptsUpdated,
+  onSkillsUpdated,
   currentUserId,
 }: AdminPanelProps) {
   const [tab, setTab] = useState<AdminTab>('models');
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [models, setModels] = useState<ModelEntry[]>([]);
   const [agents, setAgents] = useState<AgentConfig[]>([]);
+  const [prompts, setPrompts] = useState<CustomPrompt[]>([]);
+  const [skills, setSkills] = useState<CustomSkill[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
   const [accounts, setAccounts] = useState<ProviderAccount[]>([]);
   const [containers, setContainers] = useState<ManagedContainerInfo[]>([]);
   const [forwards, setForwards] = useState<PortForward[]>([]);
   const [users, setUsers] = useState<AdminUserSummary[]>([]);
   const [settings, setSettings] = useState<SiteSettings | null>(null);
+  const [savedSettingsSnapshot, setSavedSettingsSnapshot] = useState<SiteSettings | null>(null);
+  const [subTabDirty, setSubTabDirty] = useState(false);
 
   const [selectedProviderId, setSelectedProviderId] = useState('ensemble-sandbox');
   const [creatingProvider, setCreatingProvider] = useState(false);
@@ -238,10 +256,12 @@ export function AdminPanel({
   } | null>(null);
 
   const loadAll = useCallback(async () => {
-    const [p, m, ag, mcp, a, c, f, u, s] = await Promise.all([
+    const [p, m, ag, pr, sk, mcp, a, c, f, u, s] = await Promise.all([
       adminFetchProviders(),
       adminFetchModels(),
       adminFetchAgents(),
+      adminFetchPrompts(),
+      adminFetchSkills(),
       adminFetchMcpServers(),
       adminFetchAccounts(),
       adminFetchContainers(),
@@ -252,12 +272,15 @@ export function AdminPanel({
     setProviders(p);
     setModels(m);
     setAgents(ag);
+    setPrompts(pr);
+    setSkills(sk);
     setMcpServers(mcp);
     setAccounts(a);
     setContainers(c);
     setForwards(f);
     setUsers(u);
     setSettings(s);
+    setSavedSettingsSnapshot(s);
   }, []);
 
   useEffect(() => {
@@ -543,6 +566,7 @@ export function AdminPanel({
   const handleSaveSettings = async (patch: Partial<SiteSettings>) => {
     const updated = await adminUpdateSettings(patch);
     setSettings(updated);
+    setSavedSettingsSnapshot(updated);
     await onSettingsUpdated();
     notifySaved('Settings saved');
   };
@@ -567,6 +591,20 @@ export function AdminPanel({
       subtitle: 'Create shared custom agents with prompts, tools, reasoning levels & files',
       icon: Bot,
       badge: agents.length,
+    },
+    {
+      id: 'prompts',
+      label: 'Prompts',
+      subtitle: 'Create personal or server-wide slash prompts for your users',
+      icon: BookOpen,
+      badge: prompts.length,
+    },
+    {
+      id: 'skills',
+      label: 'Skills',
+      subtitle: 'Create reusable SKILL.md instruction packages synced into sessions',
+      icon: Sparkles,
+      badge: skills.length,
     },
     {
       id: 'mcp',
@@ -626,30 +664,104 @@ export function AdminPanel({
 
   const activeTabMeta = tabs.find((t) => t.id === tab) ?? tabs[0];
 
-  const requestCloseAdminPanel = () => {
+  const settingsDirty = Boolean(
+    settings &&
+      savedSettingsSnapshot &&
+      JSON.stringify(settings) !== JSON.stringify(savedSettingsSnapshot)
+  );
+
+  const providerDirty = Boolean(
+    tab === 'providers' &&
+      (creatingProvider ||
+        (currentProvider &&
+          (pName !== currentProvider.name ||
+            pKind !== currentProvider.kind ||
+            pDesc !== currentProvider.description ||
+            pCmd !== (currentProvider.command ?? '') ||
+            pArgs !== (currentProvider.args ?? []).join(' ') ||
+            pBaseUrl !== (currentProvider.baseUrl ?? '') ||
+            pAutoScan !== currentProvider.autoScanModels ||
+            pDelaySec !== currentProvider.rateLimitSwitchDelaySeconds ||
+            pEnabled !== currentProvider.enabled)))
+  );
+
+  const hasUnsavedAdminChanges = settingsDirty || providerDirty || subTabDirty;
+
+  const requestCloseAdminPanel = useCallback(() => {
     if (activeAuthFlow) {
       requestCloseAuthFlow();
       return;
     }
+    if (!hasUnsavedAdminChanges) {
+      onClose();
+      return;
+    }
+    const pendingItems: string[] = [];
+    if (settingsDirty) pendingItems.push('site or container settings');
+    if (providerDirty) pendingItems.push('provider configuration');
+    if (subTabDirty) pendingItems.push('the open editor form');
+    const summary = pendingItems.join(', ');
+
+    if (settingsDirty || providerDirty) {
+      setConfirmAction({
+        title: 'Save or discard admin changes?',
+        description: `You have unsaved changes to ${summary}. Save before exiting, or discard and close?`,
+        label: 'Save & Exit',
+        secondaryLabel: 'Discard & Exit',
+        cancelLabel: 'Keep Open',
+        destructive: false,
+        run: async () => {
+          if (settingsDirty && settings) {
+            await handleSaveSettings(settings);
+          }
+          if (providerDirty) {
+            await handleSaveProvider();
+          }
+          setSubTabDirty(false);
+          onClose();
+        },
+        onSecondary: () => {
+          if (savedSettingsSnapshot) setSettings(savedSettingsSnapshot);
+          setCreatingProvider(false);
+          setSubTabDirty(false);
+          onClose();
+        },
+      });
+      return;
+    }
+
     setConfirmAction({
-      title: 'Save or exit Admin Panel?',
-      description:
-        'You clicked outside the Admin Panel. Save any pending site settings before closing, or discard and exit?',
-      label: 'Save & Exit',
-      secondaryLabel: 'Discard & Exit',
-      cancelLabel: 'Keep Open',
-      destructive: false,
-      run: async () => {
-        if (settings) {
-          await handleSaveSettings(settings);
-        }
-        onClose();
-      },
-      onSecondary: () => {
+      title: 'Discard unsaved editor changes?',
+      description: `You have an open editor in the Admin Panel (${summary}). Discard your changes and exit?`,
+      label: 'Discard & Exit',
+      cancelLabel: 'Keep Editing',
+      destructive: true,
+      run: () => {
+        setSubTabDirty(false);
         onClose();
       },
     });
-  };
+  }, [
+    activeAuthFlow,
+    hasUnsavedAdminChanges,
+    settingsDirty,
+    providerDirty,
+    subTabDirty,
+    settings,
+    savedSettingsSnapshot,
+    onClose,
+  ]);
+
+  useEffect(() => {
+    if (!open || confirmAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        requestCloseAdminPanel();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, confirmAction, requestCloseAdminPanel]);
 
   const requestCloseAuthFlow = () => {
     if (!activeAuthFlow || activeAuthFlow.phase === 'completed') {
@@ -793,7 +905,7 @@ export function AdminPanel({
               </div>
               <button
                 type="button"
-                onClick={onClose}
+                onClick={requestCloseAdminPanel}
                 aria-label="Close Admin Panel"
                 className={ADMIN_BTN.icon}
               >
@@ -896,6 +1008,7 @@ export function AdminPanel({
                         accounts={accounts}
                         onReload={loadAll}
                         onModelsUpdated={onModelsUpdated}
+                        onDirtyChange={setSubTabDirty}
                         onConfirm={({ title, description, label, run }) =>
                           setConfirmAction({
                             title,
@@ -915,6 +1028,47 @@ export function AdminPanel({
                         mcpServers={mcpServers}
                         onReload={loadAll}
                         onModelsUpdated={onModelsUpdated}
+                        onDirtyChange={setSubTabDirty}
+                        onConfirm={({ title, description, label, run }) =>
+                          setConfirmAction({
+                            title,
+                            description,
+                            label,
+                            run,
+                          })
+                        }
+                      />
+                    )}
+
+                    {/* TAB: CUSTOM PROMPTS */}
+                    {tab === 'prompts' && (
+                      <PromptsTab
+                        prompts={prompts}
+                        onReload={async () => {
+                          await loadAll();
+                          if (onPromptsUpdated) await onPromptsUpdated();
+                        }}
+                        onDirtyChange={setSubTabDirty}
+                        onConfirm={({ title, description, label, run }) =>
+                          setConfirmAction({
+                            title,
+                            description,
+                            label,
+                            run,
+                          })
+                        }
+                      />
+                    )}
+
+                    {/* TAB: SKILLS */}
+                    {tab === 'skills' && (
+                      <SkillsTab
+                        skills={skills}
+                        onReload={async () => {
+                          await loadAll();
+                          if (onSkillsUpdated) await onSkillsUpdated();
+                        }}
+                        onDirtyChange={setSubTabDirty}
                         onConfirm={({ title, description, label, run }) =>
                           setConfirmAction({
                             title,
@@ -931,6 +1085,7 @@ export function AdminPanel({
                       <McpServersTab
                         servers={mcpServers}
                         onReload={loadAll}
+                        onDirtyChange={setSubTabDirty}
                         onConfirm={({ title, description, label, run }) =>
                           setConfirmAction({
                             title,
@@ -2091,12 +2246,60 @@ export function AdminPanel({
                               description="Let signed-in users build private agents under Your Agents"
                             />
                             <AdminSwitch
+                              checked={settings.customPromptsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ customPromptsEnabled: checked })
+                              }
+                              label="Allow Personal Custom Prompts"
+                              description="Let signed-in users create private slash prompts and view server-wide prompts"
+                            />
+                            <AdminSwitch
+                              checked={settings.customSkillsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ customSkillsEnabled: checked })
+                              }
+                              label="Allow Personal Custom Skills"
+                              description="Let signed-in users create personal skills and enable server-wide skills"
+                            />
+                            <AdminSwitch
+                              checked={settings.projectsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ projectsEnabled: checked })
+                              }
+                              label="Enable Projects & Folders"
+                              description="Let users organize chats in project folders with shared context and files"
+                            />
+                            <AdminSwitch
                               checked={settings.customMcpEnabled}
                               onChange={(checked) =>
                                 handleSaveSettings({ customMcpEnabled: checked })
                               }
                               label="Enable Custom MCP Servers"
-                              description="Expose admin-configured custom MCP servers to user sessions"
+                              description="Master toggle for custom MCP tool server integration"
+                            />
+                            <AdminSwitch
+                              checked={settings.mcpMarketplaceEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ mcpMarketplaceEnabled: checked })
+                              }
+                              label="Enable MCP Marketplace"
+                              description="Allow users to browse and install admin-published MCP servers"
+                            />
+                            <AdminSwitch
+                              checked={settings.userCustomMcpEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ userCustomMcpEnabled: checked })
+                              }
+                              label="Allow User Personal MCP Servers"
+                              description="Let users connect their own remote HTTP/SSE MCP servers"
+                            />
+                            <AdminSwitch
+                              checked={settings.tasksEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ tasksEnabled: checked })
+                              }
+                              label="Show Harness Task Progress"
+                              description="Display live task checklists and progress bars exposed by ACP harnesses"
                             />
                           </div>
                           <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-3">

@@ -37,6 +37,7 @@ import type {
   PermissionPolicy,
   PermissionRequestItem,
   PlanEntryItem,
+  PlanEntryStatus,
   ProviderAccount,
   ProviderConfig,
   SessionRuntimeState,
@@ -48,7 +49,13 @@ import type {
 } from '../shared/types.js';
 import { createMcpSessionToken } from './auth.js';
 import { MCP_BRIDGE_CONTAINER_DIR, MCP_BRIDGE_HOST_DIR, ensureMcpBridgeScript } from './ensemble-mcp.js';
-import { buildAgentContextAddon, syncAgentFilesToWorkspace } from './agent-runtime.js';
+import {
+  buildAgentContextAddon,
+  buildProjectContextAddon,
+  buildSkillsContextAddon,
+  syncAgentFilesToWorkspace,
+  syncUserSkillsToWorkspace,
+} from './agent-runtime.js';
 import { closeConversationMcpTransports, resolveActiveCustomMcpServerIds } from './custom-mcp.js';
 import {
   CONTAINER_GATEWAY_PORT,
@@ -66,9 +73,11 @@ import {
   DEFAULT_SESSION_IMAGE,
   defaultProjectRoot,
   getConversationInternal,
+  getProjectWorkspaceDir,
   getProvider,
   getProviderAccount,
   getSiteSettings,
+  getUserProject,
   getUserWorkspaceDir,
   listAllPortForwards,
   listProviderAccounts,
@@ -139,6 +148,7 @@ interface LiveAcpSession {
   agentTools: AgentToolsConfig | null;
   accountId: string | null;
   workspaceHostDir: string;
+  projectMount: { containerPath: string; hostDir: string } | null;
   containerCwd: string;
   containerName: string | null;
   dockerMode: boolean;
@@ -193,9 +203,31 @@ function isPathInsideRoot(rootDir: string, targetPath: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-export function mapContainerPathToHost(containerCwd: string, hostWorkspaceDir: string, requestedPath: string): string {
-  const realRoot = realpathSync(hostWorkspaceDir);
+export function mapContainerPathToHost(
+  containerCwd: string,
+  hostWorkspaceDir: string,
+  requestedPath: string,
+  projectMount?: { containerPath: string; hostDir: string } | null
+): string {
   const cleanReq = requestedPath.trim();
+  if (projectMount) {
+    const pCwd = projectMount.containerPath.replace(/\/+$/, '');
+    const pRel = pCwd.startsWith(`${containerCwd}/`) ? pCwd.slice(containerCwd.length + 1) : '';
+    if (
+      cleanReq === pCwd ||
+      cleanReq.startsWith(`${pCwd}/`) ||
+      (pRel && (cleanReq === pRel || cleanReq.startsWith(`${pRel}/`)))
+    ) {
+      const subReq =
+        cleanReq === pCwd || cleanReq === pRel
+          ? ''
+          : cleanReq.startsWith(`${pCwd}/`)
+            ? cleanReq.slice(pCwd.length + 1)
+            : cleanReq.slice(pRel.length + 1);
+      return mapContainerPathToHost(pCwd, projectMount.hostDir, subReq ? `${pCwd}/${subReq}` : pCwd, null);
+    }
+  }
+  const realRoot = realpathSync(hostWorkspaceDir);
   const normalized = cleanReq.startsWith(containerCwd)
     ? cleanReq.slice(containerCwd.length).replace(/^\/+/, '')
     : cleanReq.replace(/^\/+/, '');
@@ -226,6 +258,181 @@ export function mapContainerPathToHost(containerCwd: string, hostWorkspaceDir: s
   }
 
   return cur;
+}
+
+export function normalizeTaskStatus(raw: unknown): PlanEntryStatus {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'completed' || s === 'done' || s === 'complete' || s === 'finished') return 'completed';
+  if (s === 'in_progress' || s === 'in-progress' || s === 'running' || s === 'active' || s === 'working') {
+    return 'in_progress';
+  }
+  if (s === 'cancelled' || s === 'canceled' || s === 'skipped') return 'cancelled';
+  if (s === 'failed' || s === 'error') return 'failed';
+  return 'pending';
+}
+
+function normalizeTaskPriority(raw: unknown): PlanEntryItem['priority'] {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'high' || s === 'p0' || s === 'p1') return 'high';
+  if (s === 'low' || s === 'p3') return 'low';
+  return 'medium';
+}
+
+export function parseMarkdownPlanEntries(markdown: string, planId?: string): PlanEntryItem[] {
+  const entries: PlanEntryItem[] = [];
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const checkMatch = line.match(/^(?:[-*]|\d+\.)\s+\[([ xX/~!-])\]\s+(.+)$/);
+    if (!checkMatch) continue;
+    const mark = checkMatch[1];
+    const text = checkMatch[2].trim();
+    if (!text) continue;
+    let status: PlanEntryStatus = 'pending';
+    if (mark === 'x' || mark === 'X') status = 'completed';
+    else if (mark === '/' || mark === '~') status = 'in_progress';
+    else if (mark === '-') status = 'cancelled';
+    else if (mark === '!') status = 'failed';
+    entries.push({
+      content: text,
+      priority: 'medium',
+      status,
+      ...(planId ? { planId } : {}),
+    });
+  }
+  return entries;
+}
+
+export function extractTasksFromToolCall(
+  nameOrTitle: string | null | undefined,
+  rawInput: unknown,
+  currentPlan: PlanEntryItem[] = []
+): PlanEntryItem[] | null {
+  if (!rawInput || typeof rawInput !== 'object') return null;
+  const input = rawInput as Record<string, unknown>;
+  const rawName = (nameOrTitle || '').trim().toLowerCase();
+  const shortName = rawName.split('/').pop()?.split(':').pop() || rawName;
+
+  // agy update_steps: { steps: [{ title, status }] }
+  if (
+    (shortName === 'update_steps' || shortName.includes('update_steps')) &&
+    Array.isArray(input.steps)
+  ) {
+    const entries = input.steps
+      .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+      .map((s, idx) => ({
+        id: typeof s.id === 'string' ? s.id : `step-${idx + 1}`,
+        content: String(s.title ?? s.content ?? s.name ?? '').trim(),
+        priority: normalizeTaskPriority(s.priority),
+        status: normalizeTaskStatus(s.status),
+      }))
+      .filter((e) => e.content.length > 0);
+    return entries.length > 0 ? entries : null;
+  }
+
+  // Claude / OpenCode / Gemini TodoWrite / write_todos / manage_todo_list
+  const todoArr = Array.isArray(input.todos)
+    ? input.todos
+    : Array.isArray(input.todoList)
+      ? input.todoList
+      : Array.isArray(input.items) &&
+          (shortName.includes('todo') || shortName.includes('task') || shortName.includes('plan'))
+        ? input.items
+        : null;
+  if (
+    todoArr &&
+    (shortName.includes('todo') || shortName === 'write_todos' || shortName === 'manage_todo_list')
+  ) {
+    const entries = todoArr
+      .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+      .map((t, idx) => ({
+        id: typeof t.id === 'string' ? t.id : `todo-${idx + 1}`,
+        content: String(t.content ?? t.title ?? t.task ?? t.subject ?? '').trim(),
+        priority: normalizeTaskPriority(t.priority),
+        status: normalizeTaskStatus(t.status),
+        ...(typeof t.activeForm === 'string' && t.activeForm.trim()
+          ? { activeForm: t.activeForm.trim() }
+          : {}),
+      }))
+      .filter((e) => e.content.length > 0);
+    return entries.length > 0 ? entries : null;
+  }
+
+  // Codex / generic update_plan: { plan: [{ step, status }] }
+  if (
+    (shortName === 'update_plan' || shortName.includes('update_plan')) &&
+    Array.isArray(input.plan)
+  ) {
+    const entries = input.plan
+      .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+      .map((p, idx) => ({
+        id: typeof p.id === 'string' ? p.id : `plan-${idx + 1}`,
+        content: String(p.step ?? p.content ?? p.title ?? '').trim(),
+        priority: normalizeTaskPriority(p.priority),
+        status: normalizeTaskStatus(p.status),
+      }))
+      .filter((e) => e.content.length > 0);
+    return entries.length > 0 ? entries : null;
+  }
+
+  // Antigravity task_boundary: { TaskName, Mode, TaskStatus, TaskSummary }
+  if (
+    (shortName === 'task_boundary' || shortName.includes('task_boundary')) &&
+    typeof input.TaskName === 'string' &&
+    input.TaskName.trim()
+  ) {
+    const taskName = input.TaskName.trim();
+    const taskStatusText = typeof input.TaskStatus === 'string' ? input.TaskStatus.trim() : '';
+    const nextPlan: PlanEntryItem[] = currentPlan.map((item) =>
+      item.status === 'in_progress' && item.content !== taskName
+        ? { ...item, status: 'completed' }
+        : { ...item }
+    );
+    const existingIdx = nextPlan.findIndex((item) => item.content === taskName);
+    const updatedItem: PlanEntryItem = {
+      id: `tb-${taskName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}`,
+      content: taskName,
+      priority: 'high',
+      status: 'in_progress',
+      ...(taskStatusText ? { activeForm: taskStatusText } : {}),
+    };
+    if (existingIdx >= 0) {
+      nextPlan[existingIdx] = { ...nextPlan[existingIdx], ...updatedItem };
+    } else {
+      nextPlan.push(updatedItem);
+    }
+    return nextPlan;
+  }
+
+  return null;
+}
+
+function extractTasksFromMeta(meta: unknown): PlanEntryItem[] | null {
+  if (!meta || typeof meta !== 'object') return null;
+  const m = meta as Record<string, unknown>;
+  const agy = m.antigravity && typeof m.antigravity === 'object'
+    ? (m.antigravity as Record<string, unknown>)
+    : null;
+  const rawList = Array.isArray(m.tasks)
+    ? m.tasks
+    : Array.isArray(m.plan)
+      ? m.plan
+      : Array.isArray(agy?.tasks)
+        ? agy.tasks
+        : null;
+  if (!rawList) return null;
+  const entries = rawList
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => ({
+      id: typeof item.id === 'string' ? item.id : `meta-${idx + 1}`,
+      content: String(item.content ?? item.title ?? item.name ?? '').trim(),
+      priority: normalizeTaskPriority(item.priority),
+      status: normalizeTaskStatus(item.status),
+      ...(typeof item.activeForm === 'string' && item.activeForm.trim()
+        ? { activeForm: item.activeForm.trim() }
+        : {}),
+    }))
+    .filter((e) => e.content.length > 0);
+  return entries.length > 0 ? entries : null;
 }
 
 function validateContainerSubpath(containerCwd: string, requestedCwd?: string | null): string {
@@ -745,6 +952,16 @@ export class AcpManager {
       });
       updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
 
+    const convRecord = getConversationInternal(params.conversationId);
+    const activeProject =
+      convRecord?.projectId ? getUserProject(convRecord.projectId, params.userId) : null;
+    const projectHostDir = activeProject
+      ? getProjectWorkspaceDir(params.userId, activeProject.id)
+      : null;
+    if (projectHostDir) {
+      chownRecursiveBestEffort(projectHostDir, SANDBOX_UID, SANDBOX_GID, 0o775);
+    }
+
     const hostWorkspace = toHostWorkspacePath(workspaceHostDir);
     const dockerArgs: string[] = [
       'run',
@@ -795,6 +1012,10 @@ export class AcpManager {
       '-v',
       `${hostWorkspace}:${containerCwd}`,
     ];
+
+    if (projectHostDir) {
+      dockerArgs.push('-v', `${toHostWorkspacePath(projectHostDir)}:${containerCwd}/project:rw`);
+    }
 
     if (useHardenedSessionImage) {
       dockerArgs.push('--user', `${SANDBOX_UID}:${SANDBOX_GID}`);
@@ -1103,6 +1324,16 @@ export class AcpManager {
 
     const stream = ndJsonStream(nodeWritableToWeb(child.stdin), nodeReadableToWeb(child.stdout));
 
+    const sessionConv = getConversationInternal(params.conversationId);
+    const sessionProject =
+      sessionConv?.projectId ? getUserProject(sessionConv.projectId, params.userId) : null;
+    const projectMount = sessionProject
+      ? {
+          containerPath: `${containerCwd}/project`,
+          hostDir: getProjectWorkspaceDir(params.userId, sessionProject.id),
+        }
+      : null;
+
     const liveSession: LiveAcpSession = {
       conversationId: params.conversationId,
       userId: params.userId,
@@ -1114,6 +1345,7 @@ export class AcpManager {
       agentTools: params.agent?.enabledTools ?? null,
       accountId: params.account?.id ?? null,
       workspaceHostDir,
+      projectMount,
       containerCwd,
       containerName,
       dockerMode,
@@ -1204,7 +1436,8 @@ export class AcpManager {
         const hostTarget = mapContainerPathToHost(
           liveSession.containerCwd,
           liveSession.workspaceHostDir,
-          reqParams.path
+          reqParams.path,
+          liveSession.projectMount
         );
         const raw = readFileSync(hostTarget, 'utf8');
         const lines = raw.split('\n');
@@ -1221,7 +1454,8 @@ export class AcpManager {
         const hostTarget = mapContainerPathToHost(
           liveSession.containerCwd,
           liveSession.workspaceHostDir,
-          reqParams.path
+          reqParams.path,
+          liveSession.projectMount
         );
         mkdirSync(dirname(hostTarget), { recursive: true });
         writeFileSync(hostTarget, reqParams.content, 'utf8');
@@ -1278,8 +1512,22 @@ export class AcpManager {
               safeEnv[item.name] = item.value;
             }
           }
+          let localCwd = liveSession.workspaceHostDir;
+          if (reqParams.cwd) {
+            try {
+              const resolvedCwd = mapContainerPathToHost(
+                liveSession.containerCwd,
+                liveSession.workspaceHostDir,
+                reqParams.cwd,
+                liveSession.projectMount
+              );
+              if (existsSync(resolvedCwd)) localCwd = resolvedCwd;
+            } catch {
+              // keep workspaceHostDir
+            }
+          }
           termProc = spawn(reqParams.command, reqParams.args ?? [], {
-            cwd: liveSession.workspaceHostDir,
+            cwd: localCwd,
             env: safeEnv,
             stdio: ['pipe', 'pipe', 'pipe'],
           });
@@ -1370,7 +1618,11 @@ export class AcpManager {
       const initRes = await connection.agent.request(AGENT_METHODS.initialize, {
         protocolVersion: PROTOCOL_VERSION,
         clientInfo: { name: 'ensemble', title: 'Ensemble', version: '0.2.0' },
-        clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+        clientCapabilities: {
+          fs: { readTextFile: true, writeTextFile: true },
+          terminal: true,
+          plan: {},
+        } as never,
       });
 
       const settings = getSiteSettings();
@@ -1848,19 +2100,49 @@ export class AcpManager {
     if (update.sessionUpdate === 'plan') {
       const entries: PlanEntryItem[] = update.entries.map((e) => ({
         content: e.content,
-        priority: e.priority,
-        status: e.status,
+        priority: normalizeTaskPriority(e.priority),
+        status: normalizeTaskStatus(e.status),
       }));
-      turn.message.plan = entries;
-      this.scheduleTurnSave(turn, true);
-      this.broadcast(session.conversationId, {
-        type: 'plan_update',
-        conversationId: session.conversationId,
-        messageId: turn.messageId,
-        plan: entries,
-      });
-      this.addTrace(session, 'agent->client', 'session/update', `plan (${entries.length} steps)`, entries);
+      this.applyTurnPlanUpdate(session, turn, entries, `plan (${entries.length} steps)`);
       return;
+    }
+
+    const rawUpdate = update as unknown as Record<string, unknown>;
+    if (update.sessionUpdate === 'plan_update') {
+      const planObj = rawUpdate.plan as Record<string, unknown> | undefined;
+      let entries: PlanEntryItem[] | null = null;
+      const planId = typeof planObj?.planId === 'string' ? planObj.planId : undefined;
+      if (planObj?.type === 'items' && Array.isArray(planObj.entries)) {
+        entries = planObj.entries
+          .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+          .map((e) => ({
+            content: String(e.content ?? '').trim(),
+            priority: normalizeTaskPriority(e.priority),
+            status: normalizeTaskStatus(e.status),
+            ...(planId ? { planId } : {}),
+          }))
+          .filter((e) => e.content.length > 0);
+      } else if (planObj?.type === 'markdown' && typeof planObj.content === 'string') {
+        entries = parseMarkdownPlanEntries(planObj.content, planId);
+      }
+      if (entries) {
+        this.applyTurnPlanUpdate(session, turn, entries, `plan_update (${entries.length} tasks)`);
+      }
+      return;
+    }
+
+    if (update.sessionUpdate === 'plan_removed') {
+      const planId = typeof rawUpdate.planId === 'string' ? rawUpdate.planId : undefined;
+      const remaining = planId
+        ? (turn.message.plan ?? []).filter((item) => item.planId !== planId)
+        : [];
+      this.applyTurnPlanUpdate(session, turn, remaining, 'plan_removed');
+      return;
+    }
+
+    const metaTasks = extractTasksFromMeta(rawUpdate._meta);
+    if (metaTasks) {
+      this.applyTurnPlanUpdate(session, turn, metaTasks, `tasks (${metaTasks.length})`);
     }
 
     if (update.sessionUpdate === 'tool_call') {
@@ -1887,6 +2169,14 @@ export class AcpManager {
         messageId: turn.messageId,
         toolCall: tool,
       });
+      const extracted = extractTasksFromToolCall(
+        tool.name || tool.title,
+        tool.rawInput,
+        turn.message.plan ?? []
+      );
+      if (extracted) {
+        this.applyTurnPlanUpdate(session, turn, extracted, `tasks from ${tool.name || tool.title}`);
+      }
       this.addTrace(session, 'agent->client', 'session/update', `tool_call: ${tool.title}`);
       return;
     }
@@ -1924,7 +2214,37 @@ export class AcpManager {
         messageId: turn.messageId,
         toolCall: existing,
       });
+      const extracted = extractTasksFromToolCall(
+        existing.name || existing.title,
+        existing.rawInput,
+        turn.message.plan ?? []
+      );
+      if (extracted) {
+        this.applyTurnPlanUpdate(
+          session,
+          turn,
+          extracted,
+          `tasks from ${existing.name || existing.title}`
+        );
+      }
     }
+  }
+
+  private applyTurnPlanUpdate(
+    session: LiveAcpSession,
+    turn: NonNullable<LiveAcpSession['activeTurn']>,
+    entries: PlanEntryItem[],
+    traceLabel: string
+  ): void {
+    turn.message.plan = entries;
+    this.scheduleTurnSave(turn, true);
+    this.broadcast(session.conversationId, {
+      type: 'plan_update',
+      conversationId: session.conversationId,
+      messageId: turn.messageId,
+      plan: entries,
+    });
+    this.addTrace(session, 'agent->client', 'session/update', traceLabel, entries);
   }
 
   private async handlePermissionRequest(
@@ -2129,6 +2449,16 @@ export class AcpManager {
     try {
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         try {
+          const syncedSkills = syncUserSkillsToWorkspace({
+            userId: params.userId,
+            userRole: params.userRole ?? 'user',
+            conversationId: params.conversationId,
+          });
+          if (syncedSkills.length > 0) {
+            const wsDir = getUserWorkspaceDir(params.userId, params.conversationId);
+            chownRecursiveBestEffort(resolve(wsDir, '.agents'), SANDBOX_UID, SANDBOX_GID, 0o775);
+            chownRecursiveBestEffort(resolve(wsDir, '.claude'), SANDBOX_UID, SANDBOX_GID, 0o775);
+          }
           if (params.agent) {
             const syncedPaths = syncAgentFilesToWorkspace({
               agentId: params.agent.id,
@@ -2206,12 +2536,30 @@ export class AcpManager {
             !session.workspaceGuidanceSent && params.agent
               ? buildAgentContextAddon({ agent: params.agent, workspaceCwd: session.containerCwd })
               : '';
+          const skillsContext = !session.workspaceGuidanceSent
+            ? buildSkillsContextAddon({
+                userId: params.userId,
+                userRole: session.userRole,
+                workspaceCwd: session.containerCwd,
+              })
+            : '';
+          const convForProject = getConversationInternal(params.conversationId);
+          const projectContext =
+            !session.workspaceGuidanceSent && convForProject?.projectId
+              ? buildProjectContextAddon({
+                  userId: params.userId,
+                  projectId: convForProject.projectId,
+                  workspaceCwd: session.containerCwd,
+                })
+              : '';
           session.workspaceGuidanceSent = true;
 
           const combinedSystem = [
             params.modelEntry.systemPrompt?.trim() || '',
             workspaceGuidance,
             agentContext,
+            skillsContext,
+            projectContext,
           ]
             .filter(Boolean)
             .join('\n\n');
@@ -2226,7 +2574,10 @@ export class AcpManager {
             _meta: {
               ensemble: {
                 model: params.modelEntry.rawModelId,
-                systemPrompt: [params.modelEntry.systemPrompt?.trim() || '', agentContext].filter(Boolean).join('\n\n') || undefined,
+                systemPrompt:
+                  [params.modelEntry.systemPrompt?.trim() || '', agentContext, skillsContext, projectContext]
+                    .filter(Boolean)
+                    .join('\n\n') || undefined,
                 temperature: params.modelEntry.temperature ?? undefined,
                 rawUserPrompt: params.promptText,
                 history: isSandbox && priorHistory.length > 0 ? priorHistory : undefined,

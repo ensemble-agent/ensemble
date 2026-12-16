@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ChevronDown,
@@ -64,6 +64,7 @@ interface ModelsTabProps {
     label: string;
     run: () => Promise<void>;
   }) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export function ModelsTab({
@@ -73,6 +74,7 @@ export function ModelsTab({
   onReload,
   onModelsUpdated,
   onConfirm,
+  onDirtyChange,
 }: ModelsTabProps) {
   const [providerFilter, setProviderFilter] = useState<string>('all');
   const [accessFilter, setAccessFilter] = useState<ModelAccessScope | 'all_scopes'>('all_scopes');
@@ -121,6 +123,12 @@ export function ModelsTab({
   const [bulkThinkingLevels, setBulkThinkingLevels] = useState<ThinkingLevel[]>([]);
   const [bulkDefaultThinking, setBulkDefaultThinking] = useState<ThinkingLevel | ''>('');
   const [bulkBusy, setBulkBusy] = useState(false);
+
+  useEffect(() => {
+    const dirty = Boolean(editingModel || (showAddDrawer && rawModelId.trim().length > 0));
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [editingModel, showAddDrawer, rawModelId, onDirtyChange]);
 
   const iconOptionsWithIcons = useMemo(
     () =>

@@ -2,11 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowUp,
+  BookOpen,
   Check,
   Copy,
   CornerDownRight,
   ExternalLink,
   FileSearch,
+  Folder,
   Globe,
   ListChecks,
   ListPlus,
@@ -26,9 +28,12 @@ import type {
   ChatMessage,
   ContainerProgress as ContainerProgressType,
   Conversation,
+  CustomPrompt,
+  CustomSkill,
   MessageBlock,
   PermissionPolicy,
   PortForward,
+  Project,
   QueuedPromptItem,
   SessionRuntimeState,
   ThinkingLevel,
@@ -39,15 +44,20 @@ import type {
 } from '../shared/types';
 import {
   createConversation,
+  deleteProject,
   endChatSession,
   fetchArtifactDetail,
   fetchAuthStatus,
   fetchConversationDetail,
   fetchConversations,
+  fetchProjects,
   fetchUserModels,
+  fetchUserPrompts,
+  fetchUserSkills,
   logoutAccount,
   patchConversation,
   removeConversation,
+  saveProject,
   truncateConversationMessages,
 } from './lib/api';
 import { Sidebar } from './components/Sidebar';
@@ -62,10 +72,11 @@ import { AdminPanel } from './components/AdminPanel';
 import { UserSettingsModal, type UserSettingsTab } from './components/UserSettingsModal';
 import { ArtifactViewer } from './components/ArtifactViewer';
 import { WorkspacePanel } from './components/WorkspacePanel';
+import { ProjectView } from './components/ProjectView';
 import { ModelIcon } from './components/ModelIcon';
+import { TaskProgressCard } from './components/TaskProgressCard';
 import { TopToast } from './components/TopToast';
 import { copyToClipboard } from './lib/clipboard';
-import { notifySaved } from './lib/toast';
 
 function messageCompletenessScore(m: ChatMessage): number {
   return (
@@ -144,8 +155,16 @@ export function App() {
   const [artifactsEnabled, setArtifactsEnabled] = useState(true);
   const [maxUploadSizeMb, setMaxUploadSizeMb] = useState(25);
   const [modelPickerSplitByProvider, setModelPickerSplitByProvider] = useState(true);
+  const [tasksEnabled, setTasksEnabled] = useState(true);
+  const [customPromptsEnabled, setCustomPromptsEnabled] = useState(true);
+  const [projectsEnabled, setProjectsEnabled] = useState(true);
+  const [customPrompts, setCustomPrompts] = useState<CustomPrompt[]>([]);
+  const [customSkills, setCustomSkills] = useState<CustomSkill[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [promptPickerOpen, setPromptPickerOpen] = useState(false);
 
-  const [mainTab, setMainTab] = useState<'chat' | 'workspace'>('chat');
+  const [mainTab, setMainTab] = useState<'chat' | 'workspace' | 'project'>('chat');
   const [requestedWorkspaceFile, setRequestedWorkspaceFile] = useState<{
     path: string;
     line?: number;
@@ -178,7 +197,6 @@ export function App() {
   const [adminOpen, setAdminOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<UserSettingsTab>('general');
-  const [pendingCloseSettings, setPendingCloseSettings] = useState(false);
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
   const [portNotification, setPortNotification] = useState<PortForward | null>(null);
@@ -234,6 +252,25 @@ export function App() {
     }
   }, [selectedModelId]);
 
+  const refreshPrompts = useCallback(async () => {
+    try {
+      const res = await fetchUserPrompts();
+      setCustomPrompts(res.prompts);
+      setCustomPromptsEnabled(res.customPromptsEnabled);
+    } catch {
+      // ignore if unauthenticated
+    }
+  }, []);
+
+  const refreshSkills = useCallback(async () => {
+    try {
+      const res = await fetchUserSkills();
+      setCustomSkills(res.skills);
+    } catch {
+      // ignore if unauthenticated
+    }
+  }, []);
+
   const refreshAuth = useCallback(async () => {
     const st = await fetchAuthStatus();
     setUser(st.user);
@@ -244,6 +281,9 @@ export function App() {
     setArtifactsEnabled(st.artifactsEnabled);
     setMaxUploadSizeMb(st.maxUploadSizeMb);
     setModelPickerSplitByProvider(st.modelPickerSplitByProvider);
+    setTasksEnabled(st.tasksEnabled ?? true);
+    setCustomPromptsEnabled(st.customPromptsEnabled ?? true);
+    setProjectsEnabled(st.projectsEnabled ?? true);
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
     setAuthChecked(true);
@@ -339,9 +379,20 @@ export function App() {
     if (!user) return;
     let mounted = true;
     (async () => {
-      const [modelList, convList] = await Promise.all([fetchUserModels(), fetchConversations()]);
+      const [modelList, convList, promptRes, skillRes, projectRes] = await Promise.all([
+        fetchUserModels(),
+        fetchConversations(),
+        fetchUserPrompts().catch(() => ({ prompts: [], customPromptsEnabled: true })),
+        fetchUserSkills().catch(() => ({ skills: [], customSkillsEnabled: true })),
+        fetchProjects().catch(() => ({ projects: [], projectsEnabled: true })),
+      ]);
       if (!mounted) return;
       setModels(modelList);
+      setCustomPrompts(promptRes.prompts);
+      setCustomPromptsEnabled(promptRes.customPromptsEnabled);
+      setCustomSkills(skillRes.skills);
+      setProjects(projectRes.projects);
+      setProjectsEnabled(projectRes.projectsEnabled);
       const fallbackModel = modelList[0]?.id || 'model-ensemble-sandbox-pro';
 
       if (convList.length > 0) {
@@ -726,49 +777,85 @@ export function App() {
     [activeId]
   );
 
-  const handleNewChat = useCallback(async () => {
-    setMainTab('chat');
-    setActiveArtifactId(null);
+  const handleNewChat = useCallback(
+    async (projectId: string | null = null) => {
+      setMainTab('chat');
+      setActiveArtifactId(null);
 
-    if (
-      activeConversation &&
-      activeConversation.title === 'New chat' &&
-      messages.length === 0 &&
-      !isStreaming &&
-      activeConversation.containerStatus === 'none' &&
-      artifacts.length === 0 &&
-      forwards.length === 0
-    ) {
+      const currentProjId = activeConversation?.projectId ?? null;
+      if (
+        activeConversation &&
+        currentProjId === (projectId ?? null) &&
+        activeConversation.title === 'New chat' &&
+        messages.length === 0 &&
+        !isStreaming &&
+        activeConversation.containerStatus === 'none' &&
+        artifacts.length === 0 &&
+        forwards.length === 0
+      ) {
+        textareaRef.current?.focus();
+        return;
+      }
+
+      const created = await createConversation({
+        modelEntryId: selectedModelId || models[0]?.id,
+        permissionPolicy,
+        projectId: projectId ?? null,
+        reuseEmpty: true,
+      });
+      setConversations((prev) => {
+        const next = prev.some((c) => c.id === created.id)
+          ? prev.map((c) => (c.id === created.id ? created : c))
+          : [created, ...prev];
+        return [...next].sort(
+          (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
+        );
+      });
+      await openConversation(created.id);
       textareaRef.current?.focus();
-      return;
-    }
-
-    const created = await createConversation({
-      modelEntryId: selectedModelId || models[0]?.id,
+    },
+    [
+      activeConversation,
+      artifacts.length,
+      forwards.length,
+      messages.length,
+      isStreaming,
+      selectedModelId,
+      models,
       permissionPolicy,
-      reuseEmpty: true,
-    });
-    setConversations((prev) => {
-      const next = prev.some((c) => c.id === created.id)
-        ? prev.map((c) => (c.id === created.id ? created : c))
-        : [created, ...prev];
-      return [...next].sort(
-        (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
-      );
-    });
-    await openConversation(created.id);
-    textareaRef.current?.focus();
-  }, [
-    activeConversation,
-    artifacts.length,
-    forwards.length,
-    messages.length,
-    isStreaming,
-    selectedModelId,
-    models,
-    permissionPolicy,
-    openConversation,
-  ]);
+      openConversation,
+    ]
+  );
+
+  const handleCreateProject = useCallback(async (name: string) => {
+    const created = await saveProject({ name });
+    setProjects((prev) => [created, ...prev]);
+    setActiveProjectId(created.id);
+    setMainTab('project');
+  }, []);
+
+  const handleDeleteProject = useCallback(
+    async (proj: Project, deleteChats: boolean) => {
+      await deleteProject(proj.id, deleteChats);
+      setProjects((prev) => prev.filter((p) => p.id !== proj.id));
+      if (deleteChats) {
+        setConversations((prev) => prev.filter((c) => c.projectId !== proj.id));
+        if (activeConversation?.projectId === proj.id) {
+          const fallback = conversations.find((c) => c.projectId !== proj.id);
+          if (fallback) await openConversation(fallback.id);
+        }
+      } else {
+        setConversations((prev) =>
+          prev.map((c) => (c.projectId === proj.id ? { ...c, projectId: null } : c))
+        );
+      }
+      if (activeProjectId === proj.id) {
+        setActiveProjectId(null);
+        setMainTab('chat');
+      }
+    },
+    [activeConversation?.projectId, activeProjectId, conversations, openConversation]
+  );
 
   const handleDeleteConversation = async (id: string) => {
     await removeConversation(id);
@@ -824,10 +911,28 @@ export function App() {
     }
   };
 
+  const expandCustomPromptText = useCallback(
+    (rawText: string): string => {
+      const trimmed = rawText.trim();
+      if (!trimmed.startsWith('/')) return trimmed;
+      const spaceIdx = trimmed.search(/\s/);
+      const cmdSlug = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).toLowerCase();
+      const trailing = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
+      const matched = customPrompts.find((p) => p.enabled && p.slug.toLowerCase() === cmdSlug);
+      if (!matched) return trimmed;
+      if (/\{\{\s*input\s*\}\}/i.test(matched.content)) {
+        return matched.content.replace(/\{\{\s*input\s*\}\}/gi, trailing).trim();
+      }
+      return trailing ? `${matched.content}\n\n${trailing}` : matched.content;
+    },
+    [customPrompts]
+  );
+
   const sendPrompt = (text: string, deliveryMode: 'steer' | 'queue' = 'steer') => {
-    const trimmed = text.trim();
+    const trimmed = expandCustomPromptText(text);
     if (!trimmed || !activeId) return;
     setInput('');
+    setPromptPickerOpen(false);
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
 
     sendWs({
@@ -888,11 +993,45 @@ export function App() {
   };
 
   const slashSuggestions = useMemo(() => {
-    if (!input.startsWith('/')) return [];
-    const commands = runtimeState?.availableCommands ?? [];
+    if (!input.startsWith('/') || /\s/.test(input)) return [];
     const term = input.slice(1).toLowerCase();
-    return commands.filter((c) => c.name.toLowerCase().startsWith(term));
-  }, [input, runtimeState?.availableCommands]);
+    const acpItems = (runtimeState?.availableCommands ?? [])
+      .filter((c) => c.name.toLowerCase().startsWith(term))
+      .map((c) => ({
+        key: `acp:${c.name}`,
+        slug: c.name,
+        description: c.description,
+        badge: null as string | null,
+        kind: 'acp' as const,
+        content: `/${c.name} `,
+      }));
+    const promptItems = customPrompts
+      .filter((p) => p.enabled && (p.slug.toLowerCase().startsWith(term) || p.name.toLowerCase().includes(term)))
+      .map((p) => ({
+        key: `prompt:${p.id}`,
+        slug: p.slug,
+        description: p.description || p.name,
+        badge: p.isGlobal ? 'Server Prompt' : 'My Prompt',
+        kind: 'prompt' as const,
+        content: p.content,
+      }));
+    const skillItems = customSkills
+      .filter(
+        (s) =>
+          s.enabled &&
+          !s.userDisabled &&
+          (s.slug.toLowerCase().startsWith(term) || s.name.toLowerCase().includes(term))
+      )
+      .map((s) => ({
+        key: `skill:${s.id}`,
+        slug: s.slug,
+        description: s.description || s.name,
+        badge: s.isGlobal ? 'Server Skill' : 'My Skill',
+        kind: 'skill' as const,
+        content: `Use the "${s.name}" skill (.agents/skills/${s.slug}/SKILL.md): `,
+      }));
+    return [...promptItems, ...skillItems, ...acpItems];
+  }, [input, runtimeState?.availableCommands, customPrompts, customSkills]);
 
   if (!authChecked) {
     return (
@@ -924,8 +1063,41 @@ export function App() {
     activeConversation?.containerStatus === 'ready' ||
     runtimeState?.containerStatus === 'ready';
 
+  const activeTaskState = useMemo(() => {
+    if (!tasksEnabled) return null;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role === 'assistant' && m.plan && m.plan.length > 0) {
+        const hasPending = m.plan.some((p) => p.status === 'pending' || p.status === 'in_progress');
+        if (m.isStreaming || hasPending) {
+          return { plan: m.plan, isStreaming: Boolean(m.isStreaming) };
+        }
+        break;
+      }
+    }
+    return null;
+  }, [messages, tasksEnabled]);
+
   const composerElement = (
     <div className="relative mx-auto w-full max-w-[48rem]">
+      <AnimatePresence initial={false}>
+        {activeTaskState && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+            className="mb-2 overflow-hidden"
+          >
+            <TaskProgressCard
+              entries={activeTaskState.plan}
+              isStreaming={activeTaskState.isStreaming}
+              variant="banner"
+              defaultExpanded={false}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
       <AnimatePresence>
         {slashSuggestions.length > 0 && (
           <motion.div
@@ -937,18 +1109,93 @@ export function App() {
           >
             {slashSuggestions.map((cmd) => (
               <button
-                key={cmd.name}
+                key={cmd.key}
                 type="button"
                 onClick={() => {
-                  setInput(`/${cmd.name} `);
+                  if (cmd.kind === 'prompt') {
+                    const nextVal = cmd.content.replace(/\{\{\s*input\s*\}\}/gi, '').trim();
+                    setInput(nextVal);
+                  } else {
+                    setInput(cmd.content);
+                  }
                   textareaRef.current?.focus();
                 }}
-                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]"
+                className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]"
               >
-                <span className="font-mono font-semibold text-[var(--cgpt-text)]">/{cmd.name}</span>
-                <span className="text-[var(--cgpt-text-secondary)]">{cmd.description}</span>
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="font-mono font-semibold text-[var(--cgpt-text)]">/{cmd.slug}</span>
+                  {cmd.badge && (
+                    <span className="rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cgpt-text-muted)]">
+                      {cmd.badge}
+                    </span>
+                  )}
+                </div>
+                <span className="truncate text-[var(--cgpt-text-secondary)]">{cmd.description}</span>
               </button>
             ))}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {promptPickerOpen && slashSuggestions.length === 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 6, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 4, scale: 0.98 }}
+            transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+            className="absolute inset-x-0 bottom-full z-30 mb-2 max-h-72 overflow-y-auto rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-2 shadow-xl"
+          >
+            <div className="mb-1.5 flex items-center justify-between px-2 py-1 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+              <span>Custom Prompts</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPromptPickerOpen(false);
+                  setSettingsTab('prompts');
+                  setSettingsOpen(true);
+                }}
+                className="text-[11px] font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+              >
+                Manage Prompts
+              </button>
+            </div>
+            {customPrompts.length === 0 ? (
+              <div className="px-3 py-5 text-center text-xs text-[var(--cgpt-text-muted)]">
+                No prompts yet. Click Manage Prompts to create one.
+              </div>
+            ) : (
+              <div className="space-y-0.5">
+                {customPrompts.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      const nextVal = p.content.replace(/\{\{\s*input\s*\}\}/gi, '').trim();
+                      setInput((prev) => (prev.trim() ? `${prev.trim()}\n\n${nextVal}` : nextVal));
+                      setPromptPickerOpen(false);
+                      textareaRef.current?.focus();
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-[var(--cgpt-text)]">{p.name}</span>
+                        <span className="font-mono text-[11px] text-[var(--cgpt-text-muted)]">/{p.slug}</span>
+                        <span className="rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
+                          {p.isGlobal ? 'Server-Wide' : 'Personal'}
+                        </span>
+                      </div>
+                      {p.description && (
+                        <div className="truncate text-[11px] text-[var(--cgpt-text-secondary)]">
+                          {p.description}
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -1100,6 +1347,22 @@ export function App() {
               ]}
             />
 
+            {(customPromptsEnabled || customPrompts.length > 0) && (
+              <button
+                type="button"
+                onClick={() => setPromptPickerOpen((v) => !v)}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition ${
+                  promptPickerOpen
+                    ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
+                    : 'border-[var(--cgpt-border)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
+                }`}
+                title="Insert a custom prompt (or type /slug)"
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Prompts</span>
+              </button>
+            )}
+
             {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (
               <>
                 <div className="sm:hidden">
@@ -1224,7 +1487,10 @@ export function App() {
         user={user}
         models={models}
         conversations={conversations}
+        projects={projects}
+        projectsEnabled={projectsEnabled}
         activeConversationId={activeId}
+        activeProjectId={activeProjectId}
         runningConversationIds={runningConversationIds}
         activeMainTab={mainTab}
         workspaceExplorerEnabled={workspaceExplorerEnabled}
@@ -1235,7 +1501,14 @@ export function App() {
           openConversation(id);
           if (window.innerWidth < 768) setSidebarOpen(false);
         }}
-        onNewChat={handleNewChat}
+        onNewChat={(projectId) => {
+          void handleNewChat(projectId ?? null);
+        }}
+        onSelectProject={(projectId) => {
+          setActiveProjectId(projectId);
+          setMainTab('project');
+        }}
+        onCreateProject={handleCreateProject}
         onOpenWorkspace={() => setMainTab('workspace')}
         onDeleteConversation={(id) => {
           const target = conversations.find((c) => c.id === id) ?? null;
@@ -1248,6 +1521,8 @@ export function App() {
           await logoutAccount();
           setUser(null);
           setConversations([]);
+          setProjects([]);
+          setActiveProjectId(null);
           setMessages([]);
           setArtifacts([]);
           setActiveArtifactId(null);
@@ -1304,7 +1579,7 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={handleNewChat}
+                      onClick={() => handleNewChat()}
                       aria-label="New chat"
                       className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
                     >
@@ -1331,6 +1606,25 @@ export function App() {
                 setSettingsOpen(true);
               }}
             />
+
+            {activeConversation?.projectId && (() => {
+              const proj = projects.find((p) => p.id === activeConversation.projectId);
+              if (!proj) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveProjectId(proj.id);
+                    setMainTab('project');
+                  }}
+                  className="ml-1 hidden items-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/70 px-2.5 py-1 text-xs font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)] sm:inline-flex"
+                  title={`Open project "${proj.name}"`}
+                >
+                  <Folder className="h-3.5 w-3.5" />
+                  <span className="max-w-[140px] truncate">{proj.name}</span>
+                </button>
+              );
+            })()}
           </div>
 
           <div className="flex items-center gap-1 pr-1">
@@ -1457,7 +1751,35 @@ export function App() {
         </AnimatePresence>
 
         <AnimatePresence mode="wait" initial={false}>
-        {mainTab === 'workspace' && workspaceExplorerEnabled && activeId ? (
+        {mainTab === 'project' && activeProjectId && projects.some((p) => p.id === activeProjectId) ? (
+          <motion.div
+            key={`main-project-tab-${activeProjectId}`}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.16, ease: 'easeOut' }}
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
+          >
+            <ProjectView
+              project={projects.find((p) => p.id === activeProjectId)!}
+              conversations={conversations}
+              models={models}
+              maxUploadSizeMb={maxUploadSizeMb}
+              onBackToChat={() => setMainTab('chat')}
+              onSelectConversation={(convId) => {
+                setMainTab('chat');
+                void openConversation(convId);
+              }}
+              onNewChatInProject={(projId) => {
+                void handleNewChat(projId);
+              }}
+              onProjectUpdated={(updated) =>
+                setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
+              }
+              onDeleteProject={handleDeleteProject}
+            />
+          </motion.div>
+        ) : mainTab === 'workspace' && workspaceExplorerEnabled && activeId ? (
           <motion.div
             key="main-workspace-tab"
             initial={{ opacity: 0, y: 6 }}
@@ -1530,6 +1852,7 @@ export function App() {
                         modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
                         artifacts={artifacts}
                         activeArtifactId={activeArtifactId}
+                        tasksEnabled={tasksEnabled}
                         onOpenArtifact={(art) => setActiveArtifactId(art.id)}
                         onOpenWorkspaceFile={
                           workspaceExplorerEnabled ? handleOpenWorkspaceFile : undefined
@@ -1642,7 +1965,13 @@ export function App() {
           open={adminOpen}
           onClose={() => setAdminOpen(false)}
           onModelsUpdated={refreshModels}
-          onSettingsUpdated={refreshAuth}
+          onSettingsUpdated={async () => {
+            await refreshAuth();
+            await refreshPrompts();
+            await refreshSkills();
+          }}
+          onPromptsUpdated={refreshPrompts}
+          onSkillsUpdated={refreshSkills}
           currentUserId={user.id}
         />
       )}
@@ -1657,25 +1986,11 @@ export function App() {
         permissionPolicy={permissionPolicy}
         onChangePermissionPolicy={handleChangePermissionPolicy}
         onModelsUpdated={refreshModels}
+        onPromptsUpdated={refreshPrompts}
+        onSkillsUpdated={refreshSkills}
         onClose={() => {
           setSettingsOpen(false);
           setSettingsTab('general');
-        }}
-        onRequestBackdropClose={() => setPendingCloseSettings(true)}
-      />
-
-      <ConfirmDialog
-        open={pendingCloseSettings}
-        title="Exit Settings?"
-        description="You clicked outside the Settings window. Your theme and permission policy changes are already saved."
-        confirmLabel="Save & Exit"
-        cancelLabel="Keep Open"
-        onCancel={() => setPendingCloseSettings(false)}
-        onConfirm={() => {
-          setPendingCloseSettings(false);
-          setSettingsOpen(false);
-          setSettingsTab('general');
-          notifySaved('Settings saved');
         }}
       />
 

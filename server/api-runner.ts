@@ -10,7 +10,13 @@ import type {
   WsServerMessage,
 } from '../shared/types.js';
 import { getConversationInternal, listUserMessages, saveMessage } from './db.js';
-import { buildAgentContextAddon, syncAgentFilesToWorkspace } from './agent-runtime.js';
+import {
+  buildAgentContextAddon,
+  buildProjectContextAddon,
+  buildSkillsContextAddon,
+  syncAgentFilesToWorkspace,
+  syncUserSkillsToWorkspace,
+} from './agent-runtime.js';
 import {
   callCustomMcpToolDirect,
   closeConversationMcpTransports,
@@ -60,12 +66,22 @@ const WORKSPACE_VISIBILITY_GUIDANCE =
 
 function buildApiSystemPrompt(
   modelSystemPrompt?: string | null,
-  agent?: AgentConfig | null
+  agent?: AgentConfig | null,
+  userId?: string,
+  userRole: UserRole = 'user',
+  projectId?: string | null
 ): string {
   const agentAddon = agent
     ? buildAgentContextAddon({ agent, workspaceCwd: '/workspace' })
     : '';
-  return [WORKSPACE_VISIBILITY_GUIDANCE, modelSystemPrompt?.trim() || '', agentAddon]
+  const skillsAddon = userId
+    ? buildSkillsContextAddon({ userId, userRole, workspaceCwd: '/workspace' })
+    : '';
+  const projectAddon =
+    userId && projectId
+      ? buildProjectContextAddon({ userId, projectId, workspaceCwd: '/workspace' })
+      : '';
+  return [WORKSPACE_VISIBILITY_GUIDANCE, modelSystemPrompt?.trim() || '', agentAddon, skillsAddon, projectAddon]
     .filter(Boolean)
     .join('\n\n');
 }
@@ -161,6 +177,7 @@ export async function runDirectApiTurn(params: {
     return;
   }
 
+  syncUserSkillsToWorkspace({ userId, userRole, conversationId });
   if (agent) {
     syncAgentFilesToWorkspace({ agentId: agent.id, userId, conversationId });
   }
@@ -193,7 +210,14 @@ export async function runDirectApiTurn(params: {
     try {
       const apiKey = account?.apiKey ?? '';
       const isOpenCodeEndpoint = /^https:\/\/([^/]+\.)?opencode\.ai(\/|$)/i.test(baseUrl);
-      const systemPromptText = buildApiSystemPrompt(modelEntry.systemPrompt, agent);
+      const convRecord = getConversationInternal(conversationId);
+      const systemPromptText = buildApiSystemPrompt(
+        modelEntry.systemPrompt,
+        agent,
+        userId,
+        userRole,
+        convRecord?.projectId ?? null
+      );
 
       if (provider.kind === 'anthropic') {
         const budgetByLevel: Record<string, number> = {

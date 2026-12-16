@@ -73,6 +73,12 @@ export interface SiteSettings {
   accountResetCheckMinutes: number;
   customAgentsEnabled: boolean;
   customMcpEnabled: boolean;
+  tasksEnabled: boolean;
+  customPromptsEnabled: boolean;
+  customSkillsEnabled: boolean;
+  projectsEnabled: boolean;
+  mcpMarketplaceEnabled: boolean;
+  userCustomMcpEnabled: boolean;
 }
 
 export interface ProviderConfig {
@@ -262,6 +268,8 @@ export interface McpSharedSecretInput {
 
 export interface McpServerConfig {
   id: string;
+  ownerUserId?: string | null;
+  publishedToMarketplace?: boolean;
   name: string;
   description: string;
   transport: McpServerTransport;
@@ -287,6 +295,10 @@ export interface McpServerConfig {
 
 export interface UserMcpServerView {
   id: string;
+  ownerUserId?: string | null;
+  isPersonal?: boolean;
+  installed?: boolean;
+  url?: string | null;
   name: string;
   description: string;
   transport: McpServerTransport;
@@ -297,6 +309,20 @@ export interface UserMcpServerView {
   accountLabel?: string | null;
   userDisabled?: boolean;
   tools: McpToolSummary[];
+  lastError?: string | null;
+}
+
+export interface McpMarketplaceItem {
+  id: string;
+  name: string;
+  description: string;
+  transport: McpServerTransport;
+  authMode: McpServerAuthMode;
+  credentialFields: McpCredentialField[];
+  tools: McpToolSummary[];
+  installed: boolean;
+  accessScope: ModelAccessScope;
+  lastStatus?: 'unknown' | 'connected' | 'error';
   lastError?: string | null;
 }
 
@@ -349,6 +375,35 @@ export interface AgentConfig {
   enabledTools: AgentToolsConfig;
   enabled: boolean;
   files?: AgentFileInfo[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CustomPrompt {
+  id: string;
+  ownerUserId: string;
+  isGlobal: boolean;
+  accessScope: ModelAccessScope;
+  name: string;
+  slug: string;
+  description: string;
+  content: string;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CustomSkill {
+  id: string;
+  ownerUserId: string;
+  isGlobal: boolean;
+  accessScope: ModelAccessScope;
+  name: string;
+  slug: string;
+  description: string;
+  instructions: string;
+  enabled: boolean;
+  userDisabled?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -410,10 +465,15 @@ export interface AcpCommandInfo {
   inputHint?: string | null;
 }
 
+export type PlanEntryStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'failed';
+
 export interface PlanEntryItem {
+  id?: string;
   content: string;
   priority: 'high' | 'medium' | 'low';
-  status: 'pending' | 'in_progress' | 'completed';
+  status: PlanEntryStatus;
+  activeForm?: string;
+  planId?: string;
 }
 
 export interface ToolCallContentPart {
@@ -535,9 +595,22 @@ export interface ChatMessage {
   createdAt: number;
 }
 
+export interface Project {
+  id: string;
+  userId: string;
+  name: string;
+  description: string;
+  instructions: string;
+  chatCount?: number;
+  fileCount?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface Conversation {
   id: string;
   userId: string;
+  projectId?: string | null;
   title: string;
   modelEntryId: string;
   permissionPolicy: PermissionPolicy;

@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  ChevronRight,
   ChevronUp,
+  Folder,
+  FolderOpen,
+  FolderPlus,
   Loader2,
   LogOut,
   Moon,
   PanelLeftClose,
   Pin,
+  Plus,
   Search,
   Settings,
   ShieldCheck,
@@ -15,7 +20,13 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react';
-import type { Conversation, ModelIconKey, UserModelOption, UserPublic } from '../../shared/types';
+import type {
+  Conversation,
+  ModelIconKey,
+  Project,
+  UserModelOption,
+  UserPublic,
+} from '../../shared/types';
 import { ModelIcon } from './ModelIcon';
 
 interface SidebarProps {
@@ -23,14 +34,19 @@ interface SidebarProps {
   user: UserPublic;
   models: UserModelOption[];
   conversations: Conversation[];
+  projects: Project[];
+  projectsEnabled: boolean;
   activeConversationId: string;
+  activeProjectId: string | null;
   runningConversationIds?: Set<string>;
-  activeMainTab: 'chat' | 'workspace';
+  activeMainTab: 'chat' | 'workspace' | 'project';
   workspaceExplorerEnabled: boolean;
   darkMode: boolean;
   onToggleTheme: () => void;
   onSelectConversation: (id: string) => void;
-  onNewChat: () => void;
+  onNewChat: (projectId?: string | null) => void;
+  onSelectProject: (projectId: string) => void;
+  onCreateProject: (name: string) => Promise<void>;
   onOpenWorkspace: () => void;
   onDeleteConversation: (id: string) => void;
   onTogglePin: (conv: Conversation) => void;
@@ -104,7 +120,10 @@ export function Sidebar({
   user,
   models,
   conversations,
+  projects,
+  projectsEnabled,
   activeConversationId,
+  activeProjectId,
   runningConversationIds,
   activeMainTab,
   workspaceExplorerEnabled,
@@ -112,6 +131,8 @@ export function Sidebar({
   onToggleTheme,
   onSelectConversation,
   onNewChat,
+  onSelectProject,
+  onCreateProject,
   onOpenWorkspace,
   onDeleteConversation,
   onTogglePin,
@@ -122,6 +143,10 @@ export function Sidebar({
 }: SidebarProps) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [creatingProjectOpen, setCreatingProjectOpen] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [creatingProjectBusy, setCreatingProjectBusy] = useState(false);
+  const [expandedProjectIds, setExpandedProjectIds] = useState<Set<string>>(new Set());
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const touchSwipeRef = useRef<{ x: number; y: number } | null>(null);
@@ -228,6 +253,12 @@ export function Sidebar({
     return conversations.filter((c) => c.title.toLowerCase().includes(q));
   }, [conversations, query]);
 
+  const projectIdSet = useMemo(() => new Set(projects.map((p) => p.id)), [projects]);
+  const unassignedConversations = useMemo(
+    () => filtered.filter((c) => !c.projectId || !projectIdSet.has(c.projectId)),
+    [filtered, projectIdSet]
+  );
+
   const modelIconMap = useMemo(() => {
     const map = new Map<string, ModelIconKey>();
     for (const m of models) {
@@ -236,7 +267,76 @@ export function Sidebar({
     return map;
   }, [models]);
 
-  const groups = useMemo(() => groupConversations(filtered), [filtered]);
+  const groups = useMemo(() => groupConversations(unassignedConversations), [unassignedConversations]);
+
+  const toggleProjectExpanded = (projectId: string) => {
+    setExpandedProjectIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(projectId)) next.delete(projectId);
+      else next.add(projectId);
+      return next;
+    });
+  };
+
+  const renderConversationRow = (conv: Conversation) => {
+    const isActive = activeMainTab === 'chat' && conv.id === activeConversationId;
+    const isRunning = Boolean(conv.isRunning || runningConversationIds?.has(conv.id));
+    return (
+      <div
+        key={conv.id}
+        className={`group relative flex items-center rounded-lg px-2.5 py-2 text-[14px] transition md:text-[13.5px] ${
+          isActive
+            ? 'bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
+            : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/70'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => onSelectConversation(conv.id)}
+          className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
+        >
+          <ModelIcon
+            iconKey={modelIconMap.get(conv.modelEntryId) ?? 'ensemble'}
+            className="h-4 w-4 shrink-0"
+          />
+          <span className="min-w-0 flex-1 truncate">{conv.title}</span>
+          {isRunning && (
+            <Loader2
+              className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text-secondary)]"
+              aria-label="Running"
+            />
+          )}
+        </button>
+
+        <div
+          className={`ml-1 flex shrink-0 items-center gap-0.5 transition-opacity ${
+            isActive
+              ? 'opacity-100'
+              : 'opacity-80 md:opacity-0 md:group-hover:opacity-100'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => onTogglePin(conv)}
+            aria-label={conv.pinned ? 'Unpin' : 'Pin'}
+            className={`rounded-md p-1.5 hover:bg-black/10 dark:hover:bg-white/10 ${
+              conv.pinned ? 'text-[var(--cgpt-text)]' : 'text-[var(--cgpt-text-muted)]'
+            }`}
+          >
+            <Pin className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onDeleteConversation(conv.id)}
+            aria-label="Delete chat"
+            className="rounded-md p-1.5 text-[var(--cgpt-text-muted)] hover:bg-black/10 hover:text-rose-500 dark:hover:bg-white/10"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   const sidebarContent = (
     <div className="flex h-full w-full flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
@@ -348,7 +448,162 @@ export function Sidebar({
       </AnimatePresence>
 
       <div className="flex-1 space-y-4 overflow-y-auto px-2 py-1">
-        {groups.length === 0 ? (
+        {(projectsEnabled || projects.length > 0) && (
+          <div>
+            <div className="mb-1 flex items-center justify-between px-2.5 pt-1">
+              <span className="text-[11.5px] font-medium text-[var(--cgpt-text-muted)]">
+                Projects
+              </span>
+              {projectsEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setCreatingProjectOpen((v) => !v)}
+                  title="New project folder"
+                  className="rounded-md p-1 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                >
+                  <FolderPlus className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <AnimatePresence initial={false}>
+              {creatingProjectOpen && (
+                <motion.form
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const trimmed = newProjectName.trim();
+                    if (!trimmed || creatingProjectBusy) return;
+                    setCreatingProjectBusy(true);
+                    try {
+                      await onCreateProject(trimmed);
+                      setNewProjectName('');
+                      setCreatingProjectOpen(false);
+                    } finally {
+                      setCreatingProjectBusy(false);
+                    }
+                  }}
+                  className="mb-1.5 overflow-hidden px-1"
+                >
+                  <div className="flex items-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2 py-1.5">
+                    <input
+                      autoFocus
+                      value={newProjectName}
+                      onChange={(e) => setNewProjectName(e.target.value)}
+                      placeholder="Project name..."
+                      className="min-w-0 flex-1 bg-transparent text-xs text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={creatingProjectBusy || !newProjectName.trim()}
+                      className="rounded-md bg-[var(--cgpt-text)] px-2 py-0.5 text-[11px] font-medium text-[var(--cgpt-bg)] disabled:opacity-40"
+                    >
+                      Add
+                    </button>
+                  </div>
+                </motion.form>
+              )}
+            </AnimatePresence>
+
+            {projects.length === 0 ? (
+              <div className="px-2.5 py-1.5 text-[11.5px] text-[var(--cgpt-text-muted)]">
+                No projects yet
+              </div>
+            ) : (
+              <div className="space-y-0.5">
+                {projects.map((proj) => {
+                  const projChats = filtered.filter((c) => c.projectId === proj.id);
+                  const containsActive = projChats.some((c) => c.id === activeConversationId);
+                  const isExpanded =
+                    expandedProjectIds.has(proj.id) ||
+                    (query.trim().length > 0 && projChats.length > 0) ||
+                    containsActive;
+                  const isProjViewActive =
+                    activeMainTab === 'project' && activeProjectId === proj.id;
+
+                  return (
+                    <div key={proj.id}>
+                      <div
+                        className={`group flex items-center rounded-lg px-1.5 py-1.5 text-[13.5px] transition ${
+                          isProjViewActive
+                            ? 'bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
+                            : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/70'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggleProjectExpanded(proj.id)}
+                          aria-label={isExpanded ? 'Collapse folder' : 'Expand folder'}
+                          className="rounded p-1 text-[var(--cgpt-text-muted)] hover:text-[var(--cgpt-text)]"
+                        >
+                          <motion.span
+                            animate={{ rotate: isExpanded ? 90 : 0 }}
+                            transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                            className="inline-block"
+                          >
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          </motion.span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectProject(proj.id);
+                            if (isMobile) onClose();
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
+                        >
+                          {isExpanded ? (
+                            <FolderOpen className="h-4 w-4 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                          ) : (
+                            <Folder className="h-4 w-4 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate">{proj.name}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExpandedProjectIds((prev) => new Set(prev).add(proj.id));
+                            onNewChat(proj.id);
+                            if (isMobile) onClose();
+                          }}
+                          title="New chat in project"
+                          className="rounded-md p-1 text-[var(--cgpt-text-muted)] opacity-80 transition hover:bg-black/10 hover:text-[var(--cgpt-text)] dark:hover:bg-white/10 md:opacity-0 md:group-hover:opacity-100"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      <AnimatePresence initial={false}>
+                        {isExpanded && (
+                          <motion.div
+                            initial={{ height: 0, opacity: 0 }}
+                            animate={{ height: 'auto', opacity: 1 }}
+                            exit={{ height: 0, opacity: 0 }}
+                            transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                            className="ml-4 space-y-0.5 overflow-hidden border-l border-[var(--cgpt-border)] pl-2"
+                          >
+                            {projChats.length === 0 ? (
+                              <div className="px-2 py-1 text-[11px] text-[var(--cgpt-text-muted)]">
+                                Empty folder
+                              </div>
+                            ) : (
+                              projChats.map(renderConversationRow)
+                            )}
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {groups.length === 0 && projects.length === 0 ? (
           <div className="px-3 py-8 text-center text-xs text-[var(--cgpt-text-muted)]">
             No chats yet
           </div>
@@ -359,65 +614,7 @@ export function Sidebar({
                 {group.label}
               </div>
               <div className="space-y-0.5">
-                {group.items.map((conv) => {
-                  const isActive = activeMainTab === 'chat' && conv.id === activeConversationId;
-                  const isRunning = Boolean(conv.isRunning || runningConversationIds?.has(conv.id));
-                  return (
-                    <div
-                      key={conv.id}
-                      className={`group relative flex items-center rounded-lg px-2.5 py-2 text-[14px] transition md:text-[13.5px] ${
-                        isActive
-                          ? 'bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
-                          : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/70'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onSelectConversation(conv.id)}
-                        className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
-                      >
-                        <ModelIcon
-                          iconKey={modelIconMap.get(conv.modelEntryId) ?? 'ensemble'}
-                          className="h-4 w-4 shrink-0"
-                        />
-                        <span className="min-w-0 flex-1 truncate">{conv.title}</span>
-                        {isRunning && (
-                          <Loader2
-                            className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text-secondary)]"
-                            aria-label="Running"
-                          />
-                        )}
-                      </button>
-
-                      <div
-                        className={`ml-1 flex shrink-0 items-center gap-0.5 transition-opacity ${
-                          isActive
-                            ? 'opacity-100'
-                            : 'opacity-80 md:opacity-0 md:group-hover:opacity-100'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onTogglePin(conv)}
-                          aria-label={conv.pinned ? 'Unpin' : 'Pin'}
-                          className={`rounded-md p-1.5 hover:bg-black/10 dark:hover:bg-white/10 ${
-                            conv.pinned ? 'text-[var(--cgpt-text)]' : 'text-[var(--cgpt-text-muted)]'
-                          }`}
-                        >
-                          <Pin className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteConversation(conv.id)}
-                          aria-label="Delete chat"
-                          className="rounded-md p-1.5 text-[var(--cgpt-text-muted)] hover:bg-black/10 hover:text-rose-500 dark:hover:bg-white/10"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+                {group.items.map(renderConversationRow)}
               </div>
             </div>
           ))

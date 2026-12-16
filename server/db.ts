@@ -18,7 +18,10 @@ import type {
   ChatMessage,
   ContainerLifecycleStatus,
   Conversation,
+  CustomPrompt,
+  CustomSkill,
   McpCredentialField,
+  McpMarketplaceItem,
   McpOAuthConfigInput,
   McpServerAuthMode,
   McpServerConfig,
@@ -30,6 +33,7 @@ import type {
   ModelIconKey,
   PermissionPolicy,
   PortForward,
+  Project,
   ProviderAccount,
   ProviderConfig,
   SiteSettings,
@@ -51,6 +55,7 @@ export const WORKSPACES_DIR = resolve(DATA_DIR, 'workspaces');
 export const ACCOUNTS_DIR = resolve(DATA_DIR, 'accounts');
 export const TOOLS_DIR = resolve(DATA_DIR, 'tools');
 export const AGENT_FILES_DIR = resolve(DATA_DIR, 'agent-files');
+export const PROJECTS_DIR = resolve(DATA_DIR, 'projects');
 export const DEFAULT_SESSION_IMAGE = process.env.ENSEMBLE_SESSION_IMAGE || 'ensemble-acp-session:latest';
 
 mkdirSync(DATA_DIR, { recursive: true });
@@ -58,6 +63,7 @@ mkdirSync(WORKSPACES_DIR, { recursive: true });
 mkdirSync(ACCOUNTS_DIR, { recursive: true });
 mkdirSync(TOOLS_DIR, { recursive: true });
 mkdirSync(AGENT_FILES_DIR, { recursive: true });
+mkdirSync(PROJECTS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(resolve(DATA_DIR, 'ensemble.db'));
 
@@ -277,6 +283,13 @@ ensureColumn('site_settings', 'title_generation_model_id', 'TEXT');
 ensureColumn('site_settings', 'model_picker_split_by_provider', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'custom_agents_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'custom_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'tasks_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'custom_prompts_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'custom_skills_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'projects_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'mcp_marketplace_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'user_custom_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('conversations', 'project_id', 'TEXT');
 ensureColumn('port_forwards', 'expires_at', 'INTEGER');
 ensureColumn('provider_accounts', 'api_format', 'TEXT');
 ensureColumn('provider_accounts', 'base_url', 'TEXT');
@@ -312,6 +325,8 @@ db.exec(`
   );
   CREATE TABLE IF NOT EXISTS mcp_servers (
     id TEXT PRIMARY KEY,
+    owner_user_id TEXT,
+    published_to_marketplace INTEGER NOT NULL DEFAULT 1,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     transport TEXT NOT NULL DEFAULT 'http',
@@ -344,6 +359,12 @@ db.exec(`
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     UNIQUE(user_id, server_id)
+  );
+  CREATE TABLE IF NOT EXISTS user_mcp_installs (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, server_id)
   );
   CREATE TABLE IF NOT EXISTS agents (
     id TEXT PRIMARY KEY,
@@ -379,13 +400,61 @@ db.exec(`
     created_at INTEGER NOT NULL,
     PRIMARY KEY(user_id, entry_id)
   );
+  CREATE TABLE IF NOT EXISTS custom_prompts (
+    id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    is_global INTEGER NOT NULL DEFAULT 0,
+    access_scope TEXT NOT NULL DEFAULT 'all',
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS skills (
+    id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    is_global INTEGER NOT NULL DEFAULT 0,
+    access_scope TEXT NOT NULL DEFAULT 'all',
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    instructions TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS user_disabled_skills (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, skill_id)
+  );
+  CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    instructions TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations(user_id, project_id, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at ASC);
   CREATE INDEX IF NOT EXISTS idx_forwards_conv ON port_forwards(conversation_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id, user_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_agents_owner ON agents(owner_user_id, is_global, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_agent_files_agent ON agent_files(agent_id, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_custom_prompts_owner ON custom_prompts(owner_user_id, is_global, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_skills_owner ON skills(owner_user_id, is_global, updated_at DESC);
 `);
+
+ensureColumn('mcp_servers', 'owner_user_id', 'TEXT');
+ensureColumn('mcp_servers', 'published_to_marketplace', 'INTEGER NOT NULL DEFAULT 1');
 
 // Normalize any scanned models whose icon_key predates raw-model-first inference
 for (const row of db
@@ -856,6 +925,18 @@ export function getSiteSettings(): SiteSettings {
       row.custom_agents_enabled === undefined ? true : Boolean(row.custom_agents_enabled),
     customMcpEnabled:
       row.custom_mcp_enabled === undefined ? true : Boolean(row.custom_mcp_enabled),
+    tasksEnabled:
+      row.tasks_enabled === undefined ? true : Boolean(row.tasks_enabled),
+    customPromptsEnabled:
+      row.custom_prompts_enabled === undefined ? true : Boolean(row.custom_prompts_enabled),
+    customSkillsEnabled:
+      row.custom_skills_enabled === undefined ? true : Boolean(row.custom_skills_enabled),
+    projectsEnabled:
+      row.projects_enabled === undefined ? true : Boolean(row.projects_enabled),
+    mcpMarketplaceEnabled:
+      row.mcp_marketplace_enabled === undefined ? true : Boolean(row.mcp_marketplace_enabled),
+    userCustomMcpEnabled:
+      row.user_custom_mcp_enabled === undefined ? true : Boolean(row.user_custom_mcp_enabled),
   };
 }
 
@@ -889,7 +970,13 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       rate_limit_switch_delay_seconds = ?,
       account_reset_check_minutes = ?,
       custom_agents_enabled = ?,
-      custom_mcp_enabled = ?
+      custom_mcp_enabled = ?,
+      tasks_enabled = ?,
+      custom_prompts_enabled = ?,
+      custom_skills_enabled = ?,
+      projects_enabled = ?,
+      mcp_marketplace_enabled = ?,
+      user_custom_mcp_enabled = ?
     WHERE id = 1`
   ).run(
     next.allowRegistration ? 1 : 0,
@@ -912,7 +999,13 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.rateLimitSwitchDelaySeconds,
     next.accountResetCheckMinutes,
     next.customAgentsEnabled ? 1 : 0,
-    next.customMcpEnabled ? 1 : 0
+    next.customMcpEnabled ? 1 : 0,
+    next.tasksEnabled ? 1 : 0,
+    next.customPromptsEnabled ? 1 : 0,
+    next.customSkillsEnabled ? 1 : 0,
+    next.projectsEnabled ? 1 : 0,
+    next.mcpMarketplaceEnabled ? 1 : 0,
+    next.userCustomMcpEnabled ? 1 : 0
   );
   return getSiteSettings();
 }
@@ -1420,6 +1513,7 @@ function mapConversation(r: Record<string, unknown>): Conversation {
   return {
     id: String(r.id),
     userId: String(r.user_id),
+    projectId: r.project_id ? String(r.project_id) : null,
     title: String(r.title),
     modelEntryId: String(r.model_entry_id),
     permissionPolicy: (r.permission_policy as PermissionPolicy) || 'ask',
@@ -1462,17 +1556,21 @@ export function getUserConversation(id: string, userId: string): Conversation | 
   return row ? mapConversation(row) : null;
 }
 
-export function findEmptyUserConversation(userId: string): Conversation | null {
+export function findEmptyUserConversation(
+  userId: string,
+  projectId: string | null = null
+): Conversation | null {
   const row = db
     .prepare(
       `SELECT c.*,
         (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id) AS message_count
        FROM conversations c
        WHERE c.user_id = ?
+         AND ((? IS NULL AND c.project_id IS NULL) OR c.project_id = ?)
        ORDER BY c.pinned DESC, c.updated_at DESC
        LIMIT 1`
     )
-    .get(userId) as Record<string, unknown> | undefined;
+    .get(userId, projectId, projectId) as Record<string, unknown> | undefined;
   if (!row) return null;
 
   const conv = mapConversation(row);
@@ -1527,6 +1625,7 @@ export function listStoppedContainersDueForRemoval(now = Date.now()): Conversati
 export function createConversation(input: {
   id: string;
   userId: string;
+  projectId?: string | null;
   title?: string;
   modelEntryId?: string;
   permissionPolicy?: PermissionPolicy;
@@ -1536,11 +1635,12 @@ export function createConversation(input: {
   const modelEntryId = input.modelEntryId || 'model-ensemble-sandbox-pro';
   db.prepare(
     `INSERT INTO conversations (
-      id, user_id, title, model_entry_id, permission_policy, thinking_level, container_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 'none', ?, ?)`
+      id, user_id, project_id, title, model_entry_id, permission_policy, thinking_level, container_status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'none', ?, ?)`
   ).run(
     input.id,
     input.userId,
+    input.projectId ?? null,
     input.title ?? 'New chat',
     modelEntryId,
     input.permissionPolicy ?? 'ask',
@@ -1557,6 +1657,7 @@ export function updateConversation(
   patch: Partial<
     Pick<
       Conversation,
+      | 'projectId'
       | 'title'
       | 'modelEntryId'
       | 'permissionPolicy'
@@ -1575,6 +1676,7 @@ export function updateConversation(
   const now = Date.now();
   db.prepare(
     `UPDATE conversations SET
+      project_id = ?,
       title = ?,
       model_entry_id = ?,
       permission_policy = ?,
@@ -1588,6 +1690,7 @@ export function updateConversation(
       updated_at = ?
     WHERE id = ? AND user_id = ?`
   ).run(
+    patch.projectId !== undefined ? patch.projectId : existing.projectId ?? null,
     patch.title ?? existing.title,
     patch.modelEntryId ?? existing.modelEntryId,
     patch.permissionPolicy ?? existing.permissionPolicy,
@@ -1797,6 +1900,154 @@ export function getUserWorkspaceDir(userId: string, conversationId: string): str
   const dir = resolve(WORKSPACES_DIR, safeUser, safeConv);
   mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+// ---- Projects / Folders (strictly scoped by user_id) ----
+export function getProjectWorkspaceDir(userId: string, projectId: string): string {
+  const safeUser = userId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeProj = projectId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const dir = resolve(PROJECTS_DIR, safeUser, safeProj);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function countDirFilesRecursive(dir: string, depth = 0): number {
+  if (!existsSync(dir) || depth > 4) return 0;
+  let total = 0;
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        total += countDirFilesRecursive(resolve(dir, entry.name), depth + 1);
+      } else {
+        total += 1;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return total;
+}
+
+function mapProject(r: Record<string, unknown>): Project {
+  const id = String(r.id);
+  const userId = String(r.user_id);
+  const dir = resolve(
+    PROJECTS_DIR,
+    userId.replace(/[^a-zA-Z0-9_-]/g, ''),
+    id.replace(/[^a-zA-Z0-9_-]/g, '')
+  );
+  return {
+    id,
+    userId,
+    name: String(r.name),
+    description: r.description ? String(r.description) : '',
+    instructions: r.instructions ? String(r.instructions) : '',
+    chatCount:
+      r.chat_count === undefined || r.chat_count === null ? undefined : Number(r.chat_count),
+    fileCount: countDirFilesRecursive(dir),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+  };
+}
+
+export function listUserProjects(userId: string): Project[] {
+  const rows = db
+    .prepare(
+      `SELECT p.*,
+        (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.user_id = p.user_id) AS chat_count
+       FROM projects p
+       WHERE p.user_id = ?
+       ORDER BY p.updated_at DESC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+  return rows.map(mapProject);
+}
+
+export function getUserProject(projectId: string, userId: string): Project | null {
+  const row = db
+    .prepare(
+      `SELECT p.*,
+        (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.user_id = p.user_id) AS chat_count
+       FROM projects p
+       WHERE p.id = ? AND p.user_id = ?`
+    )
+    .get(projectId, userId) as Record<string, unknown> | undefined;
+  return row ? mapProject(row) : null;
+}
+
+export function upsertProject(input: {
+  id?: string;
+  userId: string;
+  name: string;
+  description?: string;
+  instructions?: string;
+}): Project {
+  const now = Date.now();
+  const id = input.id?.trim() || `prj_${randomBytes(6).toString('hex')}`;
+  const existing = getUserProject(id, input.userId);
+  if (input.id && !existing) {
+    // Prevent overwriting another user's project id
+    const anyRow = db.prepare('SELECT 1 FROM projects WHERE id = ?').get(id);
+    if (anyRow) {
+      throw new Error('Project not found');
+    }
+  }
+  const name = input.name.trim() || existing?.name || 'Untitled Project';
+  db.prepare(
+    `INSERT INTO projects (id, user_id, name, description, instructions, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name,
+       description = excluded.description,
+       instructions = excluded.instructions,
+       updated_at = excluded.updated_at`
+  ).run(
+    id,
+    input.userId,
+    name,
+    (input.description ?? existing?.description ?? '').trim(),
+    input.instructions !== undefined ? input.instructions : existing?.instructions ?? '',
+    existing?.createdAt ?? now,
+    now
+  );
+  getProjectWorkspaceDir(input.userId, id);
+  return getUserProject(id, input.userId)!;
+}
+
+export function deleteUserProject(
+  projectId: string,
+  userId: string,
+  deleteChats = false
+): boolean {
+  const existing = getUserProject(projectId, userId);
+  if (!existing) return false;
+  if (deleteChats) {
+    const convs = db
+      .prepare('SELECT id FROM conversations WHERE project_id = ? AND user_id = ?')
+      .all(projectId, userId) as Array<{ id: string }>;
+    for (const c of convs) {
+      deleteUserConversation(c.id, userId);
+    }
+  } else {
+    db.prepare('UPDATE conversations SET project_id = NULL WHERE project_id = ? AND user_id = ?').run(
+      projectId,
+      userId
+    );
+  }
+  try {
+    rmSync(
+      resolve(
+        PROJECTS_DIR,
+        userId.replace(/[^a-zA-Z0-9_-]/g, ''),
+        projectId.replace(/[^a-zA-Z0-9_-]/g, '')
+      ),
+      { recursive: true, force: true }
+    );
+  } catch {
+    // ignore
+  }
+  const res = db.prepare('DELETE FROM projects WHERE id = ? AND user_id = ?').run(projectId, userId);
+  return res.changes > 0;
 }
 
 // ---- Artifacts (strictly scoped by user_id + conversation_id) ----
@@ -2017,6 +2268,9 @@ function mapMcpServer(
 
   return {
     id,
+    ownerUserId: r.owner_user_id ? String(r.owner_user_id) : null,
+    publishedToMarketplace:
+      r.published_to_marketplace === undefined ? true : Boolean(r.published_to_marketplace),
     name: String(r.name),
     description: r.description ? String(r.description) : '',
     transport: (r.transport as McpServerTransport) || 'http',
@@ -2049,8 +2303,15 @@ function mapMcpServer(
 
 export function listAllMcpServers(includeSecrets = false): McpServerConfig[] {
   const rows = db
-    .prepare('SELECT * FROM mcp_servers ORDER BY created_at ASC')
+    .prepare('SELECT * FROM mcp_servers WHERE owner_user_id IS NULL ORDER BY created_at ASC')
     .all() as Array<Record<string, unknown>>;
+  return rows.map((r) => mapMcpServer(r, includeSecrets));
+}
+
+export function listUserPersonalMcpServers(userId: string, includeSecrets = false): McpServerConfig[] {
+  const rows = db
+    .prepare('SELECT * FROM mcp_servers WHERE owner_user_id = ? ORDER BY created_at ASC')
+    .all(userId) as Array<Record<string, unknown>>;
   return rows.map((r) => mapMcpServer(r, includeSecrets));
 }
 
@@ -2066,19 +2327,59 @@ export function getMcpServer(
 
 export function canUserAccessMcpServer(
   userRole: UserRole,
-  server: McpServerConfig | null | undefined
+  server: McpServerConfig | null | undefined,
+  userId?: string | null
 ): boolean {
   if (!server || !server.enabled || server.accessScope === 'hidden') return false;
+  if (server.ownerUserId) {
+    return Boolean(userId && server.ownerUserId === userId);
+  }
   if (server.accessScope === 'admin_only' && userRole !== 'admin') return false;
   return true;
+}
+
+export function listUserInstalledMcpServerIds(userId: string): Set<string> {
+  const rows = db
+    .prepare('SELECT server_id FROM user_mcp_installs WHERE user_id = ?')
+    .all(userId) as Array<{ server_id: string }>;
+  return new Set(rows.map((r) => r.server_id));
+}
+
+export function isUserMcpInstalled(userId: string, serverId: string): boolean {
+  const row = db
+    .prepare('SELECT 1 FROM user_mcp_installs WHERE user_id = ? AND server_id = ? LIMIT 1')
+    .get(userId, serverId);
+  return Boolean(row);
+}
+
+export function installMarketplaceMcpServer(userId: string, serverId: string): void {
+  db.prepare(
+    'INSERT OR IGNORE INTO user_mcp_installs (user_id, server_id, created_at) VALUES (?, ?, ?)'
+  ).run(userId, serverId, Date.now());
+}
+
+export function uninstallMarketplaceMcpServer(userId: string, serverId: string): boolean {
+  deleteUserMcpCredential(userId, serverId);
+  const res = db
+    .prepare('DELETE FROM user_mcp_installs WHERE user_id = ? AND server_id = ?')
+    .run(userId, serverId);
+  return res.changes > 0;
 }
 
 export function upsertMcpServer(
   input: Partial<McpServerConfig> & { name: string }
 ): McpServerConfig {
   const now = Date.now();
-  const id = input.id?.trim() ? sanitizeMcpId(input.id) : sanitizeMcpId(input.name);
+  const isPersonal = Boolean(input.ownerUserId);
+  const id = input.id?.trim()
+    ? sanitizeMcpId(input.id)
+    : isPersonal
+      ? `umcp_${randomBytes(6).toString('hex')}`
+      : sanitizeMcpId(input.name);
   const existing = getMcpServer(id, true);
+  if (existing && existing.ownerUserId && existing.ownerUserId !== (input.ownerUserId ?? null)) {
+    throw new Error('MCP server not found');
+  }
 
   let nextShared = existing?._decryptedSharedSecret ?? null;
   if (input.sharedSecret !== undefined) {
@@ -2154,14 +2455,24 @@ export function upsertMcpServer(
   );
   const enabledInt = accessScope !== 'hidden' && (input.enabled ?? existing?.enabled ?? true) ? 1 : 0;
 
+  const ownerUserId =
+    input.ownerUserId !== undefined ? input.ownerUserId : existing?.ownerUserId ?? null;
+  const publishedToMarketplace =
+    ownerUserId !== null
+      ? 0
+      : (input.publishedToMarketplace ?? existing?.publishedToMarketplace ?? true)
+        ? 1
+        : 0;
+
   db.prepare(
     `INSERT INTO mcp_servers (
-      id, name, description, transport, url, command, args_json, headers_json, env_json,
+      id, owner_user_id, published_to_marketplace, name, description, transport, url, command, args_json, headers_json, env_json,
       auth_mode, shared_secret_enc, credential_fields_json, oauth_config_enc,
       access_scope, enabled, default_enabled, last_status, last_error, last_tools_json,
       created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
+      published_to_marketplace = excluded.published_to_marketplace,
       name = excluded.name,
       description = excluded.description,
       transport = excluded.transport,
@@ -2183,6 +2494,8 @@ export function upsertMcpServer(
       updated_at = excluded.updated_at`
   ).run(
     id,
+    ownerUserId,
+    publishedToMarketplace,
     input.name.trim(),
     (input.description ?? existing?.description ?? '').trim(),
     input.transport ?? existing?.transport ?? 'http',
@@ -2292,9 +2605,59 @@ export function deleteUserMcpCredential(userId: string, serverId: string): boole
   return res.changes > 0;
 }
 
+export function listMarketplaceMcpServers(
+  userId: string,
+  userRole: UserRole
+): McpMarketplaceItem[] {
+  const settings = getSiteSettings();
+  if (!settings.customMcpEnabled || !settings.mcpMarketplaceEnabled) return [];
+  const installedIds = listUserInstalledMcpServerIds(userId);
+  return listAllMcpServers(false)
+    .filter((s) => canUserAccessMcpServer(userRole, s, userId) && s.publishedToMarketplace !== false)
+    .map((s) => ({
+      id: s.id,
+      name: s.name,
+      description: s.description,
+      transport: s.transport,
+      authMode: s.authMode,
+      credentialFields:
+        s.authMode === 'user_credentials' && (!s.credentialFields || s.credentialFields.length === 0)
+          ? [
+              {
+                key: 'bearerToken',
+                label: 'API Key / Bearer Token',
+                target: 'bearer',
+                secret: true,
+                placeholder: 'Paste your token or API key',
+                required: true,
+              },
+            ]
+          : s.credentialFields ?? [],
+      tools: s.lastTools ?? [],
+      installed: installedIds.has(s.id),
+      accessScope: s.accessScope,
+      lastStatus: s.lastStatus ?? 'unknown',
+      lastError: s.lastError ?? null,
+    }));
+}
+
 export function listUserMcpServers(userId: string, userRole: UserRole): UserMcpServerView[] {
-  if (!getSiteSettings().customMcpEnabled) return [];
-  const servers = listAllMcpServers(false).filter((s) => canUserAccessMcpServer(userRole, s));
+  const settings = getSiteSettings();
+  if (!settings.customMcpEnabled) return [];
+  const installedIds = listUserInstalledMcpServerIds(userId);
+  const marketplaceInstalled = settings.mcpMarketplaceEnabled
+    ? listAllMcpServers(false).filter(
+        (s) => installedIds.has(s.id) && canUserAccessMcpServer(userRole, s, userId)
+      )
+    : [];
+  const personalServers =
+    settings.userCustomMcpEnabled || userRole === 'admin'
+      ? listUserPersonalMcpServers(userId, false).filter((s) =>
+          canUserAccessMcpServer(userRole, s, userId)
+        )
+      : [];
+
+  const servers = [...personalServers, ...marketplaceInstalled];
   return servers.map((s) => {
     const userRow = getUserMcpCredential(userId, s.id);
     let userStatus: UserMcpServerView['userStatus'] = 'needs_setup';
@@ -2319,6 +2682,10 @@ export function listUserMcpServers(userId: string, userRole: UserRole): UserMcpS
 
     return {
       id: s.id,
+      ownerUserId: s.ownerUserId ?? null,
+      isPersonal: Boolean(s.ownerUserId),
+      installed: !s.ownerUserId ? installedIds.has(s.id) : true,
+      url: s.ownerUserId ? s.url ?? null : null,
       name: s.name,
       description: s.description,
       transport: s.transport,
@@ -2751,4 +3118,268 @@ export function resolveModelOrAgentForUser(
   };
 
   return { modelEntry: effectiveModel, provider: check.provider, agent: ag };
+}
+
+// ---- Custom Prompts ----
+export function normalizePromptSlug(raw: string, fallback = 'prompt'): string {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^\/+/, '')
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return slug || fallback;
+}
+
+function mapCustomPrompt(r: Record<string, unknown>): CustomPrompt {
+  return {
+    id: String(r.id),
+    ownerUserId: String(r.owner_user_id),
+    isGlobal: Boolean(r.is_global),
+    accessScope:
+      r.access_scope === 'admin_only' || r.access_scope === 'hidden' ? r.access_scope : 'all',
+    name: String(r.name),
+    slug: String(r.slug),
+    description: r.description ? String(r.description) : '',
+    content: r.content ? String(r.content) : '',
+    enabled: r.enabled === undefined ? true : Boolean(r.enabled),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+  };
+}
+
+export function getCustomPromptById(id: string): CustomPrompt | null {
+  const row = db.prepare('SELECT * FROM custom_prompts WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapCustomPrompt(row) : null;
+}
+
+export function listAdminPrompts(adminUserId?: string): CustomPrompt[] {
+  const rows = adminUserId
+    ? (db
+        .prepare(
+          'SELECT * FROM custom_prompts WHERE is_global = 1 OR owner_user_id = ? ORDER BY is_global DESC, updated_at DESC'
+        )
+        .all(adminUserId) as Array<Record<string, unknown>>)
+    : (db
+        .prepare('SELECT * FROM custom_prompts WHERE is_global = 1 ORDER BY updated_at DESC')
+        .all() as Array<Record<string, unknown>>);
+  return rows.map(mapCustomPrompt);
+}
+
+export function listUserPrompts(userId: string, userRole: UserRole): CustomPrompt[] {
+  if (!getSiteSettings().customPromptsEnabled && userRole !== 'admin') {
+    return [];
+  }
+  const rows = db
+    .prepare(
+      `SELECT * FROM custom_prompts
+       WHERE (is_global = 0 AND owner_user_id = ?)
+          OR (is_global = 1 AND enabled = 1 AND access_scope != 'hidden' AND (access_scope = 'all' OR ? = 'admin'))
+       ORDER BY is_global ASC, updated_at DESC`
+    )
+    .all(userId, userRole) as Array<Record<string, unknown>>;
+  return rows.map(mapCustomPrompt);
+}
+
+export function upsertCustomPrompt(input: {
+  id?: string;
+  ownerUserId: string;
+  isGlobal?: boolean;
+  accessScope?: ModelAccessScope;
+  name: string;
+  slug?: string;
+  description?: string;
+  content: string;
+  enabled?: boolean;
+}): CustomPrompt {
+  const now = Date.now();
+  const id = input.id?.trim() || `prm_${randomBytes(6).toString('hex')}`;
+  const existing = getCustomPromptById(id);
+  const name = input.name.trim() || existing?.name || 'Untitled Prompt';
+  const slug = normalizePromptSlug(input.slug || name, id.slice(-6));
+  const isGlobal = Boolean(input.isGlobal);
+  const accessScope: ModelAccessScope =
+    input.accessScope === 'admin_only' || input.accessScope === 'hidden'
+      ? input.accessScope
+      : 'all';
+  const enabledInt =
+    input.enabled === undefined ? (existing?.enabled === false ? 0 : 1) : input.enabled ? 1 : 0;
+
+  db.prepare(
+    `INSERT INTO custom_prompts (
+      id, owner_user_id, is_global, access_scope, name, slug, description, content, enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      is_global = excluded.is_global,
+      access_scope = excluded.access_scope,
+      name = excluded.name,
+      slug = excluded.slug,
+      description = excluded.description,
+      content = excluded.content,
+      enabled = excluded.enabled,
+      updated_at = excluded.updated_at`
+  ).run(
+    id,
+    existing?.ownerUserId ?? input.ownerUserId,
+    isGlobal ? 1 : 0,
+    accessScope,
+    name,
+    slug,
+    (input.description ?? existing?.description ?? '').trim(),
+    input.content ?? existing?.content ?? '',
+    enabledInt,
+    existing?.createdAt ?? now,
+    now
+  );
+
+  return getCustomPromptById(id)!;
+}
+
+export function deleteCustomPrompt(id: string): boolean {
+  const res = db.prepare('DELETE FROM custom_prompts WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+// ---- Skills ----
+function mapSkill(r: Record<string, unknown>): CustomSkill {
+  return {
+    id: String(r.id),
+    ownerUserId: String(r.owner_user_id),
+    isGlobal: Boolean(r.is_global),
+    accessScope:
+      r.access_scope === 'admin_only' || r.access_scope === 'hidden' ? r.access_scope : 'all',
+    name: String(r.name),
+    slug: String(r.slug),
+    description: r.description ? String(r.description) : '',
+    instructions: r.instructions ? String(r.instructions) : '',
+    enabled: r.enabled === undefined ? true : Boolean(r.enabled),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+  };
+}
+
+export function getSkillById(id: string): CustomSkill | null {
+  const row = db.prepare('SELECT * FROM skills WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapSkill(row) : null;
+}
+
+export function listAdminSkills(adminUserId?: string): CustomSkill[] {
+  const rows = adminUserId
+    ? (db
+        .prepare(
+          'SELECT * FROM skills WHERE is_global = 1 OR owner_user_id = ? ORDER BY is_global DESC, updated_at DESC'
+        )
+        .all(adminUserId) as Array<Record<string, unknown>>)
+    : (db
+        .prepare('SELECT * FROM skills WHERE is_global = 1 ORDER BY updated_at DESC')
+        .all() as Array<Record<string, unknown>>);
+  return rows.map(mapSkill);
+}
+
+export function listUserSkills(userId: string, userRole: UserRole): CustomSkill[] {
+  if (!getSiteSettings().customSkillsEnabled && userRole !== 'admin') {
+    return [];
+  }
+  const disabledRows = db
+    .prepare('SELECT skill_id FROM user_disabled_skills WHERE user_id = ?')
+    .all(userId) as Array<{ skill_id: string }>;
+  const disabledSet = new Set(disabledRows.map((d) => d.skill_id));
+
+  const rows = db
+    .prepare(
+      `SELECT * FROM skills
+       WHERE (is_global = 0 AND owner_user_id = ?)
+          OR (is_global = 1 AND enabled = 1 AND access_scope != 'hidden' AND (access_scope = 'all' OR ? = 'admin'))
+       ORDER BY is_global ASC, updated_at DESC`
+    )
+    .all(userId, userRole) as Array<Record<string, unknown>>;
+
+  return rows.map((row) => {
+    const sk = mapSkill(row);
+    return {
+      ...sk,
+      userDisabled: disabledSet.has(sk.id),
+    };
+  });
+}
+
+export function listActiveUserSkills(userId: string, userRole: UserRole): CustomSkill[] {
+  return listUserSkills(userId, userRole).filter((s) => s.enabled && !s.userDisabled);
+}
+
+export function setUserSkillEnabled(userId: string, skillId: string, enabled: boolean): void {
+  if (enabled) {
+    db.prepare('DELETE FROM user_disabled_skills WHERE user_id = ? AND skill_id = ?').run(
+      userId,
+      skillId
+    );
+  } else {
+    db.prepare(
+      'INSERT OR IGNORE INTO user_disabled_skills (user_id, skill_id, created_at) VALUES (?, ?, ?)'
+    ).run(userId, skillId, Date.now());
+  }
+}
+
+export function upsertSkill(input: {
+  id?: string;
+  ownerUserId: string;
+  isGlobal?: boolean;
+  accessScope?: ModelAccessScope;
+  name: string;
+  slug?: string;
+  description?: string;
+  instructions: string;
+  enabled?: boolean;
+}): CustomSkill {
+  const now = Date.now();
+  const id = input.id?.trim() || `skl_${randomBytes(6).toString('hex')}`;
+  const existing = getSkillById(id);
+  const name = input.name.trim() || existing?.name || 'Untitled Skill';
+  const slug = normalizePromptSlug(input.slug || name, id.slice(-6));
+  const isGlobal = Boolean(input.isGlobal);
+  const accessScope: ModelAccessScope =
+    input.accessScope === 'admin_only' || input.accessScope === 'hidden'
+      ? input.accessScope
+      : 'all';
+  const enabledInt =
+    input.enabled === undefined ? (existing?.enabled === false ? 0 : 1) : input.enabled ? 1 : 0;
+
+  db.prepare(
+    `INSERT INTO skills (
+      id, owner_user_id, is_global, access_scope, name, slug, description, instructions, enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      is_global = excluded.is_global,
+      access_scope = excluded.access_scope,
+      name = excluded.name,
+      slug = excluded.slug,
+      description = excluded.description,
+      instructions = excluded.instructions,
+      enabled = excluded.enabled,
+      updated_at = excluded.updated_at`
+  ).run(
+    id,
+    existing?.ownerUserId ?? input.ownerUserId,
+    isGlobal ? 1 : 0,
+    accessScope,
+    name,
+    slug,
+    (input.description ?? existing?.description ?? '').trim(),
+    input.instructions ?? existing?.instructions ?? '',
+    enabledInt,
+    existing?.createdAt ?? now,
+    now
+  );
+
+  return getSkillById(id)!;
+}
+
+export function deleteSkill(id: string): boolean {
+  const res = db.prepare('DELETE FROM skills WHERE id = ?').run(id);
+  return res.changes > 0;
 }

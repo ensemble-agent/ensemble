@@ -19,7 +19,7 @@ import {
   chownRecursiveBestEffort,
   mapContainerPathToHost,
 } from './acp-manager.js';
-import { getUserWorkspaceDir } from './db.js';
+import { getProjectWorkspaceDir, getUserConversation, getUserProject, getUserWorkspaceDir } from './db.js';
 
 const MAX_INLINE_EDIT_BYTES = 2 * 1024 * 1024;
 
@@ -128,15 +128,45 @@ export function normalizeWorkspaceRelPath(requestedPath?: string | null): string
 }
 
 function resolveSafeHostPath(userId: string, conversationId: string, requestedPath?: string | null): {
-  workspaceHostDir: string;
+  rootDir: string;
   relPath: string;
+  fullRelPath: string;
   hostPath: string;
+  projectRootDir: string | null;
 } {
   const workspaceHostDir = getUserWorkspaceDir(userId, conversationId);
+  const fullRelPath = normalizeWorkspaceRelPath(requestedPath);
+  const conv = getUserConversation(conversationId, userId);
+  const project = conv?.projectId ? getUserProject(conv.projectId, userId) : null;
+  const projectRootDir = project ? getProjectWorkspaceDir(userId, project.id) : null;
+
+  if (projectRootDir && (fullRelPath === 'project' || fullRelPath.startsWith('project/'))) {
+    const subRel = fullRelPath === 'project' ? '' : fullRelPath.slice('project/'.length);
+    const hostPath = mapContainerPathToHost('/workspace/project', projectRootDir, subRel ? `/workspace/project/${subRel}` : '/workspace/project');
+    return { rootDir: projectRootDir, relPath: subRel, fullRelPath, hostPath, projectRootDir };
+  }
+
+  const containerPath = fullRelPath ? `/workspace/${fullRelPath}` : '/workspace';
+  const hostPath = mapContainerPathToHost('/workspace', workspaceHostDir, containerPath);
+  return { rootDir: workspaceHostDir, relPath: fullRelPath, fullRelPath, hostPath, projectRootDir };
+}
+
+function resolveSafeProjectHostPath(userId: string, projectId: string, requestedPath?: string | null): {
+  rootDir: string;
+  relPath: string;
+  fullRelPath: string;
+  hostPath: string;
+  projectRootDir: string | null;
+} {
+  const project = getUserProject(projectId, userId);
+  if (!project) {
+    throw new Error('Project not found.');
+  }
+  const projectRoot = getProjectWorkspaceDir(userId, project.id);
   const relPath = normalizeWorkspaceRelPath(requestedPath);
   const containerPath = relPath ? `/workspace/${relPath}` : '/workspace';
-  const hostPath = mapContainerPathToHost('/workspace', workspaceHostDir, containerPath);
-  return { workspaceHostDir, relPath, hostPath };
+  const hostPath = mapContainerPathToHost('/workspace', projectRoot, containerPath);
+  return { rootDir: projectRoot, relPath, fullRelPath: relPath, hostPath, projectRootDir: null };
 }
 
 function isProbablyBinary(filePath: string, buf: Buffer): boolean {
@@ -149,25 +179,22 @@ function isProbablyBinary(filePath: string, buf: Buffer): boolean {
   return false;
 }
 
-export function listWorkspaceDirectory(
-  userId: string,
-  conversationId: string,
-  requestedDir = ''
-): { path: string; entries: WorkspaceFileEntry[] } {
-  const { workspaceHostDir, relPath, hostPath } = resolveSafeHostPath(
-    userId,
-    conversationId,
-    requestedDir
-  );
+function listDirectoryTarget(target: {
+  rootDir: string;
+  fullRelPath: string;
+  hostPath: string;
+  projectRootDir: string | null;
+}): { path: string; entries: WorkspaceFileEntry[] } {
+  const { rootDir, fullRelPath, hostPath, projectRootDir } = target;
   if (!existsSync(hostPath)) {
-    throw new Error(`Directory not found: /workspace/${relPath}`);
+    throw new Error(`Directory not found: /workspace/${fullRelPath}`);
   }
   const st = statSync(hostPath);
   if (!st.isDirectory()) {
-    throw new Error(`Not a directory: /workspace/${relPath}`);
+    throw new Error(`Not a directory: /workspace/${fullRelPath}`);
   }
 
-  const realRoot = realpathSync(workspaceHostDir);
+  const realRoot = realpathSync(rootDir);
   const entries: WorkspaceFileEntry[] = [];
   for (const dirent of readdirSync(hostPath, { withFileTypes: true })) {
     const childHost = resolve(hostPath, dirent.name);
@@ -183,7 +210,7 @@ export function listWorkspaceDirectory(
     } catch {
       continue;
     }
-    const childRel = relPath ? `${relPath}/${dirent.name}` : dirent.name;
+    const childRel = fullRelPath ? `${fullRelPath}/${dirent.name}` : dirent.name;
     entries.push({
       name: dirent.name,
       path: childRel,
@@ -193,19 +220,51 @@ export function listWorkspaceDirectory(
     });
   }
 
+  // Expose mounted project folder at workspace root if chat belongs to a project
+  if (!fullRelPath && projectRootDir && !entries.some((e) => e.name === 'project')) {
+    try {
+      const pStat = statSync(projectRootDir);
+      entries.push({
+        name: 'project',
+        path: 'project',
+        isDirectory: true,
+        size: 0,
+        modifiedAt: Math.round(pStat.mtimeMs),
+      });
+    } catch {
+      // ignore
+    }
+  }
+
   entries.sort((a, b) => {
     if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
     return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
   });
 
-  return { path: relPath, entries };
+  return { path: fullRelPath, entries };
 }
 
-export function readWorkspaceFileContent(
+export function listWorkspaceDirectory(
   userId: string,
   conversationId: string,
-  requestedPath: string
-): {
+  requestedDir = ''
+): { path: string; entries: WorkspaceFileEntry[] } {
+  return listDirectoryTarget(resolveSafeHostPath(userId, conversationId, requestedDir));
+}
+
+export function listProjectDirectory(
+  userId: string,
+  projectId: string,
+  requestedDir = ''
+): { path: string; entries: WorkspaceFileEntry[] } {
+  return listDirectoryTarget(resolveSafeProjectHostPath(userId, projectId, requestedDir));
+}
+
+function readFileContentTarget(target: {
+  relPath: string;
+  fullRelPath: string;
+  hostPath: string;
+}): {
   path: string;
   name: string;
   size: number;
@@ -215,35 +274,35 @@ export function readWorkspaceFileContent(
   tooLarge: boolean;
   content: string;
 } {
-  const { relPath, hostPath } = resolveSafeHostPath(userId, conversationId, requestedPath);
+  const { relPath, fullRelPath, hostPath } = target;
   if (!relPath) {
     throw new Error('File path is required.');
   }
   if (!existsSync(hostPath)) {
-    throw new Error(`File not found: /workspace/${relPath}`);
+    throw new Error(`File not found: /workspace/${fullRelPath}`);
   }
   const st = statSync(hostPath);
   if (st.isDirectory()) {
-    throw new Error(`Path is a directory: /workspace/${relPath}`);
+    throw new Error(`Path is a directory: /workspace/${fullRelPath}`);
   }
-  const mimeType = detectMimeType(relPath);
+  const mimeType = detectMimeType(fullRelPath);
   if (st.size > MAX_INLINE_EDIT_BYTES) {
     return {
-      path: relPath,
-      name: basename(relPath),
+      path: fullRelPath,
+      name: basename(fullRelPath),
       size: st.size,
       modifiedAt: Math.round(st.mtimeMs),
       mimeType,
-      isBinary: BINARY_EXTENSIONS.has(extname(relPath).toLowerCase()),
+      isBinary: BINARY_EXTENSIONS.has(extname(fullRelPath).toLowerCase()),
       tooLarge: true,
       content: '',
     };
   }
   const buf = readFileSync(hostPath);
-  const isBinary = isProbablyBinary(relPath, buf);
+  const isBinary = isProbablyBinary(fullRelPath, buf);
   return {
-    path: relPath,
-    name: basename(relPath),
+    path: fullRelPath,
+    name: basename(fullRelPath),
     size: st.size,
     modifiedAt: Math.round(st.mtimeMs),
     mimeType,
@@ -253,47 +312,73 @@ export function readWorkspaceFileContent(
   };
 }
 
-export function resolveWorkspaceDownloadFile(
+export function readWorkspaceFileContent(
   userId: string,
   conversationId: string,
   requestedPath: string
-): { path: string; hostPath: string; name: string; size: number; mimeType: string } {
-  const { relPath, hostPath } = resolveSafeHostPath(userId, conversationId, requestedPath);
+) {
+  return readFileContentTarget(resolveSafeHostPath(userId, conversationId, requestedPath));
+}
+
+export function readProjectFileContent(
+  userId: string,
+  projectId: string,
+  requestedPath: string
+) {
+  return readFileContentTarget(resolveSafeProjectHostPath(userId, projectId, requestedPath));
+}
+
+function resolveDownloadTarget(target: {
+  relPath: string;
+  fullRelPath: string;
+  hostPath: string;
+}): { path: string; hostPath: string; name: string; size: number; mimeType: string } {
+  const { relPath, fullRelPath, hostPath } = target;
   if (!relPath) {
     throw new Error('File path is required.');
   }
   if (!existsSync(hostPath)) {
-    throw new Error(`File not found: /workspace/${relPath}`);
+    throw new Error(`File not found: /workspace/${fullRelPath}`);
   }
   const st = statSync(hostPath);
   if (!st.isFile()) {
-    throw new Error(`Not a regular file: /workspace/${relPath}`);
+    throw new Error(`Not a regular file: /workspace/${fullRelPath}`);
   }
   return {
-    path: relPath,
+    path: fullRelPath,
     hostPath,
-    name: basename(relPath),
+    name: basename(fullRelPath),
     size: st.size,
-    mimeType: detectMimeType(relPath),
+    mimeType: detectMimeType(fullRelPath),
   };
 }
 
-export function writeWorkspaceTextFile(
+export function resolveWorkspaceDownloadFile(
   userId: string,
   conversationId: string,
-  requestedPath: string,
+  requestedPath: string
+) {
+  return resolveDownloadTarget(resolveSafeHostPath(userId, conversationId, requestedPath));
+}
+
+export function resolveProjectDownloadFile(
+  userId: string,
+  projectId: string,
+  requestedPath: string
+) {
+  return resolveDownloadTarget(resolveSafeProjectHostPath(userId, projectId, requestedPath));
+}
+
+function writeTextFileTarget(
+  target: { rootDir: string; relPath: string; fullRelPath: string; hostPath: string },
   content: string
 ): WorkspaceFileEntry {
-  const { workspaceHostDir, relPath, hostPath } = resolveSafeHostPath(
-    userId,
-    conversationId,
-    requestedPath
-  );
+  const { rootDir, relPath, fullRelPath, hostPath } = target;
   if (!relPath) {
     throw new Error('File path is required.');
   }
   if (existsSync(hostPath) && statSync(hostPath).isDirectory()) {
-    throw new Error(`Cannot overwrite directory: /workspace/${relPath}`);
+    throw new Error(`Cannot overwrite directory: /workspace/${fullRelPath}`);
   }
   const parentHost = dirname(hostPath);
   mkdirSync(parentHost, { recursive: true });
@@ -304,20 +389,42 @@ export function writeWorkspaceTextFile(
   } catch {
     // ignore in non-root dev environments
   }
-  chownRecursiveBestEffort(workspaceHostDir, SANDBOX_UID, SANDBOX_GID, 0o775);
+  chownRecursiveBestEffort(rootDir, SANDBOX_UID, SANDBOX_GID, 0o775);
   const st = statSync(hostPath);
   return {
-    name: basename(relPath),
-    path: relPath,
+    name: basename(fullRelPath),
+    path: fullRelPath,
     isDirectory: false,
     size: st.size,
     modifiedAt: Math.round(st.mtimeMs),
   };
 }
 
-export function writeWorkspaceUploadedFile(
+export function writeWorkspaceTextFile(
   userId: string,
   conversationId: string,
+  requestedPath: string,
+  content: string
+): WorkspaceFileEntry {
+  return writeTextFileTarget(resolveSafeHostPath(userId, conversationId, requestedPath), content);
+}
+
+export function writeProjectTextFile(
+  userId: string,
+  projectId: string,
+  requestedPath: string,
+  content: string
+): WorkspaceFileEntry {
+  return writeTextFileTarget(resolveSafeProjectHostPath(userId, projectId, requestedPath), content);
+}
+
+function writeUploadedFileTarget(
+  resolveTarget: (targetRel: string) => {
+    rootDir: string;
+    relPath: string;
+    fullRelPath: string;
+    hostPath: string;
+  },
   requestedDir: string,
   rawFilename: string,
   data: Buffer,
@@ -334,13 +441,9 @@ export function writeWorkspaceUploadedFile(
   }
   const dirRel = normalizeWorkspaceRelPath(requestedDir);
   const targetRel = dirRel ? `${dirRel}/${safeName}` : safeName;
-  const { workspaceHostDir, relPath, hostPath } = resolveSafeHostPath(
-    userId,
-    conversationId,
-    targetRel
-  );
+  const { rootDir, fullRelPath, hostPath } = resolveTarget(targetRel);
   if (existsSync(hostPath) && statSync(hostPath).isDirectory()) {
-    throw new Error(`Cannot overwrite directory: /workspace/${relPath}`);
+    throw new Error(`Cannot overwrite directory: /workspace/${fullRelPath}`);
   }
   mkdirSync(dirname(hostPath), { recursive: true });
   writeFileSync(hostPath, data);
@@ -350,13 +453,69 @@ export function writeWorkspaceUploadedFile(
   } catch {
     // ignore
   }
-  chownRecursiveBestEffort(workspaceHostDir, SANDBOX_UID, SANDBOX_GID, 0o775);
+  chownRecursiveBestEffort(rootDir, SANDBOX_UID, SANDBOX_GID, 0o775);
   const st = statSync(hostPath);
   return {
     name: safeName,
-    path: relPath,
+    path: fullRelPath,
     isDirectory: false,
     size: st.size,
+    modifiedAt: Math.round(st.mtimeMs),
+  };
+}
+
+export function writeWorkspaceUploadedFile(
+  userId: string,
+  conversationId: string,
+  requestedDir: string,
+  rawFilename: string,
+  data: Buffer,
+  maxBytes: number
+): WorkspaceFileEntry {
+  return writeUploadedFileTarget(
+    (targetRel) => resolveSafeHostPath(userId, conversationId, targetRel),
+    requestedDir,
+    rawFilename,
+    data,
+    maxBytes
+  );
+}
+
+export function writeProjectUploadedFile(
+  userId: string,
+  projectId: string,
+  requestedDir: string,
+  rawFilename: string,
+  data: Buffer,
+  maxBytes: number
+): WorkspaceFileEntry {
+  return writeUploadedFileTarget(
+    (targetRel) => resolveSafeProjectHostPath(userId, projectId, targetRel),
+    requestedDir,
+    rawFilename,
+    data,
+    maxBytes
+  );
+}
+
+function createDirectoryTarget(target: {
+  rootDir: string;
+  relPath: string;
+  fullRelPath: string;
+  hostPath: string;
+}): WorkspaceFileEntry {
+  const { rootDir, relPath, fullRelPath, hostPath } = target;
+  if (!relPath) {
+    throw new Error('Folder path is required.');
+  }
+  mkdirSync(hostPath, { recursive: true });
+  chownRecursiveBestEffort(rootDir, SANDBOX_UID, SANDBOX_GID, 0o775);
+  const st = statSync(hostPath);
+  return {
+    name: basename(fullRelPath),
+    path: fullRelPath,
+    isDirectory: true,
+    size: 0,
     modifiedAt: Math.round(st.mtimeMs),
   };
 }
@@ -366,24 +525,33 @@ export function createWorkspaceDirectory(
   conversationId: string,
   requestedPath: string
 ): WorkspaceFileEntry {
-  const { workspaceHostDir, relPath, hostPath } = resolveSafeHostPath(
-    userId,
-    conversationId,
-    requestedPath
-  );
+  return createDirectoryTarget(resolveSafeHostPath(userId, conversationId, requestedPath));
+}
+
+export function createProjectDirectory(
+  userId: string,
+  projectId: string,
+  requestedPath: string
+): WorkspaceFileEntry {
+  return createDirectoryTarget(resolveSafeProjectHostPath(userId, projectId, requestedPath));
+}
+
+function deleteEntryTarget(target: {
+  relPath: string;
+  fullRelPath: string;
+  hostPath: string;
+}): { deletedPath: string } {
+  const { relPath, fullRelPath, hostPath } = target;
   if (!relPath) {
-    throw new Error('Folder path is required.');
+    throw new Error('Cannot delete workspace root.');
   }
-  mkdirSync(hostPath, { recursive: true });
-  chownRecursiveBestEffort(workspaceHostDir, SANDBOX_UID, SANDBOX_GID, 0o775);
-  const st = statSync(hostPath);
-  return {
-    name: basename(relPath),
-    path: relPath,
-    isDirectory: true,
-    size: 0,
-    modifiedAt: Math.round(st.mtimeMs),
-  };
+  if (!existsSync(hostPath)) {
+    throw new Error(`Path not found: /workspace/${fullRelPath}`);
+  }
+  // If path itself is a symlink inside workspace, remove the symlink rather than following outside
+  lstatSync(hostPath);
+  rmSync(hostPath, { recursive: true, force: true });
+  return { deletedPath: fullRelPath };
 }
 
 export function deleteWorkspaceEntry(
@@ -391,15 +559,13 @@ export function deleteWorkspaceEntry(
   conversationId: string,
   requestedPath: string
 ): { deletedPath: string } {
-  const { relPath, hostPath } = resolveSafeHostPath(userId, conversationId, requestedPath);
-  if (!relPath) {
-    throw new Error('Cannot delete workspace root.');
-  }
-  if (!existsSync(hostPath)) {
-    throw new Error(`Path not found: /workspace/${relPath}`);
-  }
-  // If path itself is a symlink inside workspace, remove the symlink rather than following outside
-  lstatSync(hostPath);
-  rmSync(hostPath, { recursive: true, force: true });
-  return { deletedPath: relPath };
+  return deleteEntryTarget(resolveSafeHostPath(userId, conversationId, requestedPath));
+}
+
+export function deleteProjectEntry(
+  userId: string,
+  projectId: string,
+  requestedPath: string
+): { deletedPath: string } {
+  return deleteEntryTarget(resolveSafeProjectHostPath(userId, projectId, requestedPath));
 }

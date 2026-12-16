@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, LayoutGroup, motion } from 'framer-motion';
 import {
+  BookOpen,
   Bot,
   CheckCircle2,
   ExternalLink,
@@ -10,13 +11,18 @@ import {
   Globe,
   KeyRound,
   Loader2,
+  Lock,
   Moon,
   Pencil,
   Plug,
   Plus,
+  RefreshCw,
+  Save,
   Search,
   Settings,
   SlidersHorizontal,
+  Sparkles,
+  Store,
   Sun,
   Terminal,
   Trash2,
@@ -26,6 +32,9 @@ import {
 import { resolveModelProviderGroup } from '../../shared/model-providers';
 import type {
   AgentConfig,
+  CustomPrompt,
+  CustomSkill,
+  McpMarketplaceItem,
   McpOAuthFlowState,
   PermissionPolicy,
   UserMcpServerView,
@@ -36,23 +45,37 @@ import {
   completeUserMcpOAuth,
   deleteUserAgent,
   deleteUserAgentFile,
+  deleteUserPrompt,
+  deleteUserPersonalMcpServer,
+  deleteUserSkill,
   disconnectUserMcpServer,
   fetchUserAgents,
   fetchUserMcpServers,
   fetchUserModels,
+  fetchUserPrompts,
+  fetchUserSkills,
+  installMarketplaceMcpServer,
   pollUserMcpOAuth,
   saveUserAgent,
   saveUserHiddenModels,
   saveUserMcpCredentials,
+  saveUserPersonalMcpServer,
+  saveUserPrompt,
+  saveUserSkill,
   startUserMcpOAuth,
+  testUserPersonalMcpServer,
   toggleUserHiddenModel,
   toggleUserMcpServer,
+  toggleUserSkill,
+  uninstallMarketplaceMcpServer,
   uploadUserAgentFile,
 } from '../lib/api';
 import { notifySaved } from '../lib/toast';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ModelIcon } from './ModelIcon';
 import { ThemedSelect } from './ThemedSelect';
+import { PromptEditorForm } from './PromptEditorForm';
+import { SkillEditorForm } from './SkillEditorForm';
 import { AgentEditorForm } from './admin/AgentEditorForm';
 import {
   ADMIN_BADGE,
@@ -62,7 +85,7 @@ import {
   AdminSwitch,
 } from './admin/adminUi';
 
-export type UserSettingsTab = 'general' | 'agents' | 'mcp' | 'models';
+export type UserSettingsTab = 'general' | 'agents' | 'prompts' | 'skills' | 'mcp' | 'models';
 
 interface UserSettingsModalProps {
   open: boolean;
@@ -73,8 +96,9 @@ interface UserSettingsModalProps {
   permissionPolicy: PermissionPolicy;
   onChangePermissionPolicy: (policy: PermissionPolicy) => void;
   onModelsUpdated: () => Promise<void>;
+  onPromptsUpdated?: () => Promise<void>;
+  onSkillsUpdated?: () => Promise<void>;
   onClose: () => void;
-  onRequestBackdropClose: () => void;
 }
 
 export function UserSettingsModal({
@@ -86,8 +110,9 @@ export function UserSettingsModal({
   permissionPolicy,
   onChangePermissionPolicy,
   onModelsUpdated,
+  onPromptsUpdated,
+  onSkillsUpdated,
   onClose,
-  onRequestBackdropClose,
 }: UserSettingsModalProps) {
   const [tab, setTab] = useState<UserSettingsTab>(initialTab);
 
@@ -96,9 +121,34 @@ export function UserSettingsModal({
   const [customAgentsEnabled, setCustomAgentsEnabled] = useState(true);
   const [editingAgentId, setEditingAgentId] = useState<string | 'new' | null>(null);
 
+  // Prompts state
+  const [prompts, setPrompts] = useState<CustomPrompt[]>([]);
+  const [customPromptsEnabled, setCustomPromptsEnabled] = useState(true);
+  const [editingPromptId, setEditingPromptId] = useState<string | 'new' | null>(null);
+
+  // Skills state
+  const [skills, setSkills] = useState<CustomSkill[]>([]);
+  const [customSkillsEnabled, setCustomSkillsEnabled] = useState(true);
+  const [editingSkillId, setEditingSkillId] = useState<string | 'new' | null>(null);
+
   // MCP state
   const [mcpServers, setMcpServers] = useState<UserMcpServerView[]>([]);
+  const [mcpMarketplace, setMcpMarketplace] = useState<McpMarketplaceItem[]>([]);
   const [customMcpEnabled, setCustomMcpEnabled] = useState(true);
+  const [mcpMarketplaceEnabled, setMcpMarketplaceEnabled] = useState(true);
+  const [userCustomMcpEnabled, setUserCustomMcpEnabled] = useState(true);
+  const [mcpSubtab, setMcpSubtab] = useState<'installed' | 'marketplace'>('installed');
+  const [marketplaceQuery, setMarketplaceQuery] = useState('');
+  const [marketplaceBusyId, setMarketplaceBusyId] = useState<string | null>(null);
+  const [personalFormOpen, setPersonalFormOpen] = useState(false);
+  const [personalEditingId, setPersonalEditingId] = useState<string | null>(null);
+  const [personalName, setPersonalName] = useState('');
+  const [personalDesc, setPersonalDesc] = useState('');
+  const [personalTransport, setPersonalTransport] = useState<'http' | 'sse'>('http');
+  const [personalUrl, setPersonalUrl] = useState('');
+  const [personalToken, setPersonalToken] = useState('');
+  const [personalBusy, setPersonalBusy] = useState(false);
+  const [testingPersonalId, setTestingPersonalId] = useState<string | null>(null);
   const [credSetupServerId, setCredSetupServerId] = useState<string | null>(null);
   const [credValues, setCredValues] = useState<Record<string, string>>({});
   const [credLabel, setCredLabel] = useState('');
@@ -121,23 +171,47 @@ export function UserSettingsModal({
     run: () => Promise<void>;
   } | null>(null);
 
+  // Close on Escape unless a nested confirmation dialog is active
+  useEffect(() => {
+    if (!open || confirmAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, confirmAction, onClose]);
+
   const loadData = useCallback(async () => {
-    const [modelsRes, agentsRes, mcpRes] = await Promise.all([
+    const [modelsRes, agentsRes, promptsRes, skillsRes, mcpRes] = await Promise.all([
       fetchUserModels(true),
       fetchUserAgents(),
+      fetchUserPrompts(),
+      fetchUserSkills(),
       fetchUserMcpServers(),
     ]);
     setAllModels(modelsRes);
     setAgents(agentsRes.agents);
     setCustomAgentsEnabled(agentsRes.customAgentsEnabled);
+    setPrompts(promptsRes.prompts);
+    setCustomPromptsEnabled(promptsRes.customPromptsEnabled);
+    setSkills(skillsRes.skills);
+    setCustomSkillsEnabled(skillsRes.customSkillsEnabled);
     setMcpServers(mcpRes.servers);
+    setMcpMarketplace(mcpRes.marketplace ?? []);
     setCustomMcpEnabled(mcpRes.customMcpEnabled);
+    setMcpMarketplaceEnabled(mcpRes.mcpMarketplaceEnabled ?? true);
+    setUserCustomMcpEnabled(mcpRes.userCustomMcpEnabled ?? true);
   }, []);
 
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
     setEditingAgentId(null);
+    setEditingPromptId(null);
+    setEditingSkillId(null);
+    setPersonalFormOpen(false);
+    setPersonalEditingId(null);
+    setMcpSubtab('installed');
     setCredSetupServerId(null);
     setOauthFlow(null);
     setMcpError(null);
@@ -204,6 +278,8 @@ export function UserSettingsModal({
   const tabs: Array<{ id: UserSettingsTab; label: string; icon: typeof Settings; badge?: number }> = [
     { id: 'general', label: 'General', icon: SlidersHorizontal },
     { id: 'agents', label: 'Your Agents', icon: Bot, badge: agents.length },
+    { id: 'prompts', label: 'Prompts', icon: BookOpen, badge: prompts.length },
+    { id: 'skills', label: 'Skills', icon: Sparkles, badge: skills.length },
     { id: 'mcp', label: 'MCP Servers', icon: Plug, badge: mcpServers.length },
     { id: 'models', label: 'Models', icon: Eye, badge: hiddenCount > 0 ? hiddenCount : undefined },
   ];
@@ -305,7 +381,7 @@ export function UserSettingsModal({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          onClick={onRequestBackdropClose}
+          onClick={onClose}
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-sm sm:items-center sm:p-4"
         >
           <motion.div
@@ -592,15 +668,363 @@ export function UserSettingsModal({
                     </div>
                   )}
 
+                  {tab === 'prompts' && (
+                    <div className="space-y-4">
+                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-3`}>
+                        <div>
+                          <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
+                            Custom Prompts ({prompts.length})
+                          </h3>
+                          <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                            Personal prompts belong only to your account. Server-wide prompts are shared by administrators.
+                          </p>
+                        </div>
+                        {(customPromptsEnabled || user.role === 'admin') && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingPromptId(editingPromptId === 'new' ? null : 'new')
+                            }
+                            className={ADMIN_BTN.primary}
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            New Prompt
+                          </button>
+                        )}
+                      </div>
+
+                      {!customPromptsEnabled && user.role !== 'admin' && (
+                        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+                          Custom prompts are currently disabled by an administrator.
+                        </div>
+                      )}
+
+                      {editingPromptId && (
+                        <PromptEditorForm
+                          key={editingPromptId}
+                          initialPrompt={
+                            editingPromptId !== 'new'
+                              ? prompts.find((p) => p.id === editingPromptId) ?? null
+                              : null
+                          }
+                          isAdmin={false}
+                          onSave={(payload) => saveUserPrompt(payload)}
+                          onCancel={() => setEditingPromptId(null)}
+                          onChanged={async () => {
+                            await loadData();
+                            if (onPromptsUpdated) await onPromptsUpdated();
+                          }}
+                        />
+                      )}
+
+                      {prompts.length === 0 ? (
+                        <div
+                          className={`${ADMIN_CARD} py-10 text-center text-xs text-[var(--cgpt-text-muted)]`}
+                        >
+                          <BookOpen className="mx-auto mb-2 h-6 w-6 opacity-50" />
+                          No custom prompts yet. Create one to invoke it via /slug or the composer prompt picker.
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {prompts.map((p) => (
+                            <div
+                              key={p.id}
+                              className={`${ADMIN_CARD} flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between`}
+                            >
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-xs font-semibold text-[var(--cgpt-text)]">
+                                    {p.name}
+                                  </span>
+                                  <span className={`${ADMIN_BADGE.neutral} font-mono`}>
+                                    /{p.slug}
+                                  </span>
+                                  {p.isGlobal ? (
+                                    <span className={ADMIN_BADGE.info}>
+                                      <Globe className="h-3 w-3" />
+                                      Server-Wide
+                                    </span>
+                                  ) : (
+                                    <span className={ADMIN_BADGE.neutral}>
+                                      <Lock className="h-3 w-3" />
+                                      Personal
+                                    </span>
+                                  )}
+                                </div>
+                                {p.description && (
+                                  <p className="text-[11px] text-[var(--cgpt-text-muted)]">
+                                    {p.description}
+                                  </p>
+                                )}
+                                <p className="line-clamp-2 font-mono text-[11px] text-[var(--cgpt-text-secondary)]">
+                                  {p.content}
+                                </p>
+                              </div>
+
+                              {!p.isGlobal && (
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditingPromptId(editingPromptId === p.id ? null : p.id)
+                                    }
+                                    className={ADMIN_BTN.secondary}
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmAction({
+                                        title: 'Delete personal prompt?',
+                                        description: `Delete "${p.name}"?`,
+                                        label: 'Delete',
+                                        run: async () => {
+                                          await deleteUserPrompt(p.id);
+                                          if (editingPromptId === p.id) setEditingPromptId(null);
+                                          await loadData();
+                                          if (onPromptsUpdated) await onPromptsUpdated();
+                                          notifySaved('Prompt deleted');
+                                        },
+                                      })
+                                    }
+                                    className={ADMIN_BTN.iconDanger}
+                                    title="Delete prompt"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {tab === 'skills' && (
+                    <div className="space-y-4">
+                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-3`}>
+                        <div>
+                          <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
+                            Agent Skills ({skills.length})
+                          </h3>
+                          <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                            Enabled skills are automatically mounted into chat sessions (.agents/skills) and agent context. Personal skills are yours only.
+                          </p>
+                        </div>
+                        {(customSkillsEnabled || user.role === 'admin') && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingSkillId(editingSkillId === 'new' ? null : 'new')
+                            }
+                            className={ADMIN_BTN.primary}
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            New Skill
+                          </button>
+                        )}
+                      </div>
+
+                      {!customSkillsEnabled && user.role !== 'admin' && (
+                        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+                          Custom skills are currently disabled by an administrator.
+                        </div>
+                      )}
+
+                      {editingSkillId && (
+                        <SkillEditorForm
+                          key={editingSkillId}
+                          initialSkill={
+                            editingSkillId !== 'new'
+                              ? skills.find((s) => s.id === editingSkillId) ?? null
+                              : null
+                          }
+                          isAdmin={false}
+                          onSave={(payload) => saveUserSkill(payload)}
+                          onCancel={() => setEditingSkillId(null)}
+                          onChanged={async () => {
+                            await loadData();
+                            if (onSkillsUpdated) await onSkillsUpdated();
+                          }}
+                        />
+                      )}
+
+                      {skills.length === 0 ? (
+                        <div
+                          className={`${ADMIN_CARD} py-10 text-center text-xs text-[var(--cgpt-text-muted)]`}
+                        >
+                          <Sparkles className="mx-auto mb-2 h-6 w-6 opacity-50" />
+                          No skills yet. Create a personal skill or enable server-wide skills shared by an administrator.
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {skills.map((sk) => (
+                            <div key={sk.id} className={`${ADMIN_CARD} space-y-2.5`}>
+                              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-xs font-semibold text-[var(--cgpt-text)]">
+                                      {sk.name}
+                                    </span>
+                                    <span className={`${ADMIN_BADGE.neutral} font-mono`}>
+                                      {sk.slug}
+                                    </span>
+                                    {sk.isGlobal ? (
+                                      <span className={ADMIN_BADGE.info}>
+                                        <Globe className="h-3 w-3" />
+                                        Server-Wide
+                                      </span>
+                                    ) : (
+                                      <span className={ADMIN_BADGE.neutral}>
+                                        <Lock className="h-3 w-3" />
+                                        Personal
+                                      </span>
+                                    )}
+                                  </div>
+                                  {sk.description && (
+                                    <p className="text-[11px] text-[var(--cgpt-text-muted)]">
+                                      {sk.description}
+                                    </p>
+                                  )}
+                                </div>
+
+                                {!sk.isGlobal && (
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setEditingSkillId(editingSkillId === sk.id ? null : sk.id)
+                                      }
+                                      className={ADMIN_BTN.secondary}
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" />
+                                      Edit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setConfirmAction({
+                                          title: 'Delete personal skill?',
+                                          description: `Delete "${sk.name}"?`,
+                                          label: 'Delete',
+                                          run: async () => {
+                                            await deleteUserSkill(sk.id);
+                                            if (editingSkillId === sk.id) setEditingSkillId(null);
+                                            await loadData();
+                                            if (onSkillsUpdated) await onSkillsUpdated();
+                                            notifySaved('Skill deleted');
+                                          },
+                                        })
+                                      }
+                                      className={ADMIN_BTN.iconDanger}
+                                      title="Delete skill"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+
+                              <AdminSwitch
+                                checked={!sk.userDisabled}
+                                onChange={async (checked) => {
+                                  const next = await toggleUserSkill(sk.id, checked);
+                                  setSkills(next);
+                                  if (onSkillsUpdated) await onSkillsUpdated();
+                                  notifySaved(
+                                    `Skill "${sk.name}" ${checked ? 'enabled' : 'disabled'}`
+                                  );
+                                }}
+                                label="Active in chat sessions"
+                                description="Synced to .agents/skills/SKILL.md and available via slash invocation"
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {tab === 'mcp' && (
                     <div className="space-y-4">
-                      <div className={ADMIN_CARD}>
-                        <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
-                          Custom MCP Servers ({mcpServers.length})
-                        </h3>
-                        <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                          Enable or authenticate external MCP tool servers for your chats and custom agents.
-                        </p>
+                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-3`}>
+                        <div>
+                          <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
+                            MCP Servers &amp; Marketplace
+                          </h3>
+                          <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                            Connect your own remote MCP servers or install admin-curated tools from the Marketplace.
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <LayoutGroup id="userMcpSubtabs">
+                            <div className="inline-flex items-center gap-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5">
+                              <button
+                                type="button"
+                                onClick={() => setMcpSubtab('installed')}
+                                className={`relative h-7 rounded-md px-2.5 text-[11.5px] font-medium transition-colors ${
+                                  mcpSubtab === 'installed'
+                                    ? 'text-[var(--cgpt-bg)]'
+                                    : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
+                                }`}
+                              >
+                                {mcpSubtab === 'installed' && (
+                                  <motion.span
+                                    layoutId="userMcpSubtabPill"
+                                    transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                                    className="absolute inset-0 rounded-md bg-[var(--cgpt-text)]"
+                                  />
+                                )}
+                                <span className="relative z-10">My Servers ({mcpServers.length})</span>
+                              </button>
+                              {mcpMarketplaceEnabled && (
+                                <button
+                                  type="button"
+                                  onClick={() => setMcpSubtab('marketplace')}
+                                  className={`relative inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[11.5px] font-medium transition-colors ${
+                                    mcpSubtab === 'marketplace'
+                                      ? 'text-[var(--cgpt-bg)]'
+                                      : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
+                                  }`}
+                                >
+                                  {mcpSubtab === 'marketplace' && (
+                                    <motion.span
+                                      layoutId="userMcpSubtabPill"
+                                      transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                                      className="absolute inset-0 rounded-md bg-[var(--cgpt-text)]"
+                                    />
+                                  )}
+                                  <Store className="relative z-10 h-3 w-3" />
+                                  <span className="relative z-10">Marketplace ({mcpMarketplace.length})</span>
+                                </button>
+                              )}
+                            </div>
+                          </LayoutGroup>
+
+                          {mcpSubtab === 'installed' &&
+                            customMcpEnabled &&
+                            (userCustomMcpEnabled || user.role === 'admin') && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPersonalEditingId(null);
+                                  setPersonalName('');
+                                  setPersonalDesc('');
+                                  setPersonalTransport('http');
+                                  setPersonalUrl('');
+                                  setPersonalToken('');
+                                  setPersonalFormOpen((v) => !v);
+                                }}
+                                className={ADMIN_BTN.primary}
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                                Connect MCP
+                              </button>
+                            )}
+                        </div>
                       </div>
 
                       {!customMcpEnabled && (
@@ -613,6 +1037,125 @@ export function UserSettingsModal({
                         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
                           {mcpError}
                         </div>
+                      )}
+
+                      {personalFormOpen && mcpSubtab === 'installed' && (
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            if (!personalName.trim() || !personalUrl.trim()) return;
+                            setPersonalBusy(true);
+                            setMcpError(null);
+                            try {
+                              const res = await saveUserPersonalMcpServer({
+                                id: personalEditingId || undefined,
+                                name: personalName.trim(),
+                                description: personalDesc.trim(),
+                                transport: personalTransport,
+                                url: personalUrl.trim(),
+                                bearerToken: personalToken.trim() || undefined,
+                              });
+                              setMcpServers(res.servers);
+                              setPersonalFormOpen(false);
+                              setPersonalEditingId(null);
+                              notifySaved(`Saved "${res.server.name}"`);
+                            } catch (err) {
+                              setMcpError(
+                                err instanceof Error ? err.message : 'Failed to save MCP server'
+                              );
+                            } finally {
+                              setPersonalBusy(false);
+                            }
+                          }}
+                          className={`${ADMIN_CARD} space-y-3`}
+                        >
+                          <div className="flex items-center justify-between border-b border-[var(--cgpt-border)] pb-2">
+                            <span className="text-xs font-semibold text-[var(--cgpt-text)]">
+                              {personalEditingId ? 'Edit Personal MCP Server' : 'Connect Personal MCP Server'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setPersonalFormOpen(false)}
+                              className={ADMIN_BTN.icon}
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Server Name *
+                              <input
+                                required
+                                value={personalName}
+                                onChange={(e) => setPersonalName(e.target.value)}
+                                placeholder="My Docs MCP"
+                                className={`${ADMIN_INPUT} mt-1`}
+                              />
+                            </label>
+                            <div className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              <div className="mb-1">Transport</div>
+                              <ThemedSelect
+                                size="sm"
+                                value={personalTransport}
+                                onChange={(v) => setPersonalTransport(v as 'http' | 'sse')}
+                                options={[
+                                  { value: 'http', label: 'Streamable HTTP' },
+                                  { value: 'sse', label: 'SSE / HTTP' },
+                                ]}
+                              />
+                            </div>
+                          </div>
+                          <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                            Endpoint URL (public HTTPS/HTTP) *
+                            <input
+                              required
+                              type="url"
+                              value={personalUrl}
+                              onChange={(e) => setPersonalUrl(e.target.value)}
+                              placeholder="https://mcp.example.com/sse"
+                              className={`${ADMIN_INPUT} mt-1 font-mono`}
+                            />
+                          </label>
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Description (optional)
+                              <input
+                                value={personalDesc}
+                                onChange={(e) => setPersonalDesc(e.target.value)}
+                                placeholder="Private workspace tools"
+                                className={`${ADMIN_INPUT} mt-1`}
+                              />
+                            </label>
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Bearer Token (optional)
+                              <input
+                                type="password"
+                                autoComplete="new-password"
+                                value={personalToken}
+                                onChange={(e) => setPersonalToken(e.target.value)}
+                                placeholder={personalEditingId ? 'Leave blank to keep existing' : 'Paste token'}
+                                className={`${ADMIN_INPUT} mt-1 font-mono`}
+                              />
+                            </label>
+                          </div>
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setPersonalFormOpen(false)}
+                              className={ADMIN_BTN.secondary}
+                            >
+                              Cancel
+                            </button>
+                            <button type="submit" disabled={personalBusy} className={ADMIN_BTN.primary}>
+                              {personalBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Save className="h-3.5 w-3.5" />
+                              )}
+                              Save Server
+                            </button>
+                          </div>
+                        </form>
                       )}
 
                       {oauthFlow && (
@@ -697,12 +1240,151 @@ export function UserSettingsModal({
                         </div>
                       )}
 
-                      {mcpServers.length === 0 ? (
+                      {mcpSubtab === 'marketplace' && mcpMarketplaceEnabled ? (
+                        <div className="space-y-3">
+                          <div className="relative">
+                            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--cgpt-text-muted)]" />
+                            <input
+                              value={marketplaceQuery}
+                              onChange={(e) => setMarketplaceQuery(e.target.value)}
+                              placeholder="Search MCP Marketplace..."
+                              className={`${ADMIN_INPUT} pl-8`}
+                            />
+                          </div>
+                          {mcpMarketplace.filter((m) => {
+                            const q = marketplaceQuery.trim().toLowerCase();
+                            if (!q) return true;
+                            return (
+                              m.name.toLowerCase().includes(q) ||
+                              m.description.toLowerCase().includes(q)
+                            );
+                          }).length === 0 ? (
+                            <div
+                              className={`${ADMIN_CARD} py-10 text-center text-xs text-[var(--cgpt-text-muted)]`}
+                            >
+                              <Store className="mx-auto mb-2 h-6 w-6 opacity-50" />
+                              No MCP servers available in the Marketplace yet.
+                            </div>
+                          ) : (
+                            <div className="space-y-2.5">
+                              {mcpMarketplace
+                                .filter((m) => {
+                                  const q = marketplaceQuery.trim().toLowerCase();
+                                  if (!q) return true;
+                                  return (
+                                    m.name.toLowerCase().includes(q) ||
+                                    m.description.toLowerCase().includes(q)
+                                  );
+                                })
+                                .map((item) => (
+                                  <div
+                                    key={item.id}
+                                    className={`${ADMIN_CARD} flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between`}
+                                  >
+                                    <div className="min-w-0 flex-1 space-y-1">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        {item.transport === 'stdio' ? (
+                                          <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                                        ) : (
+                                          <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                                        )}
+                                        <span className="text-xs font-semibold text-[var(--cgpt-text)]">
+                                          {item.name}
+                                        </span>
+                                        <span className={ADMIN_BADGE.neutral}>
+                                          {item.authMode === 'pre_authenticated'
+                                            ? 'Pre-Auth'
+                                            : item.authMode === 'user_credentials'
+                                              ? 'Key Setup'
+                                              : item.authMode === 'user_oauth'
+                                                ? 'OAuth'
+                                                : 'No Auth'}
+                                        </span>
+                                        {item.tools.length > 0 && (
+                                          <span className={ADMIN_BADGE.neutral}>
+                                            {item.tools.length} tool{item.tools.length === 1 ? '' : 's'}
+                                          </span>
+                                        )}
+                                        {item.installed && (
+                                          <span className={ADMIN_BADGE.success}>Installed</span>
+                                        )}
+                                      </div>
+                                      {item.description && (
+                                        <p className="text-[11px] text-[var(--cgpt-text-muted)]">
+                                          {item.description}
+                                        </p>
+                                      )}
+                                    </div>
+                                    <div className="flex shrink-0 items-center gap-1.5">
+                                      {item.installed ? (
+                                        <button
+                                          type="button"
+                                          disabled={marketplaceBusyId === item.id}
+                                          onClick={async () => {
+                                            setMarketplaceBusyId(item.id);
+                                            try {
+                                              const res = await uninstallMarketplaceMcpServer(item.id);
+                                              setMcpServers(res.servers);
+                                              setMcpMarketplace(res.marketplace);
+                                              notifySaved(`Removed ${item.name}`);
+                                            } finally {
+                                              setMarketplaceBusyId(null);
+                                            }
+                                          }}
+                                          className={ADMIN_BTN.secondary}
+                                        >
+                                          Remove
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={marketplaceBusyId === item.id}
+                                          onClick={async () => {
+                                            setMarketplaceBusyId(item.id);
+                                            try {
+                                              const res = await installMarketplaceMcpServer(item.id);
+                                              setMcpServers(res.servers);
+                                              setMcpMarketplace(res.marketplace);
+                                              setMcpSubtab('installed');
+                                              notifySaved(`Installed ${item.name} from Marketplace`);
+                                            } finally {
+                                              setMarketplaceBusyId(null);
+                                            }
+                                          }}
+                                          className={ADMIN_BTN.primary}
+                                        >
+                                          {marketplaceBusyId === item.id ? (
+                                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                          ) : (
+                                            <Plus className="h-3.5 w-3.5" />
+                                          )}
+                                          Get
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                ))}
+                            </div>
+                          )}
+                        </div>
+                      ) : mcpServers.length === 0 ? (
                         <div
-                          className={`${ADMIN_CARD} py-10 text-center text-xs text-[var(--cgpt-text-muted)]`}
+                          className={`${ADMIN_CARD} space-y-2 py-10 text-center text-xs text-[var(--cgpt-text-muted)]`}
                         >
-                          <Plug className="mx-auto mb-2 h-6 w-6 opacity-50" />
-                          No custom MCP servers have been enabled by an administrator yet.
+                          <Plug className="mx-auto h-6 w-6 opacity-50" />
+                          <div>
+                            No MCP servers connected yet. Connect your own HTTP/SSE MCP server or browse the Marketplace.
+                          </div>
+                          {mcpMarketplaceEnabled && mcpMarketplace.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setMcpSubtab('marketplace')}
+                              className={ADMIN_BTN.secondary}
+                            >
+                              <Store className="h-3.5 w-3.5" />
+                              Browse Marketplace ({mcpMarketplace.length})
+                            </button>
+                          )}
                         </div>
                       ) : (
                         <div className="space-y-2.5">
@@ -726,6 +1408,9 @@ export function UserSettingsModal({
                                       <span className="text-xs font-semibold text-[var(--cgpt-text)]">
                                         {srv.name}
                                       </span>
+                                      <span className={srv.isPersonal ? ADMIN_BADGE.neutral : ADMIN_BADGE.info}>
+                                        {srv.isPersonal ? 'Personal' : 'Marketplace'}
+                                      </span>
                                       <span
                                         className={
                                           srv.userStatus === 'ready_shared' ||
@@ -737,7 +1422,9 @@ export function UserSettingsModal({
                                         }
                                       >
                                         {srv.userStatus === 'ready_shared'
-                                          ? 'Pre-Authenticated'
+                                          ? srv.isPersonal
+                                            ? 'Configured'
+                                            : 'Pre-Authenticated'
                                           : srv.userStatus === 'connected'
                                             ? srv.accountLabel
                                               ? `Connected (${srv.accountLabel})`
@@ -754,6 +1441,11 @@ export function UserSettingsModal({
                                         </span>
                                       )}
                                     </div>
+                                    {srv.isPersonal && srv.url && (
+                                      <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
+                                        {srv.url}
+                                      </div>
+                                    )}
                                     {srv.description && (
                                       <p className="text-[11px] text-[var(--cgpt-text-muted)]">
                                         {srv.description}
@@ -762,6 +1454,75 @@ export function UserSettingsModal({
                                   </div>
 
                                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                    {srv.isPersonal && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          disabled={testingPersonalId === srv.id}
+                                          onClick={async () => {
+                                            setTestingPersonalId(srv.id);
+                                            setMcpError(null);
+                                            try {
+                                              const res = await testUserPersonalMcpServer(srv.id);
+                                              setMcpServers(res.servers);
+                                              if (res.ok) {
+                                                notifySaved(
+                                                  `${srv.name}: ${res.tools.length} tool(s) discovered`
+                                                );
+                                              } else if (res.error) {
+                                                setMcpError(res.error);
+                                              }
+                                            } finally {
+                                              setTestingPersonalId(null);
+                                            }
+                                          }}
+                                          className={ADMIN_BTN.secondary}
+                                          title="Test connection"
+                                        >
+                                          <RefreshCw
+                                            className={`h-3.5 w-3.5 ${testingPersonalId === srv.id ? 'animate-spin' : ''}`}
+                                          />
+                                          Test
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setPersonalEditingId(srv.id);
+                                            setPersonalName(srv.name);
+                                            setPersonalDesc(srv.description);
+                                            setPersonalTransport(
+                                              srv.transport === 'sse' ? 'sse' : 'http'
+                                            );
+                                            setPersonalUrl(srv.url || '');
+                                            setPersonalToken('');
+                                            setPersonalFormOpen(true);
+                                          }}
+                                          className={ADMIN_BTN.secondary}
+                                        >
+                                          <Pencil className="h-3.5 w-3.5" />
+                                          Edit
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setConfirmAction({
+                                              title: 'Delete personal MCP server?',
+                                              description: `Remove "${srv.name}" from your account?`,
+                                              label: 'Delete',
+                                              run: async () => {
+                                                const res = await deleteUserPersonalMcpServer(srv.id);
+                                                setMcpServers(res.servers);
+                                                notifySaved('MCP server deleted');
+                                              },
+                                            })
+                                          }
+                                          className={ADMIN_BTN.iconDanger}
+                                          title="Delete personal MCP server"
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5" />
+                                        </button>
+                                      </>
+                                    )}
                                     {srv.authMode === 'user_credentials' && (
                                       <button
                                         type="button"
@@ -803,6 +1564,21 @@ export function UserSettingsModal({
                                         title="Disconnect credentials"
                                       >
                                         <Unplug className="h-3.5 w-3.5" />
+                                      </button>
+                                    )}
+                                    {!srv.isPersonal && (
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          const res = await uninstallMarketplaceMcpServer(srv.id);
+                                          setMcpServers(res.servers);
+                                          setMcpMarketplace(res.marketplace);
+                                          notifySaved(`Removed ${srv.name}`);
+                                        }}
+                                        className={ADMIN_BTN.iconDanger}
+                                        title="Remove from My Servers"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
                                       </button>
                                     )}
                                   </div>

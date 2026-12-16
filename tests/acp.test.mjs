@@ -8,7 +8,12 @@ import { join } from 'node:path';
 const tempDataDir = mkdtempSync(join(tmpdir(), 'ensemble-acp-test-'));
 process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 
-const { AcpManager, mapContainerPathToHost } = await import('../dist/server/acp-manager.js');
+const {
+  AcpManager,
+  extractTasksFromToolCall,
+  mapContainerPathToHost,
+  parseMarkdownPlanEntries,
+} = await import('../dist/server/acp-manager.js');
 const {
   bulkDeleteModels,
   bulkUpdateModels,
@@ -20,60 +25,90 @@ const {
   db,
   deleteAgent,
   deleteAgentFile,
+  deleteCustomPrompt,
   deleteMcpServer,
   deleteModelEntry,
   deleteProvider,
   deleteProviderAccount,
+  deleteSkill,
   deleteUserConversation,
   deleteUserMcpCredential,
   deleteUserMessagesFrom,
+  deleteUserProject,
   findEmptyUserConversation,
   getMcpServer,
   getModelEntry,
   getPortForwardById,
+  getProjectWorkspaceDir,
   getProvider,
   getProviderAccount,
   getSiteSettings,
   getUserByEmailOrUsername,
   getUserConversation,
+  getUserProject,
   getUserWorkspaceDir,
+  installMarketplaceMcpServer,
   listAdminUsers,
   listAgentFiles,
+  listAdminPrompts,
+  listAllMcpServers,
   listConversationArtifacts,
+  listMarketplaceMcpServers,
   listUserMcpServers,
   listUserMessages,
   listUserModels,
   listUserModelsAndAgents,
+  listUserProjects,
+  listUserPrompts,
+  listUserSkills,
   pruneExpiredPortForwards,
   resolveModelOrAgentForUser,
   saveAgentFile,
   saveMessage,
   setUserHiddenModelIds,
   setUserModelHidden,
+  setUserSkillEnabled,
+  uninstallMarketplaceMcpServer,
   updateConversation,
   updateSiteSettings,
   updateUserEmail,
   updateUserPassword,
   upsertAgent,
+  upsertCustomPrompt,
   upsertMcpServer,
   upsertModelEntry,
   upsertProvider,
   upsertProviderAccount,
+  upsertProject,
+  upsertSkill,
   upsertUserMcpCredential,
 } = await import('../dist/server/db.js');
 const {
   buildAgentContextAddon,
+  buildProjectContextAddon,
+  buildSkillsContextAddon,
   syncAgentFilesToWorkspace,
+  syncUserSkillsToWorkspace,
 } = await import('../dist/server/agent-runtime.js');
 const {
+  createProjectDirectory,
   createWorkspaceDirectory,
+  deleteProjectEntry,
   deleteWorkspaceEntry,
+  listProjectDirectory,
   listWorkspaceDirectory,
   normalizeWorkspaceRelPath,
+  readProjectFileContent,
   readWorkspaceFileContent,
+  writeProjectTextFile,
+  writeProjectUploadedFile,
   writeWorkspaceTextFile,
   writeWorkspaceUploadedFile,
 } = await import('../dist/server/workspace-files.js');
+const {
+  isSafeUserMcpUrl,
+  resolveActiveCustomMcpServerIds,
+} = await import('../dist/server/custom-mcp.js');
 const {
   buildIsolatedAccountEnv,
   completeManualAccountAuth,
@@ -2322,15 +2357,37 @@ test('custom MCP servers support pre_authenticated and per-user credentials with
     const privShared = getMcpServer(sharedSrv.id, true);
     assert.equal(privShared?._decryptedSharedSecret?.bearerToken, 'super-secret-shared-token');
 
-    // User A sees shared & user-cred servers, NOT admin_only
+    // User A does NOT see admin-configured servers until installed from the MCP Marketplace
+    const listA0 = listUserMcpServers(userA.id, 'user');
+    assert.equal(listA0.some((s) => s.id === sharedSrv.id), false);
+    assert.equal(listA0.some((s) => s.id === userCredSrv.id), false);
+    assert.equal(listA0.some((s) => s.id === adminOnlySrv.id), false);
+    assert.equal(
+      resolveActiveCustomMcpServerIds({ userId: userA.id, userRole: 'user' }).includes(sharedSrv.id),
+      false
+    );
+
+    // Marketplace exposes eligible published servers to User A (not admin_only)
+    const mktA1 = listMarketplaceMcpServers(userA.id, 'user');
+    assert.equal(mktA1.some((s) => s.id === sharedSrv.id && !s.installed), true);
+    assert.equal(mktA1.some((s) => s.id === userCredSrv.id && !s.installed), true);
+    assert.equal(mktA1.some((s) => s.id === adminOnlySrv.id), false);
+    assert.equal(canUserAccessMcpServer('user', adminOnlySrv, userA.id), false);
+    assert.equal(canUserAccessMcpServer('admin', adminOnlySrv, adminU.id), true);
+
+    // User A installs shared & user-cred servers from Marketplace
+    installMarketplaceMcpServer(userA.id, sharedSrv.id);
+    installMarketplaceMcpServer(userA.id, userCredSrv.id);
+
     const listA1 = listUserMcpServers(userA.id, 'user');
     assert.equal(listA1.some((s) => s.id === sharedSrv.id && s.userStatus === 'ready_shared'), true);
     assert.equal(listA1.some((s) => s.id === userCredSrv.id && s.userStatus === 'needs_setup'), true);
-    assert.equal(listA1.some((s) => s.id === adminOnlySrv.id), false);
-    assert.equal(canUserAccessMcpServer('user', adminOnlySrv), false);
-    assert.equal(canUserAccessMcpServer('admin', adminOnlySrv), true);
+    assert.equal(
+      resolveActiveCustomMcpServerIds({ userId: userA.id, userRole: 'user' }).includes(sharedSrv.id),
+      true
+    );
 
-    // User A sets up per-user credentials; Admin still sees needs_setup for their own account
+    // User A sets up per-user credentials; Admin still has NOT installed them and sees adminOnly in Marketplace
     upsertUserMcpCredential({
       userId: userA.id,
       serverId: userCredSrv.id,
@@ -2344,14 +2401,40 @@ test('custom MCP servers support pre_authenticated and per-user credentials with
     assert.equal(aUserSrv?.userStatus, 'connected');
     assert.equal(aUserSrv?.accountLabel, 'userA-pat');
 
+    const mktAdm = listMarketplaceMcpServers(adminU.id, 'admin');
+    assert.equal(mktAdm.some((s) => s.id === adminOnlySrv.id && !s.installed), true);
+    installMarketplaceMcpServer(adminU.id, userCredSrv.id);
+    installMarketplaceMcpServer(adminU.id, adminOnlySrv.id);
     const listAdm = listUserMcpServers(adminU.id, 'admin');
-    const admUserSrv = listAdm.find((s) => s.id === userCredSrv.id);
-    assert.equal(admUserSrv?.userStatus, 'needs_setup');
+    assert.equal(listAdm.find((s) => s.id === userCredSrv.id)?.userStatus, 'needs_setup');
     assert.equal(listAdm.some((s) => s.id === adminOnlySrv.id), true);
 
+    // Personal user MCP server is strictly isolated to ownerUserId and absent from admin listAllMcpServers
+    const personalSrv = upsertMcpServer({
+      ownerUserId: userA.id,
+      name: 'User A Private MCP',
+      transport: 'http',
+      url: 'https://mcp.example.com/v1',
+      authMode: 'none',
+      enabled: true,
+      defaultEnabled: true,
+    });
+    assert.equal(listAllMcpServers(false).some((s) => s.id === personalSrv.id), false);
+    assert.equal(listUserMcpServers(userA.id, 'user').some((s) => s.id === personalSrv.id && s.isPersonal), true);
+    assert.equal(listUserMcpServers(adminU.id, 'admin').some((s) => s.id === personalSrv.id), false);
+    assert.equal(canUserAccessMcpServer('admin', personalSrv, adminU.id), false);
+    assert.equal(isSafeUserMcpUrl('https://mcp.example.com/v1'), true);
+    assert.equal(isSafeUserMcpUrl('http://127.0.0.1:3001/mcp'), false);
+    assert.equal(isSafeUserMcpUrl('http://localhost:8080/mcp'), false);
+    assert.equal(isSafeUserMcpUrl('http://192.168.1.10/mcp'), false);
+
+    deleteMcpServer(personalSrv.id);
     deleteUserMcpCredential(userA.id, userCredSrv.id);
     const listA3 = listUserMcpServers(userA.id, 'user');
     assert.equal(listA3.find((s) => s.id === userCredSrv.id)?.userStatus, 'needs_setup');
+
+    uninstallMarketplaceMcpServer(userA.id, sharedSrv.id);
+    assert.equal(listUserMcpServers(userA.id, 'user').some((s) => s.id === sharedSrv.id), false);
   } finally {
     deleteMcpServer(sharedSrv.id);
     deleteMcpServer(userCredSrv.id);
@@ -2659,5 +2742,351 @@ rl.on('line', (line) => {
     deleteUserConversation(convId, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
     rmSync(scriptDir, { recursive: true, force: true });
+  }
+});
+
+test('extractTasksFromToolCall and parseMarkdownPlanEntries normalize agy and ACP task updates', () => {
+  const stepTasks = extractTasksFromToolCall('update_steps', {
+    steps: [
+      { title: 'Inspect codebase', status: 'done' },
+      { title: 'Implement tasks UI', status: 'in_progress' },
+      { title: 'Run tests', status: 'pending' },
+      { title: 'Optional check', status: 'skipped' },
+    ],
+  });
+  assert.ok(stepTasks);
+  assert.equal(stepTasks.length, 4);
+  assert.deepEqual(
+    stepTasks.map((t) => [t.content, t.status]),
+    [
+      ['Inspect codebase', 'completed'],
+      ['Implement tasks UI', 'in_progress'],
+      ['Run tests', 'pending'],
+      ['Optional check', 'cancelled'],
+    ]
+  );
+
+  const todoTasks = extractTasksFromToolCall('TodoWrite', {
+    todos: [
+      { content: 'Build API', status: 'in_progress', activeForm: 'Building API routes', priority: 'high' },
+      { content: 'Write docs', status: 'pending', priority: 'low' },
+    ],
+  });
+  assert.ok(todoTasks);
+  assert.equal(todoTasks[0]?.activeForm, 'Building API routes');
+  assert.equal(todoTasks[0]?.priority, 'high');
+
+  const tb1 = extractTasksFromToolCall(
+    'task_boundary',
+    { TaskName: 'Researching files', TaskStatus: 'Scanning server/' },
+    []
+  );
+  assert.ok(tb1);
+  assert.equal(tb1[0]?.status, 'in_progress');
+  const tb2 = extractTasksFromToolCall(
+    'task_boundary',
+    { TaskName: 'Editing UI', TaskStatus: 'Updating components' },
+    tb1
+  );
+  assert.ok(tb2);
+  assert.equal(tb2[0]?.status, 'completed');
+  assert.equal(tb2[1]?.status, 'in_progress');
+
+  const mdTasks = parseMarkdownPlanEntries(
+    '- [x] Step 1\n- [/] Step 2\n- [ ] Step 3\n- [-] Step 4',
+    'plan-1'
+  );
+  assert.deepEqual(
+    mdTasks.map((t) => [t.content, t.status, t.planId]),
+    [
+      ['Step 1', 'completed', 'plan-1'],
+      ['Step 2', 'in_progress', 'plan-1'],
+      ['Step 3', 'pending', 'plan-1'],
+      ['Step 4', 'cancelled', 'plan-1'],
+    ]
+  );
+
+  const prevTasksEnabled = getSiteSettings().tasksEnabled;
+  assert.equal(typeof prevTasksEnabled, 'boolean');
+  updateSiteSettings({ tasksEnabled: false });
+  assert.equal(getSiteSettings().tasksEnabled, false);
+  updateSiteSettings({ tasksEnabled: prevTasksEnabled });
+});
+
+test('custom prompts isolate personal user prompts while sharing server-wide admin prompts', () => {
+  const adm = createUser({
+    username: `prm_adm_${Date.now()}`,
+    email: `prm_adm_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'admin',
+  });
+  const u1 = createUser({
+    username: `prm_u1_${Date.now()}`,
+    email: `prm_u1_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const u2 = createUser({
+    username: `prm_u2_${Date.now()}`,
+    email: `prm_u2_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+
+  const serverWide = upsertCustomPrompt({
+    ownerUserId: adm.id,
+    isGlobal: true,
+    accessScope: 'all',
+    name: 'Code Review',
+    description: 'Server-wide review prompt',
+    content: 'Review: {{input}}',
+    enabled: true,
+  });
+  const adminOnly = upsertCustomPrompt({
+    ownerUserId: adm.id,
+    isGlobal: true,
+    accessScope: 'admin_only',
+    name: 'Admin Audit',
+    content: 'Audit ops',
+    enabled: true,
+  });
+  const admPrivate = upsertCustomPrompt({
+    ownerUserId: adm.id,
+    isGlobal: false,
+    name: 'Admin Personal',
+    content: 'Private admin note',
+    enabled: true,
+  });
+  const u1Private = upsertCustomPrompt({
+    ownerUserId: u1.id,
+    isGlobal: false,
+    name: 'U1 Secret Prompt',
+    content: 'User 1 prompt',
+    enabled: true,
+  });
+
+  try {
+    assert.equal(serverWide.slug, 'code-review');
+
+    const u1List = listUserPrompts(u1.id, 'user');
+    assert.equal(u1List.some((p) => p.id === serverWide.id), true);
+    assert.equal(u1List.some((p) => p.id === u1Private.id), true);
+    assert.equal(u1List.some((p) => p.id === adminOnly.id), false);
+    assert.equal(u1List.some((p) => p.id === admPrivate.id), false);
+
+    const u2List = listUserPrompts(u2.id, 'user');
+    assert.equal(u2List.some((p) => p.id === serverWide.id), true);
+    assert.equal(u2List.some((p) => p.id === u1Private.id), false);
+
+    const admList = listUserPrompts(adm.id, 'admin');
+    assert.equal(admList.some((p) => p.id === adminOnly.id), true);
+    assert.equal(admList.some((p) => p.id === admPrivate.id), true);
+    assert.equal(admList.some((p) => p.id === u1Private.id), false);
+
+    assert.equal(listAdminPrompts(adm.id).some((p) => p.id === u1Private.id), false);
+  } finally {
+    deleteCustomPrompt(serverWide.id);
+    deleteCustomPrompt(adminOnly.id);
+    deleteCustomPrompt(admPrivate.id);
+    deleteCustomPrompt(u1Private.id);
+    db.prepare('DELETE FROM users WHERE id IN (?, ?, ?)').run(adm.id, u1.id, u2.id);
+  }
+});
+
+test('skills support server-wide vs personal isolation, per-user toggling, and SKILL.md workspace syncing', () => {
+  const adm = createUser({
+    username: `sk_adm_${Date.now()}`,
+    email: `sk_adm_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'admin',
+  });
+  const u1 = createUser({
+    username: `sk_u1_${Date.now()}`,
+    email: `sk_u1_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const u2 = createUser({
+    username: `sk_u2_${Date.now()}`,
+    email: `sk_u2_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const convId = `conv_sk_${Date.now()}`;
+  createConversation({
+    id: convId,
+    userId: u1.id,
+    title: 'Skill Test',
+    modelEntryId: 'model-ensemble-sandbox-pro',
+  });
+
+  const serverSkill = upsertSkill({
+    ownerUserId: adm.id,
+    isGlobal: true,
+    accessScope: 'all',
+    name: 'TS Hardening',
+    description: 'Strict TypeScript patterns',
+    instructions: '# TS Hardening\nAlways validate inputs.',
+    enabled: true,
+  });
+  const adminSkill = upsertSkill({
+    ownerUserId: adm.id,
+    isGlobal: true,
+    accessScope: 'admin_only',
+    name: 'Infra Playbook',
+    instructions: 'Admin infra only',
+    enabled: true,
+  });
+  const u1Skill = upsertSkill({
+    ownerUserId: u1.id,
+    isGlobal: false,
+    name: 'My Skill',
+    instructions: 'Personal user skill rules',
+    enabled: true,
+  });
+
+  try {
+    const u1Skills = listUserSkills(u1.id, 'user');
+    assert.equal(u1Skills.some((s) => s.id === serverSkill.id), true);
+    assert.equal(u1Skills.some((s) => s.id === u1Skill.id), true);
+    assert.equal(u1Skills.some((s) => s.id === adminSkill.id), false);
+
+    const u2Skills = listUserSkills(u2.id, 'user');
+    assert.equal(u2Skills.some((s) => s.id === serverSkill.id), true);
+    assert.equal(u2Skills.some((s) => s.id === u1Skill.id), false);
+
+    // Sync into u1 workspace and verify SKILL.md + context addon
+    const synced = syncUserSkillsToWorkspace({
+      userId: u1.id,
+      userRole: 'user',
+      conversationId: convId,
+    });
+    assert.equal(synced.length >= 2, true);
+    const wsDir = getUserWorkspaceDir(u1.id, convId);
+    const agentsSkillMd = readFileSync(
+      join(wsDir, '.agents', 'skills', serverSkill.slug, 'SKILL.md'),
+      'utf8'
+    );
+    const claudeSkillMd = readFileSync(
+      join(wsDir, '.claude', 'skills', u1Skill.slug, 'SKILL.md'),
+      'utf8'
+    );
+    assert.ok(agentsSkillMd.includes('Always validate inputs.'));
+    assert.ok(claudeSkillMd.includes('Personal user skill rules'));
+
+    const addon = buildSkillsContextAddon({
+      userId: u1.id,
+      userRole: 'user',
+      workspaceCwd: '/workspace',
+    });
+    assert.ok(addon.includes(serverSkill.slug));
+    assert.ok(addon.includes(u1Skill.slug));
+
+    // User 1 disables serverSkill; User 2 still has it active and u1 workspace cleans it up
+    setUserSkillEnabled(u1.id, serverSkill.id, false);
+    assert.equal(listUserSkills(u1.id, 'user').find((s) => s.id === serverSkill.id)?.userDisabled, true);
+    assert.equal(listUserSkills(u2.id, 'user').find((s) => s.id === serverSkill.id)?.userDisabled, false);
+    syncUserSkillsToWorkspace({ userId: u1.id, userRole: 'user', conversationId: convId });
+    assert.equal(existsSync(join(wsDir, '.agents', 'skills', serverSkill.slug)), false);
+  } finally {
+    deleteSkill(serverSkill.id);
+    deleteSkill(adminSkill.id);
+    deleteSkill(u1Skill.id);
+    deleteUserConversation(convId, u1.id);
+    db.prepare('DELETE FROM users WHERE id IN (?, ?, ?)').run(adm.id, u1.id, u2.id);
+  }
+});
+
+test('projects isolate user folders, mount /workspace/project read-write for nested chats, and inject context', () => {
+  const u1 = createUser({
+    username: `prj_u1_${Date.now()}`,
+    email: `prj_u1_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const u2 = createUser({
+    username: `prj_u2_${Date.now()}`,
+    email: `prj_u2_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+
+  const proj = upsertProject({
+    userId: u1.id,
+    name: 'Apollo Launch',
+    description: 'Launch website & roadmap',
+    instructions: 'Always follow brand colors and keep plan.md updated.',
+  });
+  const convId = `conv_prj_${Date.now()}`;
+  const conv = createConversation({
+    id: convId,
+    userId: u1.id,
+    projectId: proj.id,
+    title: 'Design Discussion',
+    modelEntryId: 'model-ensemble-sandbox-pro',
+  });
+
+  try {
+    // Tenant separation: u2 cannot see or overwrite u1's project
+    assert.equal(getUserProject(proj.id, u2.id), null);
+    assert.equal(listUserProjects(u2.id).some((p) => p.id === proj.id), false);
+    assert.throws(() =>
+      upsertProject({ id: proj.id, userId: u2.id, name: 'Hijack' })
+    );
+
+    // Add plan, image, and folder inside project
+    writeProjectTextFile(u1.id, proj.id, 'plan.md', '# Launch Plan\n- [ ] Ship v1');
+    createProjectDirectory(u1.id, proj.id, 'assets');
+    writeProjectUploadedFile(
+      u1.id,
+      proj.id,
+      'assets',
+      'logo.png',
+      Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      1024 * 1024
+    );
+
+    assert.equal(listProjectDirectory(u1.id, proj.id).entries.length, 2);
+    assert.equal(readProjectFileContent(u1.id, proj.id, 'plan.md').content.includes('Ship v1'), true);
+
+    // Nested chat sees project/ at /workspace root and can read & edit /workspace/project/plan.md
+    const wsRoot = listWorkspaceDirectory(u1.id, conv.id);
+    assert.equal(wsRoot.entries.some((e) => e.name === 'project' && e.isDirectory), true);
+    writeWorkspaceTextFile(u1.id, conv.id, 'project/plan.md', '# Launch Plan\n- [x] Ship v1');
+    assert.equal(
+      readProjectFileContent(u1.id, proj.id, 'plan.md').content.includes('[x] Ship v1'),
+      true
+    );
+
+    // mapContainerPathToHost resolves /workspace/project safely and blocks traversal
+    const projHostDir = getProjectWorkspaceDir(u1.id, proj.id);
+    const wsHostDir = getUserWorkspaceDir(u1.id, conv.id);
+    const mappedPlan = mapContainerPathToHost('/workspace', wsHostDir, '/workspace/project/plan.md', {
+      containerPath: '/workspace/project',
+      hostDir: projHostDir,
+    });
+    assert.equal(readFileSync(mappedPlan, 'utf8').includes('[x] Ship v1'), true);
+    assert.throws(() =>
+      mapContainerPathToHost('/workspace', wsHostDir, '/workspace/project/../../etc/passwd', {
+        containerPath: '/workspace/project',
+        hostDir: projHostDir,
+      })
+    );
+
+    // Context addon includes instructions and project files
+    const addon = buildProjectContextAddon({
+      userId: u1.id,
+      projectId: proj.id,
+      workspaceCwd: '/workspace',
+    });
+    assert.ok(addon.includes('Apollo Launch'));
+    assert.ok(addon.includes('Always follow brand colors'));
+    assert.ok(addon.includes('/workspace/project/plan.md'));
+
+    deleteProjectEntry(u1.id, proj.id, 'assets/logo.png');
+    assert.equal(listProjectDirectory(u1.id, proj.id, 'assets').entries.length, 0);
+  } finally {
+    deleteUserProject(proj.id, u1.id, true);
+    db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(u1.id, u2.id);
   }
 });

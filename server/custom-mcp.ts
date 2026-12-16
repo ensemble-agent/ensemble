@@ -11,7 +11,10 @@ import {
   getUserConversation,
   getUserMcpCredential,
   getUserWorkspaceDir,
+  isUserMcpInstalled,
   listAllMcpServers,
+  listUserInstalledMcpServerIds,
+  listUserPersonalMcpServers,
   resolveModelOrAgentForUser,
   updateMcpServerProbeStatus,
   upsertMcpServer,
@@ -70,6 +73,36 @@ function isSafeOutboundUrl(rawUrl: string): boolean {
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
     const host = u.hostname.toLowerCase();
     if (host === '169.254.169.254' || host === 'metadata.google.internal') return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeUserMcpUrl(rawUrl: string): boolean {
+  if (!isSafeOutboundUrl(rawUrl)) return false;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal')
+    ) {
+      return false;
+    }
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+      const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+      if (a === 127 || a === 10 || a === 0) return false;
+      if (a === 169 && b === 254) return false;
+      if (a === 192 && b === 168) return false;
+      if (a === 172 && b >= 16 && b <= 31) return false;
+    }
+    if (host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) {
+      return false;
+    }
     return true;
   } catch {
     return false;
@@ -607,7 +640,17 @@ export async function handleCustomMcpHttp(req: Request, res: Response): Promise<
   const user = getUserById(scoped.userId);
   const serverId = String(req.params.serverId || '');
   const server = getMcpServer(serverId, false);
-  if (!canUserAccessMcpServer(user?.role ?? 'user', server)) {
+  const isPersonal = Boolean(server?.ownerUserId && server.ownerUserId === scoped.userId);
+  const isInstalledMarketplace = Boolean(
+    server &&
+      !server.ownerUserId &&
+      settings.mcpMarketplaceEnabled &&
+      isUserMcpInstalled(scoped.userId, server.id)
+  );
+  if (
+    !canUserAccessMcpServer(user?.role ?? 'user', server, scoped.userId) ||
+    (!isPersonal && !isInstalledMarketplace)
+  ) {
     res.status(403).json(jsonRpcError(null, -32003, 'MCP server is unavailable for this account'));
     return;
   }
@@ -714,8 +757,21 @@ export function resolveActiveCustomMcpServerIds(params: {
   userRole: UserRole;
   explicitAgentServerIds?: string[] | null;
 }): string[] {
-  if (!getSiteSettings().customMcpEnabled) return [];
-  const servers = listAllMcpServers(false).filter((s) => canUserAccessMcpServer(params.userRole, s));
+  const settings = getSiteSettings();
+  if (!settings.customMcpEnabled) return [];
+  const installedIds = listUserInstalledMcpServerIds(params.userId);
+  const marketplaceServers = settings.mcpMarketplaceEnabled
+    ? listAllMcpServers(false).filter(
+        (s) => installedIds.has(s.id) && canUserAccessMcpServer(params.userRole, s, params.userId)
+      )
+    : [];
+  const personalServers =
+    settings.userCustomMcpEnabled || params.userRole === 'admin'
+      ? listUserPersonalMcpServers(params.userId, false).filter((s) =>
+          canUserAccessMcpServer(params.userRole, s, params.userId)
+        )
+      : [];
+  const servers = [...personalServers, ...marketplaceServers];
   const allowedByRole = new Set(servers.map((s) => s.id));
 
   if (Array.isArray(params.explicitAgentServerIds)) {
@@ -1024,8 +1080,11 @@ export async function startMcpOAuthFlow(params: {
   publicOrigin: string;
 }): Promise<McpOAuthFlowState> {
   const server = getMcpServer(params.serverId, true);
-  if (!canUserAccessMcpServer(params.userRole, server)) {
+  if (!canUserAccessMcpServer(params.userRole, server, params.userId)) {
     throw new Error('MCP server is unavailable for your account.');
+  }
+  if (!server!.ownerUserId && !isUserMcpInstalled(params.userId, server!.id)) {
+    throw new Error('Install this MCP server from the Marketplace first.');
   }
   if (server!.authMode !== 'user_oauth') {
     throw new Error('This MCP server is not configured for OAuth sign-in.');
