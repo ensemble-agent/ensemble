@@ -39,6 +39,7 @@ import type {
   ProviderConfig,
   SessionRuntimeState,
   ThinkingLevel,
+  ToolCallContentPart,
   ToolCallItem,
   WsServerMessage,
 } from '../shared/types.js';
@@ -51,6 +52,7 @@ import {
   closeConversationSocketServer,
   ensureConversationSocketServer,
   registerSessionGateway,
+  removeConversationSocketDir,
   revokeConversationGateways,
 } from './secret-gateway.js';
 import { nodeReadableToWeb, nodeWritableToWeb } from './stream-utils.js';
@@ -139,10 +141,12 @@ interface LiveAcpSession {
   connection: ClientConnection;
   acpSessionId: string;
   historyNeedsReplay: boolean;
+  workspaceGuidanceSent: boolean;
   state: SessionRuntimeState;
   activeTurn: ActiveTurn | null;
   pendingPermissions: Map<string, PendingPermission>;
   terminals: Map<string, ManagedTerminal>;
+  releasedTerminalOutputs: Map<string, string>;
   stderrBuffer: string;
 }
 
@@ -657,23 +661,37 @@ export class AcpManager {
       stateStr = '';
     }
 
+    const verifyContainerSocketMount = async (): Promise<boolean> => {
+      if (!sockDir) return true;
+      try {
+        await execDocker(['exec', containerName, 'test', '-S', `${CONTAINER_IPC_DIR}/gateway.sock`], 4000);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     if (stateStr === 'true') {
-      if (conv?.containerStatus !== 'ready' || conv?.containerName !== containerName) {
-        updateConversation(params.conversationId, params.userId, {
-          containerName,
-          containerStatus: 'ready',
-          endedAt: null,
-          removeAfterAt: null,
-        });
+      if (await verifyContainerSocketMount()) {
+        if (conv?.containerStatus !== 'ready' || conv?.containerName !== containerName) {
+          updateConversation(params.conversationId, params.userId, {
+            containerName,
+            containerStatus: 'ready',
+            endedAt: null,
+            removeAfterAt: null,
+          });
+        }
+        if (params.standalone && this.activeProgress.has(params.conversationId)) {
+          this.emitProgress(params.conversationId, {
+            step: 'ready',
+            progress: 100,
+            label: 'Workspace ready',
+          });
+        }
+        return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
       }
-      if (params.standalone && this.activeProgress.has(params.conversationId)) {
-        this.emitProgress(params.conversationId, {
-          step: 'ready',
-          progress: 100,
-          label: 'Workspace ready',
-        });
-      }
-      return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
+      await this.removeContainerByName(containerName);
+      stateStr = '';
     }
 
     this.emitProgress(params.conversationId, {
@@ -697,15 +715,18 @@ export class AcpManager {
         });
         updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
         await execDocker(['start', containerName], 15_000);
-        updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
-        if (params.standalone) {
-          this.emitProgress(params.conversationId, {
-            step: 'ready',
-            progress: 100,
-            label: 'Workspace ready',
-          });
+        if (await verifyContainerSocketMount()) {
+          updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
+          if (params.standalone) {
+            this.emitProgress(params.conversationId, {
+              step: 'ready',
+              progress: 100,
+              label: 'Workspace ready',
+            });
+          }
+          return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
         }
-        return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
+        await this.removeContainerByName(containerName);
       }
 
       this.emitProgress(params.conversationId, {
@@ -1091,10 +1112,12 @@ export class AcpManager {
       connection: null as unknown as ClientConnection,
       acpSessionId: '',
       historyNeedsReplay: false,
+      workspaceGuidanceSent: false,
       state: connectingState,
       activeTurn: null,
       pendingPermissions: new Map(),
       terminals: new Map(),
+      releasedTerminalOutputs: new Map(),
       stderrBuffer: '',
     };
 
@@ -1300,6 +1323,13 @@ export class AcpManager {
       .onRequest(CLIENT_METHODS.terminal_release, async ({ params: reqParams }) => {
         const term = liveSession.terminals.get(reqParams.terminalId);
         if (term) {
+          if (term.output) {
+            liveSession.releasedTerminalOutputs.set(reqParams.terminalId, term.output);
+            if (liveSession.releasedTerminalOutputs.size > 60) {
+              const oldest = liveSession.releasedTerminalOutputs.keys().next().value;
+              if (oldest) liveSession.releasedTerminalOutputs.delete(oldest);
+            }
+          }
           if (!term.exited) term.proc.kill('SIGKILL');
           liveSession.terminals.delete(reqParams.terminalId);
         }
@@ -1622,6 +1652,66 @@ export class AcpManager {
     }
   }
 
+  private extractToolCallContent(
+    session: LiveAcpSession,
+    rawContent: unknown
+  ): ToolCallContentPart[] | undefined {
+    if (!Array.isArray(rawContent) || rawContent.length === 0) return undefined;
+    const parts: ToolCallContentPart[] = [];
+    for (const item of rawContent) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as Record<string, unknown>;
+      if (entry.type === 'content' && entry.content && typeof entry.content === 'object') {
+        const block = entry.content as Record<string, unknown>;
+        if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+          parts.push({ type: 'text', text: block.text.slice(0, 24_000) });
+        } else if (block.type === 'image' && typeof block.mimeType === 'string') {
+          parts.push({
+            type: 'image',
+            mimeType: block.mimeType,
+            text:
+              typeof block.data === 'string' && block.data.length <= 200_000
+                ? `data:${block.mimeType};base64,${block.data}`
+                : undefined,
+          });
+        } else if (block.type === 'resource' && block.resource && typeof block.resource === 'object') {
+          const res = block.resource as Record<string, unknown>;
+          const uri = typeof res.uri === 'string' ? res.uri : '';
+          const txt = typeof res.text === 'string' ? res.text : uri;
+          if (txt) parts.push({ type: 'text', text: txt.slice(0, 24_000) });
+        } else if (block.type === 'resource_link') {
+          const label =
+            typeof block.name === 'string'
+              ? `${block.name}${typeof block.uri === 'string' ? ` (${block.uri})` : ''}`
+              : typeof block.uri === 'string'
+                ? block.uri
+                : '';
+          if (label) parts.push({ type: 'text', text: label });
+        }
+      } else if (entry.type === 'diff' && typeof entry.path === 'string') {
+        parts.push({
+          type: 'diff',
+          path: entry.path,
+          oldText: typeof entry.oldText === 'string' ? entry.oldText.slice(0, 16_000) : null,
+          newText: typeof entry.newText === 'string' ? entry.newText.slice(0, 16_000) : '',
+        });
+      } else if (entry.type === 'terminal' && typeof entry.terminalId === 'string') {
+        const output =
+          session.terminals.get(entry.terminalId)?.output ??
+          session.releasedTerminalOutputs.get(entry.terminalId) ??
+          '';
+        parts.push({
+          type: 'terminal',
+          terminalId: entry.terminalId,
+          text: output.slice(0, 24_000),
+        });
+      } else if (typeof entry.text === 'string' && entry.text.length > 0) {
+        parts.push({ type: 'text', text: entry.text.slice(0, 24_000) });
+      }
+    }
+    return parts.length > 0 ? parts : undefined;
+  }
+
   private handleSessionUpdate(session: LiveAcpSession, update: SessionUpdate): void {
     const turn = session.activeTurn;
 
@@ -1700,6 +1790,7 @@ export class AcpManager {
     }
 
     if (update.sessionUpdate === 'tool_call') {
+      const content = this.extractToolCallContent(session, update.content);
       const tool: ToolCallItem = {
         toolCallId: update.toolCallId,
         title: update.title,
@@ -1708,6 +1799,7 @@ export class AcpManager {
         status: (update.status as ToolCallItem['status']) ?? 'in_progress',
         rawInput: update.rawInput,
         rawOutput: update.rawOutput,
+        ...(content ? { content } : {}),
         locations: update.locations?.map((l) => ({ path: l.path, line: l.line })),
       };
       const tools = turn.message.toolCalls ?? [];
@@ -1744,6 +1836,11 @@ export class AcpManager {
       if (update.status) existing.status = update.status as ToolCallItem['status'];
       if (update.rawInput !== undefined) existing.rawInput = update.rawInput;
       if (update.rawOutput !== undefined) existing.rawOutput = update.rawOutput;
+      const content = this.extractToolCallContent(session, update.content);
+      if (content) existing.content = content;
+      if (Array.isArray(update.locations) && update.locations.length > 0) {
+        existing.locations = update.locations.map((l) => ({ path: l.path, line: l.line }));
+      }
       turn.message.toolCalls = tools;
       this.appendToolBlock(turn.message, existing.toolCallId);
       this.scheduleTurnSave(turn, true);
@@ -1947,10 +2044,19 @@ export class AcpManager {
             userTurnText = `[Restored conversation history from earlier in this chat]\n${transcript}\n\n[Current user message]\n${params.promptText}`;
           }
 
-          const finalPrompt =
-            params.modelEntry.systemPrompt?.trim()
-              ? `[System instructions]\n${params.modelEntry.systemPrompt.trim()}\n\n[User message]\n${userTurnText}`
-              : userTurnText;
+          const workspaceGuidance =
+            !isSandbox && !session.workspaceGuidanceSent
+              ? `Important workspace rule: The only files the user can access, preview, open, or see embedded in chat are inside the workspace directory (${session.containerCwd}). If you create or save any file or image outside ${session.containerCwd} (for example in /tmp), move or copy it into ${session.containerCwd} first before linking or embedding it.`
+              : '';
+          session.workspaceGuidanceSent = true;
+
+          const combinedSystem = [params.modelEntry.systemPrompt?.trim() || '', workspaceGuidance]
+            .filter(Boolean)
+            .join('\n\n');
+
+          const finalPrompt = combinedSystem
+            ? `[System instructions]\n${combinedSystem}\n\n[User message]\n${userTurnText}`
+            : userTurnText;
 
           const res = await session.connection.agent.request(AGENT_METHODS.session_prompt, {
             sessionId: session.acpSessionId,
@@ -2012,17 +2118,21 @@ export class AcpManager {
           }
 
           const activeSession = this.sessions.get(params.conversationId);
+          const wasCancelled = Boolean(activeSession?.activeTurn?.cancelled);
           if (activeSession?.activeTurn?.saveTimer) {
             clearTimeout(activeSession.activeTurn.saveTimer);
             activeSession.activeTurn.saveTimer = null;
           }
           if (activeSession) {
             activeSession.activeTurn = null;
-            activeSession.state = { ...activeSession.state, status: 'error', error: errMsg };
+            activeSession.state = wasCancelled
+              ? { ...activeSession.state, status: 'ready', error: null }
+              : { ...activeSession.state, status: 'error', error: errMsg };
             this.emitState(activeSession);
           }
 
-          params.assistantMessage.error = errMsg;
+          params.assistantMessage.stopReason = wasCancelled ? 'cancelled' : undefined;
+          params.assistantMessage.error = wasCancelled ? undefined : errMsg;
           params.assistantMessage.isStreaming = false;
           saveMessage(params.assistantMessage);
 
@@ -2030,7 +2140,8 @@ export class AcpManager {
             type: 'turn_complete',
             conversationId: params.conversationId,
             messageId: params.assistantMessage.id,
-            error: errMsg,
+            stopReason: params.assistantMessage.stopReason,
+            error: params.assistantMessage.error,
           });
           return;
         }
@@ -2177,6 +2288,7 @@ export class AcpManager {
     if (conv?.containerName && isDockerAvailable()) {
       await this.removeContainerByName(conv.containerName);
     }
+    removeConversationSocketDir(conversationId);
   }
 
   async closeAll(): Promise<void> {

@@ -86,6 +86,7 @@ import { handleWorkspaceTerminalWs } from './workspace-terminal.js';
 import { recordExternalOrigin, setConversationOrigin } from './public-url.js';
 import { maybeGenerateConversationTitle } from './title-generator.js';
 import { closeAllSocketServers, handleGatewayExpress } from './secret-gateway.js';
+import { PromptQueueCoordinator, type QueuedPromptRequest } from './prompt-queue.js';
 import { scanConversationListeningPorts } from './port-scanner.js';
 import {
   getColoredRegistryIconSvg,
@@ -428,6 +429,8 @@ app.post('/api/conversations/:id/end', requireAuth, async (req: AuthedRequest, r
     res.status(404).json({ error: 'Conversation not found' });
     return;
   }
+  await promptQueue.stop(conv.id);
+  promptQueue.clearConversation(conv.id);
   await acpManager.endChatSession(conv.id, req.user!.id);
   const updated = getUserConversation(conv.id, req.user!.id);
   res.json({ conversation: updated });
@@ -440,6 +443,8 @@ app.delete('/api/conversations/:id', requireAuth, async (req: AuthedRequest, res
     res.status(404).json({ error: 'Conversation not found' });
     return;
   }
+  await promptQueue.stop(conv.id);
+  promptQueue.clearConversation(conv.id);
   await acpManager.destroyConversationContainer(conv.id);
   cancelApiTurn(conv.id);
   deleteUserConversation(conv.id, req.user!.id);
@@ -458,6 +463,8 @@ app.post('/api/conversations/:id/truncate', requireAuth, async (req: AuthedReque
     res.status(400).json({ error: 'createdAt is required' });
     return;
   }
+  await promptQueue.stop(conv.id);
+  promptQueue.clearConversation(conv.id);
   cancelApiTurn(conv.id);
   deleteUserMessagesFrom(conv.id, req.user!.id, createdAt);
   await acpManager.resetConversationSession(conv.id, req.user!.id);
@@ -1270,6 +1277,147 @@ server.on('upgrade', (req, socket, head) => {
   socket.destroy();
 });
 
+async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
+  const conv = getUserConversation(item.conversationId, item.userId);
+  if (!conv) return;
+
+  const modelEntry = getModelEntry(item.modelEntryId || conv.modelEntryId);
+  const provider = modelEntry ? getProvider(modelEntry.providerId) : null;
+  if (!modelEntry || !provider || !modelEntry.enabled || !provider.enabled) {
+    broadcast(conv.id, {
+      type: 'turn_complete',
+      conversationId: conv.id,
+      messageId: '',
+      error: 'Selected model is currently unavailable.',
+    });
+    return;
+  }
+
+  const permissionPolicy = item.permissionPolicy || conv.permissionPolicy || 'ask';
+  const thinkingLevel =
+    item.thinkingLevel !== undefined
+      ? item.thinkingLevel
+      : conv.thinkingLevel ?? modelEntry.defaultThinkingLevel ?? null;
+  const existingMessages = listUserMessages(conv.id, item.userId);
+  const shouldUpdateTitle = existingMessages.length === 0 || conv.title === 'New chat';
+  const autoTitle = shouldUpdateTitle
+    ? item.content.trim().replace(/\s+/g, ' ').slice(0, 52) || 'New chat'
+    : conv.title;
+
+  const updatedConv = updateConversation(conv.id, item.userId, {
+    title: autoTitle,
+    modelEntryId: modelEntry.id,
+    permissionPolicy,
+    thinkingLevel,
+  });
+  if (updatedConv) {
+    broadcast(conv.id, { type: 'conversation_updated', conversation: updatedConv });
+  }
+
+  const now = Date.now();
+  const userMsg: ChatMessage = {
+    id: `msg_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    conversationId: conv.id,
+    userId: item.userId,
+    role: 'user',
+    content: item.content,
+    modelEntryId: modelEntry.id,
+    modelDisplayName: modelEntry.displayName,
+    createdAt: now,
+  };
+  saveMessage(userMsg);
+  broadcast(conv.id, { type: 'message_created', message: userMsg });
+
+  const assistantMsg: ChatMessage = {
+    id: `msg_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
+    conversationId: conv.id,
+    userId: item.userId,
+    role: 'assistant',
+    content: '',
+    thought: '',
+    toolCalls: [],
+    plan: [],
+    permissions: [],
+    trace: [],
+    modelEntryId: modelEntry.id,
+    modelDisplayName: modelEntry.displayName,
+    isStreaming: true,
+    createdAt: now + 1,
+  };
+  saveMessage(assistantMsg);
+  broadcast(conv.id, { type: 'message_created', message: assistantMsg });
+
+  const triggerTitleGeneration = () => {
+    if (!shouldUpdateTitle || assistantMsg.error || !assistantMsg.content.trim()) return;
+    void maybeGenerateConversationTitle({
+      conversationId: conv.id,
+      userId: item.userId,
+      expectedProvisionalTitle: autoTitle,
+      chatProvider: provider,
+      chatModelEntry: modelEntry,
+      userText: item.content,
+      assistantText: assistantMsg.content,
+      broadcast,
+    });
+  };
+
+  if (provider.kind === 'acp') {
+    try {
+      await acpManager.runPrompt({
+        conversationId: conv.id,
+        userId: item.userId,
+        provider,
+        modelEntry,
+        permissionPolicy,
+        thinkingLevel,
+        promptText: item.content,
+        assistantMessage: assistantMsg,
+      });
+      triggerTitleGeneration();
+    } catch (err) {
+      assistantMsg.error = err instanceof Error ? err.message : String(err);
+      assistantMsg.isStreaming = false;
+      saveMessage(assistantMsg);
+      broadcast(conv.id, {
+        type: 'turn_complete',
+        conversationId: conv.id,
+        messageId: assistantMsg.id,
+        error: assistantMsg.error,
+      });
+    }
+  } else {
+    await runDirectApiTurn({
+      conversationId: conv.id,
+      userId: item.userId,
+      provider,
+      modelEntry,
+      thinkingLevel,
+      assistantMessage: assistantMsg,
+      broadcast,
+      userBroadcast: broadcastUser,
+    });
+    triggerTitleGeneration();
+  }
+}
+
+const promptQueue = new PromptQueueCoordinator({
+  runTurn: (item) => executePromptTurn(item),
+  cancelActiveTurn: async (conversationId, forceReset) => {
+    cancelApiTurn(conversationId);
+    await acpManager.cancelTurn(conversationId);
+    if (forceReset) {
+      await acpManager.closeActiveAcpProcess(conversationId);
+    }
+  },
+  onQueueUpdated: (conversationId, queue) => {
+    broadcast(conversationId, {
+      type: 'queue_updated',
+      conversationId,
+      queue,
+    });
+  },
+});
+
 wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' }, wsOrigin?: string | null) => {
   const clientState: WsClientState = {
     userId: user.id,
@@ -1314,6 +1462,13 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       if (liveMsg) {
         ws.send(JSON.stringify({ type: 'message_snapshot', message: liveMsg } satisfies WsServerMessage));
       }
+      ws.send(
+        JSON.stringify({
+          type: 'queue_updated',
+          conversationId: conv.id,
+          queue: promptQueue.getQueue(conv.id),
+        } satisfies WsServerMessage)
+      );
       return;
     }
 
@@ -1327,8 +1482,21 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
     if (msg.type === 'cancel_turn') {
       const conv = getUserConversation(msg.conversationId, clientState.userId);
       if (!conv) return;
-      await acpManager.cancelTurn(conv.id);
-      cancelApiTurn(conv.id);
+      await promptQueue.stop(conv.id);
+      return;
+    }
+
+    if (msg.type === 'cancel_queued_prompt') {
+      const conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) return;
+      promptQueue.cancelQueued(conv.id, msg.queueId);
+      return;
+    }
+
+    if (msg.type === 'run_queued_prompt') {
+      const conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) return;
+      await promptQueue.runQueuedNow(conv.id, msg.queueId, msg.deliveryMode || 'steer');
       return;
     }
 
@@ -1355,6 +1523,8 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
     if (msg.type === 'end_chat') {
       const conv = getUserConversation(msg.conversationId, clientState.userId);
       if (!conv) return;
+      await promptQueue.stop(conv.id);
+      promptQueue.clearConversation(conv.id);
       await acpManager.endChatSession(conv.id, clientState.userId);
       return;
     }
@@ -1386,108 +1556,18 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
         return;
       }
 
-      const permissionPolicy = msg.permissionPolicy || conv.permissionPolicy || 'ask';
-      const thinkingLevel =
-        msg.thinkingLevel ?? conv.thinkingLevel ?? modelEntry.defaultThinkingLevel ?? null;
-      const existingMessages = listUserMessages(conv.id, clientState.userId);
-      const shouldUpdateTitle = existingMessages.length === 0 || conv.title === 'New chat';
-      const autoTitle = shouldUpdateTitle
-        ? msg.content.trim().replace(/\s+/g, ' ').slice(0, 52) || 'New chat'
-        : conv.title;
-
-      const updatedConv = updateConversation(conv.id, clientState.userId, {
-        title: autoTitle,
-        modelEntryId: modelEntry.id,
-        permissionPolicy,
-        thinkingLevel,
-      });
-      if (updatedConv) {
-        broadcast(conv.id, { type: 'conversation_updated', conversation: updatedConv });
-      }
-
-      const now = Date.now();
-      const userMsg: ChatMessage = {
-        id: `msg_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
-        conversationId: conv.id,
-        userId: clientState.userId,
-        role: 'user',
-        content: msg.content,
-        modelEntryId: modelEntry.id,
-        modelDisplayName: modelEntry.displayName,
-        createdAt: now,
-      };
-      saveMessage(userMsg);
-      broadcast(conv.id, { type: 'message_created', message: userMsg });
-
-      const assistantMsg: ChatMessage = {
-        id: `msg_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
-        conversationId: conv.id,
-        userId: clientState.userId,
-        role: 'assistant',
-        content: '',
-        thought: '',
-        toolCalls: [],
-        plan: [],
-        permissions: [],
-        trace: [],
-        modelEntryId: modelEntry.id,
-        modelDisplayName: modelEntry.displayName,
-        isStreaming: true,
-        createdAt: now + 1,
-      };
-      saveMessage(assistantMsg);
-      broadcast(conv.id, { type: 'message_created', message: assistantMsg });
-
-      const triggerTitleGeneration = () => {
-        if (!shouldUpdateTitle || assistantMsg.error || !assistantMsg.content.trim()) return;
-        void maybeGenerateConversationTitle({
-          conversationId: conv!.id,
-          userId: clientState.userId,
-          expectedProvisionalTitle: autoTitle,
-          chatProvider: provider,
-          chatModelEntry: modelEntry,
-          userText: msg.content,
-          assistantText: assistantMsg.content,
-          broadcast,
-        });
-      };
-
-      if (provider.kind === 'acp') {
-        acpManager
-          .runPrompt({
-            conversationId: conv.id,
-            userId: clientState.userId,
-            provider,
-            modelEntry,
-            permissionPolicy,
-            thinkingLevel,
-            promptText: msg.content,
-            assistantMessage: assistantMsg,
-          })
-          .then(triggerTitleGeneration)
-          .catch((err) => {
-            assistantMsg.error = err instanceof Error ? err.message : String(err);
-            assistantMsg.isStreaming = false;
-            saveMessage(assistantMsg);
-            broadcast(conv.id, {
-              type: 'turn_complete',
-              conversationId: conv.id,
-              messageId: assistantMsg.id,
-              error: assistantMsg.error,
-            });
-          });
-      } else {
-        runDirectApiTurn({
+      await promptQueue.submit(
+        {
           conversationId: conv.id,
           userId: clientState.userId,
-          provider,
-          modelEntry,
-          thinkingLevel,
-          assistantMessage: assistantMsg,
-          broadcast,
-          userBroadcast: broadcastUser,
-        }).then(triggerTitleGeneration);
-      }
+          content: msg.content,
+          modelEntryId: modelEntry.id,
+          permissionPolicy: msg.permissionPolicy || conv.permissionPolicy || 'ask',
+          thinkingLevel:
+            msg.thinkingLevel ?? conv.thinkingLevel ?? modelEntry.defaultThinkingLevel ?? null,
+        },
+        msg.deliveryMode === 'queue' ? 'queue' : 'steer'
+      );
     }
   });
 

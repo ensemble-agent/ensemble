@@ -297,8 +297,20 @@ export async function closeConversationSocketServer(conversationId: string): Pro
   await new Promise<void>((resolveClose) => {
     existing.server.close(() => resolveClose());
   });
+  // Only unlink the socket file itself; deleting the parent directory breaks
+  // bind-mounts on live/reused containers because their /run/ensemble-ipc points
+  // at the original host directory inode.
   try {
-    rmSync(existing.sockDir, { recursive: true, force: true });
+    rmSync(existing.sockPath, { force: true });
+  } catch {
+    // ignore
+  }
+}
+
+export function removeConversationSocketDir(conversationId: string): void {
+  const sockDir = getConversationSocketDir(conversationId);
+  try {
+    rmSync(sockDir, { recursive: true, force: true });
   } catch {
     // ignore
   }

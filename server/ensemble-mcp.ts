@@ -17,7 +17,7 @@ import {
 } from './db.js';
 import { scanConversationListeningPorts } from './port-scanner.js';
 import { resolvePublicBaseUrl } from './public-url.js';
-import { readWorkspaceFileContent } from './workspace-files.js';
+import { readWorkspaceFileContent, writeWorkspaceTextFile } from './workspace-files.js';
 
 export function inferArtifactTypeAndLanguage(
   relPath: string,
@@ -147,21 +147,45 @@ const MCP_TOOLS = [
   },
 ];
 
+const ARTIFACT_EXT_BY_TYPE: Record<string, string> = {
+  html: '.html',
+  react: '.tsx',
+  svg: '.svg',
+  mermaid: '.mmd',
+  markdown: '.md',
+  csv: '.csv',
+  code: '.txt',
+};
+
+function deriveArtifactRelPath(title: string, requestedType?: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'artifact';
+  const ext = (requestedType && ARTIFACT_EXT_BY_TYPE[requestedType]) || '.md';
+  return slug.endsWith(ext) ? slug : `${slug}${ext}`;
+}
+
 const ARTIFACT_MCP_TOOLS = [
   {
     name: 'present_artifact',
     description:
-      'Display an existing file from /workspace to the user inside a side-by-side interactive Artifact viewer (similar to Claude Artifacts) supporting HTML, React (JSX/TSX), SVG, Mermaid diagrams, Markdown, CSV tables, and formatted code. IMPORTANT: Always write or update the file in /workspace BEFORE calling this tool; do not pass raw code content directly.',
+      'Display an interactive Artifact directly beside the chat for the user (supporting HTML apps, React JSX/TSX, SVG, Mermaid diagrams, Markdown reports, CSV tables, and formatted code) so they see and interact with it immediately without opening the Workspace tab. Either pass the path to an existing /workspace file, or pass content directly (with optional path) to write and present it in one step.',
     inputSchema: {
       type: 'object',
       properties: {
         path: {
           type: 'string',
-          description: 'Path to the existing file inside /workspace (e.g. "/workspace/dashboard.html" or "chart.svg").',
+          description: 'Path inside /workspace (e.g. "/workspace/dashboard.html" or "chart.svg"). Optional when content is provided.',
         },
         title: {
           type: 'string',
           description: 'Clear, short title displayed on the Artifact card and panel header.',
+        },
+        content: {
+          type: 'string',
+          description: 'Optional full file content. When provided, Ensemble saves it to /workspace/<path> and immediately displays it in the Artifact viewer.',
         },
         type: {
           type: 'string',
@@ -173,7 +197,7 @@ const ARTIFACT_MCP_TOOLS = [
           description: 'Optional existing artifactId when updating an earlier artifact version.',
         },
       },
-      required: ['path', 'title'],
+      required: ['title'],
       additionalProperties: false,
     },
   },
@@ -493,13 +517,24 @@ export async function handleEnsembleMcpHttp(
         if (!settings.artifactsEnabled) {
           throw new Error('Artifacts are currently disabled by an administrator.');
         }
-        const rawPath = typeof args.path === 'string' ? args.path.trim() : '';
+        const rawContent = typeof args.content === 'string' ? args.content : undefined;
+        let rawPath = typeof args.path === 'string' ? args.path.trim() : '';
         const title = typeof args.title === 'string' ? args.title.trim() : '';
-        if (!rawPath) {
-          throw new Error('path is required (must point to an existing file in /workspace).');
-        }
         if (!title) {
           throw new Error('title is required.');
+        }
+        if (!rawPath && rawContent === undefined) {
+          throw new Error('path is required (or pass content to write and display a new workspace artifact).');
+        }
+        const requestedType = typeof args.type === 'string' ? args.type : undefined;
+        if (!rawPath && rawContent !== undefined) {
+          rawPath = deriveArtifactRelPath(title, requestedType);
+        }
+        if (rawContent !== undefined) {
+          if (Buffer.byteLength(rawContent, 'utf8') > 2 * 1024 * 1024) {
+            throw new Error('Artifact content exceeds 2 MB artifact preview limit.');
+          }
+          writeWorkspaceTextFile(scoped.userId, conv.id, rawPath, rawContent);
         }
         const file = readWorkspaceFileContent(scoped.userId, conv.id, rawPath);
         if (file.tooLarge) {
@@ -512,7 +547,7 @@ export async function handleEnsembleMcpHttp(
         }
         const { type, language } = inferArtifactTypeAndLanguage(
           file.path,
-          typeof args.type === 'string' ? args.type : undefined
+          requestedType
         );
         const containerFilePath = `/workspace/${file.path}`;
         let saved = upsertConversationArtifact({

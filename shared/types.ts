@@ -253,6 +253,16 @@ export interface PlanEntryItem {
   status: 'pending' | 'in_progress' | 'completed';
 }
 
+export interface ToolCallContentPart {
+  type: 'text' | 'diff' | 'terminal' | 'image';
+  text?: string;
+  path?: string;
+  oldText?: string | null;
+  newText?: string;
+  terminalId?: string;
+  mimeType?: string;
+}
+
 export interface ToolCallItem {
   toolCallId: string;
   title: string;
@@ -261,7 +271,18 @@ export interface ToolCallItem {
   status: 'pending' | 'in_progress' | 'completed' | 'failed';
   rawInput?: unknown;
   rawOutput?: unknown;
+  content?: ToolCallContentPart[];
   locations?: Array<{ path: string; line?: number | null }>;
+}
+
+export interface QueuedPromptItem {
+  id: string;
+  conversationId: string;
+  content: string;
+  modelEntryId: string;
+  permissionPolicy?: PermissionPolicy;
+  thinkingLevel?: ThinkingLevel | null;
+  createdAt: number;
 }
 
 export interface PermissionOptionItem {
@@ -404,8 +425,11 @@ export type WsClientMessage =
       modelEntryId: string;
       permissionPolicy?: PermissionPolicy;
       thinkingLevel?: ThinkingLevel;
+      deliveryMode?: 'steer' | 'queue';
     }
   | { type: 'cancel_turn'; conversationId: string }
+  | { type: 'cancel_queued_prompt'; conversationId: string; queueId: string }
+  | { type: 'run_queued_prompt'; conversationId: string; queueId: string; deliveryMode?: 'steer' | 'run' }
   | {
       type: 'resolve_permission';
       conversationId: string;
@@ -469,6 +493,7 @@ export type WsServerMessage =
     }
   | { type: 'conversation_updated'; conversation: Conversation }
   | { type: 'conversation_running'; conversationId: string; running: boolean }
+  | { type: 'queue_updated'; conversationId: string; queue: QueuedPromptItem[] }
   | { type: 'message_snapshot'; message: ChatMessage }
   | { type: 'forwards_updated'; conversationId: string; forwards: PortForward[] }
   | {

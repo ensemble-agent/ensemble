@@ -22,6 +22,14 @@ function appendBlock(message: ChatMessage, type: 'thought' | 'text', delta: stri
   message.blocks = blocks;
 }
 
+const WORKSPACE_VISIBILITY_GUIDANCE =
+  'Note: The only files the user can access, open, or see embedded in chat are inside the workspace directory (/workspace). If you create or save any file or image outside /workspace (such as /tmp), move or copy it into /workspace before referencing or embedding it.';
+
+function buildApiSystemPrompt(modelSystemPrompt?: string | null): string {
+  const custom = modelSystemPrompt?.trim();
+  return custom ? `${WORKSPACE_VISIBILITY_GUIDANCE}\n\n${custom}` : WORKSPACE_VISIBILITY_GUIDANCE;
+}
+
 type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
 type UserBroadcastFn = (userId: string, msg: WsServerMessage) => void;
 
@@ -149,7 +157,7 @@ export async function runDirectApiTurn(params: {
             model: modelEntry.rawModelId,
             max_tokens: thinkingBudget ? Math.max(4096, thinkingBudget + 4096) : 4096,
             stream: true,
-            system: modelEntry.systemPrompt || undefined,
+            system: buildApiSystemPrompt(modelEntry.systemPrompt),
             temperature: thinkingBudget ? undefined : (modelEntry.temperature ?? undefined),
             thinking: thinkingBudget ? { type: 'enabled', budget_tokens: thinkingBudget } : undefined,
             messages: history.map((m) => ({ role: m.role, content: m.content })),
@@ -194,7 +202,7 @@ export async function runDirectApiTurn(params: {
         if (isOpenCodeEndpoint) headers['x-opencode-session'] = conversationId;
 
         const apiMessages = [
-          ...(modelEntry.systemPrompt ? [{ role: 'system', content: modelEntry.systemPrompt }] : []),
+          { role: 'system', content: buildApiSystemPrompt(modelEntry.systemPrompt) },
           ...history.map((m) => ({ role: m.role, content: m.content })),
         ];
 

@@ -4,10 +4,12 @@ import {
   ArrowUp,
   Check,
   Copy,
+  CornerDownRight,
   ExternalLink,
   FileSearch,
   Globe,
   ListChecks,
+  ListPlus,
   Moon,
   Network,
   PanelLeft,
@@ -30,6 +32,7 @@ import type {
   MessageBlock,
   PermissionPolicy,
   PortForward,
+  QueuedPromptItem,
   SessionRuntimeState,
   ThinkingLevel,
   UserModelOption,
@@ -169,6 +172,9 @@ export function App() {
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('ask');
 
   const [input, setInput] = useState('');
+  const [queuedPrompts, setQueuedPrompts] = useState<QueuedPromptItem[]>([]);
+  const [ctrlPressed, setCtrlPressed] = useState(false);
+  const lastInputPointerTypeRef = useRef<'mouse' | 'touch' | 'pen' | 'keyboard'>('keyboard');
   const swipeStartRef = useRef<{ x: number; y: number; ignored: boolean } | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -193,6 +199,21 @@ export function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  useEffect(() => {
+    const syncModifier = (e: KeyboardEvent) => {
+      setCtrlPressed(Boolean(e.ctrlKey));
+    };
+    const clearModifier = () => setCtrlPressed(false);
+    window.addEventListener('keydown', syncModifier);
+    window.addEventListener('keyup', syncModifier);
+    window.addEventListener('blur', clearModifier);
+    return () => {
+      window.removeEventListener('keydown', syncModifier);
+      window.removeEventListener('keyup', syncModifier);
+      window.removeEventListener('blur', clearModifier);
+    };
+  }, []);
 
   const sendWs = useCallback((payload: WsClientMessage) => {
     const ws = wsRef.current;
@@ -267,6 +288,7 @@ export function App() {
       if (switching) {
         setMessages([]);
         setRuntimeState(null);
+        setQueuedPrompts([]);
       }
       setContainerProgress(null);
       setPortNotification(null);
@@ -426,6 +448,13 @@ export function App() {
         if (msg.type === 'forwards_updated') {
           if (msg.conversationId === activeIdRef.current) {
             syncForwardsWithNotification(msg.forwards, true);
+          }
+          return;
+        }
+
+        if (msg.type === 'queue_updated') {
+          if (msg.conversationId === activeIdRef.current) {
+            setQueuedPrompts(msg.queue);
           }
           return;
         }
@@ -779,9 +808,9 @@ export function App() {
     }
   };
 
-  const sendPrompt = (text: string) => {
+  const sendPrompt = (text: string, deliveryMode: 'steer' | 'queue' = 'steer') => {
     const trimmed = text.trim();
-    if (!trimmed || !activeId || isStreaming) return;
+    if (!trimmed || !activeId) return;
     setInput('');
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
 
@@ -792,7 +821,31 @@ export function App() {
       modelEntryId: selectedModelId,
       permissionPolicy,
       thinkingLevel: thinkingLevel ?? undefined,
+      deliveryMode,
     });
+  };
+
+  const isOnscreenKeyboardInput = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
+    const native = e.nativeEvent;
+    if (native.isComposing || native.keyCode === 229 || e.key === 'Process') {
+      return true;
+    }
+    const hasFineHoverPointer =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(any-pointer: fine)').matches) &&
+      Boolean(window.matchMedia?.('(any-hover: hover)').matches);
+    if (!hasFineHoverPointer) {
+      return true;
+    }
+    if (
+      lastInputPointerTypeRef.current === 'touch' &&
+      typeof window !== 'undefined' &&
+      window.visualViewport &&
+      window.innerHeight - window.visualViewport.height > 120
+    ) {
+      return true;
+    }
+    return false;
   };
 
   const handleRegenerate = async (assistantMessage: ChatMessage) => {
@@ -881,23 +934,133 @@ export function App() {
         )}
       </AnimatePresence>
 
+      <AnimatePresence initial={false}>
+        {queuedPrompts.length > 0 && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+            className="mb-2 overflow-hidden"
+          >
+            <div className="rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/80 px-3 py-2 shadow-sm backdrop-blur">
+              <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <ListPlus className="h-3.5 w-3.5 text-emerald-500" />
+                  <span>Queued prompts ({queuedPrompts.length})</span>
+                </span>
+                <span className="text-[10.5px] text-[var(--cgpt-text-muted)]">
+                  Runs automatically next
+                </span>
+              </div>
+              <div className="max-h-32 space-y-1 overflow-y-auto">
+                {queuedPrompts.map((item, idx) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--cgpt-border)]/70 bg-[var(--cgpt-bg)]/70 px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="shrink-0 font-mono text-[10.5px] text-[var(--cgpt-text-muted)]">
+                        #{idx + 1}
+                      </span>
+                      <span className="truncate text-[var(--cgpt-text)]">{item.content}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          activeId &&
+                          sendWs({
+                            type: 'run_queued_prompt',
+                            conversationId: activeId,
+                            queueId: item.id,
+                            deliveryMode: 'steer',
+                          })
+                        }
+                        title={isStreaming ? 'Interrupt & steer now' : 'Run now'}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--cgpt-border)] px-2 py-0.5 text-[11px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                      >
+                        <CornerDownRight className="h-3 w-3" />
+                        <span>Steer</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          activeId &&
+                          sendWs({
+                            type: 'cancel_queued_prompt',
+                            conversationId: activeId,
+                            queueId: item.id,
+                          })
+                        }
+                        aria-label="Remove queued prompt"
+                        title="Remove from queue"
+                        className="rounded-lg p-1 text-[var(--cgpt-text-muted)] transition hover:bg-rose-500/10 hover:text-rose-400"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <div className="rounded-[28px] border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-3.5 pb-2.5 pt-2 shadow-sm transition focus-within:border-black/20 dark:focus-within:border-white/20">
         <textarea
           ref={textareaRef}
           value={input}
           rows={1}
+          enterKeyHint={
+            typeof window !== 'undefined' &&
+            window.matchMedia?.('(any-pointer: fine)').matches &&
+            window.matchMedia?.('(any-hover: hover)').matches
+              ? 'send'
+              : 'enter'
+          }
+          onPointerDown={(e) => {
+            lastInputPointerTypeRef.current =
+              e.pointerType === 'touch' || e.pointerType === 'pen' || e.pointerType === 'mouse'
+                ? e.pointerType
+                : 'keyboard';
+          }}
           onChange={(e) => {
             setInput(e.target.value);
             e.target.style.height = 'auto';
             e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+            if (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Alt' && e.key !== 'Meta') {
+              if (!e.nativeEvent.isComposing && e.nativeEvent.code && lastInputPointerTypeRef.current !== 'touch') {
+                lastInputPointerTypeRef.current = 'keyboard';
+              }
+            }
+            if (e.key === 'Enter') {
+              if (e.shiftKey || e.altKey) {
+                return;
+              }
+              if (e.ctrlKey || e.metaKey) {
+                if (isOnscreenKeyboardInput(e)) return;
+                e.preventDefault();
+                sendPrompt(input, e.ctrlKey && isStreaming ? 'queue' : 'steer');
+                return;
+              }
+              if (isOnscreenKeyboardInput(e)) {
+                return;
+              }
               e.preventDefault();
-              sendPrompt(input);
+              sendPrompt(input, 'steer');
             }
           }}
-          placeholder="Ask anything"
+          placeholder={
+            isStreaming
+              ? ctrlPressed
+                ? 'Type to queue next message (Ctrl+Enter)...'
+                : 'Steer active response (Enter) · Hold Ctrl to queue'
+              : 'Ask anything'
+          }
           className="max-h-[192px] w-full resize-none bg-transparent px-1.5 py-2 text-[15.5px] leading-relaxed text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
         />
 
@@ -969,28 +1132,67 @@ export function App() {
             )}
           </div>
 
-          {isStreaming ? (
-            <motion.button
-              type="button"
-              whileTap={{ scale: 0.92 }}
-              onClick={() => activeId && sendWs({ type: 'cancel_turn', conversationId: activeId })}
-              aria-label="Stop generating"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85"
-            >
-              <Square className="h-3.5 w-3.5 fill-current" />
-            </motion.button>
-          ) : (
-            <motion.button
-              type="button"
-              whileTap={{ scale: 0.92 }}
-              disabled={!input.trim()}
-              onClick={() => sendPrompt(input)}
-              aria-label="Send message"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
-            >
-              <ArrowUp className="h-4.5 w-4.5 stroke-[2.25]" />
-            </motion.button>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <AnimatePresence initial={false} mode="popLayout">
+              {isStreaming && input.trim().length > 0 && (
+                <motion.button
+                  key={ctrlPressed ? 'queue-btn' : 'steer-btn'}
+                  type="button"
+                  initial={{ opacity: 0, scale: 0.9, width: 0 }}
+                  animate={{ opacity: 1, scale: 1, width: 'auto' }}
+                  exit={{ opacity: 0, scale: 0.9, width: 0 }}
+                  whileTap={{ scale: 0.94 }}
+                  transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                  onClick={(e) => sendPrompt(input, e.ctrlKey || ctrlPressed ? 'queue' : 'steer')}
+                  title={
+                    ctrlPressed
+                      ? 'Queue to run after current response (Ctrl+Enter)'
+                      : 'Steer active response immediately (Enter) — Hold Ctrl to Queue'
+                  }
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 overflow-hidden rounded-full px-3 text-xs font-semibold transition ${
+                    ctrlPressed
+                      ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                      : 'border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
+                  }`}
+                >
+                  {ctrlPressed ? (
+                    <>
+                      <ListPlus className="h-3.5 w-3.5 shrink-0" />
+                      <span>Queue</span>
+                    </>
+                  ) : (
+                    <>
+                      <CornerDownRight className="h-3.5 w-3.5 shrink-0" />
+                      <span>Steer</span>
+                    </>
+                  )}
+                </motion.button>
+              )}
+            </AnimatePresence>
+
+            {isStreaming ? (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.92 }}
+                onClick={() => activeId && sendWs({ type: 'cancel_turn', conversationId: activeId })}
+                aria-label="Stop generating"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+              </motion.button>
+            ) : (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.92 }}
+                disabled={!input.trim()}
+                onClick={(e) => sendPrompt(input, e.ctrlKey || ctrlPressed ? 'queue' : 'steer')}
+                aria-label="Send message"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
+              >
+                <ArrowUp className="h-4.5 w-4.5 stroke-[2.25]" />
+              </motion.button>
+            )}
+          </div>
         </div>
       </div>
     </div>

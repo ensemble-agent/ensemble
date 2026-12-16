@@ -1,7 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -1348,6 +1348,28 @@ test('workspace-files enforces sandboxed paths, upload limits, edit/read/delete,
     assert.equal(parsed2.artifact.version, 2);
     assert.equal(listConversationArtifacts(convId, user.id).length, 1);
 
+    // Direct content presentation writes to /workspace and focuses Artifact without pre-creating file
+    const presentDirect = await callMcp({
+      jsonrpc: '2.0',
+      id: 21,
+      method: 'tools/call',
+      params: {
+        name: 'present_artifact',
+        arguments: {
+          title: 'Direct Card',
+          type: 'html',
+          content: '<section>Direct Artifact Content</section>',
+        },
+      },
+    });
+    assert.ok(!presentDirect.payload.result.isError);
+    const parsedDirect = JSON.parse(presentDirect.payload.result.content[0].text);
+    assert.equal(parsedDirect.artifact.type, 'html');
+    assert.equal(parsedDirect.artifact.filePath, '/workspace/direct-card.html');
+    const savedDirectFile = readWorkspaceFileContent(user.id, convId, 'direct-card.html');
+    assert.match(savedDirectFile.content, /Direct Artifact Content/);
+    assert.equal(listConversationArtifacts(convId, user.id).length, 2);
+
     // Admin toggle disables present_artifact
     updateSiteSettings({ artifactsEnabled: false });
     const disabledRes = await callMcp({
@@ -1362,6 +1384,7 @@ test('workspace-files enforces sandboxed paths, upload limits, edit/read/delete,
     assert.equal(disabledRes.payload.result.isError, true);
 
     // Delete file and folder cleanly
+    deleteWorkspaceEntry(user.id, convId, 'direct-card.html');
     deleteWorkspaceEntry(user.id, convId, 'charts/data.csv');
     deleteWorkspaceEntry(user.id, convId, 'charts');
     assert.equal(listWorkspaceDirectory(user.id, convId, '').entries.length, 0);
@@ -1674,5 +1697,259 @@ test('OpenCode auth normalization, OPENCODE_API_KEY isolation, and OpenCode Go g
     }
   } finally {
     deleteProviderAccount(acc.id);
+  }
+});
+
+test('closeConversationSocketServer preserves socket directory inode across restarts', async () => {
+  const gwMod = await import('../dist/server/secret-gateway.js');
+  const convId = `conv_sock_inode_${Date.now()}`;
+  const sockDir1 = await gwMod.ensureConversationSocketServer(convId, 'u_sock', (_req, res) => {
+    res.end('ok');
+  });
+  const firstInode = statSync(sockDir1).ino;
+  assert.equal(existsSync(join(sockDir1, 'gateway.sock')), true);
+
+  await gwMod.closeConversationSocketServer(convId);
+  assert.equal(existsSync(join(sockDir1, 'gateway.sock')), false);
+  // Host directory must stay intact so existing Docker container /run/ensemble-ipc bind mounts keep working
+  assert.equal(existsSync(sockDir1), true);
+  assert.equal(statSync(sockDir1).ino, firstInode);
+
+  const sockDir2 = await gwMod.ensureConversationSocketServer(convId, 'u_sock', (_req, res) => {
+    res.end('ok');
+  });
+  assert.equal(sockDir2, sockDir1);
+  assert.equal(statSync(sockDir2).ino, firstInode);
+  assert.equal(existsSync(join(sockDir2, 'gateway.sock')), true);
+
+  await gwMod.closeConversationSocketServer(convId);
+  gwMod.removeConversationSocketDir(convId);
+  assert.equal(existsSync(sockDir1), false);
+});
+
+test('PromptQueueCoordinator handles FIFO queuing, default steering, and explicit Stop', async () => {
+  const { PromptQueueCoordinator } = await import('../dist/server/prompt-queue.js');
+  const convId = `conv_q_${Date.now()}`;
+  const executed = [];
+  const cancellations = [];
+  const queueSnapshots = [];
+  let releaseCurrent = null;
+
+  const coord = new PromptQueueCoordinator({
+    steerTimeoutMs: 250,
+    runTurn: async (item) => {
+      executed.push({ phase: 'start', content: item.content });
+      await new Promise((resolve) => {
+        releaseCurrent = resolve;
+      });
+      executed.push({ phase: 'end', content: item.content });
+    },
+    cancelActiveTurn: async (cId, forceReset) => {
+      cancellations.push({ cId, forceReset });
+      if (releaseCurrent) {
+        const done = releaseCurrent;
+        releaseCurrent = null;
+        done();
+      }
+    },
+    onQueueUpdated: (_cId, queue) => {
+      queueSnapshots.push(queue.map((q) => q.content));
+    },
+  });
+
+  // Start Turn A, then Queue B, then Steer C -> C interrupts A and runs before queued B
+  const r1 = await coord.submit(
+    { conversationId: convId, userId: 'u1', content: 'Turn A', modelEntryId: 'm1' },
+    'steer'
+  );
+  assert.equal(r1.action, 'started');
+
+  const r2 = await coord.submit(
+    { conversationId: convId, userId: 'u1', content: 'Queued B', modelEntryId: 'm1' },
+    'queue'
+  );
+  assert.equal(r2.action, 'queued');
+  assert.deepEqual(coord.getQueue(convId).map((q) => q.content), ['Queued B']);
+
+  const r3 = await coord.submit(
+    { conversationId: convId, userId: 'u1', content: 'Steer C', modelEntryId: 'm1' },
+    'steer'
+  );
+  assert.equal(r3.action, 'steered');
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(cancellations.length, 1);
+  // Turn A finished, Steer C is now active, Queued B waits cleanly
+  assert.deepEqual(
+    executed.map((e) => `${e.phase}:${e.content}`),
+    ['start:Turn A', 'end:Turn A', 'start:Steer C']
+  );
+
+  // Finish Steer C normally -> Queued B starts automatically
+  releaseCurrent();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(
+    executed.map((e) => `${e.phase}:${e.content}`),
+    ['start:Turn A', 'end:Turn A', 'start:Steer C', 'end:Steer C', 'start:Queued B']
+  );
+
+  // Queue D while B is active, then Stop -> B stops and Queued D stays paused until steered manually
+  const r4 = await coord.submit(
+    { conversationId: convId, userId: 'u1', content: 'Queued D', modelEntryId: 'm1' },
+    'queue'
+  );
+  assert.equal(r4.action, 'queued');
+  await coord.stop(convId);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(coord.isRunning(convId), false);
+  assert.deepEqual(coord.getQueue(convId).map((q) => q.content), ['Queued D']);
+
+  await coord.runQueuedNow(convId, r4.item.id, 'steer');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(coord.isRunning(convId), true);
+  releaseCurrent();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(queueSnapshots.length >= 3);
+});
+
+test('AcpManager preserves tool_call_update content text and diffs alongside rawOutput', async () => {
+  const user = createUser({
+    username: `tcc_${Date.now()}`,
+    email: `tcc_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const convId = `conv_tcc_${Date.now()}`;
+  createConversation({ id: convId, userId: user.id, title: 'Tool Content Test' });
+
+  const scriptDir = mkdtempSync(join(tmpdir(), 'ensemble-mock-toolcontent-'));
+  const agentScript = join(scriptDir, 'agent.mjs');
+  writeFileSync(
+    agentScript,
+    `
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    return send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  }
+  if (msg.method === 'session/new') {
+    return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_tcc_1' } });
+  }
+  if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess_tcc_1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc_ls_1',
+          title: 'List workspace files',
+          name: 'exec_command',
+          kind: 'read',
+          status: 'in_progress',
+          rawInput: { cmd: 'ls -1' }
+        }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess_tcc_1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc_ls_1',
+          status: 'completed',
+          rawOutput: { exit_code: 0 },
+          content: [
+            { type: 'content', content: { type: 'text', text: 'hello_world.py\\nindex.html\\n' } },
+            { type: 'diff', path: '/workspace/hello_world.py', oldText: 'x = 1', newText: 'x = 2' }
+          ],
+          locations: [{ path: '/workspace/hello_world.py', line: 1 }]
+        }
+      }
+    });
+    return send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+    'utf8'
+  );
+
+  const provId = `prov_tcc_${Date.now()}`;
+  const modelId = `model_tcc_${Date.now()}`;
+  const provider = upsertProvider({
+    id: provId,
+    name: 'Mock Tool Content Provider',
+    kind: 'acp',
+    command: process.execPath,
+    args: [agentScript],
+    enabled: true,
+  });
+  const modelEntry = upsertModelEntry({
+    id: modelId,
+    providerId: provId,
+    rawModelId: 'mock-tool',
+    displayName: 'Mock Tool Model',
+    icon: 'acp',
+    enabled: true,
+  });
+
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+  const events = [];
+  const manager = new AcpManager((cId, msg) => events.push({ cId, msg }));
+
+  try {
+    const assistantMsg = {
+      id: `msg_tcc_a_${Date.now()}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      modelEntryId: modelId,
+      modelDisplayName: 'Mock Tool Model',
+      isStreaming: true,
+      createdAt: Date.now(),
+    };
+    saveMessage(assistantMsg);
+
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider,
+      modelEntry,
+      permissionPolicy: 'auto-all',
+      promptText: 'List files',
+      assistantMessage: assistantMsg,
+    });
+
+    const saved = listUserMessages(convId, user.id).find((m) => m.id === assistantMsg.id);
+    assert.ok(saved);
+    assert.equal(saved.toolCalls?.length, 1);
+    const tc = saved.toolCalls[0];
+    assert.deepEqual(tc.rawOutput, { exit_code: 0 });
+    assert.equal(tc.locations?.[0]?.path, '/workspace/hello_world.py');
+    assert.equal(tc.content?.length, 2);
+    assert.equal(tc.content[0].type, 'text');
+    assert.match(tc.content[0].text, /hello_world\.py/);
+    assert.equal(tc.content[1].type, 'diff');
+    assert.equal(tc.content[1].newText, 'x = 2');
+  } finally {
+    await manager.closeActiveAcpProcess(convId);
+    if (prevDisableDocker === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    deleteModelEntry(modelId);
+    deleteProvider(provId);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    rmSync(scriptDir, { recursive: true, force: true });
   }
 });
