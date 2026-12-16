@@ -18,6 +18,7 @@ const {
   deleteProvider,
   deleteProviderAccount,
   deleteUserConversation,
+  deleteUserMessagesFrom,
   getModelEntry,
   getPortForwardById,
   getProvider,
@@ -1106,6 +1107,73 @@ test('AcpManager restores prior conversation history when resuming an ended chat
     assert.ok(sentMessages.some((m) => m.role === 'user' && m.content.includes('secret code is 42')));
     assert.ok(sentMessages.some((m) => m.role === 'assistant' && m.content.includes('remember 42')));
     assert.ok(sentMessages.some((m) => m.role === 'user' && m.content === 'What was my secret code?'));
+
+    // Now test Regenerate / Truncate: add another turn, then truncate back to t1 & reset session
+    saveMessage(assistantMsg);
+    const t2 = Date.now() + 100;
+    saveMessage({
+      id: `msg_u_extra_${t2}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'user',
+      content: 'Extra wrong branch turn to discard',
+      createdAt: t2,
+    });
+    saveMessage({
+      id: `msg_a_extra_${t2}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: 'Wrong branch reply that must be cleared',
+      createdAt: t2 + 1,
+    });
+
+    // Truncate back to t1 (removing t1 and t2), reset ACP session, then regenerate t1
+    deleteUserMessagesFrom(convId, user.id, t1);
+    await manager.resetConversationSession(convId, user.id);
+    assert.equal(getUserConversation(convId, user.id)?.acpSessionId, null);
+
+    const tRegen = Date.now() + 200;
+    saveMessage({
+      id: `msg_u_regen_${tRegen}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'user',
+      content: 'Regenerated prompt without stale branch',
+      createdAt: tRegen,
+    });
+    const regenAssistantMsg = {
+      id: `msg_a_regen_${tRegen}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      permissions: [],
+      trace: [],
+      blocks: [],
+      isStreaming: true,
+      createdAt: tRegen + 1,
+    };
+
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider: ensembleProv,
+      modelEntry: model,
+      permissionPolicy: 'auto-all',
+      promptText: 'Regenerated prompt without stale branch',
+      assistantMessage: regenAssistantMsg,
+    });
+
+    assert.equal(seenBodies.length, 2);
+    const regenMessages = seenBodies[1].messages;
+    assert.ok(regenMessages.some((m) => m.role === 'user' && m.content.includes('secret code is 42')));
+    assert.ok(!regenMessages.some((m) => m.content.includes('Extra wrong branch turn')));
+    assert.ok(!regenMessages.some((m) => m.content.includes('Wrong branch reply')));
+    assert.ok(regenMessages.some((m) => m.role === 'user' && m.content === 'Regenerated prompt without stale branch'));
   } finally {
     await manager.closeAll();
     if (prevPort === undefined) delete process.env.PORT;

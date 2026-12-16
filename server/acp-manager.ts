@@ -1878,6 +1878,18 @@ export class AcpManager {
     destroyChild(session.child);
   }
 
+  /**
+   * Resets the live ACP harness session and clears the persisted acpSessionId so a
+   * truncated/regenerated conversation starts a clean context with only remaining messages.
+   */
+  async resetConversationSession(conversationId: string, userId: string): Promise<void> {
+    await this.closeActiveAcpProcess(conversationId);
+    const updated = updateConversation(conversationId, userId, { acpSessionId: null });
+    if (updated) {
+      this.broadcast(conversationId, { type: 'conversation_updated', conversation: updated });
+    }
+  }
+
   /** Stops the chat's container and schedules removal after admin retention TTL (default 6h). */
   async endChatSession(conversationId: string, userId: string): Promise<void> {
     await this.closeActiveAcpProcess(conversationId);
