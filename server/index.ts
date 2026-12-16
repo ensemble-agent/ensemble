@@ -333,7 +333,7 @@ app.delete('/api/conversations/:id', requireAuth, async (req: AuthedRequest, res
   res.json({ ok: true });
 });
 
-app.post('/api/conversations/:id/truncate', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/conversations/:id/truncate', requireAuth, async (req: AuthedRequest, res) => {
   const convId = String(req.params.id);
   const conv = getUserConversation(convId, req.user!.id);
   if (!conv) {
@@ -345,7 +345,9 @@ app.post('/api/conversations/:id/truncate', requireAuth, (req: AuthedRequest, re
     res.status(400).json({ error: 'createdAt is required' });
     return;
   }
+  cancelApiTurn(conv.id);
   deleteUserMessagesFrom(conv.id, req.user!.id, createdAt);
+  await acpManager.resetConversationSession(conv.id, req.user!.id);
   res.json({ ok: true, messages: listUserMessages(conv.id, req.user!.id) });
 });
 
