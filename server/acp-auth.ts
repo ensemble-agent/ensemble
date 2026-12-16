@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import {
   AGENT_METHODS,
   CLIENT_METHODS,
@@ -44,23 +45,51 @@ interface InternalFlow {
 
 const activeFlows = new Map<string, InternalFlow>();
 
-function ensureBrowserHelper(): string {
-  mkdirSync(DATA_DIR, { recursive: true });
-  const helperPath = resolve(DATA_DIR, 'auth-browser-helper.sh');
+const BROWSER_SHIM_NAMES = [
+  'xdg-open',
+  'x-www-browser',
+  'sensible-browser',
+  'gnome-open',
+  'kde-open',
+  'gio',
+  'google-chrome',
+  'chromium',
+  'chromium-browser',
+  'firefox',
+  'open',
+];
+
+function ensureAuthBrowserShims(): { binDir: string; helperPath: string } {
+  const binDir = resolve(DATA_DIR, 'auth-bin');
+  mkdirSync(binDir, { recursive: true });
   const script = `#!/bin/sh
-echo "${AUTH_URL_MARKER}$1" >&2
+url=""
+for arg in "$@"; do
+  case "$arg" in
+    http://*|https://*)
+      url="$arg"
+      break
+      ;;
+  esac
+done
+if [ -n "$url" ]; then
+  if [ -n "$ENSEMBLE_AUTH_URL_FILE" ]; then
+    printf '%s\\n' "$url" >> "$ENSEMBLE_AUTH_URL_FILE"
+  fi
+  printf '%s%s\\n' "${AUTH_URL_MARKER}" "$url" >&2
+fi
 exit 0
 `;
-  if (!existsSync(helperPath)) {
-    writeFileSync(helperPath, script, { mode: 0o755 });
-  } else {
+  for (const name of BROWSER_SHIM_NAMES) {
+    const p = resolve(binDir, name);
+    writeFileSync(p, script, { mode: 0o755 });
     try {
-      chmodSync(helperPath, 0o755);
+      chmodSync(p, 0o755);
     } catch {
       // ignore
     }
   }
-  return helperPath;
+  return { binDir, helperPath: resolve(binDir, 'xdg-open') };
 }
 
 export function resolveAccountHomeDir(account: ProviderAccount): string {
@@ -136,6 +165,10 @@ export function buildIsolatedAccountEnv(
   mkdirSync(codexDir, { recursive: true });
   mkdirSync(geminiDir, { recursive: true });
 
+  const { binDir, helperPath } = ensureAuthBrowserShims();
+  const basePath = extraEnv?.PATH ?? account.env?.PATH ?? process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
+  const mergedPath = basePath.split(':').includes(binDir) ? basePath : `${binDir}:${basePath}`;
+
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: accountHome,
@@ -144,9 +177,10 @@ export function buildIsolatedAccountEnv(
     CLAUDE_CONFIG_DIR: claudeDir,
     CODEX_HOME: codexDir,
     GEMINI_HOME: geminiDir,
-    BROWSER: ensureBrowserHelper(),
+    BROWSER: helperPath,
     ...(account.env ?? {}),
     ...(extraEnv ?? {}),
+    PATH: mergedPath,
   };
 
   if (account.apiKey) {
@@ -382,6 +416,7 @@ export async function startAccountLoginFlow(
     requiresBrowserConsent: false,
     needsCallbackRelay: false,
     needsCodeInput: false,
+    availableMethods: methods,
     terminalOutput: '',
     elicitationForm: null,
     error: null,
@@ -406,11 +441,11 @@ export async function startAccountLoginFlow(
   } else if (chosenMethod.type === 'terminal') {
     runTerminalLogin(entry, readyProvider, account, chosenMethod);
   } else {
-    runAcpAuthenticateLogin(entry, readyProvider, account, chosenMethod);
+    runAcpAuthenticateLogin(entry, readyProvider, account, chosenMethod, methods, true);
   }
 
-  // Give the flow 250ms to surface initial elicitation/URL before returning
-  await new Promise((r) => setTimeout(r, 250));
+  // Give the flow 450ms to surface initial elicitation/URL or fallback before returning
+  await new Promise((r) => setTimeout(r, 450));
   return entry.state;
 }
 
@@ -470,26 +505,70 @@ function runEnvVarLogin(
   };
 }
 
+function startUrlFileWatcher(entry: InternalFlow): {
+  urlFile: string;
+  stop: () => void;
+} {
+  const dir = resolve(DATA_DIR, 'auth-flows');
+  mkdirSync(dir, { recursive: true });
+  const urlFile = resolve(dir, `${entry.state.flowId}-${Date.now()}.urls`);
+  writeFileSync(urlFile, '');
+
+  const checkFile = () => {
+    try {
+      const content = readFileSync(urlFile, 'utf8');
+      const lines = content
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.startsWith('http://') || l.startsWith('https://'));
+      const latest = lines[lines.length - 1];
+      if (latest && latest !== entry.state.authorizationUrl) {
+        entry.state.authorizationUrl = latest;
+        entry.state.phase = 'waiting_user';
+        entry.state.needsCallbackRelay = true;
+        entry.state.needsCodeInput = true;
+        entry.state.message = 'Click "Open OAuth Sign-In Page" below to authorize in your browser.';
+      }
+    } catch {
+      // ignore if removed
+    }
+  };
+
+  const timer = setInterval(checkFile, 150);
+  timer.unref();
+
+  return {
+    urlFile,
+    stop: () => {
+      clearInterval(timer);
+      checkFile();
+      rmSync(urlFile, { force: true });
+    },
+  };
+}
+
 function captureAuthUrls(entry: InternalFlow, text: string): void {
-  const markerIdx = text.indexOf(AUTH_URL_MARKER);
+  const cleanChunk = stripVTControlCharacters(text);
+  const markerIdx = cleanChunk.indexOf(AUTH_URL_MARKER);
   if (markerIdx >= 0) {
-    const raw = text.slice(markerIdx + AUTH_URL_MARKER.length).split(/\s/)[0]?.trim();
+    const raw = cleanChunk.slice(markerIdx + AUTH_URL_MARKER.length).split(/\s/)[0]?.trim();
     if (raw && raw.startsWith('http')) {
       entry.state.authorizationUrl = raw;
       entry.state.phase = 'waiting_user';
       entry.state.needsCallbackRelay = true;
       entry.state.needsCodeInput = true;
-      entry.state.message = 'Open the OAuth link in your browser to sign in.';
+      entry.state.message = 'Click "Open OAuth Sign-In Page" below to authorize in your browser.';
       return;
     }
   }
-  const matches = text.match(URL_REGEX);
+  const fullClean = stripVTControlCharacters(entry.state.terminalOutput || cleanChunk);
+  const matches = fullClean.match(URL_REGEX);
   if (matches && matches.length > 0) {
     entry.state.authorizationUrl = matches[matches.length - 1];
     entry.state.phase = 'waiting_user';
     entry.state.needsCallbackRelay = true;
     entry.state.needsCodeInput = true;
-    entry.state.message = 'Open the OAuth link in your browser to sign in.';
+    entry.state.message = 'Click "Open OAuth Sign-In Page" below to authorize in your browser.';
   }
 }
 
@@ -500,7 +579,11 @@ function runTerminalLogin(
   method: AcpAuthMethodInfo
 ): void {
   const { command, args } = resolveProviderCommandForHost(provider);
-  const env = buildIsolatedAccountEnv(account, method.env);
+  const urlWatcher = startUrlFileWatcher(entry);
+  const env = buildIsolatedAccountEnv(account, {
+    ...(method.env ?? {}),
+    ENSEMBLE_AUTH_URL_FILE: urlWatcher.urlFile,
+  });
   const cwd = resolveAccountHomeDir(account);
 
   const child = spawn(command, [...args, ...(method.args ?? [])], {
@@ -509,6 +592,7 @@ function runTerminalLogin(
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   child.on('error', (err) => {
+    urlWatcher.stop();
     entry.state.phase = 'failed';
     entry.state.error = formatSpawnError(err, command).message;
   });
@@ -516,15 +600,20 @@ function runTerminalLogin(
     // ignore broken pipe on failed spawn
   });
 
+  entry.state.methodId = method.id;
   entry.state.phase = 'waiting_user';
   entry.state.needsCodeInput = true;
   entry.state.message = `Interactive login running for ${method.name}`;
 
-  entry.cleanup = () => destroyProc(child);
+  entry.cleanup = () => {
+    urlWatcher.stop();
+    destroyProc(child);
+  };
   entry.respond = (payload) => {
     if (payload.action === 'decline') {
       entry.state.phase = 'failed';
       entry.state.error = 'Sign-in cancelled by admin.';
+      urlWatcher.stop();
       destroyProc(child);
       return;
     }
@@ -543,6 +632,7 @@ function runTerminalLogin(
   child.stderr.on('data', onChunk);
 
   child.on('exit', async (code) => {
+    urlWatcher.stop();
     if (entry.state.phase === 'failed') return;
     if (code === 0) {
       entry.state.phase = 'verifying';
@@ -569,18 +659,34 @@ function runTerminalLogin(
   });
 }
 
+function isNoBrowserError(msg: string): boolean {
+  return /no browser|no graphical display|display.*not.*available|failed to (open|launch) browser|unable to (open|launch) browser/i.test(
+    msg
+  );
+}
+
 function runAcpAuthenticateLogin(
   entry: InternalFlow,
   provider: ProviderConfig,
   account: ProviderAccount,
-  method: AcpAuthMethodInfo
+  method: AcpAuthMethodInfo,
+  allMethods: AcpAuthMethodInfo[] = [],
+  allowFallback = true,
+  extraEnv?: Record<string, string>
 ): void {
   const { command, args } = resolveProviderCommandForHost(provider);
-  const env = buildIsolatedAccountEnv(account);
+  const urlWatcher = startUrlFileWatcher(entry);
+  const env = buildIsolatedAccountEnv(account, {
+    ...(extraEnv ?? {}),
+    ENSEMBLE_AUTH_URL_FILE: urlWatcher.urlFile,
+  });
   const cwd = resolveAccountHomeDir(account);
 
   const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
-  entry.cleanup = () => destroyProc(child);
+  entry.cleanup = () => {
+    urlWatcher.stop();
+    destroyProc(child);
+  };
 
   let rejectSpawn: ((err: Error) => void) | null = null;
   const spawnFailed = new Promise<never>((_res, rej) => {
@@ -721,9 +827,33 @@ function runAcpAuthenticateLogin(
       entry.state.phase = 'completed';
       entry.state.message = 'Authenticated successfully.';
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (allowFallback && isNoBrowserError(msg)) {
+        const terminalFallback = allMethods.find((m) => m.type === 'terminal');
+        if (terminalFallback) {
+          urlWatcher.stop();
+          destroyProc(child);
+          entry.state.terminalOutput = '';
+          entry.state.error = null;
+          entry.state.message = `Switched to headless OAuth login (${terminalFallback.name})...`;
+          runTerminalLogin(entry, provider, account, terminalFallback);
+          return;
+        }
+        if (!extraEnv?.DISPLAY && !process.env.DISPLAY) {
+          urlWatcher.stop();
+          destroyProc(child);
+          entry.state.error = null;
+          entry.state.message = `Retrying OAuth with browser URL interceptor...`;
+          runAcpAuthenticateLogin(entry, provider, account, method, allMethods, false, {
+            DISPLAY: ':0',
+          });
+          return;
+        }
+      }
       entry.state.phase = 'failed';
-      entry.state.error = err instanceof Error ? err.message : String(err);
+      entry.state.error = msg;
     } finally {
+      urlWatcher.stop();
       destroyProc(child);
     }
   })();

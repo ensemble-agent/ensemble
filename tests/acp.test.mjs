@@ -1,6 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -123,7 +124,7 @@ test('ACP account discovery, elicitation login flow, and logout work end-to-end'
 
   const env = buildIsolatedAccountEnv(account);
   assert.ok(env.HOME && env.HOME.includes(account.authSubdir || account.id));
-  assert.ok(env.BROWSER && env.BROWSER.includes('auth-browser-helper.sh'));
+  assert.ok(env.BROWSER && env.BROWSER.includes('xdg-open'));
 
   const discovered = await discoverAccountAuth(account.id);
   assert.equal(discovered.authState, 'authenticated');
@@ -235,4 +236,22 @@ test('discoverAccountAuth and startAccountLoginFlow handle missing ACP binary (E
     deleteProviderAccount(acc.id);
     deleteProvider(pid);
   }
+});
+
+test('auth-bin xdg-open shim captures OAuth URLs for headless ACP servers', () => {
+  const account = getProviderAccount('acc-sandbox-primary', true);
+  assert.ok(account);
+
+  const captureFile = join(tempDataDir, 'captured-urls.txt');
+  writeFileSync(captureFile, '');
+
+  const env = buildIsolatedAccountEnv(account, {
+    ENSEMBLE_AUTH_URL_FILE: captureFile,
+  });
+  assert.ok(env.BROWSER && env.BROWSER.endsWith('/xdg-open'));
+  assert.ok(env.PATH && env.PATH.includes('auth-bin'));
+
+  execFileSync('xdg-open', ['https://accounts.google.com/o/oauth2/auth?client_id=test'], { env });
+  const recorded = readFileSync(captureFile, 'utf8').trim();
+  assert.equal(recorded, 'https://accounts.google.com/o/oauth2/auth?client_id=test');
 });

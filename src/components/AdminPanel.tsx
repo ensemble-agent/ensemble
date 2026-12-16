@@ -1619,6 +1619,37 @@ export function AdminPanel({
                   </div>
 
                   <div className="mt-4 space-y-3">
+                    {activeAuthFlow.availableMethods && activeAuthFlow.availableMethods.length > 1 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {activeAuthFlow.availableMethods.map((m) => {
+                          const isCurrent = m.id === activeAuthFlow.methodId;
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={async () => {
+                                setElicitationValues({});
+                                setAuthCodeInput('');
+                                const nextFlow = await adminStartAccountLogin(
+                                  activeAuthFlow.accountId,
+                                  m.id
+                                );
+                                setActiveAuthFlow(nextFlow);
+                              }}
+                              className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                                isCurrent
+                                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                                  : 'border-[var(--cgpt-border)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)]'
+                              }`}
+                              title={m.description || m.name}
+                            >
+                              {m.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
                     {activeAuthFlow.message && (
                       <p className="text-xs text-[var(--cgpt-text-secondary)]">
                         {activeAuthFlow.message}

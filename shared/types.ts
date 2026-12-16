@@ -91,6 +91,7 @@ export interface AcpAuthFlowState {
   requiresBrowserConsent?: boolean;
   needsCallbackRelay?: boolean;
   needsCodeInput?: boolean;
+  availableMethods?: AcpAuthMethodInfo[];
   terminalOutput?: string;
   elicitationForm?: {
     elicitationId: string;
