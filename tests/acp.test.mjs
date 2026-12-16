@@ -2222,10 +2222,11 @@ test('model accessScope enforces user vs admin_only vs hidden visibility and bul
     assert.equal(canUserAccessModel('admin', mAdmin, prov), true);
     assert.equal(canUserAccessModel('admin', mHidden, prov), false);
 
-    // Bulk update icon, permission, group, and temperature together
+    // Bulk update icon, permission, group, description, and temperature together
     const updated = bulkUpdateModels([idAll, idHidden], {
       iconKey: 'glm',
       providerGroup: 'Zhipu AI',
+      description: 'Fast reasoning model',
       accessScope: 'admin_only',
       temperature: 0.4,
       systemPrompt: 'Bulk prompt active',
@@ -2234,11 +2235,15 @@ test('model accessScope enforces user vs admin_only vs hidden visibility and bul
     for (const m of updated) {
       assert.equal(m.iconKey, 'glm');
       assert.equal(m.providerGroup, 'Zhipu AI');
+      assert.equal(m.description, 'Fast reasoning model');
       assert.equal(m.accessScope, 'admin_only');
       assert.equal(m.enabled, true);
       assert.equal(m.temperature, 0.4);
       assert.equal(m.systemPrompt, 'Bulk prompt active');
     }
+
+    const clearedDesc = bulkUpdateModels([idAll], { description: null });
+    assert.equal(clearedDesc[0]?.description, undefined);
 
     const adminAfterBulk = new Set(listUserModels('admin').map((m) => m.id));
     assert.equal(adminAfterBulk.has(idAll), true);

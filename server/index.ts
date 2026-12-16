@@ -2347,6 +2347,7 @@ app.patch('/api/admin/models/bulk', requireAuth, requireAdmin, (req, res) => {
   const updated = bulkUpdateModels(modelIds, {
     iconKey: patch.iconKey,
     providerGroup: patch.providerGroup,
+    description: patch.description,
     accessScope: patch.accessScope,
     systemPrompt: patch.systemPrompt,
     temperature: patch.temperature,

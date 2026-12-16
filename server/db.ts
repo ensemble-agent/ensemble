@@ -1632,7 +1632,7 @@ export function upsertModelEntry(input: {
   displayName?: string;
   iconKey?: ModelIconKey;
   providerGroup?: string | null;
-  description?: string;
+  description?: string | null;
   systemPrompt?: string | null;
   temperature?: number | null;
   thinkingLevels?: ThinkingLevel[] | null;
@@ -1721,7 +1721,7 @@ export function upsertModelEntry(input: {
     displayName,
     iconKey,
     providerGroup,
-    input.description ?? existing?.description ?? null,
+    input.description !== undefined ? input.description?.trim() || null : existing?.description ?? null,
     input.systemPrompt !== undefined ? input.systemPrompt : existing?.systemPrompt ?? null,
     input.temperature !== undefined ? input.temperature : existing?.temperature ?? null,
     thinkingLevels ? JSON.stringify(thinkingLevels) : null,
@@ -1742,6 +1742,7 @@ export function bulkUpdateModels(
   patch: {
     iconKey?: ModelIconKey;
     providerGroup?: string | null;
+    description?: string | null;
     accessScope?: ModelAccessScope;
     systemPrompt?: string | null;
     temperature?: number | null;
@@ -1764,6 +1765,7 @@ export function bulkUpdateModels(
           ...existing,
           ...(patch.iconKey !== undefined ? { iconKey: patch.iconKey } : {}),
           ...(patch.providerGroup !== undefined ? { providerGroup: patch.providerGroup } : {}),
+          ...(patch.description !== undefined ? { description: patch.description } : {}),
           ...(patch.accessScope !== undefined ? { accessScope: patch.accessScope } : {}),
           ...(patch.systemPrompt !== undefined ? { systemPrompt: patch.systemPrompt } : {}),
           ...(patch.temperature !== undefined ? { temperature: patch.temperature } : {}),
@@ -2346,7 +2348,7 @@ export function upsertProject(input: {
   id?: string;
   userId: string;
   name: string;
-  description?: string;
+  description?: string | null;
   instructions?: string;
 }): Project {
   const now = Date.now();
@@ -3246,7 +3248,7 @@ export function upsertAgent(input: {
   isGlobal: boolean;
   accessScope?: ModelAccessScope;
   name: string;
-  description?: string;
+  description?: string | null;
   iconKey?: ModelIconKey;
   providerGroup?: string | null;
   baseModelId: string;
@@ -3567,7 +3569,7 @@ export function upsertCustomPrompt(input: {
   accessScope?: ModelAccessScope;
   name: string;
   slug?: string;
-  description?: string;
+  description?: string | null;
   content: string;
   enabled?: boolean;
 }): CustomPrompt {
@@ -3708,7 +3710,7 @@ export function upsertSkill(input: {
   accessScope?: ModelAccessScope;
   name: string;
   slug?: string;
-  description?: string;
+  description?: string | null;
   instructions: string;
   enabled?: boolean;
 }): CustomSkill {
