@@ -158,9 +158,10 @@ export async function runDirectApiTurn(params: {
 }): Promise<void> {
   const { conversationId, userId, provider, modelEntry, agent, assistantMessage, broadcast, userBroadcast } = params;
   const userRole: UserRole = params.userRole ?? 'user';
+  const conv = getConversationInternal(conversationId);
   const effectiveThinking =
     params.thinkingLevel ??
-    getConversationInternal(conversationId)?.thinkingLevel ??
+    conv?.thinkingLevel ??
     modelEntry.defaultThinkingLevel ??
     null;
   const baseUrl = (provider.baseUrl ?? '').replace(/\/$/, '');
@@ -186,6 +187,7 @@ export async function runDirectApiTurn(params: {
     userId,
     userRole,
     explicitAgentServerIds: agent?.enabledTools.mcpServerIds ?? null,
+    explicitConversationServerIds: conv?.mcpServerIds ?? null,
   });
   const mcpTools =
     activeMcpServerIds.length > 0

@@ -291,6 +291,7 @@ ensureColumn('site_settings', 'mcp_marketplace_enabled', 'INTEGER NOT NULL DEFAU
 ensureColumn('site_settings', 'user_custom_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'allow_user_internal_mcp_urls', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('conversations', 'project_id', 'TEXT');
+ensureColumn('conversations', 'mcp_server_ids_json', 'TEXT');
 ensureColumn('port_forwards', 'expires_at', 'INTEGER');
 ensureColumn('provider_accounts', 'api_format', 'TEXT');
 ensureColumn('provider_accounts', 'base_url', 'TEXT');
@@ -1517,6 +1518,17 @@ export function deleteModelEntry(id: string): boolean {
 
 // ---- Conversations (strictly scoped by user_id) ----
 function mapConversation(r: Record<string, unknown>): Conversation {
+  let mcpServerIds: string[] | null = null;
+  if (typeof r.mcp_server_ids_json === 'string' && r.mcp_server_ids_json.trim()) {
+    try {
+      const parsed = JSON.parse(r.mcp_server_ids_json);
+      if (Array.isArray(parsed)) {
+        mcpServerIds = parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+      }
+    } catch {
+      mcpServerIds = null;
+    }
+  }
   return {
     id: String(r.id),
     userId: String(r.user_id),
@@ -1525,6 +1537,7 @@ function mapConversation(r: Record<string, unknown>): Conversation {
     modelEntryId: String(r.model_entry_id),
     permissionPolicy: (r.permission_policy as PermissionPolicy) || 'ask',
     thinkingLevel: r.thinking_level ? (String(r.thinking_level) as ThinkingLevel) : null,
+    mcpServerIds,
     acpSessionId: r.acp_session_id ? String(r.acp_session_id) : null,
     containerName: r.container_name ? String(r.container_name) : null,
     containerStatus: (r.container_status as ContainerLifecycleStatus) || 'none',
@@ -1637,13 +1650,17 @@ export function createConversation(input: {
   modelEntryId?: string;
   permissionPolicy?: PermissionPolicy;
   thinkingLevel?: ThinkingLevel | null;
+  mcpServerIds?: string[] | null;
 }): Conversation {
   const now = Date.now();
   const modelEntryId = input.modelEntryId || 'model-ensemble-sandbox-pro';
+  const mcpServerIdsJson = Array.isArray(input.mcpServerIds)
+    ? JSON.stringify(Array.from(new Set(input.mcpServerIds.filter(Boolean))))
+    : null;
   db.prepare(
     `INSERT INTO conversations (
-      id, user_id, project_id, title, model_entry_id, permission_policy, thinking_level, container_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'none', ?, ?)`
+      id, user_id, project_id, title, model_entry_id, permission_policy, thinking_level, mcp_server_ids_json, container_status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?)`
   ).run(
     input.id,
     input.userId,
@@ -1652,6 +1669,7 @@ export function createConversation(input: {
     modelEntryId,
     input.permissionPolicy ?? 'ask',
     input.thinkingLevel ?? null,
+    mcpServerIdsJson,
     now,
     now
   );
@@ -1669,6 +1687,7 @@ export function updateConversation(
       | 'modelEntryId'
       | 'permissionPolicy'
       | 'thinkingLevel'
+      | 'mcpServerIds'
       | 'acpSessionId'
       | 'containerName'
       | 'containerStatus'
@@ -1681,6 +1700,11 @@ export function updateConversation(
   const existing = getUserConversation(id, userId);
   if (!existing) return null;
   const now = Date.now();
+  const nextMcpServerIds =
+    patch.mcpServerIds !== undefined ? patch.mcpServerIds : existing.mcpServerIds ?? null;
+  const nextMcpServerIdsJson = Array.isArray(nextMcpServerIds)
+    ? JSON.stringify(Array.from(new Set(nextMcpServerIds.filter(Boolean))))
+    : null;
   db.prepare(
     `UPDATE conversations SET
       project_id = ?,
@@ -1688,6 +1712,7 @@ export function updateConversation(
       model_entry_id = ?,
       permission_policy = ?,
       thinking_level = ?,
+      mcp_server_ids_json = ?,
       acp_session_id = ?,
       container_name = ?,
       container_status = ?,
@@ -1702,6 +1727,7 @@ export function updateConversation(
     patch.modelEntryId ?? existing.modelEntryId,
     patch.permissionPolicy ?? existing.permissionPolicy,
     patch.thinkingLevel !== undefined ? patch.thinkingLevel : existing.thinkingLevel ?? null,
+    nextMcpServerIdsJson,
     patch.acpSessionId !== undefined ? patch.acpSessionId : existing.acpSessionId ?? null,
     patch.containerName !== undefined ? patch.containerName : existing.containerName ?? null,
     patch.containerStatus ?? existing.containerStatus,

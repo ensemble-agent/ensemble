@@ -1049,14 +1049,20 @@ export async function handleCustomMcpHttp(req: Request, res: Response): Promise<
     return;
   }
 
-  // Enforce agent MCP allowlist if conversation uses a custom Agent
+  // Enforce agent MCP allowlist (if set) and per-chat override or user Settings default
   const resolved = resolveModelOrAgentForUser(conv.modelEntryId, scoped.userId, user?.role ?? 'user');
   if (resolved?.agent?.enabledTools.mcpServerIds) {
     if (!resolved.agent.enabledTools.mcpServerIds.includes(serverId)) {
       res.status(403).json(jsonRpcError(null, -32003, 'MCP server is disabled for this agent'));
       return;
     }
-  } else {
+  }
+  if (Array.isArray(conv.mcpServerIds)) {
+    if (!conv.mcpServerIds.includes(serverId)) {
+      res.status(403).json(jsonRpcError(null, -32003, 'MCP server is disabled for this chat'));
+      return;
+    }
+  } else if (!resolved?.agent?.enabledTools.mcpServerIds) {
     const userCred = getUserMcpCredential(scoped.userId, serverId);
     const disabledByUser = userCred ? userCred.disabled : !server!.defaultEnabled;
     if (disabledByUser) {
@@ -1192,6 +1198,7 @@ export function resolveActiveCustomMcpServerIds(params: {
   userId: string;
   userRole: UserRole;
   explicitAgentServerIds?: string[] | null;
+  explicitConversationServerIds?: string[] | null;
 }): string[] {
   const settings = getSiteSettings();
   if (!settings.customMcpEnabled) return [];
@@ -1209,18 +1216,30 @@ export function resolveActiveCustomMcpServerIds(params: {
       : [];
   const servers = [...personalServers, ...marketplaceServers];
   const allowedByRole = new Set(servers.map((s) => s.id));
+  const agentAllowedSet = Array.isArray(params.explicitAgentServerIds)
+    ? new Set(params.explicitAgentServerIds)
+    : null;
+
+  const isCredentialReady = (serverId: string): boolean => {
+    const srv = servers.find((s) => s.id === serverId);
+    if (!srv) return false;
+    if (srv.authMode === 'user_credentials' || srv.authMode === 'user_oauth') {
+      const cred = getUserMcpCredential(params.userId, srv.id);
+      return Boolean(cred?.creds);
+    }
+    return true;
+  };
+
+  if (Array.isArray(params.explicitConversationServerIds)) {
+    return Array.from(new Set(params.explicitConversationServerIds)).filter((id) => {
+      if (!allowedByRole.has(id)) return false;
+      if (agentAllowedSet && !agentAllowedSet.has(id)) return false;
+      return isCredentialReady(id);
+    });
+  }
 
   if (Array.isArray(params.explicitAgentServerIds)) {
-    return params.explicitAgentServerIds.filter((id) => {
-      if (!allowedByRole.has(id)) return false;
-      const srv = servers.find((s) => s.id === id);
-      if (!srv) return false;
-      if (srv.authMode === 'user_credentials' || srv.authMode === 'user_oauth') {
-        const cred = getUserMcpCredential(params.userId, srv.id);
-        return Boolean(cred?.creds);
-      }
-      return true;
-    });
+    return params.explicitAgentServerIds.filter((id) => allowedByRole.has(id) && isCredentialReady(id));
   }
 
   return servers
@@ -1228,10 +1247,7 @@ export function resolveActiveCustomMcpServerIds(params: {
       const cred = getUserMcpCredential(params.userId, s.id);
       const userEnabled = cred ? !cred.disabled : s.defaultEnabled;
       if (!userEnabled) return false;
-      if (s.authMode === 'user_credentials' || s.authMode === 'user_oauth') {
-        return Boolean(cred?.creds);
-      }
-      return true;
+      return isCredentialReady(s.id);
     })
     .map((s) => s.id);
 }

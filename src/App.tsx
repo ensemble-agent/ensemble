@@ -14,6 +14,7 @@ import {
   ListPlus,
   Network,
   PanelLeft,
+  Plug,
   Power,
   Shield,
   ShieldCheck,
@@ -37,6 +38,7 @@ import type {
   QueuedPromptItem,
   SessionRuntimeState,
   ThinkingLevel,
+  UserMcpServerView,
   UserModelOption,
   UserPublic,
   WsClientMessage,
@@ -51,6 +53,7 @@ import {
   fetchConversationDetail,
   fetchConversations,
   fetchProjects,
+  fetchUserMcpServers,
   fetchUserModels,
   fetchUserPrompts,
   fetchUserSkills,
@@ -157,12 +160,15 @@ export function App() {
   const [modelPickerSplitByProvider, setModelPickerSplitByProvider] = useState(true);
   const [tasksEnabled, setTasksEnabled] = useState(true);
   const [customPromptsEnabled, setCustomPromptsEnabled] = useState(true);
+  const [customMcpEnabled, setCustomMcpEnabled] = useState(true);
+  const [userMcpServers, setUserMcpServers] = useState<UserMcpServerView[]>([]);
   const [projectsEnabled, setProjectsEnabled] = useState(true);
   const [customPrompts, setCustomPrompts] = useState<CustomPrompt[]>([]);
   const [customSkills, setCustomSkills] = useState<CustomSkill[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [promptPickerOpen, setPromptPickerOpen] = useState(false);
+  const [mcpPickerOpen, setMcpPickerOpen] = useState(false);
 
   const [mainTab, setMainTab] = useState<'chat' | 'workspace' | 'project'>('chat');
   const [requestedWorkspaceFile, setRequestedWorkspaceFile] = useState<{
@@ -178,6 +184,7 @@ export function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string>('');
   const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
+  const [draftMcpServerIds, setDraftMcpServerIds] = useState<string[] | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
   const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
@@ -273,6 +280,16 @@ export function App() {
     }
   }, []);
 
+  const refreshMcpServers = useCallback(async () => {
+    try {
+      const res = await fetchUserMcpServers();
+      setUserMcpServers(res.servers);
+      setCustomMcpEnabled(res.customMcpEnabled);
+    } catch {
+      // ignore if unauthenticated
+    }
+  }, []);
+
   const refreshAuth = useCallback(async () => {
     const st = await fetchAuthStatus();
     setUser(st.user);
@@ -285,6 +302,7 @@ export function App() {
     setModelPickerSplitByProvider(st.modelPickerSplitByProvider);
     setTasksEnabled(st.tasksEnabled ?? true);
     setCustomPromptsEnabled(st.customPromptsEnabled ?? true);
+    setCustomMcpEnabled(st.customMcpEnabled ?? true);
     setProjectsEnabled(st.projectsEnabled ?? true);
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
@@ -331,6 +349,9 @@ export function App() {
       }
       if (switching) {
         setDraftProjectId(null);
+        setDraftMcpServerIds(null);
+        setPromptPickerOpen(false);
+        setMcpPickerOpen(false);
         const knownTarget = conversationsRef.current.find((c) => c.id === convId);
         const expectMessages = !knownTarget || (knownTarget.messageCount ?? 0) > 0;
         setLoadingConvId(expectMessages ? convId : null);
@@ -382,12 +403,13 @@ export function App() {
     if (!user) return;
     let mounted = true;
     (async () => {
-      const [modelList, convList, promptRes, skillRes, projectRes] = await Promise.all([
+      const [modelList, convList, promptRes, skillRes, projectRes, mcpRes] = await Promise.all([
         fetchUserModels(),
         fetchConversations(),
         fetchUserPrompts().catch(() => ({ prompts: [], customPromptsEnabled: true })),
         fetchUserSkills().catch(() => ({ skills: [], customSkillsEnabled: true })),
         fetchProjects().catch(() => ({ projects: [], projectsEnabled: true })),
+        fetchUserMcpServers().catch(() => ({ servers: [], customMcpEnabled: true })),
       ]);
       if (!mounted) return;
       setModels(modelList);
@@ -396,6 +418,8 @@ export function App() {
       setCustomSkills(skillRes.skills);
       setProjects(projectRes.projects);
       setProjectsEnabled(projectRes.projectsEnabled);
+      setUserMcpServers(mcpRes.servers);
+      setCustomMcpEnabled(mcpRes.customMcpEnabled);
       const fallbackModel = modelList[0]?.id || 'model-ensemble-sandbox-pro';
 
       if (convList.length > 0) {
@@ -413,6 +437,7 @@ export function App() {
         activeIdRef.current = '';
         setActiveId('');
         setDraftProjectId(null);
+        setDraftMcpServerIds(null);
         setSelectedModelId(fallbackModel);
         setThinkingLevel(
           modelList[0]?.defaultThinkingLevel ?? modelList[0]?.thinkingLevels?.[0] ?? null
@@ -789,6 +814,7 @@ export function App() {
     activeIdRef.current = '';
     setActiveId('');
     setDraftProjectId(projectId ?? null);
+    setDraftMcpServerIds(null);
     setMainTab('chat');
     setMessages([]);
     setArtifacts([]);
@@ -800,6 +826,7 @@ export function App() {
     setPortNotification(null);
     setLoadingConvId(null);
     setPromptPickerOpen(false);
+    setMcpPickerOpen(false);
     if (userIdRef.current) {
       try {
         window.localStorage.removeItem(`ensemble.activeConversation.${userIdRef.current}`);
@@ -922,6 +949,7 @@ export function App() {
       creatingNewChatRef.current = true;
       setInput('');
       setPromptPickerOpen(false);
+      setMcpPickerOpen(false);
       if (textareaRef.current) textareaRef.current.style.height = 'auto';
       try {
         const created = await createConversation({
@@ -929,12 +957,14 @@ export function App() {
           permissionPolicy,
           thinkingLevel,
           projectId: draftProjectId ?? null,
+          mcpServerIds: draftMcpServerIds,
           reuseEmpty: false,
         });
         targetConvId = created.id;
         activeIdRef.current = created.id;
         setActiveId(created.id);
         setDraftProjectId(null);
+        setDraftMcpServerIds(null);
         if (userIdRef.current) {
           try {
             window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, created.id);
@@ -960,6 +990,7 @@ export function App() {
     } else {
       setInput('');
       setPromptPickerOpen(false);
+      setMcpPickerOpen(false);
       if (textareaRef.current) textareaRef.current.style.height = 'auto';
     }
 
@@ -1076,6 +1107,42 @@ export function App() {
     return null;
   }, [messages, tasksEnabled]);
 
+  const chatMcpOverride = activeConversation
+    ? (activeConversation.mcpServerIds ?? null)
+    : draftMcpServerIds;
+  const defaultEnabledMcpIds = useMemo(
+    () => userMcpServers.filter((s) => !s.userDisabled).map((s) => s.id),
+    [userMcpServers]
+  );
+  const effectiveChatMcpSet = useMemo(() => {
+    const ids = chatMcpOverride !== null ? chatMcpOverride : defaultEnabledMcpIds;
+    const readyIds = ids.filter((id) => {
+      const srv = userMcpServers.find((s) => s.id === id);
+      if (!srv) return false;
+      if (srv.authMode === 'user_credentials' || srv.authMode === 'user_oauth') {
+        return srv.userStatus === 'connected';
+      }
+      return true;
+    });
+    return new Set(readyIds);
+  }, [chatMcpOverride, defaultEnabledMcpIds, userMcpServers]);
+
+  const handleUpdateChatMcp = useCallback(
+    async (nextIds: string[] | null) => {
+      const curActiveId = activeIdRef.current;
+      if (!curActiveId) {
+        setDraftMcpServerIds(nextIds);
+        return;
+      }
+      setConversations((prev) =>
+        prev.map((c) => (c.id === curActiveId ? { ...c, mcpServerIds: nextIds } : c))
+      );
+      const updated = await patchConversation(curActiveId, { mcpServerIds: nextIds });
+      setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+    },
+    []
+  );
+
   if (!authChecked) {
     return (
       <div className="flex h-dvh w-full flex-col items-center justify-center gap-3 bg-[var(--cgpt-bg)] text-sm text-[var(--cgpt-text-muted)]">
@@ -1150,17 +1217,160 @@ export function App() {
                 }}
                 className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]"
               >
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="font-mono font-semibold text-[var(--cgpt-text)]">/{cmd.slug}</span>
+                <div className="flex max-w-[48%] shrink-0 items-center gap-2">
+                  <span className="truncate font-mono font-semibold text-[var(--cgpt-text)]">
+                    /{cmd.slug}
+                  </span>
                   {cmd.badge && (
-                    <span className="rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cgpt-text-muted)]">
+                    <span className="shrink-0 rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cgpt-text-muted)]">
                       {cmd.badge}
                     </span>
                   )}
                 </div>
-                <span className="truncate text-[var(--cgpt-text-secondary)]">{cmd.description}</span>
+                <span className="min-w-0 flex-1 truncate text-right text-[var(--cgpt-text-secondary)]">
+                  {cmd.description}
+                </span>
               </button>
             ))}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {mcpPickerOpen && slashSuggestions.length === 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 6, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 4, scale: 0.98 }}
+            transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+            className="absolute inset-x-0 bottom-full z-30 mb-2 max-h-80 overflow-y-auto rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-2 shadow-xl"
+          >
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 px-2 py-1 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+              <div className="flex items-center gap-1.5">
+                <span>MCP Servers for This Chat</span>
+                <span className="rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px]">
+                  {chatMcpOverride !== null ? 'Custom' : 'Default'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {chatMcpOverride !== null && (
+                  <button
+                    type="button"
+                    onClick={() => void handleUpdateChatMcp(null)}
+                    className="text-[11px] font-medium text-sky-400 hover:underline"
+                  >
+                    Use Defaults
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMcpPickerOpen(false);
+                    setSettingsTab('mcp');
+                    setSettingsOpen(true);
+                  }}
+                  className="text-[11px] font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+                >
+                  Settings
+                </button>
+              </div>
+            </div>
+            <div className="space-y-1">
+              {userMcpServers.map((srv) => {
+                const needsAuth =
+                  (srv.authMode === 'user_credentials' || srv.authMode === 'user_oauth') &&
+                  srv.userStatus !== 'connected';
+                const isSelected = effectiveChatMcpSet.has(srv.id);
+                return (
+                  <div
+                    key={srv.id}
+                    className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    <button
+                      type="button"
+                      disabled={needsAuth}
+                      onClick={() => {
+                        const base = chatMcpOverride !== null ? chatMcpOverride : defaultEnabledMcpIds;
+                        const next = base.includes(srv.id)
+                          ? base.filter((id) => id !== srv.id)
+                          : [...base, srv.id];
+                        void handleUpdateChatMcp(next);
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      <span
+                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
+                          isSelected
+                            ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
+                            : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]'
+                        }`}
+                      >
+                        {isSelected && <Check className="h-3 w-3 stroke-[2.6]" />}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[13px] font-medium text-[var(--cgpt-text)]">
+                            {srv.name}
+                          </span>
+                          <span className="shrink-0 rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
+                            {srv.isPersonal ? 'Personal' : 'Marketplace'}
+                          </span>
+                        </div>
+                        {srv.description && (
+                          <div className="truncate text-[11px] text-[var(--cgpt-text-muted)]">
+                            {srv.description}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                    {needsAuth && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMcpPickerOpen(false);
+                          setSettingsTab('mcp');
+                          setSettingsOpen(true);
+                        }}
+                        className="shrink-0 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10.5px] font-medium text-amber-400 hover:bg-amber-500/20"
+                      >
+                        Setup
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="mt-1.5 flex items-center justify-between border-t border-[var(--cgpt-border)] px-2 pt-1.5 text-[11px]">
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleUpdateChatMcp(
+                      userMcpServers
+                        .filter(
+                          (s) =>
+                            s.authMode !== 'user_credentials' && s.authMode !== 'user_oauth' ||
+                            s.userStatus === 'connected'
+                        )
+                        .map((s) => s.id)
+                    )
+                  }
+                  className="font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+                >
+                  Enable all
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleUpdateChatMcp([])}
+                  className="font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+                >
+                  Disable all
+                </button>
+              </div>
+              <span className="text-[var(--cgpt-text-muted)]">
+                {effectiveChatMcpSet.size}/{userMcpServers.length} active
+              </span>
+            </div>
           </motion.div>
         )}
       </AnimatePresence>
@@ -1378,7 +1588,10 @@ export function App() {
             {(customPromptsEnabled || customPrompts.length > 0) && (
               <button
                 type="button"
-                onClick={() => setPromptPickerOpen((v) => !v)}
+                onClick={() => {
+                  setMcpPickerOpen(false);
+                  setPromptPickerOpen((v) => !v);
+                }}
                 className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition ${
                   promptPickerOpen
                     ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
@@ -1388,6 +1601,30 @@ export function App() {
               >
                 <BookOpen className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Prompts</span>
+              </button>
+            )}
+
+            {customMcpEnabled && userMcpServers.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPromptPickerOpen(false);
+                  setMcpPickerOpen((v) => !v);
+                }}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition ${
+                  mcpPickerOpen
+                    ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
+                    : chatMcpOverride !== null
+                      ? 'border-sky-500/45 bg-sky-500/10 text-sky-400 hover:bg-sky-500/15'
+                      : 'border-[var(--cgpt-border)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
+                }`}
+                title="Select MCP servers enabled for this chat"
+              >
+                <Plug className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">MCP</span>
+                <span className="rounded-full bg-[var(--cgpt-bg)]/50 px-1.5 py-0.2 text-[10.5px] tabular-nums">
+                  {effectiveChatMcpSet.size}/{userMcpServers.length}
+                </span>
               </button>
             )}
 
@@ -1999,6 +2236,7 @@ export function App() {
             await refreshAuth();
             await refreshPrompts();
             await refreshSkills();
+            await refreshMcpServers();
           }}
           onPromptsUpdated={refreshPrompts}
           onSkillsUpdated={refreshSkills}
@@ -2018,9 +2256,11 @@ export function App() {
         onModelsUpdated={refreshModels}
         onPromptsUpdated={refreshPrompts}
         onSkillsUpdated={refreshSkills}
+        onMcpUpdated={refreshMcpServers}
         onClose={() => {
           setSettingsOpen(false);
           setSettingsTab('general');
+          void refreshMcpServers();
         }}
       />
 

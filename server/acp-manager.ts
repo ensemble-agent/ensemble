@@ -1666,16 +1666,18 @@ export class AcpManager {
         pushMcpEntry('ensemble', '/api/mcp/ensemble');
       }
 
+      const prevConv = getConversationInternal(params.conversationId);
+
       const customMcpIds = resolveActiveCustomMcpServerIds({
         userId: params.userId,
         userRole: liveSession.userRole,
         explicitAgentServerIds: params.agent?.enabledTools.mcpServerIds ?? null,
+        explicitConversationServerIds: prevConv?.mcpServerIds ?? null,
       });
       for (const srvId of customMcpIds) {
         pushMcpEntry(srvId, `/api/mcp/custom/${encodeURIComponent(srvId)}`);
       }
 
-      const prevConv = getConversationInternal(params.conversationId);
       const prevAcpSessionId = prevConv?.acpSessionId || null;
       const canTryLoadSession = Boolean(
         !params.skipSessionLoad &&

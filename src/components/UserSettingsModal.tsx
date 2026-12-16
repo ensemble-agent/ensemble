@@ -99,6 +99,7 @@ interface UserSettingsModalProps {
   onModelsUpdated: () => Promise<void>;
   onPromptsUpdated?: () => Promise<void>;
   onSkillsUpdated?: () => Promise<void>;
+  onMcpUpdated?: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -113,6 +114,7 @@ export function UserSettingsModal({
   onModelsUpdated,
   onPromptsUpdated,
   onSkillsUpdated,
+  onMcpUpdated,
   onClose,
 }: UserSettingsModalProps) {
   const [tab, setTab] = useState<UserSettingsTab>(initialTab);
@@ -304,6 +306,7 @@ export function UserSettingsModal({
       setMcpServers(next);
       setCredSetupServerId(null);
       setCredValues({});
+      await onMcpUpdated?.();
       notifySaved(`${srv.name} credentials saved`);
     } catch (err) {
       setMcpError(err instanceof Error ? err.message : 'Failed to save credentials');
@@ -1064,6 +1067,7 @@ export function UserSettingsModal({
                               setMcpServers(res.servers);
                               setPersonalFormOpen(false);
                               setPersonalEditingId(null);
+                              await onMcpUpdated?.();
                               notifySaved(`Saved "${res.server.name}"`);
                             } catch (err) {
                               setMcpError(
@@ -1348,6 +1352,7 @@ export function UserSettingsModal({
                                               const res = await uninstallMarketplaceMcpServer(item.id);
                                               setMcpServers(res.servers);
                                               setMcpMarketplace(res.marketplace);
+                                              await onMcpUpdated?.();
                                               notifySaved(`Removed ${item.name}`);
                                             } finally {
                                               setMarketplaceBusyId(null);
@@ -1534,6 +1539,7 @@ export function UserSettingsModal({
                                               run: async () => {
                                                 const res = await deleteUserPersonalMcpServer(srv.id);
                                                 setMcpServers(res.servers);
+                                                await onMcpUpdated?.();
                                                 notifySaved('MCP server deleted');
                                               },
                                             })
@@ -1580,6 +1586,7 @@ export function UserSettingsModal({
                                         onClick={async () => {
                                           const next = await disconnectUserMcpServer(srv.id);
                                           setMcpServers(next);
+                                          await onMcpUpdated?.();
                                           notifySaved(`Disconnected ${srv.name}`);
                                         }}
                                         className={ADMIN_BTN.iconDanger}
@@ -1611,12 +1618,13 @@ export function UserSettingsModal({
                                   onChange={async (checked) => {
                                     const next = await toggleUserMcpServer(srv.id, checked);
                                     setMcpServers(next);
+                                    await onMcpUpdated?.();
                                     notifySaved(
-                                      `${srv.name} ${checked ? 'enabled' : 'disabled'}`
+                                      `${srv.name} ${checked ? 'enabled' : 'disabled'} by default`
                                     );
                                   }}
-                                  label="Active in new & resumed sessions"
-                                  description="Agents can also override this per agent"
+                                  label="Enabled by default in chats"
+                                  description="Override per chat directly from the composer MCP menu"
                                 />
 
                                 <SpringCollapse open={credSetupServerId === srv.id} itemKey={`cred-${srv.id}`}>

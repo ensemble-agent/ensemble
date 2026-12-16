@@ -2432,6 +2432,54 @@ test('custom MCP servers support pre_authenticated and per-user credentials with
     assert.equal(isSafeUserMcpUrl('http://localhost:8080/mcp'), false);
     assert.equal(isSafeUserMcpUrl('http://192.168.1.10/mcp'), false);
 
+    // Default enables both personalSrv and sharedSrv; Settings default can disable sharedSrv
+    const defaultActive = resolveActiveCustomMcpServerIds({ userId: userA.id, userRole: 'user' });
+    assert.equal(defaultActive.includes(sharedSrv.id), true);
+    assert.equal(defaultActive.includes(personalSrv.id), true);
+    upsertUserMcpCredential({ userId: userA.id, serverId: sharedSrv.id, disabled: true });
+    const afterSettingsDisable = resolveActiveCustomMcpServerIds({ userId: userA.id, userRole: 'user' });
+    assert.equal(afterSettingsDisable.includes(sharedSrv.id), false);
+    assert.equal(afterSettingsDisable.includes(personalSrv.id), true);
+
+    // Per-chat override can re-enable sharedSrv and disable personalSrv for that chat only
+    const chatConv = createConversation({
+      id: `conv_mcp_${Date.now()}`,
+      userId: userA.id,
+      title: 'Per Chat MCP',
+      mcpServerIds: [sharedSrv.id],
+    });
+    assert.deepEqual(chatConv.mcpServerIds, [sharedSrv.id]);
+    assert.deepEqual(
+      resolveActiveCustomMcpServerIds({
+        userId: userA.id,
+        userRole: 'user',
+        explicitConversationServerIds: chatConv.mcpServerIds,
+      }),
+      [sharedSrv.id]
+    );
+    // Empty array disables all custom MCP servers for that chat
+    const mutedChat = updateConversation(chatConv.id, userA.id, { mcpServerIds: [] });
+    assert.deepEqual(
+      resolveActiveCustomMcpServerIds({
+        userId: userA.id,
+        userRole: 'user',
+        explicitConversationServerIds: mutedChat?.mcpServerIds ?? null,
+      }),
+      []
+    );
+    // Resetting to null falls back to Settings defaults
+    const resetChat = updateConversation(chatConv.id, userA.id, { mcpServerIds: null });
+    assert.equal(resetChat?.mcpServerIds, null);
+    assert.equal(
+      resolveActiveCustomMcpServerIds({
+        userId: userA.id,
+        userRole: 'user',
+        explicitConversationServerIds: resetChat?.mcpServerIds ?? null,
+      }).includes(personalSrv.id),
+      true
+    );
+    deleteUserConversation(chatConv.id, userA.id);
+
     deleteMcpServer(personalSrv.id);
     deleteUserMcpCredential(userA.id, userCredSrv.id);
     const listA3 = listUserMcpServers(userA.id, 'user');

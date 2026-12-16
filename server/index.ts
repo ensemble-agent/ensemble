@@ -463,6 +463,21 @@ app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
     requestedProjectId = project.id;
   }
 
+  let nextMcpServerIds: string[] | null | undefined;
+  if (req.body?.mcpServerIds !== undefined) {
+    if (req.body.mcpServerIds === null) {
+      nextMcpServerIds = null;
+    } else if (Array.isArray(req.body.mcpServerIds)) {
+      nextMcpServerIds = Array.from(
+        new Set(
+          (req.body.mcpServerIds as unknown[])
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim())
+        )
+      );
+    }
+  }
+
   if (req.body?.reuseEmpty === true) {
     const emptyExisting = findEmptyUserConversation(req.user!.id, requestedProjectId);
     if (emptyExisting) {
@@ -486,6 +501,7 @@ app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
     modelEntryId: requestedModel,
     permissionPolicy: requestedPolicy,
     thinkingLevel: typeof req.body?.thinkingLevel === 'string' ? req.body.thinkingLevel : null,
+    mcpServerIds: nextMcpServerIds ?? null,
   });
   res.json({ conversation: conv, reused: false });
 });
@@ -555,6 +571,26 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
       nextProjectId = project.id;
     }
   }
+  let nextMcpServerIds: string[] | null | undefined;
+  if (req.body?.mcpServerIds !== undefined) {
+    if (req.body.mcpServerIds === null) {
+      nextMcpServerIds = null;
+    } else if (Array.isArray(req.body.mcpServerIds)) {
+      nextMcpServerIds = Array.from(
+        new Set(
+          (req.body.mcpServerIds as unknown[])
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim())
+        )
+      );
+    }
+  }
+  const existingConv = nextMcpServerIds !== undefined ? getUserConversation(convId, req.user!.id) : null;
+  const mcpChanged =
+    Boolean(existingConv) &&
+    nextMcpServerIds !== undefined &&
+    JSON.stringify(existingConv?.mcpServerIds ?? null) !== JSON.stringify(nextMcpServerIds ?? null);
+
   const updated = updateConversation(convId, req.user!.id, {
     projectId: nextProjectId,
     title: typeof req.body?.title === 'string' ? req.body.title : undefined,
@@ -562,6 +598,8 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
     permissionPolicy: req.body?.permissionPolicy,
     thinkingLevel:
       req.body?.thinkingLevel !== undefined ? req.body.thinkingLevel : undefined,
+    mcpServerIds: nextMcpServerIds,
+    ...(mcpChanged ? { acpSessionId: null } : {}),
     pinned: typeof req.body?.pinned === 'boolean' ? req.body.pinned : undefined,
   });
   if (!updated) {

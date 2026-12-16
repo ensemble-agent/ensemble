@@ -616,6 +616,7 @@ export interface Conversation {
   modelEntryId: string;
   permissionPolicy: PermissionPolicy;
   thinkingLevel?: ThinkingLevel | null;
+  mcpServerIds?: string[] | null;
   acpSessionId?: string | null;
   containerName?: string | null;
   containerStatus: ContainerLifecycleStatus;

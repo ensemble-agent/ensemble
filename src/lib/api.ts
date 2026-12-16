@@ -320,6 +320,7 @@ export async function createConversation(input?: {
   permissionPolicy?: PermissionPolicy;
   thinkingLevel?: ThinkingLevel | null;
   projectId?: string | null;
+  mcpServerIds?: string[] | null;
   reuseEmpty?: boolean;
 }): Promise<Conversation> {
   const data = await apiFetch<{ conversation: Conversation }>('/api/conversations', {
@@ -342,7 +343,10 @@ export function fetchConversationDetail(id: string): Promise<{
 export async function patchConversation(
   id: string,
   patch: Partial<
-    Pick<Conversation, 'title' | 'modelEntryId' | 'permissionPolicy' | 'thinkingLevel' | 'pinned' | 'projectId'>
+    Pick<
+      Conversation,
+      'title' | 'modelEntryId' | 'permissionPolicy' | 'thinkingLevel' | 'pinned' | 'projectId' | 'mcpServerIds'
+    >
   >
 ): Promise<Conversation> {
   const data = await apiFetch<{ conversation: Conversation }>(`/api/conversations/${id}`, {
