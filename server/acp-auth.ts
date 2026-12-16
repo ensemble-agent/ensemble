@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import {
@@ -92,10 +92,40 @@ exit 0
   return { binDir, helperPath: resolve(binDir, 'xdg-open') };
 }
 
+export const ACP_CONTAINER_UID = 10001;
+
+function chownRecursiveBestEffort(targetDir: string, uid: number, gid: number, dirMode?: number): void {
+  try {
+    chownSync(targetDir, uid, gid);
+    if (dirMode !== undefined) chmodSync(targetDir, dirMode);
+    for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
+      const full = resolve(targetDir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        chownRecursiveBestEffort(full, uid, gid, dirMode);
+      } else {
+        try {
+          chownSync(full, uid, gid);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore in non-root dev environments
+  }
+}
+
 export function resolveAccountHomeDir(account: ProviderAccount): string {
   const subdir = account.authSubdir || account.id;
   const dir = resolve(ACCOUNTS_DIR, subdir);
   mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function syncAccountHomePermissions(account: ProviderAccount): string {
+  const dir = resolveAccountHomeDir(account);
+  chownRecursiveBestEffort(dir, ACP_CONTAINER_UID, ACP_CONTAINER_UID, 0o700);
   return dir;
 }
 
@@ -118,6 +148,45 @@ export function resolveProviderCommandForHost(provider: ProviderConfig): {
     throw new Error(`Provider "${provider.name}" has no command configured.`);
   }
   return { command, args: provider.args ?? [] };
+}
+
+function collectAccountBinPaths(provider: ProviderConfig | undefined, accountHome: string): string[] {
+  const extra: string[] = [];
+  if (provider?.installedToolDir && existsSync(provider.installedToolDir)) {
+    extra.push(provider.installedToolDir);
+    const binSub = resolve(provider.installedToolDir, 'bin');
+    if (existsSync(binSub)) extra.push(binSub);
+  }
+  const localBin = resolve(accountHome, '.local/bin');
+  if (existsSync(localBin)) extra.push(localBin);
+  const npxCache = resolve(accountHome, '.npm/_npx');
+  if (existsSync(npxCache)) {
+    try {
+      for (const entry of readdirSync(npxCache, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const binDir = resolve(npxCache, entry.name, 'node_modules/.bin');
+        if (existsSync(binDir)) extra.push(binDir);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return extra;
+}
+
+export function resolveAuthShellEnv(
+  provider: ProviderConfig,
+  account: ProviderAccount,
+  extraEnv?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const baseEnv = buildIsolatedAccountEnv(account, extraEnv);
+  const accountHome = resolveAccountHomeDir(account);
+  const extraBins = collectAccountBinPaths(provider, accountHome);
+  if (extraBins.length > 0) {
+    const existing = baseEnv.PATH ? baseEnv.PATH.split(':') : [];
+    baseEnv.PATH = [...extraBins.filter((p) => !existing.includes(p)), ...existing].join(':');
+  }
+  return baseEnv;
 }
 
 function formatSpawnError(err: unknown, command: string): Error {
@@ -221,7 +290,27 @@ export function buildIsolatedAccountEnv(
   return env;
 }
 
-function normalizeAuthMethods(raw: unknown): AcpAuthMethodInfo[] {
+function inferEnvVarNamesFromAuthMethod(
+  id: string,
+  name: string,
+  meta: Record<string, unknown> | undefined
+): string[] {
+  const apiKeyMeta =
+    meta && meta['api-key'] && typeof meta['api-key'] === 'object'
+      ? (meta['api-key'] as Record<string, unknown>)
+      : undefined;
+  const providerHint = String(apiKeyMeta?.provider || `${id} ${name}`).toLowerCase();
+  if (providerHint.includes('openai') || providerHint.includes('codex')) return ['OPENAI_API_KEY'];
+  if (providerHint.includes('anthropic') || providerHint.includes('claude')) return ['ANTHROPIC_API_KEY'];
+  if (providerHint.includes('gemini') || providerHint.includes('google')) return ['GEMINI_API_KEY'];
+  if (providerHint.includes('mistral')) return ['MISTRAL_API_KEY'];
+  if (providerHint.includes('openrouter')) return ['OPENROUTER_API_KEY'];
+  if (providerHint.includes('dashscope') || providerHint.includes('qwen')) return ['DASHSCOPE_API_KEY'];
+  if (providerHint.includes('github') || providerHint.includes('copilot')) return ['GH_TOKEN'];
+  return ['API_KEY'];
+}
+
+export function normalizeAuthMethods(raw: unknown): AcpAuthMethodInfo[] {
   if (!Array.isArray(raw)) return [];
   const out: AcpAuthMethodInfo[] = [];
   for (const item of raw) {
@@ -233,21 +322,35 @@ function normalizeAuthMethods(raw: unknown): AcpAuthMethodInfo[] {
       meta && meta['terminal-auth'] && typeof meta['terminal-auth'] === 'object'
         ? (meta['terminal-auth'] as Record<string, unknown>)
         : undefined;
+    const apiKeyMeta =
+      meta && meta['api-key'] && typeof meta['api-key'] === 'object'
+        ? (meta['api-key'] as Record<string, unknown>)
+        : undefined;
+    const isApiKeyMethod = Boolean(apiKeyMeta) || /(^|[-_])api[-_]?key$/i.test(obj.id);
 
     const type: AcpAuthMethodInfo['type'] =
       obj.type === 'terminal' || (!obj.type && terminalMeta)
         ? 'terminal'
-        : obj.type === 'env_var'
+        : obj.type === 'env_var' || isApiKeyMethod
           ? 'env_var'
           : 'agent';
 
     const rawVars = Array.isArray(obj.vars) ? obj.vars : [];
-    const envVarNames =
+    let envVarNames =
       type === 'env_var'
         ? rawVars
-            .map((v) => (v && typeof v === 'object' ? (v as { name?: unknown }).name : undefined))
+            .map((v) =>
+              typeof v === 'string'
+                ? v
+                : v && typeof v === 'object'
+                  ? (v as { name?: unknown }).name
+                  : undefined
+            )
             .filter((x): x is string => typeof x === 'string' && x.length > 0)
         : undefined;
+    if (type === 'env_var' && (!envVarNames || envVarNames.length === 0)) {
+      envVarNames = inferEnvVarNamesFromAuthMethod(obj.id, obj.name, meta);
+    }
 
     const rawArgs = Array.isArray(obj.args)
       ? obj.args
@@ -261,17 +364,336 @@ function normalizeAuthMethods(raw: unknown): AcpAuthMethodInfo[] {
           ? (terminalMeta.env as Record<string, string>)
           : undefined;
 
+    const termCmd = typeof terminalMeta?.command === 'string' ? terminalMeta.command : null;
+    const termArgs = rawArgs.filter((x): x is string => typeof x === 'string');
+    const shellCommand = termCmd
+      ? [termCmd, ...termArgs].join(' ').trim()
+      : null;
+
     out.push({
       id: obj.id,
       name: obj.name,
       description: typeof obj.description === 'string' ? obj.description : null,
       type,
-      args: rawArgs.filter((x): x is string => typeof x === 'string'),
+      args: termArgs,
       env: rawEnv,
       envVarNames: envVarNames && envVarNames.length > 0 ? envVarNames : undefined,
       link: typeof obj.link === 'string' ? obj.link : null,
+      shellCommand,
     });
   }
+  return out;
+}
+
+export function deriveDefaultShellCommand(provider: ProviderConfig): string {
+  const regId = (provider.registryAgentId || mapProviderToRegistryAgentId(provider) || provider.id || '').toLowerCase();
+  const cmd = (provider.command || '').trim();
+  const args = provider.args ?? [];
+
+  if (regId.includes('antigravity') || cmd === 'agy' || cmd.endsWith('/antigravity')) {
+    return `${cmd || 'agy'} login`;
+  }
+  if (regId.includes('codex') || args.some((a) => a.includes('codex'))) {
+    return 'npx -y @openai/codex login --device-auth';
+  }
+  if (regId.includes('claude') || args.some((a) => a.includes('claude'))) {
+    return 'npx -y @anthropic-ai/claude-code auth login';
+  }
+  if (regId.includes('opencode') || cmd === 'opencode' || cmd.endsWith('/opencode')) {
+    return `${cmd || 'opencode'} auth login`;
+  }
+  if (regId.includes('gemini') || cmd === 'gemini' || cmd.endsWith('/gemini')) {
+    return `${cmd || 'gemini'}`;
+  }
+  if (regId.includes('qwen') || args.some((a) => a.includes('qwen'))) {
+    return 'npx -y @qwen-code/qwen-code';
+  }
+  if (regId.includes('copilot') || cmd.includes('copilot')) {
+    return 'gh auth login || copilot /login';
+  }
+  if (regId.includes('goose') || cmd.includes('goose')) {
+    return `${cmd || 'goose'} configure`;
+  }
+  if (regId.includes('vibe') || regId.includes('mistral')) {
+    return 'vibe --setup || vibe';
+  }
+  if (regId.includes('cline')) {
+    return 'npx -y cline auth';
+  }
+  if (regId.includes('auggie')) {
+    return 'npx -y @augmentcode/auggie login';
+  }
+  if (regId.includes('kiro')) {
+    return 'kiro-cli login || kiro login';
+  }
+  if (regId.includes('cursor')) {
+    return 'cursor-agent login || agent login';
+  }
+  if (cmd && cmd !== 'npx' && cmd !== 'uvx') {
+    return `${cmd} login`;
+  }
+  return cmd ? [cmd, ...args].join(' ').trim() : 'bash';
+}
+
+export function getServerAuthPresetMethods(provider: ProviderConfig): AcpAuthMethodInfo[] {
+  const regId = (provider.registryAgentId || mapProviderToRegistryAgentId(provider) || provider.id || '').toLowerCase();
+  const cmd = (provider.command || '').toLowerCase();
+  const argsStr = (provider.args ?? []).join(' ').toLowerCase();
+  const key = `${regId} ${cmd} ${argsStr}`;
+  const presets: AcpAuthMethodInfo[] = [];
+
+  if (key.includes('antigravity') || cmd === 'agy') {
+    presets.push(
+      {
+        id: 'oauth-personal',
+        name: 'Continue with Google (OAuth)',
+        description: 'Sign in using your Google account via Antigravity ACP.',
+        type: 'agent',
+      },
+      {
+        id: 'terminal-login',
+        name: 'Google OAuth (Headless CLI)',
+        description: 'Interactive terminal sign-in flow with copyable Google OAuth URL.',
+        type: 'terminal',
+        shellCommand: deriveDefaultShellCommand(provider),
+      },
+      {
+        id: 'gemini-api-key',
+        name: 'Gemini API Key',
+        description: 'Authenticate using a Gemini Developer API key.',
+        type: 'env_var',
+        envVarNames: ['GEMINI_API_KEY'],
+      }
+    );
+  } else if (key.includes('codex')) {
+    presets.push(
+      {
+        id: 'chat-gpt',
+        name: 'ChatGPT OAuth',
+        description: 'Use your ChatGPT Plus/Pro/Team subscription via ACP.',
+        type: 'agent',
+      },
+      {
+        id: 'codex-device-auth',
+        name: 'ChatGPT Device Code (CLI)',
+        description: 'Headless-friendly device-code login (`codex login --device-auth`) inside an isolated terminal.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'npx -y @openai/codex login --device-auth',
+      },
+      {
+        id: 'api-key',
+        name: 'OpenAI API Key',
+        description: 'Authenticate using an OpenAI API key.',
+        type: 'env_var',
+        envVarNames: ['OPENAI_API_KEY'],
+      }
+    );
+  } else if (key.includes('claude')) {
+    presets.push(
+      {
+        id: 'claude-cli-login',
+        name: 'Claude Account (CLI Login)',
+        description: 'Sign in to your Claude Pro/Max/Console account via the interactive Claude CLI.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'npx -y @anthropic-ai/claude-code auth login',
+      },
+      {
+        id: 'anthropic-api-key',
+        name: 'Anthropic API Key',
+        description: 'Authenticate using an Anthropic API key.',
+        type: 'env_var',
+        envVarNames: ['ANTHROPIC_API_KEY'],
+      }
+    );
+  } else if (key.includes('opencode')) {
+    presets.push(
+      {
+        id: 'opencode-cli-login',
+        name: 'OpenCode Auth Login (CLI)',
+        description: 'Configure provider OAuth or credentials interactively using `opencode auth login`.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: deriveDefaultShellCommand(provider),
+      },
+      {
+        id: 'opencode-api-keys',
+        name: 'Provider API Keys',
+        description: 'Set OpenAI, Anthropic, or OpenRouter API keys for OpenCode.',
+        type: 'env_var',
+        envVarNames: ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY'],
+      }
+    );
+  } else if (key.includes('gemini')) {
+    presets.push(
+      {
+        id: 'oauth-personal',
+        name: 'Google Account OAuth',
+        description: 'Sign in with your Google account via Gemini CLI ACP.',
+        type: 'agent',
+      },
+      {
+        id: 'gemini-api-key',
+        name: 'Gemini API Key',
+        description: 'Authenticate using GEMINI_API_KEY.',
+        type: 'env_var',
+        envVarNames: ['GEMINI_API_KEY'],
+      }
+    );
+  } else if (key.includes('qwen')) {
+    presets.push(
+      {
+        id: 'qwen-cli-login',
+        name: 'Qwen OAuth (CLI)',
+        description: 'Launch interactive Qwen Code CLI to authenticate via Qwen OAuth.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'npx -y @qwen-code/qwen-code',
+      },
+      {
+        id: 'qwen-api-key',
+        name: 'DashScope / OpenAI API Key',
+        description: 'Authenticate Qwen Code using OPENAI_API_KEY or DASHSCOPE_API_KEY.',
+        type: 'env_var',
+        envVarNames: ['OPENAI_API_KEY', 'DASHSCOPE_API_KEY'],
+      }
+    );
+  } else if (key.includes('copilot') || key.includes('github')) {
+    presets.push(
+      {
+        id: 'copilot-cli-login',
+        name: 'GitHub Device Auth (CLI)',
+        description: 'Authenticate GitHub Copilot CLI interactively.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'npx -y @github/copilot /login || gh auth login',
+      },
+      {
+        id: 'github-token',
+        name: 'GitHub Token (GH_TOKEN)',
+        description: 'Authenticate using a GitHub Personal Access Token with Copilot access.',
+        type: 'env_var',
+        envVarNames: ['GH_TOKEN'],
+      }
+    );
+  } else if (key.includes('goose')) {
+    presets.push({
+      id: 'goose-configure',
+      name: 'Goose Configure (CLI)',
+      description: 'Run `goose configure` in an interactive shell to connect your provider account.',
+      type: 'terminal',
+      isShellFallback: true,
+      shellCommand: 'goose configure',
+    });
+  } else if (key.includes('vibe') || key.includes('mistral')) {
+    presets.push(
+      {
+        id: 'vibe-cli-login',
+        name: 'Mistral Vibe Setup (CLI)',
+        description: 'Run Mistral Vibe setup in the interactive shell.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'vibe --setup || vibe',
+      },
+      {
+        id: 'mistral-api-key',
+        name: 'Mistral API Key',
+        description: 'Authenticate using MISTRAL_API_KEY.',
+        type: 'env_var',
+        envVarNames: ['MISTRAL_API_KEY'],
+      }
+    );
+  } else if (key.includes('cline')) {
+    presets.push(
+      {
+        id: 'cline-cli-auth',
+        name: 'Cline Auth (CLI)',
+        description: 'Run `cline auth` interactively inside the isolated account home.',
+        type: 'terminal',
+        isShellFallback: true,
+        shellCommand: 'npx -y cline auth',
+      },
+      {
+        id: 'cline-api-key',
+        name: 'API Key (OpenAI / Anthropic)',
+        description: 'Supply OPENAI_API_KEY or ANTHROPIC_API_KEY.',
+        type: 'env_var',
+        envVarNames: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY'],
+      }
+    );
+  } else if (key.includes('auggie')) {
+    presets.push({
+      id: 'auggie-cli-login',
+      name: 'Auggie Login (CLI)',
+      description: 'Authenticate Augment Code (`auggie login`) inside the interactive terminal.',
+      type: 'terminal',
+      isShellFallback: true,
+      shellCommand: 'npx -y @augmentcode/auggie login',
+    });
+  } else if (key.includes('kiro')) {
+    presets.push({
+      id: 'kiro-cli-login',
+      name: 'Kiro Login (CLI)',
+      description: 'Authenticate Kiro CLI inside the interactive terminal.',
+      type: 'terminal',
+      isShellFallback: true,
+      shellCommand: 'kiro-cli login || kiro login',
+    });
+  } else if (key.includes('cursor')) {
+    presets.push({
+      id: 'cursor-cli-login',
+      name: 'Cursor Agent Login (CLI)',
+      description: 'Authenticate Cursor Agent CLI inside the interactive terminal.',
+      type: 'terminal',
+      isShellFallback: true,
+      shellCommand: 'cursor-agent login || agent login',
+    });
+  }
+
+  presets.push({
+    id: 'custom-cli-shell',
+    name: 'Interactive CLI Shell',
+    description:
+      'Open an in-browser terminal inside this account’s isolated home directory to run CLI login commands manually and save credentials.',
+    type: 'terminal',
+    isShellFallback: true,
+    shellCommand: deriveDefaultShellCommand(provider),
+  });
+
+  return presets;
+}
+
+export function mergeAuthMethods(
+  discovered: AcpAuthMethodInfo[],
+  provider: ProviderConfig
+): AcpAuthMethodInfo[] {
+  const presets = getServerAuthPresetMethods(provider);
+  const presetById = new Map(presets.map((p) => [p.id, p]));
+  const seen = new Set<string>();
+  const out: AcpAuthMethodInfo[] = [];
+
+  for (const m of discovered) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    const matchingPreset = presetById.get(m.id);
+    out.push({
+      ...matchingPreset,
+      ...m,
+      shellCommand: m.shellCommand ?? matchingPreset?.shellCommand ?? null,
+      envVarNames:
+        m.envVarNames && m.envVarNames.length > 0 ? m.envVarNames : matchingPreset?.envVarNames,
+    });
+  }
+
+  for (const preset of presets) {
+    if (seen.has(preset.id)) continue;
+    // Do not duplicate generic OAuth/agent preset if discovered methods already include an agent flow
+    if (preset.type === 'agent' && out.some((m) => m.type === 'agent')) continue;
+    seen.add(preset.id);
+    out.push(preset);
+  }
+
   return out;
 }
 
@@ -382,12 +804,13 @@ export async function discoverAccountAuth(accountId: string): Promise<{
       ),
     ]);
 
+    const mergedMethods = mergeAuthMethods(probeResult.authMethods, readyProvider);
     const updated = upsertProviderAccount({
       id: account.id,
       providerId: account.providerId,
       label: account.label,
       authState: probeResult.authState,
-      authMethods: probeResult.authMethods,
+      authMethods: mergedMethods,
       authAccounts: probeResult.authAccounts,
       lastError: null,
     });
@@ -395,7 +818,7 @@ export async function discoverAccountAuth(accountId: string): Promise<{
     return {
       account: updated,
       authState: probeResult.authState,
-      authMethods: probeResult.authMethods,
+      authMethods: mergedMethods,
       authAccounts: probeResult.authAccounts,
     };
   } finally {
@@ -414,25 +837,35 @@ export async function startAccountLoginFlow(
     throw new Error('ACP login flow is only supported for ACP providers');
   }
 
-  let methods = account.authMethods ?? [];
-  if (methods.length === 0) {
+  const readyProvider = await ensureProviderInstalledForAuth(provider);
+  let discoveredMethods = account.authMethods ?? [];
+  if (discoveredMethods.length === 0) {
     try {
       const discovered = await discoverAccountAuth(accountId);
-      methods = discovered.authMethods;
+      discoveredMethods = discovered.authMethods;
     } catch {
-      // Probe may fail if binary needs login first or hasn't been started; proceed with default OAuth/agent flow
+      // Custom or login-gated binaries may fail headless init before interactive login; fall back to presets/CLI shell
     }
   }
 
+  const methods = mergeAuthMethods(discoveredMethods, readyProvider);
+  const preferCustomShell =
+    !readyProvider.builtIn &&
+    !methods.some((m) => !m.isShellFallback && m.id !== 'custom-cli-shell');
+
   const chosenMethod: AcpAuthMethodInfo =
-    methods.find((m) => m.id === methodId) ??
+    (methodId ? methods.find((m) => m.id === methodId) : undefined) ??
+    (preferCustomShell ? methods.find((m) => m.id === 'custom-cli-shell') : undefined) ??
     methods.find((m) => m.type === 'agent') ??
     methods[0] ?? {
-      id: methodId || 'oauth',
-      name: 'OAuth Sign-In',
-      type: 'agent',
+      id: 'custom-cli-shell',
+      name: 'Interactive CLI Shell',
+      type: 'terminal',
+      isShellFallback: true,
+      shellCommand: deriveDefaultShellCommand(readyProvider),
     };
 
+  const defaultShellCommand = chosenMethod.shellCommand || deriveDefaultShellCommand(readyProvider);
   const flowId = `flow_${Math.random().toString(36).slice(2, 10)}`;
   const flowState: AcpAuthFlowState = {
     flowId,
@@ -445,6 +878,8 @@ export async function startAccountLoginFlow(
     requiresBrowserConsent: false,
     needsCallbackRelay: false,
     needsCodeInput: false,
+    supportsShell: true,
+    defaultShellCommand,
     availableMethods: methods,
     terminalOutput: '',
     elicitationForm: null,
@@ -464,9 +899,13 @@ export async function startAccountLoginFlow(
     }
   }, AUTH_FLOW_TTL_MS).unref();
 
-  const readyProvider = await ensureProviderInstalledForAuth(provider);
   if (chosenMethod.type === 'env_var') {
     runEnvVarLogin(entry, account, chosenMethod);
+  } else if (chosenMethod.isShellFallback || chosenMethod.id === 'custom-cli-shell') {
+    entry.state.phase = 'waiting_user';
+    entry.state.message =
+      chosenMethod.description ||
+      'Launch the CLI in the interactive shell below to authenticate, then save connection.';
   } else if (chosenMethod.type === 'terminal') {
     runTerminalLogin(entry, readyProvider, account, chosenMethod);
   } else {
@@ -506,24 +945,28 @@ function runEnvVarLogin(
       return;
     }
     const nextEnv: Record<string, string> = { ...(account.env ?? {}) };
+    let primaryApiKey: string | undefined;
     for (const key of vars) {
       const val = payload.values?.[key];
       if (typeof val === 'string' && val.trim()) {
         nextEnv[key] = val.trim();
+        if (!primaryApiKey) primaryApiKey = val.trim();
       }
     }
     entry.state.elicitationForm = null;
     entry.state.phase = 'verifying';
     entry.state.message = 'Saving credentials and verifying ACP status...';
-    upsertProviderAccount({
+    const updated = upsertProviderAccount({
       id: account.id,
       providerId: account.providerId,
       label: account.label,
+      apiKey: primaryApiKey ?? account.apiKey,
       env: nextEnv,
       authState: 'authenticated',
       status: 'active',
       lastError: null,
     });
+    syncAccountHomePermissions(updated);
     try {
       await discoverAccountAuth(account.id);
     } catch {
@@ -609,7 +1052,7 @@ function runTerminalLogin(
 ): void {
   const { command, args } = resolveProviderCommandForHost(provider);
   const urlWatcher = startUrlFileWatcher(entry);
-  const env = buildIsolatedAccountEnv(account, {
+  const env = resolveAuthShellEnv(provider, account, {
     ...(method.env ?? {}),
     ENSEMBLE_AUTH_URL_FILE: urlWatcher.urlFile,
   });
@@ -667,6 +1110,7 @@ function runTerminalLogin(
       entry.state.phase = 'verifying';
       entry.state.message = 'Verifying account authentication status...';
       try {
+        syncAccountHomePermissions(account);
         await discoverAccountAuth(account.id);
         upsertProviderAccount({
           id: account.id,
@@ -853,12 +1297,13 @@ function runAcpAuthenticateLogin(
       }),
       ]);
 
+      syncAccountHomePermissions(account);
       entry.state.phase = 'completed';
       entry.state.message = 'Authenticated successfully.';
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (allowFallback && isNoBrowserError(msg)) {
-        const terminalFallback = allMethods.find((m) => m.type === 'terminal');
+        const terminalFallback = allMethods.find((m) => m.type === 'terminal' && !m.isShellFallback);
         if (terminalFallback) {
           urlWatcher.stop();
           destroyProc(child);
@@ -892,7 +1337,7 @@ export function getAuthFlow(flowId: string): AcpAuthFlowState | null {
   return activeFlows.get(flowId)?.state ?? null;
 }
 
-async function relayLoopbackOAuthCallback(rawUrl: string): Promise<string | null> {
+export async function relayLoopbackOAuthCallback(rawUrl: string): Promise<string | null> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -948,6 +1393,36 @@ export async function respondToAuthFlow(
 
   entry.respond?.(payload);
   return entry.state;
+}
+
+export async function completeManualAccountAuth(accountId: string): Promise<ProviderAccount> {
+  const account = getProviderAccount(accountId, true);
+  if (!account) throw new Error('Account not found');
+  const provider = getProvider(account.providerId);
+  if (!provider) throw new Error('Provider not found');
+
+  syncAccountHomePermissions(account);
+
+  let discoveredMethods: AcpAuthMethodInfo[] | undefined;
+  let discoveredAccounts: AcpAuthAccountInfo[] | undefined;
+  try {
+    const probed = await discoverAccountAuth(account.id);
+    discoveredMethods = probed.authMethods;
+    discoveredAccounts = probed.authAccounts;
+  } catch {
+    // Custom or terminal-only binaries may not implement auth/status or headless probe
+  }
+
+  return upsertProviderAccount({
+    id: account.id,
+    providerId: account.providerId,
+    label: account.label,
+    authState: 'authenticated',
+    authMethods: discoveredMethods ?? mergeAuthMethods(account.authMethods ?? [], provider),
+    authAccounts: discoveredAccounts ?? account.authAccounts,
+    status: 'active',
+    lastError: null,
+  });
 }
 
 export async function logoutAccountAuth(accountId: string): Promise<ProviderAccount> {

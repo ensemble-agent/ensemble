@@ -72,12 +72,15 @@ import {
   uninstallRegistryAgent,
 } from './acp-registry.js';
 import {
+  completeManualAccountAuth,
   discoverAccountAuth,
   getAuthFlow,
   logoutAccountAuth,
+  relayLoopbackOAuthCallback,
   respondToAuthFlow,
   startAccountLoginFlow,
 } from './acp-auth.js';
+import { handleAdminAuthShellWs } from './acp-auth-shell.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3001);
@@ -119,6 +122,7 @@ internalIpcApp.use((_req, res) => {
 
 const server = createServer(app);
 const wss = new WebSocketServer({ noServer: true });
+const adminAuthShellWss = new WebSocketServer({ noServer: true });
 
 interface WsClientState {
   userId: string;
@@ -475,6 +479,14 @@ app.post('/api/admin/providers', requireAuth, requireAdmin, (req, res) => {
     body.id?.trim() ||
     `${body.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${Math.random().toString(36).slice(2, 6)}`;
   const saved = upsertProvider({ ...body, id });
+  if (saved.kind === 'acp' && saved.id !== 'ensemble-sandbox' && listProviderAccounts(saved.id).length === 0) {
+    upsertProviderAccount({
+      id: `acc_${saved.id}_1`,
+      providerId: saved.id,
+      label: 'Primary Account',
+      priority: 1,
+    });
+  }
   res.json({ provider: saved });
 });
 
@@ -696,6 +708,33 @@ app.post('/api/admin/accounts/:id/auth/logout', requireAuth, requireAdmin, async
   }
 });
 
+app.post('/api/admin/accounts/:id/auth/complete-manual', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const account = await completeManualAccountAuth(String(req.params.id));
+    res.json({ account });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save connection' });
+  }
+});
+
+app.post('/api/admin/accounts/:id/auth/relay', requireAuth, requireAdmin, async (req, res) => {
+  const callbackUrl = typeof req.body?.callbackUrl === 'string' ? req.body.callbackUrl.trim() : '';
+  if (!callbackUrl) {
+    res.status(400).json({ error: 'callbackUrl is required' });
+    return;
+  }
+  try {
+    const message = await relayLoopbackOAuthCallback(callbackUrl);
+    if (!message) {
+      res.status(400).json({ error: 'Only http://localhost:... or http://127.0.0.1:... URLs can be relayed' });
+      return;
+    }
+    res.json({ ok: true, message });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Callback relay failed' });
+  }
+});
+
 app.get('/api/admin/models', requireAuth, requireAdmin, (_req, res) => {
   res.json({ models: listAllModels() });
 });
@@ -796,6 +835,23 @@ server.on('upgrade', (req, socket, head) => {
   const url = req.url || '';
   if (url.startsWith('/p/')) {
     handleWsPortProxy(req, socket, head);
+    return;
+  }
+  if (url.startsWith('/ws/admin/auth-shell')) {
+    const user = authenticateCookieHeader(req.headers.cookie);
+    if (!user) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (user.role !== 'admin') {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    adminAuthShellWss.handleUpgrade(req, socket, head, (ws) => {
+      handleAdminAuthShellWs(req, ws);
+    });
     return;
   }
   if (url.startsWith('/ws')) {

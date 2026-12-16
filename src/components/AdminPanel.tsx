@@ -80,6 +80,7 @@ import { ModelIcon } from './ModelIcon';
 import { copyToClipboard } from '../lib/clipboard';
 import { ThemedSelect } from './ThemedSelect';
 import { ConfirmDialog } from './ConfirmDialog';
+import { AuthShellTerminal } from './AuthShellTerminal';
 
 type AdminTab = 'providers' | 'registry' | 'accounts' | 'containers' | 'forwards' | 'users';
 
@@ -326,6 +327,12 @@ export function AdminPanel({
   // Poll active ACP login flow until terminal state
   useEffect(() => {
     if (!activeAuthFlow) return;
+    const activeMethod = activeAuthFlow.availableMethods?.find(
+      (m) => m.id === activeAuthFlow.methodId
+    );
+    const isShellMode =
+      Boolean(activeMethod?.isShellFallback) || activeAuthFlow.methodId === 'custom-cli-shell';
+    if (isShellMode) return;
     if (activeAuthFlow.phase === 'completed' || activeAuthFlow.phase === 'failed') {
       void loadAll();
       return;
@@ -1326,7 +1333,7 @@ export function AdminPanel({
                               className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-3.5 py-2 text-xs font-semibold text-[var(--cgpt-bg)]"
                             >
                               <LogIn className="h-3.5 w-3.5" />
-                              Add & Sign In with OAuth
+                              Add & Connect Account
                             </button>
                           )}
                         </div>
@@ -1334,7 +1341,7 @@ export function AdminPanel({
                         {currentProvider.kind === 'acp' && (
                           <div className="flex items-center justify-between text-[11px] text-[var(--cgpt-text-muted)]">
                             <span>
-                              Uses the ACP server&apos;s built-in OAuth or interactive login inside an isolated account home (no API key required).
+                              Connect via this server&apos;s OAuth, API key, CLI device auth, or the in-browser interactive shell inside an isolated account home.
                             </span>
                             <button
                               type="button"
@@ -1498,7 +1505,7 @@ export function AdminPanel({
                                       className="inline-flex items-center gap-1 rounded-full bg-[var(--cgpt-text)] px-2.5 py-1 text-[11px] font-semibold text-[var(--cgpt-bg)]"
                                     >
                                       <LogIn className="h-3 w-3" />
-                                      {acc.authState === 'authenticated' ? 'Re-auth' : 'Sign In (OAuth)'}
+                                      {acc.authState === 'authenticated' ? 'Reconnect' : 'Connect'}
                                     </button>
                                     {acc.authState === 'authenticated' && (
                                       <button
@@ -1890,9 +1897,17 @@ export function AdminPanel({
             }}
           />
 
-          {/* Interactive ACP Login Flow Dialog */}
+          {/* Interactive ACP Connect Dialog */}
           <AnimatePresence>
-            {activeAuthFlow && (
+            {activeAuthFlow && (() => {
+              const activeMethodInfo = activeAuthFlow.availableMethods?.find(
+                (m) => m.id === activeAuthFlow.methodId
+              );
+              const showInteractiveShell =
+                activeAuthFlow.phase !== 'completed' &&
+                Boolean(activeMethodInfo?.isShellFallback || activeAuthFlow.methodId === 'custom-cli-shell');
+
+              return (
               <motion.div
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
@@ -1905,15 +1920,15 @@ export function AdminPanel({
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.96, y: 8 }}
                   onClick={(e) => e.stopPropagation()}
-                  className="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-xs text-[var(--cgpt-text)] shadow-2xl"
+                  className="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-xs text-[var(--cgpt-text)] shadow-2xl"
                 >
                   <div className="flex shrink-0 items-center justify-between border-b border-[var(--cgpt-border)] px-5 pb-3 pt-4">
                     <div className="flex items-center gap-2">
                       <Terminal className="h-4 w-4 text-emerald-400" />
                       <div>
-                        <h4 className="text-sm font-semibold">ACP Account Authentication</h4>
+                        <h4 className="text-sm font-semibold">Connect ACP Account</h4>
                         <p className="font-mono text-[11px] text-[var(--cgpt-text-muted)]">
-                          Method: {activeAuthFlow.methodId} • Phase: {activeAuthFlow.phase}
+                          Method: {activeMethodInfo?.name || activeAuthFlow.methodId} • Phase: {activeAuthFlow.phase}
                         </p>
                       </div>
                     </div>
@@ -1971,6 +1986,30 @@ export function AdminPanel({
                       </p>
                     )}
 
+                    {showInteractiveShell ? (
+                      <AuthShellTerminal
+                        accountId={activeAuthFlow.accountId}
+                        initialCommand={
+                          activeMethodInfo?.shellCommand ||
+                          activeAuthFlow.defaultShellCommand ||
+                          'bash'
+                        }
+                        onSaved={async () => {
+                          await loadAll();
+                          setActiveAuthFlow((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  phase: 'completed',
+                                  error: null,
+                                  message: 'Authenticated and saved in the isolated account volume.',
+                                }
+                              : null
+                          );
+                        }}
+                      />
+                    ) : (
+                      <>
                     {activeAuthFlow.authorizationUrl && (
                       <div className="space-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2124,8 +2163,22 @@ export function AdminPanel({
                       )}
 
                     {activeAuthFlow.error && (
-                      <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-                        {activeAuthFlow.error}
+                      <div className="space-y-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                        <div>{activeAuthFlow.error}</div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const nextFlow = await adminStartAccountLogin(
+                              activeAuthFlow.accountId,
+                              'custom-cli-shell'
+                            );
+                            setActiveAuthFlow(nextFlow);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/40 bg-black/30 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-black/50"
+                        >
+                          <Terminal className="h-3 w-3" />
+                          Open Interactive CLI Shell Instead
+                        </button>
                       </div>
                     )}
 
@@ -2134,6 +2187,8 @@ export function AdminPanel({
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         <span>Communicating with ACP harness...</span>
                       </div>
+                    )}
+                      </>
                     )}
 
                     {activeAuthFlow.phase === 'completed' && (
@@ -2155,7 +2210,8 @@ export function AdminPanel({
                   </div>
                 </motion.div>
               </motion.div>
-            )}
+              );
+            })()}
           </AnimatePresence>
         </motion.div>
       )}

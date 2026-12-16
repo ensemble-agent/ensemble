@@ -26,10 +26,14 @@ const {
 } = await import('../dist/server/db.js');
 const {
   buildIsolatedAccountEnv,
+  completeManualAccountAuth,
   discoverAccountAuth,
   getAccountCredentialEnvForContainer,
   getAuthFlow,
+  getServerAuthPresetMethods,
   logoutAccountAuth,
+  mergeAuthMethods,
+  normalizeAuthMethods,
   respondToAuthFlow,
   startAccountLoginFlow,
 } = await import('../dist/server/acp-auth.js');
@@ -248,7 +252,21 @@ test('discoverAccountAuth and startAccountLoginFlow handle missing ACP binary (E
       /not installed/i
     );
 
-    const flow = await startAccountLoginFlow(acc.id);
+    // Custom ACP provider defaults cleanly to interactive CLI shell when probe has no standard methods
+    const customFlow = await startAccountLoginFlow(acc.id);
+    assert.equal(customFlow.methodId, 'custom-cli-shell');
+    assert.equal(customFlow.phase, 'waiting_user');
+    assert.equal(customFlow.supportsShell, true);
+    assert.equal(customFlow.defaultShellCommand, 'nonexistent-acp-binary-xyz login');
+
+    // Explicitly invoking a missing binary ACP agent flow fails gracefully without crashing Node
+    upsertProviderAccount({
+      id: acc.id,
+      providerId: pid,
+      label: 'Missing Account',
+      authMethods: [{ id: 'oauth', name: 'OAuth', type: 'agent' }],
+    });
+    const flow = await startAccountLoginFlow(acc.id, 'oauth');
     await new Promise((r) => setTimeout(r, 100));
     const latest = getAuthFlow(flow.flowId) || flow;
     assert.equal(latest.phase, 'failed');
@@ -725,5 +743,66 @@ test('Ensemble built-in harness supports multiple API URLs/keys, model scanning,
     await new Promise((r) => gwSrv.close(r));
     await new Promise((r) => mockOpenAi.close(r));
     await new Promise((r) => mockAnthropic.close(r));
+  }
+});
+
+test('normalizeAuthMethods, server auth presets, and completeManualAccountAuth support exact ACP & custom servers', async () => {
+  const normalized = normalizeAuthMethods([
+    { id: 'chat-gpt', name: 'Use ChatGPT to authenticate' },
+    {
+      id: 'api-key',
+      name: 'OpenAI API Key',
+      _meta: { 'api-key': { provider: 'openai' } },
+    },
+    { id: 'gemini-api-key', name: 'Gemini API key' },
+    {
+      id: 'claude-terminal',
+      name: 'Claude CLI Login',
+      _meta: { 'terminal-auth': { command: 'claude', args: ['auth', 'login'] } },
+    },
+  ]);
+
+  assert.equal(normalized.length, 4);
+  assert.equal(normalized[0].type, 'agent');
+  assert.equal(normalized[1].type, 'env_var');
+  assert.deepEqual(normalized[1].envVarNames, ['OPENAI_API_KEY']);
+  assert.equal(normalized[2].type, 'env_var');
+  assert.deepEqual(normalized[2].envVarNames, ['GEMINI_API_KEY']);
+  assert.equal(normalized[3].type, 'terminal');
+  assert.equal(normalized[3].shellCommand, 'claude auth login');
+
+  const codexProvider = getProvider('codex-acp');
+  assert.ok(codexProvider);
+  const codexMethods = mergeAuthMethods(normalized.slice(0, 2), codexProvider);
+  assert.ok(codexMethods.some((m) => m.id === 'codex-device-auth' && m.isShellFallback));
+  assert.ok(codexMethods.some((m) => m.id === 'custom-cli-shell' && m.isShellFallback));
+
+  const customPid = `prov_custom_${Date.now()}`;
+  const customProv = upsertProvider({
+    id: customPid,
+    name: 'My Custom ACP',
+    kind: 'acp',
+    command: '/usr/local/bin/my-agent',
+    args: ['--acp'],
+  });
+  const presets = getServerAuthPresetMethods(customProv);
+  assert.equal(presets.length, 1);
+  assert.equal(presets[0].id, 'custom-cli-shell');
+  assert.equal(presets[0].shellCommand, '/usr/local/bin/my-agent login');
+
+  const customAcc = upsertProviderAccount({
+    id: `acc_custom_${Date.now()}`,
+    providerId: customPid,
+    label: 'Custom Shell Account',
+    priority: 1,
+  });
+
+  try {
+    const saved = await completeManualAccountAuth(customAcc.id);
+    assert.equal(saved.authState, 'authenticated');
+    assert.equal(saved.status, 'active');
+  } finally {
+    deleteProviderAccount(customAcc.id);
+    deleteProvider(customPid);
   }
 });

@@ -78,6 +78,8 @@ export interface AcpAuthMethodInfo {
   env?: Record<string, string>;
   envVarNames?: string[];
   link?: string | null;
+  shellCommand?: string | null;
+  isShellFallback?: boolean;
 }
 
 export interface AcpAuthAccountInfo {
@@ -97,6 +99,8 @@ export interface AcpAuthFlowState {
   requiresBrowserConsent?: boolean;
   needsCallbackRelay?: boolean;
   needsCodeInput?: boolean;
+  supportsShell?: boolean;
+  defaultShellCommand?: string | null;
   availableMethods?: AcpAuthMethodInfo[];
   terminalOutput?: string;
   elicitationForm?: {

@@ -399,6 +399,24 @@ export async function adminLogoutAccount(accountId: string): Promise<ProviderAcc
   return data.account;
 }
 
+export async function adminCompleteManualAccountAuth(accountId: string): Promise<ProviderAccount> {
+  const data = await apiFetch<{ account: ProviderAccount }>(
+    `/api/admin/accounts/${encodeURIComponent(accountId)}/auth/complete-manual`,
+    { method: 'POST' }
+  );
+  return data.account;
+}
+
+export async function adminRelayAccountOAuthCallback(
+  accountId: string,
+  callbackUrl: string
+): Promise<{ ok: boolean; message: string }> {
+  return apiFetch(`/api/admin/accounts/${encodeURIComponent(accountId)}/auth/relay`, {
+    method: 'POST',
+    body: JSON.stringify({ callbackUrl }),
+  });
+}
+
 // Client preview helper mirroring server model-utils
 export function previewFormattedModelName(rawModelId: string): string {
   const cleaned = rawModelId.trim().replace(/^[^/]+\//, '').replace(/:/g, ' ');
