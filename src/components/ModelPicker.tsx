@@ -36,8 +36,39 @@ export function ModelPicker({
 }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
+  const [popupContentHeight, setPopupContentHeight] = useState(0);
+  const [isDesktopSm, setIsDesktopSm] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 640px)').matches : true
+  );
   const rootRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const popupContentRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(min-width: 640px)');
+    const sync = () => setIsDesktopSm(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      setPopupContentHeight(0);
+      return;
+    }
+    const el = popupContentRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const update = () => {
+      const h = el.getBoundingClientRect().height;
+      if (h > 0) setPopupContentHeight(Math.ceil(h));
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [open, splitByProvider, models.length]);
 
   const selected = models.find((m) => m.id === selectedModelId) ?? models[0];
   const supportedLevels = selected?.thinkingLevels ?? [];
@@ -224,14 +255,28 @@ export function ModelPicker({
       <AnimatePresence>
         {open && (
           <motion.div
-            initial={{ opacity: 0, y: -6, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
+            initial={{
+              opacity: 0,
+              y: -6,
+              scale: 0.97,
+              ...(isDesktopSm ? { width: isSplitMode && !trimmedSearch ? 500 : 320 } : {}),
+            }}
+            animate={{
+              opacity: 1,
+              y: 0,
+              scale: 1,
+              ...(isDesktopSm ? { width: isSplitMode && !trimmedSearch ? 500 : 320 } : {}),
+            }}
             exit={{ opacity: 0, y: -4, scale: 0.97 }}
-            transition={{ type: 'spring', stiffness: 460, damping: 34 }}
-            className={`fixed inset-x-3 top-14 z-50 origin-top overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] shadow-2xl shadow-black/25 sm:absolute sm:inset-x-auto sm:left-0 sm:top-auto sm:mt-1.5 sm:max-w-[calc(100vw-24px)] sm:origin-top-left ${
-              isSplitMode && !trimmedSearch ? 'sm:w-[500px]' : 'sm:w-[320px]'
-            }`}
+            transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+            className="fixed inset-x-3 top-14 z-50 origin-top overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] shadow-2xl shadow-black/25 sm:absolute sm:inset-x-auto sm:left-0 sm:top-auto sm:mt-1.5 sm:max-w-[calc(100vw-24px)] sm:origin-top-left"
           >
+            <motion.div
+              animate={popupContentHeight > 0 ? { height: popupContentHeight } : undefined}
+              transition={{ type: 'spring', stiffness: 420, damping: 35 }}
+              className="overflow-hidden"
+            >
+              <div ref={popupContentRef}>
             {models.length > 4 && (
               <div className="border-b border-[var(--cgpt-border)] px-2.5 py-2">
                 <div className="relative flex items-center">
@@ -371,19 +416,26 @@ export function ModelPicker({
 
                   {/* Right pane: models for selected provider */}
                   <div className="min-w-0 flex-1 p-1.5">
-                    <div className="flex items-center justify-between px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
-                      <span className="flex items-center gap-1.5">
-                        <ModelIcon iconKey={activeGroup.iconKey} className="h-3.5 w-3.5" />
-                        <span>{activeGroup.label}</span>
-                      </span>
-                      <span>
-                        {activeGroup.models.length}{' '}
-                        {activeGroup.models.length === 1 ? 'model' : 'models'}
-                      </span>
-                    </div>
-                    <div className="max-h-[46vh] space-y-0.5 overflow-y-auto sm:max-h-[55vh]">
-                      {activeGroup.models.map((m) => renderModelItem(m, false))}
-                    </div>
+                    <motion.div
+                      key={activeGroup.key}
+                      initial={{ opacity: 0.35, y: 3 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.14 }}
+                    >
+                      <div className="flex items-center justify-between px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+                        <span className="flex items-center gap-1.5">
+                          <ModelIcon iconKey={activeGroup.iconKey} className="h-3.5 w-3.5" />
+                          <span>{activeGroup.label}</span>
+                        </span>
+                        <span>
+                          {activeGroup.models.length}{' '}
+                          {activeGroup.models.length === 1 ? 'model' : 'models'}
+                        </span>
+                      </div>
+                      <div className="max-h-[46vh] space-y-0.5 overflow-y-auto sm:max-h-[55vh]">
+                        {activeGroup.models.map((m) => renderModelItem(m, false))}
+                      </div>
+                    </motion.div>
                   </div>
                 </div>
               </>
@@ -397,6 +449,8 @@ export function ModelPicker({
                 </div>
               </div>
             )}
+              </div>
+            </motion.div>
           </motion.div>
         )}
       </AnimatePresence>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ChevronUp,
@@ -69,6 +69,36 @@ function groupConversations(items: Conversation[]) {
   ].filter((g) => g.items.length > 0);
 }
 
+const DEFAULT_SIDEBAR_WIDTH_PX = 260;
+const MIN_SIDEBAR_WIDTH_PX = 200;
+const MAX_SIDEBAR_WIDTH_PX = 420;
+const SIDEBAR_WIDTH_STORAGE_KEY = 'ensemble_sidebar_width_px';
+
+function clampSidebarWidth(value: number): number {
+  return Math.min(MAX_SIDEBAR_WIDTH_PX, Math.max(MIN_SIDEBAR_WIDTH_PX, Math.round(value)));
+}
+
+function readStoredSidebarWidth(): number {
+  if (typeof window === 'undefined') return DEFAULT_SIDEBAR_WIDTH_PX;
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    if (!raw) return DEFAULT_SIDEBAR_WIDTH_PX;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampSidebarWidth(parsed) : DEFAULT_SIDEBAR_WIDTH_PX;
+  } catch {
+    return DEFAULT_SIDEBAR_WIDTH_PX;
+  }
+}
+
+function saveSidebarWidth(value: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(clampSidebarWidth(value)));
+  } catch {
+    // ignore storage failures
+  }
+}
+
 export function Sidebar({
   open,
   user,
@@ -98,6 +128,44 @@ export function Sidebar({
   const wheelSwipeTriggeredRef = useRef(0);
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+  const [sidebarWidthPx, setSidebarWidthPx] = useState<number>(readStoredSidebarWidth);
+  const [draggingWidth, setDraggingWidth] = useState(false);
+
+  const startResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || isMobile) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      setDraggingWidth(true);
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      let latestWidth = sidebarWidthPx;
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        latestWidth = clampSidebarWidth(moveEvent.clientX);
+        setSidebarWidthPx(latestWidth);
+      };
+
+      const onPointerUp = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerUp);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        setDraggingWidth(false);
+        saveSidebarWidth(latestWidth);
+      };
+
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerUp);
+    },
+    [isMobile, sidebarWidthPx]
   );
 
   const handleSwipeTouchStart = (e: React.TouchEvent) => {
@@ -514,15 +582,45 @@ export function Sidebar({
       {open && (
         <motion.aside
           initial={{ width: 0, opacity: 0 }}
-          animate={{ width: 260, opacity: 1 }}
+          animate={{ width: sidebarWidthPx, opacity: 1 }}
           exit={{ width: 0, opacity: 0 }}
-          transition={{ type: 'spring', stiffness: 400, damping: 38 }}
+          transition={
+            draggingWidth
+              ? { duration: 0 }
+              : { type: 'spring', stiffness: 400, damping: 38 }
+          }
           onTouchStart={handleSwipeTouchStart}
           onTouchEnd={handleSwipeTouchEnd}
           onWheel={handleSidebarWheel}
-          className="relative z-40 flex h-full shrink-0 flex-col overflow-hidden bg-[var(--cgpt-sidebar)] dark:border-r dark:border-white/[0.04]"
+          className={`relative z-40 flex h-full shrink-0 flex-col overflow-hidden bg-[var(--cgpt-sidebar)] dark:border-r dark:border-white/[0.04] ${
+            draggingWidth ? 'select-none' : ''
+          }`}
         >
-          <div className="h-full w-[260px]">{sidebarContent}</div>
+          <div className="h-full shrink-0" style={{ width: sidebarWidthPx }}>
+            {sidebarContent}
+          </div>
+
+          {/* Right-edge desktop resize handle */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize sidebar width"
+            title="Drag to resize sidebar (double-click to reset)"
+            onPointerDown={startResize}
+            onDoubleClick={() => {
+              setSidebarWidthPx(DEFAULT_SIDEBAR_WIDTH_PX);
+              saveSidebarWidth(DEFAULT_SIDEBAR_WIDTH_PX);
+            }}
+            className="group absolute inset-y-0 right-0 z-20 flex w-2 cursor-col-resize touch-none select-none items-center justify-center"
+          >
+            <div
+              className={`rounded-full transition-all duration-150 ${
+                draggingWidth
+                  ? 'h-14 w-1 bg-[var(--cgpt-text)]'
+                  : 'h-10 w-0.5 bg-transparent group-hover:h-12 group-hover:bg-[var(--cgpt-text-secondary)]/70'
+              }`}
+            />
+          </div>
         </motion.aside>
       )}
     </AnimatePresence>

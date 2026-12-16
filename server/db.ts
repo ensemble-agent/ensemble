@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -1175,18 +1175,45 @@ export function getUserConversation(id: string, userId: string): Conversation | 
 export function findEmptyUserConversation(userId: string): Conversation | null {
   const row = db
     .prepare(
-      `SELECT c.*, 0 AS message_count
+      `SELECT c.*,
+        (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id) AS message_count
        FROM conversations c
        WHERE c.user_id = ?
-         AND c.title = 'New chat'
-         AND NOT EXISTS (
-           SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id
-         )
-       ORDER BY c.updated_at DESC
+       ORDER BY c.pinned DESC, c.updated_at DESC
        LIMIT 1`
     )
     .get(userId) as Record<string, unknown> | undefined;
-  return row ? mapConversation(row) : null;
+  if (!row) return null;
+
+  const conv = mapConversation(row);
+  if (
+    conv.title !== 'New chat' ||
+    (conv.messageCount ?? 0) > 0 ||
+    conv.containerStatus !== 'none' ||
+    Boolean(conv.containerName) ||
+    Boolean(conv.pinned)
+  ) {
+    return null;
+  }
+
+  const hasArtifacts = Boolean(
+    db.prepare('SELECT 1 FROM artifacts WHERE conversation_id = ? LIMIT 1').get(conv.id)
+  );
+  const hasForwards = Boolean(
+    db.prepare('SELECT 1 FROM port_forwards WHERE conversation_id = ? LIMIT 1').get(conv.id)
+  );
+  if (hasArtifacts || hasForwards) return null;
+
+  const workspaceDir = getUserWorkspaceDir(userId, conv.id);
+  if (existsSync(workspaceDir)) {
+    try {
+      if (readdirSync(workspaceDir).length > 0) return null;
+    } catch {
+      return null;
+    }
+  }
+
+  return conv;
 }
 
 export function getConversationInternal(id: string): Conversation | null {

@@ -1201,7 +1201,7 @@ test('AcpManager restores prior conversation history when resuming an ended chat
   }
 });
 
-test('findEmptyUserConversation detects un-written New chat and stops reusing after first message', () => {
+test('findEmptyUserConversation detects un-written New chat and stops reusing after first message, workspace activity, or newer chat', () => {
   const user = createUser({
     username: `newchat_${Date.now()}`,
     email: `newchat_${Date.now()}@example.com`,
@@ -1209,23 +1209,37 @@ test('findEmptyUserConversation detects un-written New chat and stops reusing af
     role: 'user',
   });
   const convId = `conv_empty_${Date.now()}`;
+  const convOlderEmptyId = `conv_older_empty_${Date.now()}`;
+  const convNewerActiveId = `conv_newer_active_${Date.now()}`;
   try {
     const conv = createConversation({ id: convId, userId: user.id, title: 'New chat' });
     assert.equal(conv.messageCount, 0);
     assert.equal(findEmptyUserConversation(user.id)?.id, convId);
 
+    // If a file is placed in /workspace (even with 0 chat messages), it is no longer empty
+    writeWorkspaceTextFile(user.id, convId, 'notes.txt', 'workspace draft');
+    assert.equal(findEmptyUserConversation(user.id), null);
+
+    // A newer active chat above an older abandoned 'New chat' does not jump back to the older 'New chat'
+    const baseTime = Date.now();
+    createConversation({ id: convOlderEmptyId, userId: user.id, title: 'New chat' });
+    db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(baseTime + 100, convOlderEmptyId);
+    createConversation({ id: convNewerActiveId, userId: user.id, title: 'Active thread' });
+    db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(baseTime + 200, convNewerActiveId);
     saveMessage({
       id: `msg_u_${Date.now()}`,
-      conversationId: convId,
+      conversationId: convNewerActiveId,
       userId: user.id,
       role: 'user',
       content: 'Hello world',
-      createdAt: Date.now(),
+      createdAt: baseTime + 201,
     });
-    assert.equal(getUserConversation(convId, user.id)?.messageCount, 1);
+    assert.equal(getUserConversation(convNewerActiveId, user.id)?.messageCount, 1);
     assert.equal(findEmptyUserConversation(user.id), null);
   } finally {
     deleteUserConversation(convId, user.id);
+    deleteUserConversation(convOlderEmptyId, user.id);
+    deleteUserConversation(convNewerActiveId, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
   }
 });

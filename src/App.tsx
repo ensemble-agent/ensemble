@@ -174,6 +174,7 @@ export function App() {
   const [input, setInput] = useState('');
   const [queuedPrompts, setQueuedPrompts] = useState<QueuedPromptItem[]>([]);
   const [ctrlPressed, setCtrlPressed] = useState(false);
+  const [loadingConvId, setLoadingConvId] = useState<string | null>(null);
   const lastInputPointerTypeRef = useRef<'mouse' | 'touch' | 'pen' | 'keyboard'>('keyboard');
   const swipeStartRef = useRef<{ x: number; y: number; ignored: boolean } | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
@@ -188,6 +189,7 @@ export function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const activeIdRef = useRef<string>('');
   const userIdRef = useRef<string | null>(null);
+  const conversationsRef = useRef<Conversation[]>([]);
   const openSeqRef = useRef<number>(0);
   const progressClearTimerRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
@@ -195,6 +197,7 @@ export function App() {
 
   activeIdRef.current = activeId;
   userIdRef.current = user?.id ?? null;
+  conversationsRef.current = conversations;
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -286,6 +289,9 @@ export function App() {
         progressClearTimerRef.current = null;
       }
       if (switching) {
+        const knownTarget = conversationsRef.current.find((c) => c.id === convId);
+        const expectMessages = !knownTarget || (knownTarget.messageCount ?? 0) > 0;
+        setLoadingConvId(expectMessages ? convId : null);
         setMessages([]);
         setRuntimeState(null);
         setQueuedPrompts([]);
@@ -294,7 +300,14 @@ export function App() {
       setPortNotification(null);
       setActiveArtifactId(null);
       sendWs({ type: 'subscribe', conversationId: convId });
-      const detail = await fetchConversationDetail(convId);
+      let detail;
+      try {
+        detail = await fetchConversationDetail(convId);
+      } finally {
+        if (openSeqRef.current === seq) {
+          setLoadingConvId((cur) => (cur === convId ? null : cur));
+        }
+      }
       if (openSeqRef.current !== seq) return;
       setMessages((prev) => mergeMessagesWithLive(prev, detail.messages, convId));
       setArtifacts(detail.artifacts ?? []);
@@ -717,16 +730,15 @@ export function App() {
     setMainTab('chat');
     setActiveArtifactId(null);
 
-    if (activeConversation && messages.length === 0 && !isStreaming) {
-      textareaRef.current?.focus();
-      return;
-    }
-
-    const existingEmpty = conversations.find(
-      (c) => (c.messageCount ?? 0) === 0 && c.title === 'New chat'
-    );
-    if (existingEmpty) {
-      await openConversation(existingEmpty.id);
+    if (
+      activeConversation &&
+      activeConversation.title === 'New chat' &&
+      messages.length === 0 &&
+      !isStreaming &&
+      activeConversation.containerStatus === 'none' &&
+      artifacts.length === 0 &&
+      forwards.length === 0
+    ) {
       textareaRef.current?.focus();
       return;
     }
@@ -736,18 +748,22 @@ export function App() {
       permissionPolicy,
       reuseEmpty: true,
     });
-    setConversations((prev) =>
-      prev.some((c) => c.id === created.id)
+    setConversations((prev) => {
+      const next = prev.some((c) => c.id === created.id)
         ? prev.map((c) => (c.id === created.id ? created : c))
-        : [created, ...prev]
-    );
+        : [created, ...prev];
+      return [...next].sort(
+        (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
+      );
+    });
     await openConversation(created.id);
     textareaRef.current?.focus();
   }, [
     activeConversation,
+    artifacts.length,
+    forwards.length,
     messages.length,
     isStreaming,
-    conversations,
     selectedModelId,
     models,
     permissionPolicy,
@@ -900,7 +916,10 @@ export function App() {
     );
   }
 
-  const isEmpty = messages.length === 0;
+  const isEmpty =
+    messages.length === 0 &&
+    loadingConvId !== activeId &&
+    !(activeConversation && (activeConversation.messageCount ?? 0) > 0);
   const containerIsActive =
     activeConversation?.containerStatus === 'ready' ||
     runtimeState?.containerStatus === 'ready';
