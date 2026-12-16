@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { chmodSync, createWriteStream, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { chmodSync, createWriteStream, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import { resolve } from 'node:path';
@@ -280,12 +280,32 @@ export async function installRegistryAgent(agentId: string): Promise<ProviderCon
     await downloadAndVerify(binSpec.archive, archivePath, binSpec.sha256);
 
     if (archiveName === 'archive.tar.gz') {
-      await execCmd('tar', ['-xzf', archivePath, '-C', toolDir], toolDir);
+      await execCmd('tar', ['--no-same-owner', '-xzf', archivePath, '-C', toolDir], toolDir);
       rmSync(archivePath, { force: true });
     } else if (archiveName === 'archive.zip') {
       await execCmd('unzip', ['-o', archivePath, '-d', toolDir], toolDir);
       rmSync(archivePath, { force: true });
     }
+
+    // Ensure non-root container UIDs (e.g. 10001 acp) can read and execute installed binaries/assets
+    const normalizeTreePerms = (dir: string) => {
+      try {
+        chmodSync(dir, 0o755);
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isSymbolicLink()) continue;
+          const full = resolve(dir, entry.name);
+          if (entry.isDirectory()) {
+            normalizeTreePerms(full);
+          } else {
+            const mode = statSync(full).mode;
+            chmodSync(full, (mode & 0o111) !== 0 ? 0o755 : 0o644);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
+    normalizeTreePerms(toolDir);
 
     const cleanCmd = binSpec.cmd.replace(/^\.\//, '');
     const directBin = resolve(toolDir, cleanCmd);

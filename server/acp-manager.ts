@@ -549,7 +549,7 @@ export class AcpManager {
       stateStr = '';
     }
 
-    if (stateStr && (secLabel !== 'true' || (accountLabel !== 'none' && prevAccountLabel !== accountLabel))) {
+    if (stateStr && (secLabel !== 'v3' || (accountLabel !== 'none' && prevAccountLabel !== accountLabel))) {
       await this.removeContainerByName(containerName);
       stateStr = '';
     }
@@ -598,7 +598,7 @@ export class AcpManager {
       '--tmpfs',
       '/run:rw,noexec,nosuid,nodev,size=16m',
       '--tmpfs',
-      `/home/sandbox:rw,nosuid,nodev,size=128m,uid=${SANDBOX_UID},gid=${SANDBOX_GID}`,
+      `/home/sandbox:rw,nosuid,nodev,size=128m,uid=${SANDBOX_UID},gid=${SANDBOX_GID},mode=0770`,
       '--ulimit',
       'core=0:0',
       '--ulimit',
@@ -610,7 +610,7 @@ export class AcpManager {
       '--label',
       'ensemble.managed=true',
       '--label',
-      'ensemble.sec_v2=true',
+      'ensemble.sec_v2=v3',
       '--label',
       `ensemble.account=${accountLabel}`,
       '--label',
@@ -1144,6 +1144,26 @@ export class AcpManager {
 
       liveSession.acpSessionId = sessionRes.sessionId;
 
+      // In hardened Docker containers (where userns/bwrap is disabled by --cap-drop=ALL),
+      // switch harnesses like Codex from nested-bwrap modes to container-native execution mode.
+      let initialModes = (sessionRes.modes as AcpModeState | null | undefined) ?? null;
+      if (
+        dockerMode &&
+        initialModes &&
+        initialModes.currentModeId !== 'agent-full-access' &&
+        initialModes.availableModes?.some((m) => m.id === 'agent-full-access')
+      ) {
+        await connection.agent
+          .request(AGENT_METHODS.session_set_mode, {
+            sessionId: sessionRes.sessionId,
+            modeId: 'agent-full-access',
+          })
+          .then(() => {
+            initialModes = { ...initialModes!, currentModeId: 'agent-full-access' };
+          })
+          .catch(() => {});
+      }
+
       // Apply requested model config option if advertised
       if (sessionRes.configOptions?.some((o) => o.id === 'model')) {
         await connection.agent
@@ -1197,7 +1217,7 @@ export class AcpManager {
         containerName,
         progress: { step: 'ready', progress: 100, label: 'Workspace ready' },
         acpSessionId: sessionRes.sessionId,
-        modes: (sessionRes.modes as AcpModeState | null | undefined) ?? null,
+        modes: initialModes,
         thinkingLevel: liveSession.thinkingLevel,
         availableCommands: liveSession.state.availableCommands ?? [],
         error: null,

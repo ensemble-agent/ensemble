@@ -69,12 +69,21 @@ export function ModelPicker({
         <span className="max-w-[165px] truncate text-[15.5px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:max-w-none sm:text-[17px]">
           {selected?.displayName ?? 'Select Model'}
         </span>
-        {effectiveThinking && (
-          <span className="hidden items-center gap-1 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--cgpt-text-secondary)] sm:inline-flex">
-            <Brain className="h-3 w-3" />
-            {THINKING_LABELS[effectiveThinking]}
-          </span>
-        )}
+        <AnimatePresence initial={false}>
+          {effectiveThinking && (
+            <motion.span
+              key="header-thinking-badge"
+              initial={{ opacity: 0, scale: 0.9 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.9 }}
+              transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+              className="hidden items-center gap-1 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--cgpt-text-secondary)] sm:inline-flex"
+            >
+              <Brain className="h-3 w-3" />
+              {THINKING_LABELS[effectiveThinking]}
+            </motion.span>
+          )}
+        </AnimatePresence>
         <ChevronDown
           className={`h-4 w-4 shrink-0 text-[var(--cgpt-text-muted)] transition-transform duration-200 ${
             open ? 'rotate-180' : ''
@@ -106,7 +115,7 @@ export function ModelPicker({
                   return (
                     <div
                       key={model.id}
-                      className={`rounded-xl transition ${
+                      className={`rounded-xl transition-colors duration-150 ${
                         active
                           ? 'bg-[var(--cgpt-surface-hover)]/75'
                           : 'hover:bg-[var(--cgpt-surface-hover)]/45'
@@ -116,9 +125,6 @@ export function ModelPicker({
                         type="button"
                         onClick={() => {
                           onSelectModel(model);
-                          if (!model.thinkingLevels || model.thinkingLevels.length === 0) {
-                            setOpen(false);
-                          }
                         }}
                         className="flex w-full items-center justify-between gap-3 px-3 py-2.5 text-left"
                       >
@@ -138,43 +144,53 @@ export function ModelPicker({
                         {active && <Check className="h-4 w-4 shrink-0 text-[var(--cgpt-text)]" />}
                       </button>
 
-                      {active && modelLevels.length > 0 && (
-                        <div className="border-t border-[var(--cgpt-border)]/70 px-3 pb-2.5 pt-2">
-                          <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--cgpt-text-muted)]">
-                            <Brain className="h-3 w-3" />
-                            <span>Thinking level</span>
-                          </div>
-                          <div className="flex flex-wrap gap-1 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/70 p-0.5">
-                            {modelLevels.map((lvl) => {
-                              const selectedLvl = effectiveThinking === lvl;
-                              return (
-                                <button
-                                  key={lvl}
-                                  type="button"
-                                  onClick={() => {
-                                    onSelectThinkingLevel(lvl);
-                                    setOpen(false);
-                                  }}
-                                  className={`relative flex-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
-                                    selectedLvl
-                                      ? 'text-[var(--cgpt-bg)]'
-                                      : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
-                                  }`}
-                                >
-                                  {selectedLvl && (
-                                    <motion.span
-                                      layoutId="modelThinkingPill"
-                                      transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                                      className="absolute inset-0 rounded-lg bg-[var(--cgpt-text)]"
-                                    />
-                                  )}
-                                  <span className="relative z-10">{THINKING_LABELS[lvl]}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
+                      <AnimatePresence initial={false}>
+                        {active && modelLevels.length > 0 && (
+                          <motion.div
+                            key={`thinking-drawer-${model.id}`}
+                            initial={{ height: 0, opacity: 0 }}
+                            animate={{ height: 'auto', opacity: 1 }}
+                            exit={{ height: 0, opacity: 0 }}
+                            transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                            className="overflow-hidden"
+                          >
+                            <div className="border-t border-[var(--cgpt-border)]/70 px-3 pb-2.5 pt-2">
+                              <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--cgpt-text-muted)]">
+                                <Brain className="h-3 w-3" />
+                                <span>Thinking level</span>
+                              </div>
+                              <div className="flex flex-wrap gap-1 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/70 p-0.5">
+                                {modelLevels.map((lvl) => {
+                                  const selectedLvl = effectiveThinking === lvl;
+                                  return (
+                                    <button
+                                      key={lvl}
+                                      type="button"
+                                      onClick={() => {
+                                        onSelectThinkingLevel(lvl);
+                                      }}
+                                      className={`relative flex-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors duration-150 ${
+                                        selectedLvl
+                                          ? 'text-[var(--cgpt-bg)]'
+                                          : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
+                                      }`}
+                                    >
+                                      {selectedLvl && (
+                                        <motion.span
+                                          layoutId={`modelThinkingPill-${model.id}`}
+                                          transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                                          className="absolute inset-0 rounded-lg bg-[var(--cgpt-text)]"
+                                        />
+                                      )}
+                                      <span className="relative z-10">{THINKING_LABELS[lvl]}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
                     </div>
                   );
                 })
