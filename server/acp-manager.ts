@@ -122,6 +122,19 @@ const ACP_UID = 10001;
 export const SANDBOX_UID = 10002;
 export const SANDBOX_GID = 10002;
 
+export function isHardenedEnsembleSessionImage(image: string): boolean {
+  const normalized = image.trim().toLowerCase();
+  const baseRef = normalized.split('@')[0];
+  const lastColon = baseRef.lastIndexOf(':');
+  const lastSlash = baseRef.lastIndexOf('/');
+  const repoOnly = lastColon > lastSlash ? baseRef.slice(0, lastColon) : baseRef;
+  return (
+    image === DEFAULT_SESSION_IMAGE ||
+    repoOnly === 'ensemble-acp-session' ||
+    repoOnly.endsWith('/ensemble-acp-session')
+  );
+}
+
 interface ManagedTerminal {
   id: string;
   proc: ChildProcessWithoutNullStreams;
@@ -1040,8 +1053,7 @@ export class AcpManager {
     const cpus = params.provider.containerCpus || settings.defaultContainerCpus || '1';
     const sandboxNetwork = await ensureSandboxNetwork();
     const accountLabel = params.account?.authSubdir || 'none';
-    const useHardenedSessionImage =
-      image === DEFAULT_SESSION_IMAGE || image.startsWith('ensemble-acp-session');
+    const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
 
     // Ensure workspace is owned by sandbox user (10002:10002) with group write so acp (10001:10002) can collaborate
     chownRecursiveBestEffort(workspaceHostDir, SANDBOX_UID, SANDBOX_GID, 0o775);
@@ -1452,8 +1464,7 @@ export class AcpManager {
 
     const image =
       params.provider.containerImage || getSiteSettings().defaultContainerImage || DEFAULT_SESSION_IMAGE;
-    const useHardenedSessionImage =
-      image === DEFAULT_SESSION_IMAGE || image.startsWith('ensemble-acp-session');
+    const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
 
     let spawnCommand: string;
     let spawnArgs: string[];
@@ -3324,8 +3335,7 @@ export class AcpManager {
     let spawnEnv: NodeJS.ProcessEnv = account ? buildIsolatedAccountEnv(account) : buildSafeBaseProcessEnv();
     if (dockerOk) {
       const sandboxNetwork = await ensureSandboxNetwork();
-      const useHardenedSessionImage =
-        image === DEFAULT_SESSION_IMAGE || image.startsWith('ensemble-acp-session');
+      const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
       spawnCmd = 'docker';
       const dArgs = [
         'run',

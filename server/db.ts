@@ -60,7 +60,8 @@ export const ACCOUNTS_DIR = resolve(DATA_DIR, 'accounts');
 export const TOOLS_DIR = resolve(DATA_DIR, 'tools');
 export const AGENT_FILES_DIR = resolve(DATA_DIR, 'agent-files');
 export const PROJECTS_DIR = resolve(DATA_DIR, 'projects');
-export const DEFAULT_SESSION_IMAGE = process.env.ENSEMBLE_SESSION_IMAGE || 'ensemble-acp-session:latest';
+export const DEFAULT_SESSION_IMAGE =
+  process.env.ENSEMBLE_SESSION_IMAGE || 'ghcr.io/ensemble-agent/ensemble-acp-session:latest';
 
 mkdirSync(DATA_DIR, { recursive: true });
 mkdirSync(WORKSPACES_DIR, { recursive: true });
@@ -95,7 +96,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS site_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     allow_registration INTEGER NOT NULL DEFAULT 1,
-    default_container_image TEXT NOT NULL DEFAULT 'ensemble-acp-session:latest',
+    default_container_image TEXT NOT NULL DEFAULT 'ghcr.io/ensemble-agent/ensemble-acp-session:latest',
     default_container_memory TEXT NOT NULL DEFAULT '512m',
     default_container_cpus TEXT NOT NULL DEFAULT '1',
     container_retention_hours REAL NOT NULL DEFAULT 6,

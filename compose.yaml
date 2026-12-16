@@ -1,5 +1,6 @@
 services:
   ensemble:
+    image: ghcr.io/ensemble-agent/ensemble:latest
     build:
       context: .
       dockerfile: Dockerfile
@@ -16,9 +17,9 @@ services:
       - PORT=3001
       - DOCKER_HOST=unix:///var/run/docker.sock
       - ENSEMBLE_DATA_DIR=/app/data
-      - ENSEMBLE_HOST_DATA_DIR=/var/roothome/.t3/projects/ensemble/data
+      - ENSEMBLE_HOST_DATA_DIR=${ENSEMBLE_HOST_DATA_DIR:-${PWD}/data}
       - ENSEMBLE_DOCKER_NETWORK=ensemble_default
-      - ENSEMBLE_SESSION_IMAGE=ensemble-acp-session:latest
+      - ENSEMBLE_SESSION_IMAGE=${ENSEMBLE_SESSION_IMAGE:-ghcr.io/ensemble-agent/ensemble-acp-session:latest}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./data:/app/data
