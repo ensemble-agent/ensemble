@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { AnimatePresence, LayoutGroup, motion } from 'framer-motion';
 import {
   Box,
   Check,
@@ -46,6 +46,7 @@ import type {
   UserRole,
 } from '../../shared/types';
 import {
+  adminCompleteManualAccountAuth,
   adminDeleteAccount,
   adminDeleteForward,
   adminDeleteModel,
@@ -107,6 +108,36 @@ function isProviderInstalledOrCustom(p: ProviderConfig): boolean {
   if (p.registryAgentId || p.registryVersion || p.installedToolDir) return true;
   if (p.enabled) return true;
   return !SEEDED_ACP_PLACEHOLDER_IDS.has(p.id);
+}
+
+function SmoothModalBody({ children }: { children: ReactNode }) {
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const [height, setHeight] = useState<number | null>(null);
+
+  useEffect(() => {
+    const el = innerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const update = () => {
+      const next = el.scrollHeight;
+      if (next > 0) setHeight(next);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <motion.div
+      animate={height !== null ? { height } : undefined}
+      transition={{ type: 'spring', stiffness: 360, damping: 34 }}
+      className="min-h-0 max-h-[66dvh] overflow-y-auto overflow-x-hidden"
+    >
+      <div ref={innerRef} className="space-y-3 px-5 py-4">
+        {children}
+      </div>
+    </motion.div>
+  );
 }
 
 export function AdminPanel({
@@ -184,13 +215,18 @@ export function AdminPanel({
   const [submittingAuthInput, setSubmittingAuthInput] = useState(false);
   const [showFullAuthUrl, setShowFullAuthUrl] = useState(false);
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+  const authSwitchSeqRef = useRef(0);
 
   // Confirmations
   const [confirmAction, setConfirmAction] = useState<{
     title: string;
     description: string;
     label: string;
-    run: () => Promise<void>;
+    secondaryLabel?: string;
+    cancelLabel?: string;
+    destructive?: boolean;
+    run: () => Promise<void> | void;
+    onSecondary?: () => Promise<void> | void;
   } | null>(null);
 
   const loadAll = useCallback(async () => {
@@ -539,6 +575,72 @@ export function AdminPanel({
   const providerModels = models.filter((m) => m.providerId === currentProvider?.id);
   const providerAccounts = accounts.filter((a) => a.providerId === currentProvider?.id);
 
+  const requestCloseAdminPanel = () => {
+    if (activeAuthFlow) {
+      requestCloseAuthFlow();
+      return;
+    }
+    setConfirmAction({
+      title: 'Save or exit Admin Panel?',
+      description:
+        'You clicked outside the Admin Panel. Save any pending site settings before closing, or discard and exit?',
+      label: 'Save & Exit',
+      secondaryLabel: 'Discard & Exit',
+      cancelLabel: 'Keep Open',
+      destructive: false,
+      run: async () => {
+        if (settings) {
+          await handleSaveSettings(settings);
+        }
+        onClose();
+      },
+      onSecondary: () => {
+        onClose();
+      },
+    });
+  };
+
+  const requestCloseAuthFlow = () => {
+    if (!activeAuthFlow || activeAuthFlow.phase === 'completed') {
+      setActiveAuthFlow(null);
+      return;
+    }
+    const flowSnapshot = activeAuthFlow;
+    setConfirmAction({
+      title: 'Save or exit account connection?',
+      description:
+        'Your authentication session may not be saved yet. Save the connection before exiting, or close without saving?',
+      label: 'Save & Exit',
+      secondaryLabel: 'Exit Without Saving',
+      cancelLabel: 'Keep Open',
+      destructive: false,
+      run: async () => {
+        const hasFilledElicitation = Boolean(
+          flowSnapshot.elicitationForm &&
+            Object.values(elicitationValues).some((v) => v.trim().length > 0)
+        );
+        if (hasFilledElicitation) {
+          await adminRespondAuthFlow(flowSnapshot.flowId, {
+            action: 'accept',
+            values: elicitationValues,
+          });
+        } else {
+          await adminCompleteManualAccountAuth(flowSnapshot.accountId);
+        }
+        const prov = providers.find((p) => p.id === flowSnapshot.providerId);
+        if (prov?.autoScanModels) {
+          await adminScanProviderModels(prov.id).catch(() => {});
+          await onModelsUpdated();
+        }
+        await loadAll();
+        setActiveAuthFlow(null);
+      },
+      onSecondary: () => {
+        setActiveAuthFlow(null);
+      },
+    });
+  };
+
   return (
     <AnimatePresence>
       {open && (
@@ -547,7 +649,7 @@ export function AdminPanel({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-sm sm:items-center sm:p-4"
-          onClick={onClose}
+          onClick={requestCloseAdminPanel}
         >
           <motion.div
             initial={{ opacity: 0, scale: 0.96, y: 12 }}
@@ -2232,8 +2334,20 @@ export function AdminPanel({
             title={confirmAction?.title || ''}
             description={confirmAction?.description || ''}
             confirmLabel={confirmAction?.label || 'Confirm'}
-            destructive
+            secondaryLabel={confirmAction?.secondaryLabel}
+            cancelLabel={confirmAction?.cancelLabel || 'Cancel'}
+            destructive={confirmAction?.destructive ?? true}
+            secondaryDestructive={Boolean(confirmAction?.secondaryLabel)}
             onCancel={() => setConfirmAction(null)}
+            onSecondary={
+              confirmAction?.onSecondary
+                ? async () => {
+                    const fn = confirmAction.onSecondary;
+                    setConfirmAction(null);
+                    if (fn) await fn();
+                  }
+                : undefined
+            }
             onConfirm={async () => {
               const fn = confirmAction?.run;
               setConfirmAction(null);
@@ -2257,12 +2371,13 @@ export function AdminPanel({
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-                onClick={() => setActiveAuthFlow(null)}
+                onClick={requestCloseAuthFlow}
               >
                 <motion.div
                   initial={{ opacity: 0, scale: 0.96, y: 10 }}
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.96, y: 8 }}
+                  transition={{ type: 'spring', stiffness: 400, damping: 34 }}
                   onClick={(e) => e.stopPropagation()}
                   className="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-xs text-[var(--cgpt-text)] shadow-2xl"
                 >
@@ -2285,9 +2400,9 @@ export function AdminPanel({
                     </button>
                   </div>
 
-                  <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4">
-                    {activeAuthFlow.availableMethods && activeAuthFlow.availableMethods.length > 1 && (
-                      <div className="flex flex-wrap items-center gap-1.5">
+                  {activeAuthFlow.availableMethods && activeAuthFlow.availableMethods.length > 1 && (
+                    <LayoutGroup id="authMethodTabs">
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--cgpt-border)]/70 px-5 py-2.5">
                         {activeAuthFlow.availableMethods.map((m) => {
                           const isCurrent = m.id === activeAuthFlow.methodId;
                           return (
@@ -2295,15 +2410,73 @@ export function AdminPanel({
                               key={m.id}
                               type="button"
                               onClick={async () => {
+                                if (m.id === activeAuthFlow.methodId) return;
+                                const seq = ++authSwitchSeqRef.current;
                                 setElicitationValues({});
                                 setAuthCodeInput('');
-                                const nextFlow = await adminStartAccountLogin(
-                                  activeAuthFlow.accountId,
-                                  m.id
+                                // Optimistically move pill & swap view immediately with zero lag
+                                const isOptimisticShell =
+                                  Boolean(m.isShellFallback) || m.id === 'custom-cli-shell';
+                                setActiveAuthFlow((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        methodId: m.id,
+                                        phase: isOptimisticShell
+                                          ? 'waiting_user'
+                                          : m.type === 'env_var'
+                                            ? 'waiting_user'
+                                            : 'starting',
+                                        message: m.description || `Switching to ${m.name}...`,
+                                        error: null,
+                                        authorizationUrl: null,
+                                        terminalOutput: '',
+                                        elicitationForm:
+                                          m.type === 'env_var'
+                                            ? {
+                                                elicitationId: `env_opt_${m.id}`,
+                                                message: `${m.name} Environment Credentials`,
+                                                fields: (m.envVarNames?.length
+                                                  ? m.envVarNames
+                                                  : ['API_KEY']
+                                                ).map((name) => ({
+                                                  name,
+                                                  title: name,
+                                                  type: 'string',
+                                                  required: true,
+                                                  secret: true,
+                                                })),
+                                              }
+                                            : null,
+                                      }
+                                    : null
                                 );
-                                setActiveAuthFlow(nextFlow);
+                                try {
+                                  const nextFlow = await adminStartAccountLogin(
+                                    activeAuthFlow.accountId,
+                                    m.id
+                                  );
+                                  if (authSwitchSeqRef.current === seq) {
+                                    setActiveAuthFlow(nextFlow);
+                                  }
+                                } catch (err) {
+                                  if (authSwitchSeqRef.current === seq) {
+                                    setActiveAuthFlow((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            phase: 'failed',
+                                            error:
+                                              err instanceof Error
+                                                ? err.message
+                                                : 'Failed to switch auth method.',
+                                          }
+                                        : null
+                                    );
+                                  }
+                                }
                               }}
-                              className={`relative rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                              className={`relative rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
                                 isCurrent
                                   ? 'border-emerald-500/60 text-emerald-200'
                                   : 'border-[var(--cgpt-border)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)]'
@@ -2313,7 +2486,7 @@ export function AdminPanel({
                               {isCurrent && (
                                 <motion.span
                                   layoutId="authMethodPill"
-                                  transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                                  transition={{ type: 'spring', stiffness: 460, damping: 34 }}
                                   className="absolute inset-0 rounded-full bg-emerald-500/20"
                                 />
                               )}
@@ -2322,43 +2495,54 @@ export function AdminPanel({
                           );
                         })}
                       </div>
-                    )}
+                    </LayoutGroup>
+                  )}
 
-                    {activeAuthFlow.message && (
-                      <p className="text-xs text-[var(--cgpt-text-secondary)]">
-                        {activeAuthFlow.message}
-                      </p>
-                    )}
+                  <SmoothModalBody>
+                    <AnimatePresence mode="wait" initial={false}>
+                      <motion.div
+                        key={`${activeAuthFlow.methodId}-${showInteractiveShell ? 'shell' : activeAuthFlow.phase === 'completed' ? 'done' : 'form'}`}
+                        initial={{ opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -4 }}
+                        transition={{ duration: 0.14, ease: 'easeOut' }}
+                        className="space-y-3"
+                      >
+                        {activeAuthFlow.message && (
+                          <p className="text-xs text-[var(--cgpt-text-secondary)]">
+                            {activeAuthFlow.message}
+                          </p>
+                        )}
 
-                    {showInteractiveShell ? (
-                      <AuthShellTerminal
-                        accountId={activeAuthFlow.accountId}
-                        initialCommand={
-                          activeMethodInfo?.shellCommand ||
-                          activeAuthFlow.defaultShellCommand ||
-                          'bash'
-                        }
-                        onSaved={async () => {
-                          const prov = providers.find((p) => p.id === activeAuthFlow.providerId);
-                          if (prov?.autoScanModels) {
-                            await adminScanProviderModels(prov.id).catch(() => {});
-                            await onModelsUpdated();
-                          }
-                          await loadAll();
-                          setActiveAuthFlow((prev) =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  phase: 'completed',
-                                  error: null,
-                                  message: 'Authenticated and saved in the isolated account volume.',
-                                }
-                              : null
-                          );
-                        }}
-                      />
-                    ) : (
-                      <>
+                        {showInteractiveShell ? (
+                          <AuthShellTerminal
+                            accountId={activeAuthFlow.accountId}
+                            initialCommand={
+                              activeMethodInfo?.shellCommand ||
+                              activeAuthFlow.defaultShellCommand ||
+                              'bash'
+                            }
+                            onSaved={async () => {
+                              const prov = providers.find((p) => p.id === activeAuthFlow.providerId);
+                              if (prov?.autoScanModels) {
+                                await adminScanProviderModels(prov.id).catch(() => {});
+                                await onModelsUpdated();
+                              }
+                              await loadAll();
+                              setActiveAuthFlow((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      phase: 'completed',
+                                      error: null,
+                                      message: 'Authenticated and saved in the isolated account volume.',
+                                    }
+                                  : null
+                              );
+                            }}
+                          />
+                        ) : (
+                          <>
                     {activeAuthFlow.authorizationUrl && (
                       <div className="space-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2546,7 +2730,9 @@ export function AdminPanel({
                         <span>Authenticated and persisted in the isolated account volume.</span>
                       </div>
                     )}
-                  </div>
+                      </motion.div>
+                    </AnimatePresence>
+                  </SmoothModalBody>
 
                   <div className="flex shrink-0 justify-end border-t border-[var(--cgpt-border)] px-5 pb-4 pt-3">
                     <button

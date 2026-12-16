@@ -9,6 +9,7 @@ import {
   deriveDefaultShellCommand,
   resolveAccountHomeDir,
   resolveAuthShellEnv,
+  resolveProviderCommandForHost,
   syncAccountHomePermissions,
 } from './acp-auth.js';
 import { DATA_DIR, getProvider, getProviderAccount } from './db.js';
@@ -58,7 +59,16 @@ export function handleAdminAuthShellWs(req: IncomingMessage, ws: WebSocket): voi
   const runnerPath = resolve(flowTmpDir, `shell_${token}.sh`);
   writeFileSync(urlFile, '');
 
-  const initCmd = requestedCommand || deriveDefaultShellCommand(provider);
+  let initCmd = requestedCommand || deriveDefaultShellCommand(provider);
+  if (initCmd.startsWith('/opt/acp-tools/')) {
+    try {
+      const hostCmd = resolveProviderCommandForHost(provider).command;
+      const firstSpace = initCmd.indexOf(' ');
+      initCmd = firstSpace >= 0 ? `${hostCmd}${initCmd.slice(firstSpace)}` : hostCmd;
+    } catch {
+      initCmd = deriveDefaultShellCommand(provider);
+    }
+  }
   const runnerScript = `#!/usr/bin/env bash
 cd "$ENSEMBLE_ACCOUNT_HOME" || exit 1
 if [ -n "$ENSEMBLE_SHELL_INIT_CMD" ] && [ "$ENSEMBLE_SHELL_INIT_CMD" != "bash" ]; then

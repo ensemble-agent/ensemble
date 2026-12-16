@@ -170,6 +170,7 @@ export function App() {
   const swipeStartRef = useRef<{ x: number; y: number; ignored: boolean } | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [pendingCloseSettings, setPendingCloseSettings] = useState(false);
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
   const [portNotification, setPortNotification] = useState<PortForward | null>(null);
@@ -1421,7 +1422,7 @@ export function App() {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={() => setSettingsOpen(false)}
+            onClick={() => setPendingCloseSettings(true)}
             className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
           >
             <motion.div
@@ -1496,6 +1497,19 @@ export function App() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      <ConfirmDialog
+        open={pendingCloseSettings}
+        title="Exit Settings?"
+        description="You clicked outside the Settings window. Your theme and permission policy changes are already saved."
+        confirmLabel="Save & Exit"
+        cancelLabel="Keep Open"
+        onCancel={() => setPendingCloseSettings(false)}
+        onConfirm={() => {
+          setPendingCloseSettings(false);
+          setSettingsOpen(false);
+        }}
+      />
 
       <ConfirmDialog
         open={Boolean(pendingDeleteConv)}

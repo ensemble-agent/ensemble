@@ -1553,6 +1553,29 @@ test('OpenCode auth normalization, OPENCODE_API_KEY isolation, and OpenCode Go g
   assert.equal(merged.filter((m) => m.id === 'opencode-cli-login').length, 0);
   assert.ok(merged.some((m) => m.id === 'opencode-login' && m.type === 'terminal'));
 
+  // Stale cached opencode-login (type: 'agent') + /opt/acp-tools/ container path resolves to host installedToolDir
+  const installedOcProvider = {
+    ...ocProvider,
+    command: '/opt/acp-tools/opencode/opencode',
+    installedToolDir: '/app/data/tools/opencode/2.5.1',
+  };
+  const upgradedStale = mergeAuthMethods(
+    [
+      {
+        id: 'opencode-login',
+        name: 'Login with opencode',
+        description: 'Run `opencode auth login` in the terminal',
+        type: 'agent',
+        shellCommand: '/opt/acp-tools/opencode/opencode auth login',
+      },
+    ],
+    installedOcProvider
+  );
+  const loginMethod = upgradedStale.find((m) => m.id === 'opencode-login');
+  assert.equal(loginMethod?.type, 'terminal');
+  assert.equal(loginMethod?.isShellFallback, true);
+  assert.equal(loginMethod?.shellCommand, '/app/data/tools/opencode/2.5.1/opencode auth login');
+
   const acc = upsertProviderAccount({
     id: `acc_oc_go_${Date.now()}`,
     providerId: ocProvider.id,

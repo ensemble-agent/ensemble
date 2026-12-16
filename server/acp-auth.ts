@@ -413,7 +413,12 @@ export function normalizeAuthMethods(raw: unknown): AcpAuthMethodInfo[] {
 
 export function deriveDefaultShellCommand(provider: ProviderConfig): string {
   const regId = (provider.registryAgentId || mapProviderToRegistryAgentId(provider) || provider.id || '').toLowerCase();
-  const cmd = (provider.command || '').trim();
+  let cmd = (provider.command || '').trim();
+  try {
+    cmd = resolveProviderCommandForHost(provider).command.trim();
+  } catch {
+    // keep raw command if provider has none
+  }
   const args = provider.args ?? [];
 
   if (regId.includes('antigravity') || cmd === 'agy' || cmd.endsWith('/antigravity')) {
@@ -708,17 +713,32 @@ export function mergeAuthMethods(
   const presetById = new Map(presets.map((p) => [p.id, p]));
   const seen = new Set<string>();
   const out: AcpAuthMethodInfo[] = [];
+  const defaultShell = deriveDefaultShellCommand(provider);
 
-  for (const m of discovered) {
-    if (seen.has(m.id)) continue;
-    seen.add(m.id);
-    const matchingPreset = presetById.get(m.id);
+  for (const rawMethod of discovered) {
+    if (seen.has(rawMethod.id)) continue;
+    seen.add(rawMethod.id);
+    const matchingPreset = presetById.get(rawMethod.id);
+    const isOpenCodeTerminal =
+      rawMethod.id === 'opencode-login' ||
+      /run\s+`?opencode auth login`?/i.test(rawMethod.description || '');
+    const rawShell = rawMethod.shellCommand ?? matchingPreset?.shellCommand ?? null;
+    const resolvedShell = isOpenCodeTerminal
+      ? defaultShell
+      : rawShell && rawShell.includes('/opt/acp-tools/')
+        ? defaultShell
+        : rawShell;
+
     out.push({
       ...matchingPreset,
-      ...m,
-      shellCommand: m.shellCommand ?? matchingPreset?.shellCommand ?? null,
+      ...rawMethod,
+      type: isOpenCodeTerminal ? 'terminal' : rawMethod.type,
+      isShellFallback: isOpenCodeTerminal ? true : rawMethod.isShellFallback,
+      shellCommand: resolvedShell,
       envVarNames:
-        m.envVarNames && m.envVarNames.length > 0 ? m.envVarNames : matchingPreset?.envVarNames,
+        rawMethod.envVarNames && rawMethod.envVarNames.length > 0
+          ? rawMethod.envVarNames
+          : matchingPreset?.envVarNames,
     });
   }
 
@@ -1030,18 +1050,20 @@ export async function startAccountLoginFlow(
 
   if (chosenMethod.type === 'env_var') {
     runEnvVarLogin(entry, account, chosenMethod);
+    return entry.state;
   } else if (chosenMethod.isShellFallback || chosenMethod.id === 'custom-cli-shell') {
     entry.state.phase = 'waiting_user';
     entry.state.message =
       chosenMethod.description ||
       'Launch the CLI in the interactive shell below to authenticate, then save connection.';
+    return entry.state;
   } else if (chosenMethod.type === 'terminal') {
     runTerminalLogin(entry, readyProvider, account, chosenMethod);
   } else {
     runAcpAuthenticateLogin(entry, readyProvider, account, chosenMethod, methods, true);
   }
 
-  // Give the flow 450ms to surface initial elicitation/URL or fallback before returning
+  // Give ACP / headless terminal flows 450ms to surface initial elicitation/URL or fallback before returning
   await new Promise((r) => setTimeout(r, 450));
   return entry.state;
 }
