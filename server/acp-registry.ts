@@ -73,8 +73,11 @@ export async function fetchRawRegistryAgents(forceRefresh = false): Promise<RawR
   return agents;
 }
 
-export async function listRegistryCatalog(query = ''): Promise<AcpRegistryAgent[]> {
-  const raw = await fetchRawRegistryAgents();
+export async function listRegistryCatalog(
+  query = '',
+  forceRefresh = false
+): Promise<AcpRegistryAgent[]> {
+  const raw = await fetchRawRegistryAgents(forceRefresh);
   const providers = listProviders();
   const installedByAgent = new Map<string, ProviderConfig>();
   for (const p of providers) {
@@ -109,7 +112,6 @@ export async function listRegistryCatalog(query = ''): Promise<AcpRegistryAgent[
         name: a.name,
         version: a.version,
         description: a.description ?? '',
-        icon: a.icon,
         website: a.website,
         repository: a.repository,
         authors: a.authors,
@@ -117,8 +119,75 @@ export async function listRegistryCatalog(query = ''): Promise<AcpRegistryAgent[
         distributionKinds: distKinds,
         supportedOnCurrentPlatform: hasSupported,
         installedVersion: installed?.registryVersion ?? null,
+        icon: a.icon ? `/api/registry/icon/${encodeURIComponent(a.id)}` : undefined,
       };
     });
+}
+
+const BRAND_ICON_PALETTES: Record<string, [string, string]> = {
+  'antigravity-acp': ['#4285F4', '#9B72CB'],
+  gemini: ['#4285F4', '#D96570'],
+  'claude-acp': ['#D97757', '#F59E0B'],
+  'codex-acp': ['#10A37F', '#34D399'],
+  opencode: ['#14B8A6', '#38BDF8'],
+  'opencode-v2': ['#14B8A6', '#38BDF8'],
+  'mistral-vibe': ['#FFD800', '#FA500F'],
+  'qwen-code': ['#615CED', '#A855F7'],
+  cline: ['#38BDF8', '#3B82F6'],
+  goose: ['#A855F7', '#EC4899'],
+  'amp-acp': ['#F97316', '#EF4444'],
+  auggie: ['#22C55E', '#14B8A6'],
+  bob: ['#6366F1', '#06B6D4'],
+  kimi: ['#3B82F6', '#8B5CF6'],
+};
+
+const FALLBACK_PALETTES: Array<[string, string]> = [
+  ['#3B82F6', '#06B6D4'],
+  ['#8B5CF6', '#EC4899'],
+  ['#10B981', '#14B8A6'],
+  ['#F59E0B', '#EF4444'],
+  ['#6366F1', '#3B82F6'],
+  ['#EC4899', '#F43F5E'],
+  ['#0EA5E9', '#6366F1'],
+  ['#14B8A6', '#22C55E'],
+];
+
+const coloredIconCache = new Map<string, string>();
+
+function pickPaletteForAgent(agentId: string): [string, string] {
+  if (BRAND_ICON_PALETTES[agentId]) return BRAND_ICON_PALETTES[agentId];
+  let hash = 0;
+  for (let i = 0; i < agentId.length; i += 1) {
+    hash = (hash * 31 + agentId.charCodeAt(i)) >>> 0;
+  }
+  return FALLBACK_PALETTES[hash % FALLBACK_PALETTES.length];
+}
+
+export async function getColoredRegistryIconSvg(agentId: string): Promise<string | null> {
+  const safeId = agentId.replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!safeId || safeId !== agentId) return null;
+  const cached = coloredIconCache.get(safeId);
+  if (cached) return cached;
+
+  const url = `https://cdn.agentclientprotocol.com/registry/v1/latest/${encodeURIComponent(safeId)}.svg`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) return null;
+  const rawSvg = await res.text();
+  if (!rawSvg.includes('<svg')) return null;
+
+  const [c1, c2] = pickPaletteForAgent(safeId);
+  const gradId = `acpGrad_${safeId.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+  const defs = `<defs><linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs>`;
+
+  let colored = rawSvg
+    .replace(/currentColor/g, `url(#${gradId})`)
+    .replace(/(<svg\b[^>]*>)/i, `$1${defs}`);
+  if (!/fill=/i.test(colored.replace(defs, ''))) {
+    colored = colored.replace(/(<svg\b[^>]*)>/i, `$1 fill="url(#${gradId})">`);
+  }
+
+  coloredIconCache.set(safeId, colored);
+  return colored;
 }
 
 function execCmd(cmd: string, args: string[], cwd: string): Promise<void> {

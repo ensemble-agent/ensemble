@@ -1,10 +1,149 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import http from 'node:http';
-import type { Duplex } from 'node:stream';
+import { Duplex } from 'node:stream';
 import type { Request, Response } from 'express';
 import type { PortForward } from '../shared/types.js';
 import { authenticateCookieHeader, parseCookies } from './auth.js';
 import { getPortForwardById, getSiteSettings } from './db.js';
 import { isDockerAvailable } from './acp-manager.js';
+
+const SANDBOX_UID = 10002;
+const SANDBOX_GID = 10002;
+
+class ExecSocketDuplex extends Duplex {
+  private child: ChildProcessWithoutNullStreams;
+  private stderrBuf = '';
+  private port: number;
+  private idleTimer: NodeJS.Timeout | null = null;
+  connecting = false;
+
+  constructor(containerName: string, port: number) {
+    super();
+    this.port = port;
+    this.child = spawn(
+      'docker',
+      [
+        'exec',
+        '-i',
+        '--user',
+        `${SANDBOX_UID}:${SANDBOX_GID}`,
+        containerName,
+        'node',
+        '/opt/acp-sandbox/port-dial.js',
+        String(port),
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+
+    this.child.stdin.on('error', () => {
+      // ignore broken pipe on teardown
+    });
+
+    this.child.stderr.on('data', (chunk: Buffer) => {
+      if (this.stderrBuf.length < 1024) {
+        this.stderrBuf += chunk.toString('utf8');
+      }
+    });
+
+    this.child.stdout.on('data', (chunk: Buffer) => {
+      if (!this.push(chunk)) {
+        this.child.stdout.pause();
+      }
+    });
+
+    this.child.stdout.on('end', () => {
+      if (!this.readableEnded) {
+        this.push(null);
+      }
+    });
+
+    this.child.on('error', (err) => {
+      this.destroy(err);
+    });
+
+    this.child.on('exit', (code) => {
+      if (code && code !== 0 && !this.destroyed) {
+        const msg = this.stderrBuf.trim() || `Port dial exited with code ${code}`;
+        this.destroy(new Error(msg));
+      } else if (!this.readableEnded) {
+        this.push(null);
+      }
+    });
+  }
+
+  override _read(): void {
+    this.child.stdout.resume();
+  }
+
+  override _write(chunk: Buffer | string, encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+    if (this.destroyed || this.child.stdin.destroyed) {
+      callback(new Error('Container port tunnel closed'));
+      return;
+    }
+    this.child.stdin.write(chunk, encoding, callback);
+  }
+
+  override _final(callback: (error?: Error | null) => void): void {
+    if (this.child.stdin.destroyed) {
+      callback();
+      return;
+    }
+    this.child.stdin.end(() => callback());
+  }
+
+  override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    try {
+      this.child.stdin.destroy();
+      this.child.stdout.destroy();
+      this.child.stderr.destroy();
+      if (!this.child.killed && this.child.exitCode === null) {
+        this.child.kill('SIGTERM');
+      }
+    } catch {
+      // ignore
+    }
+    callback(error);
+  }
+
+  setTimeout(msecs: number, callback?: () => void): this {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    if (msecs > 0) {
+      this.idleTimer = setTimeout(() => {
+        this.emit('timeout');
+        if (callback) callback();
+      }, msecs);
+      this.idleTimer.unref();
+    }
+    return this;
+  }
+
+  setNoDelay(): this {
+    return this;
+  }
+
+  setKeepAlive(): this {
+    return this;
+  }
+
+  ref(): this {
+    return this;
+  }
+
+  unref(): this {
+    return this;
+  }
+
+  address() {
+    return { port: this.port, family: 'IPv4', address: '127.0.0.1' };
+  }
+}
 
 function authorizeForward(forward: PortForward, req: http.IncomingMessage): boolean {
   const settings = getSiteSettings();
@@ -29,11 +168,12 @@ function authorizeForward(forward: PortForward, req: http.IncomingMessage): bool
   return queryToken === forward.shareToken || cookieToken === forward.shareToken;
 }
 
-function getUpstreamHost(forward: PortForward): string {
-  if (isDockerAvailable() && forward.containerName) {
-    return forward.containerName;
-  }
-  return '127.0.0.1';
+function useContainerTunnel(forward: PortForward): boolean {
+  return Boolean(
+    isDockerAvailable() &&
+      forward.containerName &&
+      forward.containerName.startsWith('ensemble-chat-')
+  );
 }
 
 export function handleHttpPortProxy(req: Request, res: Response): void {
@@ -65,30 +205,31 @@ export function handleHttpPortProxy(req: Request, res: Response): void {
     });
   }
 
-  const targetHost = getUpstreamHost(forward);
   const headers: http.OutgoingHttpHeaders = { ...req.headers };
   delete headers.cookie;
-  headers.host = `${targetHost}:${forward.containerPort}`;
+  headers.host = `127.0.0.1:${forward.containerPort}`;
   headers['x-forwarded-prefix'] = prefix;
 
-  const proxyReq = http.request(
-    {
-      hostname: targetHost,
-      port: forward.containerPort,
-      path: subPath,
-      method: req.method,
-      headers,
-    },
-    (proxyRes) => {
-      res.status(proxyRes.statusCode ?? 502);
-      for (const [k, v] of Object.entries(proxyRes.headers)) {
-        if (v !== undefined && k.toLowerCase() !== 'set-cookie') {
-          res.setHeader(k, v);
-        }
+  const reqOptions: http.RequestOptions = {
+    hostname: '127.0.0.1',
+    port: forward.containerPort,
+    path: subPath,
+    method: req.method,
+    headers,
+  };
+  if (useContainerTunnel(forward)) {
+    reqOptions.createConnection = () => new ExecSocketDuplex(forward.containerName, forward.containerPort);
+  }
+
+  const proxyReq = http.request(reqOptions, (proxyRes) => {
+    res.status(proxyRes.statusCode ?? 502);
+    for (const [k, v] of Object.entries(proxyRes.headers)) {
+      if (v !== undefined && k.toLowerCase() !== 'set-cookie') {
+        res.setHeader(k, v);
       }
-      proxyRes.pipe(res);
     }
-  );
+    proxyRes.pipe(res);
+  });
 
   proxyReq.on('error', (err) => {
     if (!res.headersSent) {
@@ -112,18 +253,25 @@ export function handleWsPortProxy(req: http.IncomingMessage, socket: Duplex, hea
     return true;
   }
 
-  const targetHost = getUpstreamHost(forward);
   const subPath = match[2] || '/';
-  const upstreamReq = http.request({
-    hostname: targetHost,
+  const wsHeaders: http.OutgoingHttpHeaders = {
+    ...req.headers,
+    host: `127.0.0.1:${forward.containerPort}`,
+  };
+  delete wsHeaders.cookie;
+
+  const reqOptions: http.RequestOptions = {
+    hostname: '127.0.0.1',
     port: forward.containerPort,
     path: subPath,
     method: 'GET',
-    headers: {
-      ...req.headers,
-      host: `${targetHost}:${forward.containerPort}`,
-    },
-  });
+    headers: wsHeaders,
+  };
+  if (useContainerTunnel(forward)) {
+    reqOptions.createConnection = () => new ExecSocketDuplex(forward.containerName, forward.containerPort);
+  }
+
+  const upstreamReq = http.request(reqOptions);
 
   upstreamReq.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
     const rawHeaders = Object.entries(upstreamRes.headers)

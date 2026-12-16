@@ -1,16 +1,35 @@
 FROM node:24-bookworm-slim AS builder
 WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json tsconfig.server.json ./
 COPY shared ./shared
-COPY server/stream-utils.ts server/demo-acp-agent.ts ./server/
+COPY server/stream-utils.ts server/demo-acp-agent.ts server/container-init.ts server/port-dial.ts ./server/
+COPY docker ./docker
 RUN npm ci --ignore-scripts \
-    && ./node_modules/.bin/tsc -p tsconfig.server.json --outDir /build/out
+    && ./node_modules/.bin/tsc -p tsconfig.server.json --outDir /build/out \
+    && gcc -O2 -Wall -Wextra -o /build/acp-exec docker/acp-exec.c \
+    && gcc -O2 -Wall -Wextra -shared -fPIC -o /build/libensemble_nodump.so docker/libensemble_nodump.c \
+    && gcc -O2 -Wall -Wextra -o /build/shell-scrub docker/shell-scrub.c
 
 FROM node:24-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     git \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 acp \
+    && useradd -u 10001 -g 10001 -d /var/lib/ensemble-acp -s /usr/sbin/nologin acp \
+    && groupadd -g 10002 sandbox \
+    && useradd -u 10002 -g 10002 -d /home/sandbox -s /bin/bash sandbox \
+    && usermod -aG sandbox acp \
+    && mkdir -p /workspace /home/sandbox /var/lib/ensemble-acp \
+    && chown 10002:10002 /workspace /home/sandbox \
+    && chmod 0775 /workspace \
+    && chmod 0750 /home/sandbox \
+    && chown 10001:10001 /var/lib/ensemble-acp \
+    && chmod 0700 /var/lib/ensemble-acp
 
 WORKDIR /opt/acp-sandbox
 RUN npm init -y >/dev/null 2>&1 \
@@ -19,7 +38,20 @@ RUN npm init -y >/dev/null 2>&1 \
 
 COPY --from=builder /build/out/server/demo-acp-agent.js /opt/acp-sandbox/demo-acp-agent.js
 COPY --from=builder /build/out/server/stream-utils.js /opt/acp-sandbox/stream-utils.js
+COPY --from=builder /build/out/server/container-init.js /opt/acp-sandbox/container-init.js
+COPY --from=builder /build/out/server/port-dial.js /opt/acp-sandbox/port-dial.js
+COPY --from=builder /build/acp-exec /usr/local/bin/acp-exec
+COPY --from=builder /build/libensemble_nodump.so /usr/local/lib/libensemble_nodump.so
+COPY --from=builder /build/shell-scrub /usr/local/bin/shell-scrub
+
+RUN cp /bin/dash /bin/dash.real \
+    && cp /bin/bash /bin/bash.real \
+    && rm -f /bin/sh /bin/bash \
+    && cp /usr/local/bin/shell-scrub /bin/sh \
+    && cp /usr/local/bin/shell-scrub /bin/bash \
+    && chmod 0755 /bin/sh /bin/bash /bin/dash.real /bin/bash.real /usr/local/bin/acp-exec /usr/local/lib/libensemble_nodump.so
 
 ENV NODE_ENV=production
+USER 10002:10002
 ENTRYPOINT []
-CMD ["node", "/opt/acp-sandbox/demo-acp-agent.js"]
+CMD ["node", "/opt/acp-sandbox/container-init.js"]

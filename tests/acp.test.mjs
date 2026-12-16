@@ -1,14 +1,14 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const tempDataDir = mkdtempSync(join(tmpdir(), 'ensemble-acp-test-'));
 process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 
-const { AcpManager } = await import('../dist/server/acp-manager.js');
+const { AcpManager, mapContainerPathToHost } = await import('../dist/server/acp-manager.js');
 const {
   createConversation,
   createUser,
@@ -25,15 +25,21 @@ const {
 const {
   buildIsolatedAccountEnv,
   discoverAccountAuth,
+  getAccountCredentialEnvForContainer,
   getAuthFlow,
   logoutAccountAuth,
   respondToAuthFlow,
   startAccountLoginFlow,
 } = await import('../dist/server/acp-auth.js');
-const { listRegistryCatalog } = await import('../dist/server/acp-registry.js');
+const { getColoredRegistryIconSvg, listRegistryCatalog } = await import('../dist/server/acp-registry.js');
 const { createMcpSessionToken, hashPassword, verifyMcpSessionToken } = await import('../dist/server/auth.js');
 const { handleEnsembleMcpHttp } = await import('../dist/server/ensemble-mcp.js');
 const { scanConversationListeningPorts } = await import('../dist/server/port-scanner.js');
+const {
+  handleGatewayHttp,
+  registerSessionGateway,
+  revokeConversationGateways,
+} = await import('../dist/server/secret-gateway.js');
 
 after(() => {
   db.close();
@@ -284,6 +290,9 @@ test('ensemble MCP server exposes scoped port-forwarder tools and scanConversati
   const convId = `conv_mcp_${Date.now()}`;
   createConversation({ id: convId, userId: user.id, title: 'MCP Port Test' });
 
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
   try {
     const scanned = await scanConversationListeningPorts(convId, user.id);
     const match = scanned.find((p) => p.port === port);
@@ -338,8 +347,170 @@ test('ensemble MCP server exposes scoped port-forwarder tools and scanConversati
     const rmData = JSON.parse(rmRes.payload.result.content[0].text);
     assert.equal(rmData.removed, true);
   } finally {
+    if (prevDisableDocker === undefined) {
+      delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    } else {
+      process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    }
     await new Promise((r) => srv.close(r));
     deleteUserConversation(convId, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
+
+test('ACP registry rewrites agent icons to colored same-origin SVGs', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const href = String(url);
+    if (href.endsWith('/registry.json')) {
+      return new Response(
+        JSON.stringify({
+          version: '1.0.0',
+          agents: [
+            {
+              id: 'claude-acp',
+              name: 'Claude Agent',
+              version: '1.0.0',
+              description: 'Claude ACP adapter',
+              icon: 'https://cdn.agentclientprotocol.com/registry/v1/latest/claude-acp.svg',
+              distribution: { npx: { package: '@zed-industries/claude-agent-acp@1.0.0' } },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (href.endsWith('/claude-acp.svg')) {
+      return new Response(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" d="M0 0h16v16z"/></svg>',
+        { status: 200, headers: { 'Content-Type': 'image/svg+xml' } }
+      );
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const catalog = await listRegistryCatalog('', true);
+    const claude = catalog.find((entry) => entry.id === 'claude-acp');
+    assert.ok(claude);
+    assert.equal(claude.icon, '/api/registry/icon/claude-acp');
+
+    const coloredSvg = await getColoredRegistryIconSvg('claude-acp');
+    assert.ok(coloredSvg);
+    assert.match(coloredSvg, /<linearGradient id="acpGrad_/);
+    assert.ok(!coloredSvg.includes('currentColor'));
+    assert.equal(await getColoredRegistryIconSvg('../etc/passwd'), null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('secret-gateway keeps API keys out of container env and injects credentials server-side', async () => {
+  const originalSessionSecret = process.env.ENSEMBLE_SESSION_SECRET;
+  process.env.ENSEMBLE_SESSION_SECRET = 'super-secret-host-key-must-never-leak';
+
+  const saved = upsertProviderAccount({
+    id: `acc_gw_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'Gateway Test',
+    apiKey: 'sk-ant-real-secret-key-12345',
+    env: {
+      OPENAI_API_KEY: 'sk-openai-real-secret-67890',
+      CUSTOM_PROVIDER_SECRET: 'custom-secret-value',
+    },
+  });
+  const account = getProviderAccount(saved.id, true);
+  assert.ok(account);
+
+  try {
+    const isolated = buildIsolatedAccountEnv(account);
+    assert.equal(isolated.ENSEMBLE_SESSION_SECRET, undefined);
+
+    const containerCreds = getAccountCredentialEnvForContainer(account);
+    assert.equal(containerCreds.env.ANTHROPIC_API_KEY, undefined);
+    assert.equal(containerCreds.env.OPENAI_API_KEY, undefined);
+    assert.equal(containerCreds.env.GEMINI_API_KEY, undefined);
+    assert.equal(containerCreds.env.HOME, '/var/lib/ensemble-acp');
+    assert.ok(containerCreds.secretKeys.includes('CUSTOM_PROVIDER_SECRET'));
+    assert.equal(containerCreds.gatewayCreds.anthropicApiKey, 'sk-ant-real-secret-key-12345');
+    assert.equal(containerCreds.gatewayCreds.openaiApiKey, 'sk-openai-real-secret-67890');
+
+    const http = await import('node:http');
+    let seenHeader = '';
+    const upstreamSrv = http.createServer((req, res) => {
+      seenHeader = String(req.headers['x-api-key'] || '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((r) => upstreamSrv.listen(0, '127.0.0.1', r));
+    const uAddr = upstreamSrv.address();
+    const uPort = typeof uAddr === 'object' && uAddr ? uAddr.port : 0;
+
+    const gwToken = registerSessionGateway({
+      conversationId: 'conv_gw_1',
+      userId: 'usr_1',
+      anthropicApiKey: containerCreds.gatewayCreds.anthropicApiKey,
+      anthropicBaseUrl: `http://127.0.0.1:${uPort}`,
+    });
+
+    const gwSrv = http.createServer((req, res) => {
+      void handleGatewayHttp(req, res);
+    });
+    await new Promise((r) => gwSrv.listen(0, '127.0.0.1', r));
+    const gAddr = gwSrv.address();
+    const gPort = typeof gAddr === 'object' && gAddr ? gAddr.port : 0;
+
+    try {
+      const resp = await fetch(`http://127.0.0.1:${gPort}/api/gateway/${gwToken}/anthropic/v1/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': 'ensemble-gw-proxy' },
+        body: JSON.stringify({ model: 'claude' }),
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(seenHeader, 'sk-ant-real-secret-key-12345');
+
+      revokeConversationGateways('conv_gw_1');
+      const afterRevoke = await fetch(
+        `http://127.0.0.1:${gPort}/api/gateway/${gwToken}/anthropic/v1/messages`,
+        { method: 'POST', body: '{}' }
+      );
+      assert.equal(afterRevoke.status, 401);
+    } finally {
+      await new Promise((r) => gwSrv.close(r));
+      await new Promise((r) => upstreamSrv.close(r));
+    }
+  } finally {
+    deleteProviderAccount(account.id);
+    if (originalSessionSecret === undefined) {
+      delete process.env.ENSEMBLE_SESSION_SECRET;
+    } else {
+      process.env.ENSEMBLE_SESSION_SECRET = originalSessionSecret;
+    }
+  }
+});
+
+test('mapContainerPathToHost blocks symlinks and path traversals escaping workspace', () => {
+  const base = mkdtempSync(join(tmpdir(), 'ensemble-ws-sec-'));
+  const workspace = join(base, 'workspace');
+  const outside = join(base, 'outside-secret.txt');
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(outside, 'SECRET_DATA');
+  const safeFile = join(workspace, 'ok.txt');
+  writeFileSync(safeFile, 'ok');
+  const linkPath = join(workspace, 'escape-link.txt');
+  symlinkSync(outside, linkPath);
+
+  try {
+    assert.equal(mapContainerPathToHost('/workspace', workspace, '/workspace/ok.txt'), safeFile);
+    assert.throws(
+      () => mapContainerPathToHost('/workspace', workspace, '/workspace/escape-link.txt'),
+      /escapes isolated workspace/i
+    );
+    assert.throws(
+      () => mapContainerPathToHost('/workspace', workspace, '/workspace/../../outside-secret.txt'),
+      /escapes isolated workspace/i
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });

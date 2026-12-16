@@ -174,6 +174,12 @@ export async function handleEnsembleMcpHttp(
     return;
   }
 
+  const socketConvId = (req as Request & { ensembleSocketConvId?: string }).ensembleSocketConvId;
+  if (socketConvId && socketConvId !== conv.id) {
+    res.status(403).json(jsonRpcError(null, -32003, 'MCP token does not match container scope'));
+    return;
+  }
+
   const rpc = (req.body ?? {}) as {
     jsonrpc?: string;
     id?: unknown;

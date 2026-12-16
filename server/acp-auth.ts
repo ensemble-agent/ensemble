@@ -151,6 +151,35 @@ async function ensureProviderInstalledForAuth(provider: ProviderConfig): Promise
   return provider;
 }
 
+const SAFE_HOST_ENV_KEYS = [
+  'PATH',
+  'LANG',
+  'LC_ALL',
+  'TERM',
+  'TZ',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+  'DISPLAY',
+  'WAYLAND_DISPLAY',
+  'DBUS_SESSION_BUS_ADDRESS',
+  'XDG_RUNTIME_DIR',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'NODE_ENV',
+];
+
+export function buildSafeBaseProcessEnv(): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const key of SAFE_HOST_ENV_KEYS) {
+    if (process.env[key] !== undefined) {
+      out[key] = process.env[key];
+    }
+  }
+  return out;
+}
+
 export function buildIsolatedAccountEnv(
   account: ProviderAccount,
   extraEnv?: Record<string, string>
@@ -170,7 +199,7 @@ export function buildIsolatedAccountEnv(
   const mergedPath = basePath.split(':').includes(binDir) ? basePath : `${binDir}:${basePath}`;
 
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...buildSafeBaseProcessEnv(),
     HOME: accountHome,
     XDG_CONFIG_HOME: configHome,
     XDG_DATA_HOME: resolve(accountHome, '.local/share'),
@@ -969,26 +998,71 @@ export async function logoutAccountAuth(accountId: string): Promise<ProviderAcco
   });
 }
 
-export function getAccountCredentialEnvForContainer(account: ProviderAccount): {
+export const CONTAINER_ACP_HOME = '/var/lib/ensemble-acp';
+
+export interface ContainerAccountCreds {
   hostDir: string;
   env: Record<string, string>;
-} {
-  const hostDir = resolveAccountHomeDir(account);
-  const env: Record<string, string> = {
-    HOME: '/root/.ensemble-account',
-    XDG_CONFIG_HOME: '/root/.ensemble-account/.config',
-    XDG_DATA_HOME: '/root/.ensemble-account/.local/share',
-    CLAUDE_CONFIG_DIR: '/root/.ensemble-account/.claude',
-    CODEX_HOME: '/root/.ensemble-account/.codex',
-    GEMINI_HOME: '/root/.ensemble-account/.gemini',
-    ...(account.env ?? {}),
+  secretKeys: string[];
+  gatewayCreds: {
+    anthropicApiKey?: string;
+    openaiApiKey?: string;
+    geminiApiKey?: string;
+    anthropicBaseUrl?: string;
+    openaiBaseUrl?: string;
+    geminiBaseUrl?: string;
   };
-  if (account.apiKey) {
-    env.ANTHROPIC_API_KEY = env.ANTHROPIC_API_KEY || account.apiKey;
-    env.OPENAI_API_KEY = env.OPENAI_API_KEY || account.apiKey;
-    env.GEMINI_API_KEY = env.GEMINI_API_KEY || account.apiKey;
+}
+
+const GATEWAY_HANDLED_ENV_KEYS = new Set([
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'ANTHROPIC_BASE_URL',
+  'OPENAI_BASE_URL',
+  'GOOGLE_GEMINI_BASE_URL',
+  'GEMINI_API_BASE',
+]);
+
+export function getAccountCredentialEnvForContainer(account: ProviderAccount): ContainerAccountCreds {
+  const hostDir = resolveAccountHomeDir(account);
+  const customEnv = account.env ?? {};
+
+  const anthropicApiKey = customEnv.ANTHROPIC_API_KEY || account.apiKey || undefined;
+  const openaiApiKey = customEnv.OPENAI_API_KEY || account.apiKey || undefined;
+  const geminiApiKey = customEnv.GEMINI_API_KEY || account.apiKey || undefined;
+
+  const env: Record<string, string> = {
+    HOME: CONTAINER_ACP_HOME,
+    XDG_CONFIG_HOME: `${CONTAINER_ACP_HOME}/.config`,
+    XDG_DATA_HOME: `${CONTAINER_ACP_HOME}/.local/share`,
+    CLAUDE_CONFIG_DIR: `${CONTAINER_ACP_HOME}/.claude`,
+    CODEX_HOME: `${CONTAINER_ACP_HOME}/.codex`,
+    GEMINI_HOME: `${CONTAINER_ACP_HOME}/.gemini`,
+  };
+
+  const secretKeys: string[] = [];
+  for (const [k, v] of Object.entries(customEnv)) {
+    if (GATEWAY_HANDLED_ENV_KEYS.has(k)) continue;
+    env[k] = v;
+    if (k !== 'PATH' && k !== 'LANG' && k !== 'LC_ALL' && k !== 'TERM' && k !== 'TZ') {
+      secretKeys.push(k);
+    }
   }
-  return { hostDir, env };
+
+  return {
+    hostDir,
+    env,
+    secretKeys,
+    gatewayCreds: {
+      anthropicApiKey,
+      openaiApiKey,
+      geminiApiKey,
+      anthropicBaseUrl: customEnv.ANTHROPIC_BASE_URL || undefined,
+      openaiBaseUrl: customEnv.OPENAI_BASE_URL || undefined,
+      geminiBaseUrl: customEnv.GOOGLE_GEMINI_BASE_URL || customEnv.GEMINI_API_BASE || undefined,
+    },
+  };
 }
 
 export function resolveRegistryToolHostDir(provider: ProviderConfig): string | null {

@@ -524,6 +524,20 @@ export function AdminPanel({
                     <span className="text-xs font-semibold text-[var(--cgpt-text-secondary)]">
                       Provider:
                     </span>
+                    {currentProvider && !creatingProvider && (
+                      currentProvider.registryAgentId ? (
+                        <img
+                          src={`/api/registry/icon/${encodeURIComponent(currentProvider.registryAgentId)}`}
+                          alt=""
+                          className="h-5 w-5 shrink-0 object-contain"
+                        />
+                      ) : (
+                        <ModelIcon
+                          iconKey={previewModelIcon(`${currentProvider.id} ${currentProvider.name}`)}
+                          className="h-5 w-5 shrink-0"
+                        />
+                      )
+                    )}
                     <div className="w-64 max-w-full">
                       <ThemedSelect
                         value={creatingProvider ? '__new__' : currentProvider?.id || ''}
@@ -965,14 +979,16 @@ export function AdminPanel({
                               <div className="flex items-start justify-between gap-2">
                                 <div className="flex items-center gap-2.5">
                                   {agent.icon ? (
-                                    <img
-                                      src={agent.icon}
-                                      alt=""
-                                      className="h-7 w-7 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] object-contain p-1"
-                                    />
+                                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] p-1.5">
+                                      <img
+                                        src={agent.icon}
+                                        alt=""
+                                        className="h-5 w-5 object-contain"
+                                      />
+                                    </div>
                                   ) : (
-                                    <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]">
-                                      <Package className="h-4 w-4 text-[var(--cgpt-text-muted)]" />
+                                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]">
+                                      <ModelIcon iconKey={previewModelIcon(agent.id)} className="h-5 w-5" />
                                     </div>
                                   )}
                                   <div>

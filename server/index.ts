@@ -62,8 +62,10 @@ import { cancelApiTurn, runDirectApiTurn } from './api-runner.js';
 import { refreshExpiredRateLimits } from './account-rotator.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
 import { handleEnsembleMcpHttp } from './ensemble-mcp.js';
+import { closeAllSocketServers, handleGatewayExpress } from './secret-gateway.js';
 import { scanConversationListeningPorts } from './port-scanner.js';
 import {
+  getColoredRegistryIconSvg,
   installRegistryAgent,
   listRegistryCatalog,
   uninstallRegistryAgent,
@@ -88,7 +90,31 @@ app.use(
     credentials: true,
   })
 );
+// Internal secret-injecting LLM gateway (before express.json so raw streaming bodies pass through untouched)
+app.all('/api/gateway/:token/:upstream', (req, res) => {
+  void handleGatewayExpress(req, res);
+});
+app.all('/api/gateway/:token/:upstream/*splat', (req, res) => {
+  void handleGatewayExpress(req, res);
+});
 app.use(express.json({ limit: '4mb' }));
+
+// Dedicated minimal Express handler for per-container Unix socket IPC (ONLY MCP + Secret Gateway)
+const internalIpcApp = express();
+internalIpcApp.disable('x-powered-by');
+internalIpcApp.all('/api/gateway/:token/:upstream', (req, res) => {
+  void handleGatewayExpress(req, res);
+});
+internalIpcApp.all('/api/gateway/:token/:upstream/*splat', (req, res) => {
+  void handleGatewayExpress(req, res);
+});
+internalIpcApp.use(express.json({ limit: '4mb' }));
+internalIpcApp.all('/api/mcp/ensemble', (req, res) => {
+  void handleEnsembleMcpHttp(req, res, broadcast);
+});
+internalIpcApp.use((_req, res) => {
+  res.status(404).json({ error: 'Not exposed on container IPC' });
+});
 
 const server = createServer(app);
 const wss = new WebSocketServer({ noServer: true });
@@ -114,7 +140,7 @@ function broadcast(conversationId: string, msg: WsServerMessage): void {
   }
 }
 
-const acpManager = new AcpManager(broadcast);
+const acpManager = new AcpManager(broadcast, internalIpcApp);
 acpManager.startReaper();
 
 // Periodic background rate-limit recovery (switches back to Account 1 when limit resets)
@@ -550,6 +576,22 @@ app.delete('/api/admin/accounts/:id', requireAuth, requireAdmin, (req, res) => {
   res.json({ ok: deleteProviderAccount(String(req.params.id)) });
 });
 
+// ---- ACP Registry Icons (same-origin colored SVGs) ----
+app.get('/api/registry/icon/:agentId', async (req, res) => {
+  try {
+    const svg = await getColoredRegistryIconSvg(String(req.params.agentId));
+    if (!svg) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(svg);
+  } catch {
+    res.status(502).end();
+  }
+});
+
 // ---- Admin ACP Registry & Account Auth Flows ----
 app.get('/api/admin/registry', requireAuth, requireAdmin, async (req, res) => {
   try {
@@ -951,11 +993,13 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
 process.on('SIGINT', async () => {
   acpManager.stopReaper();
   await acpManager.closeAll();
+  await closeAllSocketServers();
   process.exit(0);
 });
 process.on('SIGTERM', async () => {
   acpManager.stopReaper();
   await acpManager.closeAll();
+  await closeAllSocketServers();
   process.exit(0);
 });
 

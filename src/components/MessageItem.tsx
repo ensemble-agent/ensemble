@@ -191,11 +191,11 @@ function PermissionCard({
 function ThoughtBlockDisclosure({
   text,
   isStreaming,
-  defaultOpen,
+  defaultOpen = false,
 }: {
   text: string;
   isStreaming: boolean;
-  defaultOpen: boolean;
+  defaultOpen?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   if (!text.trim()) return null;
@@ -395,7 +395,7 @@ export function MessageItem({
                     key={block.id}
                     text={block.text}
                     isStreaming={Boolean(message.isStreaming && isLast)}
-                    defaultOpen={Boolean(message.isStreaming && isLast)}
+                    defaultOpen={false}
                   />
                 );
               }
@@ -427,7 +427,7 @@ export function MessageItem({
               <ThoughtBlockDisclosure
                 text={message.thought!}
                 isStreaming={Boolean(message.isStreaming)}
-                defaultOpen={Boolean(message.isStreaming)}
+                defaultOpen={false}
               />
             )}
 
