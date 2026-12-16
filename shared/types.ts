@@ -1,5 +1,7 @@
 export type ProviderKind = 'acp' | 'openai-compatible' | 'anthropic';
 
+export type ApiFormat = 'openai-compatible' | 'anthropic' | 'gemini';
+
 export type PermissionPolicy = 'ask' | 'auto-read' | 'auto-all';
 
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'max';
@@ -16,6 +18,7 @@ export type ModelIconKey =
   | 'qwen'
   | 'llama'
   | 'mistral'
+  | 'ensemble'
   | 'sandbox'
   | 'spark';
 
@@ -127,6 +130,8 @@ export interface ProviderAccount {
   providerId: string;
   label: string;
   priority: number;
+  apiFormat?: ApiFormat | null;
+  baseUrl?: string | null;
   hasApiKey?: boolean;
   apiKeyMasked?: string;
   apiKey?: string;
@@ -147,6 +152,7 @@ export interface ModelEntry {
   id: string;
   rawModelId: string;
   providerId: string;
+  accountId?: string | null;
   displayName: string;
   iconKey: ModelIconKey;
   description?: string;

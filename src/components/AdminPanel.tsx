@@ -30,6 +30,7 @@ import {
 import type {
   AcpAuthFlowState,
   AcpRegistryAgent,
+  ApiFormat,
   ManagedContainerInfo,
   ModelEntry,
   ModelIconKey,
@@ -65,6 +66,7 @@ import {
   adminSaveAccount,
   adminSaveModel,
   adminSaveProvider,
+  adminScanAccountModels,
   adminScanProviderModels,
   adminStartAccountLogin,
   adminStopContainer,
@@ -141,15 +143,19 @@ export function AdminPanel({
   const [modelTemperature, setModelTemperature] = useState('');
   const [modelThinkingLevels, setModelThinkingLevels] = useState<ThinkingLevel[]>(['low', 'medium', 'high']);
   const [modelDefaultThinking, setModelDefaultThinking] = useState<ThinkingLevel | ''>('medium');
+  const [modelAccountId, setModelAccountId] = useState<string>('');
   const [scanning, setScanning] = useState(false);
   const [scanFeedback, setScanFeedback] = useState<string | null>(null);
 
-  // Add account form
+  // Add account / API endpoint form
   const [accLabel, setAccLabel] = useState('');
   const [accPriority, setAccPriority] = useState(1);
+  const [accApiFormat, setAccApiFormat] = useState<ApiFormat>('openai-compatible');
+  const [accBaseUrl, setAccBaseUrl] = useState('');
   const [accApiKey, setAccApiKey] = useState('');
   const [accEnvText, setAccEnvText] = useState('');
   const [showManualCreds, setShowManualCreds] = useState(false);
+  const [scanningAccountId, setScanningAccountId] = useState<string | null>(null);
 
   // ACP Registry state
   const [registryAgents, setRegistryAgents] = useState<AcpRegistryAgent[]>([]);
@@ -275,6 +281,7 @@ export function AdminPanel({
     await adminSaveModel({
       rawModelId: rawModelId.trim(),
       providerId: currentProvider.id,
+      accountId: currentProvider.id === 'ensemble-sandbox' ? modelAccountId || null : undefined,
       displayName: customDisplayName.trim() || undefined,
       iconKey: customIconKey === 'auto' ? undefined : customIconKey,
       systemPrompt: modelSystemPrompt.trim() || undefined,
@@ -292,6 +299,7 @@ export function AdminPanel({
     setCustomIconKey('auto');
     setModelSystemPrompt('');
     setModelTemperature('');
+    setModelAccountId('');
     await loadAll();
     await onModelsUpdated();
   };
@@ -402,11 +410,41 @@ export function AdminPanel({
     }
   };
 
-  const handleAddAccount = async (startOAuth = false) => {
+  const handleScanAccount = async (accountId: string, label?: string) => {
+    setScanningAccountId(accountId);
+    setAuthFeedback(null);
+    try {
+      const res = await adminScanAccountModels(accountId);
+      if (res.error) {
+        setAuthFeedback(`Scan failed${label ? ` for ${label}` : ''}: ${res.error}`);
+      } else {
+        setAuthFeedback(
+          `Scanned ${res.added.length} model(s)${label ? ` from ${label}` : ''} and linked them to this API endpoint.`
+        );
+      }
+      await loadAll();
+      await onModelsUpdated();
+    } catch (err) {
+      setAuthFeedback(err instanceof Error ? err.message : 'Failed to scan API models.');
+    } finally {
+      setScanningAccountId(null);
+    }
+  };
+
+  const handleAddAccount = async (startOAuth = false, scanAfter = false) => {
     if (!currentProvider) return;
     setAuthFeedback(null);
-    const label =
-      accLabel.trim() || `${currentProvider.kind === 'acp' ? 'OAuth Account' : 'Account'} ${providerAccounts.length + 1}`;
+    const isEnsembleHarness = currentProvider.id === 'ensemble-sandbox';
+    const defaultPrefix = isEnsembleHarness
+      ? accApiFormat === 'anthropic'
+        ? 'Anthropic API'
+        : accApiFormat === 'gemini'
+          ? 'Gemini API'
+          : 'OpenAI-Compatible API'
+      : currentProvider.kind === 'acp'
+        ? 'OAuth Account'
+        : 'Account';
+    const label = accLabel.trim() || `${defaultPrefix} ${providerAccounts.length + 1}`;
     const env: Record<string, string> = {};
     for (const line of accEnvText.split('\n')) {
       const eq = line.indexOf('=');
@@ -415,20 +453,32 @@ export function AdminPanel({
       }
     }
     try {
+      const defaultUrl =
+        accApiFormat === 'anthropic'
+          ? 'https://api.anthropic.com'
+          : accApiFormat === 'gemini'
+            ? 'https://generativelanguage.googleapis.com'
+            : 'https://api.openai.com/v1';
       const created = await adminSaveAccount({
         providerId: currentProvider.id,
         label,
         priority: Number(accPriority) || 1,
+        apiFormat: isEnsembleHarness ? accApiFormat : undefined,
+        baseUrl: isEnsembleHarness ? accBaseUrl.trim() || defaultUrl : undefined,
         apiKey: accApiKey.trim() || undefined,
         env: Object.keys(env).length > 0 ? env : undefined,
+        authState: isEnsembleHarness ? 'not_required' : undefined,
       });
       setAccLabel('');
       setAccPriority((p) => p + 1);
+      setAccBaseUrl('');
       setAccApiKey('');
       setAccEnvText('');
       setShowManualCreds(false);
       await loadAll();
-      if (startOAuth && currentProvider.kind === 'acp') {
+      if (isEnsembleHarness && scanAfter) {
+        await handleScanAccount(created.id, created.label);
+      } else if (startOAuth && currentProvider.kind === 'acp' && !isEnsembleHarness) {
         await handleStartLogin(created);
       }
     } catch (err) {
@@ -612,11 +662,15 @@ export function AdminPanel({
                           value={pKind}
                           disabled={!creatingProvider}
                           onChange={setPKind}
-                          options={[
-                            { value: 'acp', label: 'Official ACP Harness (stdio)' },
-                            { value: 'openai-compatible', label: 'OpenAI-Compatible / Ollama / LiteLLM' },
-                            { value: 'anthropic', label: 'Anthropic Messages API' },
-                          ]}
+                          options={
+                            creatingProvider
+                              ? [{ value: 'acp', label: 'Official ACP Harness (stdio)' }]
+                              : [
+                                  { value: 'acp', label: 'Official ACP Harness (stdio)' },
+                                  { value: 'openai-compatible', label: 'Legacy HTTP API' },
+                                  { value: 'anthropic', label: 'Legacy Anthropic API' },
+                                ]
+                          }
                         />
                       </div>
 
@@ -735,7 +789,7 @@ export function AdminPanel({
                           ) : (
                             <ScanSearch className="h-3.5 w-3.5" />
                           )}
-                          Scan Models Now
+                          {currentProvider.id === 'ensemble-sandbox' ? 'Scan All APIs' : 'Scan Models Now'}
                         </button>
                       </div>
 
@@ -774,7 +828,8 @@ export function AdminPanel({
                                 { value: 'deepseek', label: 'DeepSeek' },
                                 { value: 'qwen', label: 'Qwen' },
                                 { value: 'llama', label: 'Llama' },
-                                { value: 'sandbox', label: 'Sandbox' },
+                                { value: 'mistral', label: 'Mistral' },
+                                { value: 'sandbox', label: 'Ensemble' },
                               ]}
                             />
                             <button
@@ -804,6 +859,27 @@ export function AdminPanel({
                             className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
                           />
                         </div>
+                        {currentProvider.id === 'ensemble-sandbox' && (
+                          <div className="mt-2.5">
+                            <ThemedSelect
+                              value={modelAccountId}
+                              onChange={setModelAccountId}
+                              options={[
+                                {
+                                  value: '',
+                                  label: 'API Route: Auto (Priority & Rate-Limit Rotation)',
+                                },
+                                ...providerAccounts
+                                  .filter((a) => a.baseUrl || a.hasApiKey)
+                                  .map((a) => ({
+                                    value: a.id,
+                                    label: `API: ${a.label} (${a.apiFormat || 'openai-compatible'})`,
+                                    description: a.baseUrl || undefined,
+                                  })),
+                              ]}
+                            />
+                          </div>
+                        )}
                         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                             <span className="text-[var(--cgpt-text-secondary)]">Thinking levels:</span>
@@ -881,6 +957,11 @@ export function AdminPanel({
                                   {m.thinkingLevels && m.thinkingLevels.length > 0 && (
                                     <span className="rounded bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
                                       thinking: {m.thinkingLevels.join('/')}
+                                    </span>
+                                  )}
+                                  {m.accountId && (
+                                    <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-400">
+                                      {accounts.find((a) => a.id === m.accountId)?.label || 'API Endpoint'}
                                     </span>
                                   )}
                                 </div>
@@ -1131,95 +1212,172 @@ export function AdminPanel({
                   </div>
 
                   <div className="rounded-2xl border border-[var(--cgpt-border)] p-4">
-                    <h3 className="mb-3 text-sm font-semibold">
-                      Configured Accounts for {currentProvider.name} ({providerAccounts.length})
+                    <h3 className="mb-1 text-sm font-semibold">
+                      {currentProvider.id === 'ensemble-sandbox'
+                        ? `Ensemble Harness APIs & Endpoints (${providerAccounts.length})`
+                        : `Configured Accounts for ${currentProvider.name} (${providerAccounts.length})`}
                     </h3>
-                    <div className="mb-4 space-y-3 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
-                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                        <input
-                          value={accLabel}
-                          onChange={(e) => setAccLabel(e.target.value)}
-                          placeholder={
-                            currentProvider.kind === 'acp'
-                              ? `Account label (e.g. OAuth Account ${providerAccounts.length + 1})`
-                              : 'Account label (e.g. Primary Account)'
-                          }
-                          className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
-                        />
-                        <input
-                          type="number"
-                          min={1}
-                          value={accPriority}
-                          onChange={(e) => setAccPriority(Number(e.target.value))}
-                          placeholder="Priority (1 = first)"
-                          className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
-                        />
-                        {currentProvider.kind !== 'acp' ? (
+                    {currentProvider.id === 'ensemble-sandbox' && (
+                      <p className="mb-3 text-xs text-[var(--cgpt-text-muted)]">
+                        Add any combination of OpenAI-compatible, Anthropic, Gemini, OpenRouter, or local Ollama URLs and keys. Ensemble executes models inside isolated per-chat containers with full workspace tools, port forwarding, and automatic rate-limit failover.
+                      </p>
+                    )}
+
+                    {currentProvider.id === 'ensemble-sandbox' ? (
+                      <div className="mb-4 space-y-2.5 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                          <input
+                            value={accLabel}
+                            onChange={(e) => setAccLabel(e.target.value)}
+                            placeholder="Label (e.g. OpenAI, OpenRouter, Local Ollama)"
+                            className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
+                          />
+                          <ThemedSelect<ApiFormat>
+                            value={accApiFormat}
+                            onChange={setAccApiFormat}
+                            options={[
+                              { value: 'openai-compatible', label: 'OpenAI-Compatible (/v1)' },
+                              { value: 'anthropic', label: 'Anthropic Messages' },
+                              { value: 'gemini', label: 'Google Gemini' },
+                            ]}
+                          />
+                          <input
+                            type="number"
+                            min={1}
+                            value={accPriority}
+                            onChange={(e) => setAccPriority(Number(e.target.value))}
+                            placeholder="Priority (1 = first)"
+                            className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
+                          />
+                        </div>
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          <input
+                            value={accBaseUrl}
+                            onChange={(e) => setAccBaseUrl(e.target.value)}
+                            placeholder={
+                              accApiFormat === 'anthropic'
+                                ? 'Base URL (default https://api.anthropic.com)'
+                                : accApiFormat === 'gemini'
+                                  ? 'Base URL (default https://generativelanguage.googleapis.com)'
+                                  : 'Base URL (e.g. https://api.openai.com/v1 or http://host.docker.internal:11434/v1)'
+                            }
+                            className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
+                          />
                           <input
                             type="password"
                             value={accApiKey}
                             onChange={(e) => setAccApiKey(e.target.value)}
-                            placeholder="API key"
+                            placeholder="API key (optional for local Ollama/vLLM)"
                             className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
                           />
-                        ) : (
+                        </div>
+                        <div className="flex flex-wrap justify-end gap-2">
                           <button
                             type="button"
-                            onClick={() => handleAddAccount(true)}
-                            className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-3.5 py-2 text-xs font-semibold text-[var(--cgpt-bg)]"
+                            onClick={() => handleAddAccount(false, false)}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium hover:bg-[var(--cgpt-surface)]"
                           >
-                            <LogIn className="h-3.5 w-3.5" />
-                            Add & Sign In with OAuth
+                            <Plus className="h-3.5 w-3.5" />
+                            Add API
                           </button>
-                        )}
-                      </div>
-
-                      {currentProvider.kind === 'acp' && (
-                        <div className="flex items-center justify-between text-[11px] text-[var(--cgpt-text-muted)]">
-                          <span>
-                            Uses the ACP server&apos;s built-in OAuth or interactive login inside an isolated account home (no API key required).
-                          </span>
                           <button
                             type="button"
-                            onClick={() => setShowManualCreds((v) => !v)}
-                            className="shrink-0 font-medium text-[var(--cgpt-text-secondary)] underline-offset-2 hover:underline"
+                            onClick={() => handleAddAccount(false, true)}
+                            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cgpt-bg)]"
                           >
-                            {showManualCreds ? 'Hide manual key / env' : 'Use API key / env vars instead'}
+                            <ScanSearch className="h-3.5 w-3.5" />
+                            Add & Scan Models
                           </button>
                         </div>
-                      )}
-
-                      {(currentProvider.kind !== 'acp' || showManualCreds) && (
-                        <div className="space-y-2 pt-1">
-                          {currentProvider.kind === 'acp' && (
+                      </div>
+                    ) : (
+                      <div className="mb-4 space-y-3 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-3">
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                          <input
+                            value={accLabel}
+                            onChange={(e) => setAccLabel(e.target.value)}
+                            placeholder={
+                              currentProvider.kind === 'acp'
+                                ? `Account label (e.g. OAuth Account ${providerAccounts.length + 1})`
+                                : 'Account label (e.g. Primary Account)'
+                            }
+                            className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
+                          />
+                          <input
+                            type="number"
+                            min={1}
+                            value={accPriority}
+                            onChange={(e) => setAccPriority(Number(e.target.value))}
+                            placeholder="Priority (1 = first)"
+                            className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-xs outline-none"
+                          />
+                          {currentProvider.kind !== 'acp' ? (
                             <input
                               type="password"
                               value={accApiKey}
                               onChange={(e) => setAccApiKey(e.target.value)}
-                              placeholder="Optional API key / token"
-                              className="w-full rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
+                              placeholder="API key"
+                              className="rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
                             />
-                          )}
-                          <textarea
-                            rows={2}
-                            value={accEnvText}
-                            onChange={(e) => setAccEnvText(e.target.value)}
-                            placeholder="Optional env vars (KEY=VALUE per line)"
-                            className="w-full rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
-                          />
-                          <div className="flex justify-end">
+                          ) : (
                             <button
                               type="button"
-                              onClick={() => handleAddAccount(false)}
-                              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cgpt-bg)]"
+                              onClick={() => handleAddAccount(true)}
+                              className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-3.5 py-2 text-xs font-semibold text-[var(--cgpt-bg)]"
                             >
-                              <Plus className="h-3.5 w-3.5" />
-                              Add Account
+                              <LogIn className="h-3.5 w-3.5" />
+                              Add & Sign In with OAuth
+                            </button>
+                          )}
+                        </div>
+
+                        {currentProvider.kind === 'acp' && (
+                          <div className="flex items-center justify-between text-[11px] text-[var(--cgpt-text-muted)]">
+                            <span>
+                              Uses the ACP server&apos;s built-in OAuth or interactive login inside an isolated account home (no API key required).
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setShowManualCreds((v) => !v)}
+                              className="shrink-0 font-medium text-[var(--cgpt-text-secondary)] underline-offset-2 hover:underline"
+                            >
+                              {showManualCreds ? 'Hide manual key / env' : 'Use API key / env vars instead'}
                             </button>
                           </div>
-                        </div>
-                      )}
-                    </div>
+                        )}
+
+                        {(currentProvider.kind !== 'acp' || showManualCreds) && (
+                          <div className="space-y-2 pt-1">
+                            {currentProvider.kind === 'acp' && (
+                              <input
+                                type="password"
+                                value={accApiKey}
+                                onChange={(e) => setAccApiKey(e.target.value)}
+                                placeholder="Optional API key / token"
+                                className="w-full rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
+                              />
+                            )}
+                            <textarea
+                              rows={2}
+                              value={accEnvText}
+                              onChange={(e) => setAccEnvText(e.target.value)}
+                              placeholder="Optional env vars (KEY=VALUE per line)"
+                              className="w-full rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 font-mono text-xs outline-none"
+                            />
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => handleAddAccount(false)}
+                                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cgpt-bg)]"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                                Add Account
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     <div className="space-y-2">
                       {authFeedback && (
@@ -1252,6 +1410,11 @@ export function AdminPanel({
                                     #{acc.priority}
                                   </span>
                                   <span>{acc.label}</span>
+                                  {acc.apiFormat && (
+                                    <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-400">
+                                      {acc.apiFormat}
+                                    </span>
+                                  )}
                                   <span
                                     className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
                                       acc.status === 'active'
@@ -1261,14 +1424,19 @@ export function AdminPanel({
                                   >
                                     {acc.status}
                                   </span>
-                                  {currentProvider.kind === 'acp' && (
+                                  {currentProvider.kind === 'acp' && currentProvider.id !== 'ensemble-sandbox' && (
                                     <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${authBadgeClass}`}>
                                       auth: {acc.authState || 'unknown'}
                                     </span>
                                   )}
                                 </div>
                                 <div className="mt-0.5 font-mono text-[11px] text-[var(--cgpt-text-muted)]">
-                                  {acc.apiKeyMasked ? `Key: ${acc.apiKeyMasked}` : `Isolated home: ${acc.authSubdir || acc.id}`}
+                                  {acc.baseUrl ? `${acc.baseUrl} • ` : ''}
+                                  {acc.apiKeyMasked
+                                    ? `Key: ${acc.apiKeyMasked}`
+                                    : acc.baseUrl
+                                      ? 'No API key'
+                                      : `Isolated home: ${acc.authSubdir || acc.id}`}
                                   {acc.authAccounts?.find((a) => a.active)?.label
                                     ? ` • Signed in as ${acc.authAccounts.find((a) => a.active)?.label}`
                                     : ''}
@@ -1279,7 +1447,22 @@ export function AdminPanel({
                               </div>
 
                               <div className="flex flex-wrap items-center gap-1.5">
-                                {currentProvider.kind === 'acp' && (
+                                {currentProvider.id === 'ensemble-sandbox' && (acc.baseUrl || acc.hasApiKey) && (
+                                  <button
+                                    type="button"
+                                    disabled={scanningAccountId === acc.id}
+                                    onClick={() => handleScanAccount(acc.id, acc.label)}
+                                    className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[11px] hover:bg-[var(--cgpt-surface)] disabled:opacity-50"
+                                  >
+                                    {scanningAccountId === acc.id ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <ScanSearch className="h-3 w-3" />
+                                    )}
+                                    Scan Models
+                                  </button>
+                                )}
+                                {currentProvider.kind === 'acp' && currentProvider.id !== 'ensemble-sandbox' && (
                                   <>
                                     {acc.authMethods && acc.authMethods.length > 1 && (
                                       <div className="w-40">

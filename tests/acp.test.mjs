@@ -13,12 +13,14 @@ const {
   createConversation,
   createUser,
   db,
+  deleteModelEntry,
   deleteProvider,
   deleteProviderAccount,
   deleteUserConversation,
   getModelEntry,
   getProvider,
   getProviderAccount,
+  getUserWorkspaceDir,
   upsertProvider,
   upsertProviderAccount,
 } = await import('../dist/server/db.js');
@@ -534,4 +536,194 @@ test('isProviderInstalledOrCustom hides uninstalled built-in ACP placeholders', 
     isProviderInstalledOrCustom({ ...claude, id: 'custom-acp-agent', enabled: false }),
     true
   );
+});
+
+test('Ensemble built-in harness supports multiple API URLs/keys, model scanning, and workspace tool calls', async () => {
+  assert.equal(getProvider('openai-api'), null);
+  const ensembleProvider = getProvider('ensemble-sandbox');
+  assert.equal(ensembleProvider?.name, 'Ensemble');
+
+  const http = await import('node:http');
+  let sawAuthHeader = '';
+  let roundCount = 0;
+
+  // Mock OpenAI-compatible LLM server with /v1/models and streaming tool call -> final response
+  const mockOpenAi = http.createServer(async (req, res) => {
+    if (req.url === '/v1/models' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'gpt-4o-ensemble-test' }] }));
+      return;
+    }
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      sawAuthHeader = String(req.headers.authorization || '');
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      roundCount += 1;
+
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (roundCount === 1) {
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  reasoning_content: 'Creating hello.txt in workspace. ',
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'tc_write_1',
+                      function: {
+                        name: 'write_file',
+                        arguments: JSON.stringify({ path: 'hello.txt', content: 'from-ensemble-harness' }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          })}\n\n`
+        );
+      } else {
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: 'Done writing hello.txt.' } }],
+          })}\n\n`
+        );
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  // Mock Anthropic API server for multi-API verification
+  const mockAnthropic = http.createServer((req, res) => {
+    if (req.url === '/v1/models' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'claude-sonnet-test', display_name: 'Claude Sonnet Test' }] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockOpenAi.listen(0, '127.0.0.1', r));
+  await new Promise((r) => mockAnthropic.listen(0, '127.0.0.1', r));
+  const oaiPort = mockOpenAi.address().port;
+  const antPort = mockAnthropic.address().port;
+
+  // Start local gateway HTTP listener matching PORT for non-Docker test execution
+  const gwSrv = http.createServer((req, res) => {
+    void handleGatewayHttp(req, res);
+  });
+  await new Promise((r) => gwSrv.listen(0, '127.0.0.1', r));
+  const gwPort = gwSrv.address().port;
+  const prevPort = process.env.PORT;
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.PORT = String(gwPort);
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  const accOpenAi = upsertProviderAccount({
+    id: `acc_ens_oai_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'OpenAI Test Endpoint',
+    priority: 1,
+    apiFormat: 'openai-compatible',
+    baseUrl: `http://127.0.0.1:${oaiPort}/v1`,
+    apiKey: 'sk-ensemble-test-key',
+    authState: 'not_required',
+  });
+  const accAnthropic = upsertProviderAccount({
+    id: `acc_ens_ant_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'Anthropic Test Endpoint',
+    priority: 2,
+    apiFormat: 'anthropic',
+    baseUrl: `http://127.0.0.1:${antPort}`,
+    apiKey: 'sk-ant-test-key',
+    authState: 'not_required',
+  });
+
+  const user = createUser({
+    username: `ensuser_${Date.now()}`,
+    email: `ensuser_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const convId = `conv_ens_${Date.now()}`;
+  const events = [];
+  const manager = new AcpManager((_cId, msg) => events.push(msg));
+
+  let scannedOpenAi = [];
+  let scannedAnthropic = [];
+  try {
+    const scan1 = await manager.scanAccountModels(accOpenAi.id);
+    assert.equal(scan1.error, undefined);
+    scannedOpenAi = scan1.added;
+    assert.equal(scannedOpenAi.length, 1);
+    assert.equal(scannedOpenAi[0].accountId, accOpenAi.id);
+
+    const scan2 = await manager.scanAccountModels(accAnthropic.id);
+    assert.equal(scan2.error, undefined);
+    scannedAnthropic = scan2.added;
+    assert.equal(scannedAnthropic.length, 1);
+    assert.equal(scannedAnthropic[0].accountId, accAnthropic.id);
+
+    createConversation({
+      id: convId,
+      userId: user.id,
+      title: 'Ensemble Multi-API Turn',
+      modelEntryId: scannedOpenAi[0].id,
+      permissionPolicy: 'auto-all',
+    });
+
+    const assistantMsg = {
+      id: `msg_ens_${Date.now()}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      blocks: [],
+      isStreaming: true,
+      createdAt: Date.now(),
+    };
+
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider: ensembleProvider,
+      modelEntry: scannedOpenAi[0],
+      permissionPolicy: 'auto-all',
+      thinkingLevel: 'high',
+      promptText: 'Write hello.txt',
+      assistantMessage: assistantMsg,
+    });
+
+    assert.equal(sawAuthHeader, 'Bearer sk-ensemble-test-key');
+    assert.equal(assistantMsg.error, undefined);
+    assert.match(assistantMsg.content, /Done writing hello\.txt/);
+    assert.match(assistantMsg.thought || '', /Creating hello\.txt/);
+    assert.equal(
+      readFileSync(join(getUserWorkspaceDir(user.id, convId), 'hello.txt'), 'utf8'),
+      'from-ensemble-harness'
+    );
+  } finally {
+    await manager.closeAll();
+    if (prevPort === undefined) delete process.env.PORT;
+    else process.env.PORT = prevPort;
+    if (prevDisableDocker === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    for (const m of [...scannedOpenAi, ...scannedAnthropic]) deleteModelEntry(m.id);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    deleteProviderAccount(accOpenAi.id);
+    deleteProviderAccount(accAnthropic.id);
+    await new Promise((r) => gwSrv.close(r));
+    await new Promise((r) => mockOpenAi.close(r));
+    await new Promise((r) => mockAnthropic.close(r));
+  }
 });

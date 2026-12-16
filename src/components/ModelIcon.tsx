@@ -183,21 +183,21 @@ export function ModelIcon({
         </svg>
       );
 
+    case 'ensemble':
     case 'sandbox':
       return (
-        <svg viewBox="0 0 16 16" className={`${className} shrink-0`} aria-hidden="true">
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
           <GradientDef
-            id={`${uid}-antigravity`}
+            id={`${uid}-ensemble`}
             stops={[
-              ['0%', '#4285F4'],
-              ['35%', '#34A853'],
-              ['70%', '#FBBC05'],
-              ['100%', '#EA4335'],
+              ['0%', '#10B981'],
+              ['50%', '#06B6D4'],
+              ['100%', '#6366F1'],
             ]}
           />
           <path
-            fill={`url(#${uid}-antigravity)`}
-            d="M14.1452 14.6818C14.9937 15.3182 16.2664 14.894 15.0997 13.7273C11.5998 10.3333 12.3421 1 7.99366 1C3.64518 1 4.3876 10.3333 0.887603 13.7273C-0.385123 15 0.993664 15.3182 1.84215 14.6818C5.13002 12.4545 4.9179 8.5303 7.99366 8.5303C11.0694 8.5303 10.8573 12.4545 14.1452 14.6818Z"
+            fill={`url(#${uid}-ensemble)`}
+            d="M12 2.5 21 7.6v2.7L12 5.2 3 10.3V7.6L12 2.5Zm0 5.5 9 5.1v2.7L12 10.7 3 15.8v-2.7L12 8Zm0 5.5 9 5.1v2.7L12 16.2 3 21.3v-2.7l9-5.1Z"
           />
         </svg>
       );

@@ -1,4 +1,4 @@
-import type { ProviderAccount, ProviderConfig } from '../shared/types.js';
+import type { ModelEntry, ProviderAccount, ProviderConfig } from '../shared/types.js';
 import { getSiteSettings, listProviderAccounts, upsertProviderAccount } from './db.js';
 
 export function isRateLimitError(message: string): boolean {
@@ -47,6 +47,41 @@ export function selectActiveAccount(providerId: string): ProviderAccount | null 
   const active = accounts.find((a) => a.status === 'active');
   if (active) return active;
   return null;
+}
+
+export function selectActiveAccountForModel(
+  providerId: string,
+  modelEntry?: ModelEntry | null
+): ProviderAccount | null {
+  refreshExpiredRateLimits(providerId);
+  const accounts = listProviderAccounts(providerId, true);
+  const active = accounts.filter((a) => a.status === 'active');
+  if (active.length === 0) return null;
+
+  if (modelEntry?.accountId) {
+    const exact = active.find((a) => a.id === modelEntry.accountId);
+    if (exact) return exact;
+    const preferred = accounts.find((a) => a.id === modelEntry.accountId);
+    if (preferred?.apiFormat) {
+      const sameFormat = active.find(
+        (a) => a.apiFormat === preferred.apiFormat && (a.baseUrl || a.apiKey || a.hasApiKey)
+      );
+      if (sameFormat) return sameFormat;
+    }
+  }
+
+  // For non-builtin Ensemble models, prefer configured API endpoints (with baseUrl or apiKey) over the offline sandbox placeholder
+  if (
+    providerId === 'ensemble-sandbox' &&
+    modelEntry &&
+    modelEntry.rawModelId !== 'ensemble-sandbox-pro' &&
+    modelEntry.rawModelId !== 'ensemble-sandbox-fast'
+  ) {
+    const apiAcc = active.find((a) => Boolean(a.baseUrl || a.apiKey || a.hasApiKey));
+    if (apiAcc) return apiAcc;
+  }
+
+  return active[0] ?? null;
 }
 
 export function markAccountUsed(account: ProviderAccount): void {

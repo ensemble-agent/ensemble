@@ -579,6 +579,11 @@ app.post('/api/admin/accounts/:id/reset', requireAuth, requireAdmin, (req, res) 
   res.json({ account: saved });
 });
 
+app.post('/api/admin/accounts/:id/scan', requireAuth, requireAdmin, async (req, res) => {
+  const result = await acpManager.scanAccountModels(String(req.params.id));
+  res.json(result);
+});
+
 app.delete('/api/admin/accounts/:id', requireAuth, requireAdmin, (req, res) => {
   res.json({ ok: deleteProviderAccount(String(req.params.id)) });
 });

@@ -1027,10 +1027,21 @@ const GATEWAY_HANDLED_ENV_KEYS = new Set([
 export function getAccountCredentialEnvForContainer(account: ProviderAccount): ContainerAccountCreds {
   const hostDir = resolveAccountHomeDir(account);
   const customEnv = account.env ?? {};
+  const fmt = account.apiFormat;
+  const cleanBase = account.baseUrl?.trim() || undefined;
 
-  const anthropicApiKey = customEnv.ANTHROPIC_API_KEY || account.apiKey || undefined;
-  const openaiApiKey = customEnv.OPENAI_API_KEY || account.apiKey || undefined;
-  const geminiApiKey = customEnv.GEMINI_API_KEY || account.apiKey || undefined;
+  const anthropicApiKey =
+    customEnv.ANTHROPIC_API_KEY ||
+    (fmt === 'anthropic' || !fmt ? account.apiKey : undefined) ||
+    undefined;
+  const openaiApiKey =
+    customEnv.OPENAI_API_KEY ||
+    (fmt === 'openai-compatible' || !fmt ? account.apiKey : undefined) ||
+    undefined;
+  const geminiApiKey =
+    customEnv.GEMINI_API_KEY ||
+    (fmt === 'gemini' || !fmt ? account.apiKey : undefined) ||
+    undefined;
 
   const env: Record<string, string> = {
     HOME: CONTAINER_ACP_HOME,
@@ -1058,9 +1069,16 @@ export function getAccountCredentialEnvForContainer(account: ProviderAccount): C
       anthropicApiKey,
       openaiApiKey,
       geminiApiKey,
-      anthropicBaseUrl: customEnv.ANTHROPIC_BASE_URL || undefined,
-      openaiBaseUrl: customEnv.OPENAI_BASE_URL || undefined,
-      geminiBaseUrl: customEnv.GOOGLE_GEMINI_BASE_URL || customEnv.GEMINI_API_BASE || undefined,
+      anthropicBaseUrl: (fmt === 'anthropic' ? cleanBase : undefined) || customEnv.ANTHROPIC_BASE_URL || undefined,
+      openaiBaseUrl:
+        (fmt === 'openai-compatible' || (!fmt && cleanBase) ? cleanBase : undefined) ||
+        customEnv.OPENAI_BASE_URL ||
+        undefined,
+      geminiBaseUrl:
+        (fmt === 'gemini' ? cleanBase : undefined) ||
+        customEnv.GOOGLE_GEMINI_BASE_URL ||
+        customEnv.GEMINI_API_BASE ||
+        undefined,
     },
   };
 }

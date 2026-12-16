@@ -8,6 +8,7 @@ import type {
   AcpAuthAccountInfo,
   AcpAuthMethodInfo,
   AcpAuthState,
+  ApiFormat,
   ChatMessage,
   ContainerLifecycleStatus,
   Conversation,
@@ -248,6 +249,17 @@ ensureColumn('models', 'default_thinking_level', 'TEXT');
 ensureColumn('conversations', 'thinking_level', 'TEXT');
 ensureColumn('messages', 'blocks_json', 'TEXT');
 ensureColumn('site_settings', 'ensemble_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('provider_accounts', 'api_format', 'TEXT');
+ensureColumn('provider_accounts', 'base_url', 'TEXT');
+ensureColumn('models', 'account_id', 'TEXT');
+
+// Clean up legacy untouched OpenAI-compatible provider row and modernize Ensemble provider name
+db.prepare(
+  `DELETE FROM providers WHERE id = 'openai-api' AND built_in = 1 AND enabled = 0 AND NOT EXISTS (SELECT 1 FROM models WHERE provider_id = 'openai-api')`
+).run();
+db.prepare(
+  `UPDATE providers SET name = 'Ensemble', description = 'Built-in Ensemble ACP harness supporting multiple API endpoints, URLs, keys, container workspace tools, and port previews.' WHERE id = 'ensemble-sandbox' AND name = 'Ensemble ACP Sandbox'`
+).run();
 
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
@@ -276,9 +288,9 @@ function seedDefaults(): void {
   }> = [
     {
       id: 'ensemble-sandbox',
-      name: 'Ensemble ACP Sandbox',
+      name: 'Ensemble',
       kind: 'acp',
-      description: 'Built-in isolated ACP container sandbox for workspace files, plans, permissions, and local server previews.',
+      description: 'Built-in Ensemble ACP harness supporting multiple API endpoints, URLs, keys, container workspace tools, and port previews.',
       command: 'node',
       args: ['/opt/acp-sandbox/demo-acp-agent.js'],
       autoScan: true,
@@ -345,17 +357,6 @@ function seedDefaults(): void {
       enabled: false,
       memory: '768m',
       cpus: '1',
-    },
-    {
-      id: 'openai-api',
-      name: 'OpenAI-Compatible Endpoint',
-      kind: 'openai-compatible',
-      description: 'Connect OpenAI, OpenRouter, LiteLLM, or Ollama endpoints with automatic /v1/models scanning.',
-      baseUrl: 'http://localhost:11434/v1',
-      autoScan: true,
-      enabled: false,
-      memory: '256m',
-      cpus: '0.5',
     },
   ];
 
@@ -777,6 +778,8 @@ function mapAccount(r: Record<string, unknown>, includeSecrets: boolean): Provid
     providerId: String(r.provider_id),
     label: String(r.label),
     priority: Number(r.priority),
+    apiFormat: r.api_format ? (String(r.api_format) as ApiFormat) : null,
+    baseUrl: r.base_url ? String(r.base_url) : null,
     hasApiKey: Boolean(rawKey),
     apiKeyMasked: maskKey(rawKey ?? null),
     apiKey: includeSecrets ? rawKey : undefined,
@@ -825,6 +828,8 @@ export function upsertProviderAccount(
     providerId: input.providerId,
     label: input.label,
     priority: input.priority ?? existing?.priority ?? 1,
+    apiFormat: input.apiFormat !== undefined ? input.apiFormat : existing?.apiFormat ?? null,
+    baseUrl: input.baseUrl !== undefined ? (input.baseUrl?.trim() || null) : existing?.baseUrl ?? null,
     apiKey: input.apiKey !== undefined ? (input.apiKey || undefined) : existing?.apiKey,
     env: input.env !== undefined ? input.env : existing?.env,
     authSubdir,
@@ -841,13 +846,15 @@ export function upsertProviderAccount(
 
   db.prepare(
     `INSERT INTO provider_accounts (
-      id, provider_id, label, priority, api_key, env_json, auth_subdir,
+      id, provider_id, label, priority, api_format, base_url, api_key, env_json, auth_subdir,
       status, auth_state, auth_methods_json, auth_accounts_json,
       rate_limited_until, last_used_at, last_error, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       label = excluded.label,
       priority = excluded.priority,
+      api_format = excluded.api_format,
+      base_url = excluded.base_url,
       api_key = excluded.api_key,
       env_json = excluded.env_json,
       auth_subdir = excluded.auth_subdir,
@@ -864,6 +871,8 @@ export function upsertProviderAccount(
     merged.providerId,
     merged.label,
     merged.priority,
+    merged.apiFormat,
+    merged.baseUrl,
     merged.apiKey ? encryptSecret(merged.apiKey) : null,
     merged.env ? encryptSecret(JSON.stringify(merged.env)) : null,
     merged.authSubdir,
@@ -892,6 +901,7 @@ function mapModel(r: Record<string, unknown>): ModelEntry {
     id: String(r.id),
     rawModelId: String(r.raw_model_id),
     providerId: String(r.provider_id),
+    accountId: r.account_id ? String(r.account_id) : null,
     displayName: String(r.display_name),
     iconKey: r.icon_key as ModelIconKey,
     description: r.description ? String(r.description) : undefined,
@@ -941,6 +951,7 @@ export function upsertModelEntry(input: {
   id?: string;
   rawModelId: string;
   providerId: string;
+  accountId?: string | null;
   displayName?: string;
   iconKey?: ModelIconKey;
   description?: string;
@@ -977,11 +988,12 @@ export function upsertModelEntry(input: {
 
   db.prepare(
     `INSERT INTO models (
-      id, raw_model_id, provider_id, display_name, icon_key, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, source, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, raw_model_id, provider_id, account_id, display_name, icon_key, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, source, enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       raw_model_id = excluded.raw_model_id,
       provider_id = excluded.provider_id,
+      account_id = excluded.account_id,
       display_name = excluded.display_name,
       icon_key = excluded.icon_key,
       description = excluded.description,
@@ -995,6 +1007,7 @@ export function upsertModelEntry(input: {
     id,
     input.rawModelId.trim(),
     input.providerId,
+    input.accountId !== undefined ? input.accountId : existing?.accountId ?? null,
     displayName,
     iconKey,
     input.description ?? existing?.description ?? null,

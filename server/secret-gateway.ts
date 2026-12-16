@@ -132,35 +132,47 @@ export async function handleGatewayHttp(req: IncomingMessage, res: ServerRespons
   const targetSearch = new URLSearchParams(fullUrl.search);
 
   if (upstream === 'anthropic') {
-    if (!entry.anthropicApiKey) {
+    if (!entry.anthropicApiKey && !entry.anthropicBaseUrl) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Anthropic credential is not configured for this session' }));
       return;
     }
     baseUrl = sanitizeBaseUrl(entry.anthropicBaseUrl, 'https://api.anthropic.com');
-    outHeaders.set('x-api-key', entry.anthropicApiKey);
+    if (entry.anthropicApiKey) {
+      outHeaders.set('x-api-key', entry.anthropicApiKey);
+    }
   } else if (upstream === 'openai') {
-    if (!entry.openaiApiKey) {
+    if (!entry.openaiApiKey && !entry.openaiBaseUrl) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'OpenAI credential is not configured for this session' }));
       return;
     }
     baseUrl = sanitizeBaseUrl(entry.openaiBaseUrl, 'https://api.openai.com/v1');
-    outHeaders.set('authorization', `Bearer ${entry.openaiApiKey}`);
+    if (entry.openaiApiKey) {
+      outHeaders.set('authorization', `Bearer ${entry.openaiApiKey}`);
+    }
   } else {
-    if (!entry.geminiApiKey) {
+    if (!entry.geminiApiKey && !entry.geminiBaseUrl) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Gemini credential is not configured for this session' }));
       return;
     }
     baseUrl = sanitizeBaseUrl(entry.geminiBaseUrl, 'https://generativelanguage.googleapis.com');
-    outHeaders.set('x-goog-api-key', entry.geminiApiKey);
-    if (targetSearch.has('key')) {
-      targetSearch.set('key', entry.geminiApiKey);
+    if (entry.geminiApiKey) {
+      outHeaders.set('x-goog-api-key', entry.geminiApiKey);
+      if (targetSearch.has('key')) {
+        targetSearch.set('key', entry.geminiApiKey);
+      }
     }
   }
 
-  const subPath = rawSubPath.startsWith('/') ? rawSubPath : `/${rawSubPath}`;
+  let subPath = rawSubPath.startsWith('/') ? rawSubPath : `/${rawSubPath}`;
+  // Avoid /v1/v1/... or /v1beta/v1beta/... duplication when baseUrl already includes the version prefix
+  if (baseUrl.endsWith('/v1') && subPath.startsWith('/v1/')) {
+    subPath = subPath.slice(3);
+  } else if (baseUrl.endsWith('/v1beta') && subPath.startsWith('/v1beta/')) {
+    subPath = subPath.slice(7);
+  }
   const queryStr = targetSearch.toString();
   const targetUrl = `${baseUrl}${subPath}${queryStr ? `?${queryStr}` : ''}`;
 

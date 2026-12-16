@@ -60,9 +60,11 @@ import {
   defaultProjectRoot,
   getConversationInternal,
   getProvider,
+  getProviderAccount,
   getSiteSettings,
   getUserWorkspaceDir,
   listAllPortForwards,
+  listProviderAccounts,
   listStoppedContainersDueForRemoval,
   saveMessage,
   updateConversation,
@@ -74,6 +76,7 @@ import {
   isRateLimitError,
   markAccountUsed,
   selectActiveAccount,
+  selectActiveAccountForModel,
 } from './account-rotator.js';
 import {
   CONTAINER_ACP_HOME,
@@ -777,9 +780,18 @@ export class AcpManager {
       ...(accountCreds?.env ?? {}),
     };
 
-    // Register server-side secret-injecting LLM gateway so real API keys never enter container env
+    // Register server-side secret-injecting LLM gateway so real API keys and private URLs never enter container env
     const gwCreds = accountCreds?.gatewayCreds;
-    if (gwCreds && (gwCreds.anthropicApiKey || gwCreds.openaiApiKey || gwCreds.geminiApiKey)) {
+    const hasGatewayTarget = Boolean(
+      gwCreds &&
+        (gwCreds.anthropicApiKey ||
+          gwCreds.openaiApiKey ||
+          gwCreds.geminiApiKey ||
+          gwCreds.anthropicBaseUrl ||
+          gwCreds.openaiBaseUrl ||
+          gwCreds.geminiBaseUrl)
+    );
+    if (gwCreds && hasGatewayTarget) {
       const gwToken = registerSessionGateway({
         conversationId: params.conversationId,
         userId: params.userId,
@@ -790,18 +802,41 @@ export class AcpManager {
         ? `http://127.0.0.1:${CONTAINER_GATEWAY_PORT}/api/gateway/${gwToken}`
         : `http://127.0.0.1:${port}/api/gateway/${gwToken}`;
 
-      if (gwCreds.anthropicApiKey) {
+      if (gwCreds.anthropicApiKey || gwCreds.anthropicBaseUrl) {
         accountEnv.ANTHROPIC_API_KEY = PROXY_PLACEHOLDER_KEY;
         accountEnv.ANTHROPIC_BASE_URL = `${gwBase}/anthropic`;
       }
-      if (gwCreds.openaiApiKey) {
+      if (gwCreds.openaiApiKey || gwCreds.openaiBaseUrl) {
         accountEnv.OPENAI_API_KEY = PROXY_PLACEHOLDER_KEY;
         accountEnv.OPENAI_BASE_URL = `${gwBase}/openai/v1`;
       }
-      if (gwCreds.geminiApiKey) {
+      if (gwCreds.geminiApiKey || gwCreds.geminiBaseUrl) {
         accountEnv.GEMINI_API_KEY = PROXY_PLACEHOLDER_KEY;
         accountEnv.GOOGLE_GEMINI_BASE_URL = `${gwBase}/gemini`;
         accountEnv.GEMINI_API_BASE = `${gwBase}/gemini`;
+      }
+
+      const isBuiltInDemoModel =
+        (params.modelEntry.rawModelId === 'ensemble-sandbox-pro' ||
+          params.modelEntry.rawModelId === 'ensemble-sandbox-fast') &&
+        !params.modelEntry.accountId;
+
+      if (isSandbox && params.account && !isBuiltInDemoModel) {
+        const fmt =
+          params.account.apiFormat ||
+          (gwCreds.anthropicBaseUrl || gwCreds.anthropicApiKey
+            ? 'anthropic'
+            : gwCreds.geminiBaseUrl || gwCreds.geminiApiKey
+              ? 'gemini'
+              : 'openai-compatible');
+        accountEnv.ENSEMBLE_HARNESS_API_FORMAT = fmt;
+        accountEnv.ENSEMBLE_HARNESS_GATEWAY_URL =
+          fmt === 'anthropic'
+            ? `${gwBase}/anthropic`
+            : fmt === 'gemini'
+              ? `${gwBase}/gemini`
+              : `${gwBase}/openai/v1`;
+        accountEnv.ENSEMBLE_HARNESS_MODEL = params.modelEntry.rawModelId;
       }
     }
 
@@ -860,6 +895,11 @@ export class AcpManager {
         isolatedEnv.GEMINI_API_KEY = PROXY_PLACEHOLDER_KEY;
         isolatedEnv.GOOGLE_GEMINI_BASE_URL = accountEnv.GOOGLE_GEMINI_BASE_URL;
         isolatedEnv.GEMINI_API_BASE = accountEnv.GEMINI_API_BASE;
+      }
+      if (accountEnv.ENSEMBLE_HARNESS_GATEWAY_URL) {
+        isolatedEnv.ENSEMBLE_HARNESS_GATEWAY_URL = accountEnv.ENSEMBLE_HARNESS_GATEWAY_URL;
+        isolatedEnv.ENSEMBLE_HARNESS_API_FORMAT = accountEnv.ENSEMBLE_HARNESS_API_FORMAT;
+        isolatedEnv.ENSEMBLE_HARNESS_MODEL = accountEnv.ENSEMBLE_HARNESS_MODEL;
       }
       spawnEnv = isolatedEnv;
     }
@@ -1584,7 +1624,7 @@ export class AcpManager {
     promptText: string;
     assistantMessage: ChatMessage;
   }): Promise<void> {
-    let account = selectActiveAccount(params.provider.id);
+    let account = selectActiveAccountForModel(params.provider.id, params.modelEntry);
 
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
@@ -1615,7 +1655,15 @@ export class AcpManager {
         const res = await session.connection.agent.request(AGENT_METHODS.session_prompt, {
           sessionId: session.acpSessionId,
           prompt: [{ type: 'text', text: finalPrompt }],
-        });
+          _meta: {
+            ensemble: {
+              model: params.modelEntry.rawModelId,
+              systemPrompt: params.modelEntry.systemPrompt ?? undefined,
+              temperature: params.modelEntry.temperature ?? undefined,
+              rawUserPrompt: params.promptText,
+            },
+          },
+        } as never);
 
         params.assistantMessage.stopReason = res.stopReason;
         params.assistantMessage.isStreaming = false;
@@ -1798,10 +1846,116 @@ export class AcpManager {
     await Promise.all(ids.map((id) => this.closeActiveAcpProcess(id)));
   }
 
-  /** Scans a provider (ACP or OpenAI-compatible) for available models and adds formatted entries. */
+  /** Scans a single API endpoint/account (OpenAI-compatible, Anthropic, or Gemini) for models. */
+  async scanAccountModels(accountId: string): Promise<{ added: ModelEntry[]; error?: string }> {
+    const account = getProviderAccount(accountId, true);
+    if (!account) return { added: [], error: 'API account not found' };
+    const provider = getProvider(account.providerId);
+    if (!provider) return { added: [], error: 'Provider not found' };
+
+    const fmt = account.apiFormat || 'openai-compatible';
+    const rawBase = (account.baseUrl || provider.baseUrl || '').trim().replace(/\/+$/, '');
+    const defaultBase =
+      fmt === 'anthropic'
+        ? 'https://api.anthropic.com'
+        : fmt === 'gemini'
+          ? 'https://generativelanguage.googleapis.com'
+          : 'https://api.openai.com/v1';
+    const base = rawBase || defaultBase;
+
+    try {
+      if (fmt === 'anthropic') {
+        const url = base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`;
+        const headers: Record<string, string> = { 'anthropic-version': '2023-06-01' };
+        if (account.apiKey) headers['x-api-key'] = account.apiKey;
+        const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
+        if (!res.ok) return { added: [], error: `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}` };
+        const json = (await res.json()) as { data?: Array<{ id: string; display_name?: string }> };
+        const added = (json.data ?? []).map((item) =>
+          upsertModelEntry({
+            rawModelId: item.id,
+            providerId: provider.id,
+            accountId: account.id,
+            displayName: item.display_name || undefined,
+            thinkingLevels: ['off', 'low', 'medium', 'high'],
+            defaultThinkingLevel: 'medium',
+            source: 'scanned',
+          })
+        );
+        return { added };
+      }
+
+      if (fmt === 'gemini') {
+        const url = base.includes('/v1') ? `${base}/models` : `${base}/v1beta/models`;
+        const headers: Record<string, string> = {};
+        if (account.apiKey) headers['x-goog-api-key'] = account.apiKey;
+        const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
+        if (!res.ok) return { added: [], error: `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}` };
+        const json = (await res.json()) as {
+          models?: Array<{ name: string; displayName?: string; description?: string }>;
+        };
+        const added = (json.models ?? [])
+          .filter((m) => m.name)
+          .map((item) => {
+            const rawId = item.name.replace(/^models\//, '');
+            return upsertModelEntry({
+              rawModelId: rawId,
+              providerId: provider.id,
+              accountId: account.id,
+              displayName: item.displayName || undefined,
+              description: item.description ? item.description.slice(0, 180) : undefined,
+              thinkingLevels: ['low', 'medium', 'high'],
+              defaultThinkingLevel: 'medium',
+              source: 'scanned',
+            });
+          });
+        return { added };
+      }
+
+      // OpenAI-compatible (/v1/models or /models)
+      const url = base.endsWith('/models') ? base : `${base}/models`;
+      const headers: Record<string, string> = {};
+      if (account.apiKey) headers.Authorization = `Bearer ${account.apiKey}`;
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
+      if (!res.ok) return { added: [], error: `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}` };
+      const json = (await res.json()) as { data?: Array<{ id: string }> };
+      const added = (json.data ?? []).map((item) =>
+        upsertModelEntry({
+          rawModelId: item.id,
+          providerId: provider.id,
+          accountId: account.id,
+          source: 'scanned',
+        })
+      );
+      return { added };
+    } catch (err) {
+      return { added: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** Scans a provider (Ensemble multi-API endpoints, ACP, or HTTP) for available models. */
   async scanProviderModels(providerId: string): Promise<{ added: ModelEntry[]; error?: string }> {
     const provider = getProvider(providerId);
     if (!provider) return { added: [], error: 'Provider not found' };
+
+    if (provider.id === 'ensemble-sandbox') {
+      const apiAccounts = listProviderAccounts(provider.id, true).filter(
+        (a) => a.status === 'active' && Boolean(a.baseUrl || a.apiKey)
+      );
+      if (apiAccounts.length > 0) {
+        const allAdded: ModelEntry[] = [];
+        const errors: string[] = [];
+        for (const acc of apiAccounts) {
+          const r = await this.scanAccountModels(acc.id);
+          allAdded.push(...r.added);
+          if (r.error) errors.push(`${acc.label}: ${r.error}`);
+        }
+        return {
+          added: allAdded,
+          error: allAdded.length === 0 && errors.length > 0 ? errors.join('; ') : undefined,
+        };
+      }
+    }
 
     const account = selectActiveAccount(provider.id);
 

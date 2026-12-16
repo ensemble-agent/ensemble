@@ -104,7 +104,7 @@ export function inferModelIcon(rawModelId: string, providerHint = ''): ModelIcon
   if (combined.includes('mistral') || combined.includes('mixtral')) {
     return 'mistral';
   }
-  if (combined.includes('sandbox')) {
+  if (combined.includes('ensemble') || combined.includes('sandbox')) {
     return 'sandbox';
   }
   return 'spark';

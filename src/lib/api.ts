@@ -251,6 +251,14 @@ export function adminDeleteAccount(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/admin/accounts/${id}`, { method: 'DELETE' });
 }
 
+export function adminScanAccountModels(
+  accountId: string
+): Promise<{ added: ModelEntry[]; error?: string }> {
+  return apiFetch(`/api/admin/accounts/${encodeURIComponent(accountId)}/scan`, {
+    method: 'POST',
+  });
+}
+
 export async function adminFetchModels(): Promise<ModelEntry[]> {
   const data = await apiFetch<{ models: ModelEntry[] }>('/api/admin/models');
   return data.models;
@@ -413,6 +421,6 @@ export function previewModelIcon(rawModelId: string): ModelIconKey {
   if (s.includes('qwen')) return 'qwen';
   if (s.includes('llama')) return 'llama';
   if (s.includes('mistral')) return 'mistral';
-  if (s.includes('sandbox')) return 'sandbox';
+  if (s.includes('ensemble') || s.includes('sandbox')) return 'sandbox';
   return 'spark';
 }
