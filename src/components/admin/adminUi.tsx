@@ -34,6 +34,8 @@ export const ADMIN_BADGE = {
     'inline-flex items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-rose-400',
   info:
     'inline-flex items-center gap-1 rounded-md border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-400',
+  warning:
+    'inline-flex items-center gap-1 rounded-md border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-400',
 } as const;
 
 export const MODEL_ACCESS_OPTIONS: Array<{

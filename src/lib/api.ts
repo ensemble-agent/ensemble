@@ -9,12 +9,18 @@ import type {
   AcpAuthState,
   AcpRegistryAgent,
   AdminUserSummary,
+  AgentConfig,
+  AgentFileInfo,
+  AgentToolsConfig,
   ArtifactItem,
   ArtifactType,
   ChatMessage,
   Conversation,
   DetectedContainerPort,
   ManagedContainerInfo,
+  McpOAuthFlowState,
+  McpServerConfig,
+  McpToolSummary,
   ModelAccessScope,
   ModelEntry,
   ModelIconKey,
@@ -25,6 +31,7 @@ import type {
   SessionRuntimeState,
   SiteSettings,
   ThinkingLevel,
+  UserMcpServerView,
   UserModelOption,
   UserPublic,
   UserRole,
@@ -57,6 +64,8 @@ export function fetchAuthStatus(): Promise<{
   artifactsEnabled: boolean;
   maxUploadSizeMb: number;
   modelPickerSplitByProvider: boolean;
+  customAgentsEnabled?: boolean;
+  customMcpEnabled?: boolean;
 }> {
   return apiFetch('/api/auth/status');
 }
@@ -86,10 +95,150 @@ export function logoutAccount(): Promise<{ ok: boolean }> {
   return apiFetch('/api/auth/logout', { method: 'POST' });
 }
 
-// ---- User Models & Conversations ----
-export async function fetchUserModels(): Promise<UserModelOption[]> {
-  const data = await apiFetch<{ models: UserModelOption[] }>('/api/models');
+// ---- User Models, Visibility, Agents & MCP Connections ----
+export async function fetchUserModels(includeHidden = false): Promise<UserModelOption[]> {
+  const qs = includeHidden ? '?includeHidden=1' : '';
+  const data = await apiFetch<{ models: UserModelOption[] }>(`/api/models${qs}`);
   return data.models;
+}
+
+export async function toggleUserHiddenModel(
+  entryId: string,
+  hidden: boolean
+): Promise<string[]> {
+  const data = await apiFetch<{ hiddenIds: string[] }>('/api/user/hidden-models/toggle', {
+    method: 'POST',
+    body: JSON.stringify({ entryId, hidden }),
+  });
+  return data.hiddenIds;
+}
+
+export async function saveUserHiddenModels(hiddenIds: string[]): Promise<string[]> {
+  const data = await apiFetch<{ hiddenIds: string[] }>('/api/user/hidden-models', {
+    method: 'PUT',
+    body: JSON.stringify({ hiddenIds }),
+  });
+  return data.hiddenIds;
+}
+
+export async function fetchUserAgents(): Promise<{
+  agents: AgentConfig[];
+  customAgentsEnabled: boolean;
+}> {
+  return apiFetch('/api/agents');
+}
+
+export async function saveUserAgent(input: {
+  id?: string;
+  name: string;
+  description?: string;
+  iconKey?: ModelIconKey;
+  baseModelId: string;
+  systemPrompt?: string;
+  temperature?: number | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
+  enabledTools?: AgentToolsConfig;
+  enabled?: boolean;
+}): Promise<AgentConfig> {
+  const url = input.id ? `/api/agents/${encodeURIComponent(input.id)}` : '/api/agents';
+  const method = input.id ? 'PUT' : 'POST';
+  const data = await apiFetch<{ agent: AgentConfig }>(url, {
+    method,
+    body: JSON.stringify(input),
+  });
+  return data.agent;
+}
+
+export function deleteUserAgent(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function uploadUserAgentFile(agentId: string, file: File): Promise<AgentFileInfo> {
+  const res = await fetch(
+    `/api/agents/${encodeURIComponent(agentId)}/files?filename=${encodeURIComponent(file.name)}`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    }
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Upload failed (${res.status})`);
+  }
+  const data = (await res.json()) as { file: AgentFileInfo };
+  return data.file;
+}
+
+export function deleteUserAgentFile(agentId: string, fileId: string): Promise<{ ok: boolean }> {
+  return apiFetch(
+    `/api/agents/${encodeURIComponent(agentId)}/files/${encodeURIComponent(fileId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function fetchUserMcpServers(): Promise<{
+  servers: UserMcpServerView[];
+  customMcpEnabled: boolean;
+}> {
+  return apiFetch('/api/mcp/servers');
+}
+
+export async function toggleUserMcpServer(
+  serverId: string,
+  enabled: boolean
+): Promise<UserMcpServerView[]> {
+  const data = await apiFetch<{ servers: UserMcpServerView[] }>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/toggle`,
+    { method: 'PUT', body: JSON.stringify({ enabled }) }
+  );
+  return data.servers;
+}
+
+export async function saveUserMcpCredentials(
+  serverId: string,
+  values: Record<string, string>,
+  accountLabel?: string
+): Promise<UserMcpServerView[]> {
+  const data = await apiFetch<{ servers: UserMcpServerView[] }>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/credentials`,
+    { method: 'POST', body: JSON.stringify({ values, accountLabel }) }
+  );
+  return data.servers;
+}
+
+export async function disconnectUserMcpServer(serverId: string): Promise<UserMcpServerView[]> {
+  const data = await apiFetch<{ servers: UserMcpServerView[] }>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/credentials`,
+    { method: 'DELETE' }
+  );
+  return data.servers;
+}
+
+export async function startUserMcpOAuth(serverId: string): Promise<McpOAuthFlowState> {
+  const data = await apiFetch<{ flow: McpOAuthFlowState }>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/oauth/start`,
+    { method: 'POST' }
+  );
+  return data.flow;
+}
+
+export async function pollUserMcpOAuth(flowId: string): Promise<McpOAuthFlowState> {
+  const data = await apiFetch<{ flow: McpOAuthFlowState }>(
+    `/api/mcp/oauth/flows/${encodeURIComponent(flowId)}`
+  );
+  return data.flow;
+}
+
+export async function completeUserMcpOAuth(
+  flowId: string,
+  payload: { code?: string; callbackUrl?: string }
+): Promise<{ flow: McpOAuthFlowState; servers: UserMcpServerView[] }> {
+  return apiFetch(`/api/mcp/oauth/flows/${encodeURIComponent(flowId)}/complete`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function fetchConversations(): Promise<Conversation[]> {
@@ -669,6 +818,93 @@ export async function adminRelayAccountOAuthCallback(
     method: 'POST',
     body: JSON.stringify({ callbackUrl }),
   });
+}
+
+// ---- Admin Custom MCP Servers & Global Agents ----
+export async function adminFetchMcpServers(): Promise<McpServerConfig[]> {
+  const data = await apiFetch<{ servers: McpServerConfig[] }>('/api/admin/mcp/servers');
+  return data.servers;
+}
+
+export async function adminSaveMcpServer(
+  input: Partial<McpServerConfig> & { name: string }
+): Promise<McpServerConfig> {
+  const url = input.id
+    ? `/api/admin/mcp/servers/${encodeURIComponent(input.id)}`
+    : '/api/admin/mcp/servers';
+  const method = input.id ? 'PUT' : 'POST';
+  const data = await apiFetch<{ server: McpServerConfig }>(url, {
+    method,
+    body: JSON.stringify(input),
+  });
+  return data.server;
+}
+
+export function adminDeleteMcpServer(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/mcp/servers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export function adminTestMcpServer(
+  id: string
+): Promise<{ ok: boolean; tools: McpToolSummary[]; error?: string; server: McpServerConfig }> {
+  return apiFetch(`/api/admin/mcp/servers/${encodeURIComponent(id)}/test`, { method: 'POST' });
+}
+
+export async function adminFetchAgents(): Promise<AgentConfig[]> {
+  const data = await apiFetch<{ agents: AgentConfig[] }>('/api/admin/agents');
+  return data.agents;
+}
+
+export async function adminSaveAgent(input: {
+  id?: string;
+  name: string;
+  description?: string;
+  iconKey?: ModelIconKey;
+  providerGroup?: string | null;
+  accessScope?: ModelAccessScope;
+  baseModelId: string;
+  systemPrompt?: string;
+  temperature?: number | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
+  enabledTools?: AgentToolsConfig;
+  enabled?: boolean;
+}): Promise<AgentConfig> {
+  const url = input.id ? `/api/admin/agents/${encodeURIComponent(input.id)}` : '/api/admin/agents';
+  const method = input.id ? 'PUT' : 'POST';
+  const data = await apiFetch<{ agent: AgentConfig }>(url, {
+    method,
+    body: JSON.stringify(input),
+  });
+  return data.agent;
+}
+
+export function adminDeleteAgent(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function adminUploadAgentFile(agentId: string, file: File): Promise<AgentFileInfo> {
+  const res = await fetch(
+    `/api/admin/agents/${encodeURIComponent(agentId)}/files?filename=${encodeURIComponent(file.name)}`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    }
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Upload failed (${res.status})`);
+  }
+  const data = (await res.json()) as { file: AgentFileInfo };
+  return data.file;
+}
+
+export function adminDeleteAgentFile(agentId: string, fileId: string): Promise<{ ok: boolean }> {
+  return apiFetch(
+    `/api/admin/agents/${encodeURIComponent(agentId)}/files/${encodeURIComponent(fileId)}`,
+    { method: 'DELETE' }
+  );
 }
 
 // Client preview helper mirroring shared model-providers

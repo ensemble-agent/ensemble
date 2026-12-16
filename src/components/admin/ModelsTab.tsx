@@ -46,7 +46,11 @@ import {
   MODEL_ACCESS_OPTIONS,
 } from './adminUi';
 
-const THINKING_LEVELS: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'max'];
+const THINKING_LEVELS: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function formatThinkingOptionLabel(lvl: ThinkingLevel): string {
+  return lvl === 'xhigh' ? 'XHigh' : lvl;
+}
 
 interface ModelsTabProps {
   providers: ProviderConfig[];
@@ -529,7 +533,7 @@ export function ModelsTab({
                             : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)]'
                         }`}
                       >
-                        {lvl}
+                        {formatThinkingOptionLabel(lvl)}
                       </button>
                     );
                   })}
@@ -548,7 +552,7 @@ export function ModelsTab({
                         onChange={setModelDefaultThinking}
                         options={modelThinkingLevels.map((lvl) => ({
                           value: lvl,
-                          label: `Default: ${lvl}`,
+                          label: `Default: ${formatThinkingOptionLabel(lvl)}`,
                         }))}
                       />
                     </div>
@@ -782,7 +786,7 @@ export function ModelsTab({
                                   : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)]'
                               }`}
                             >
-                              {lvl}
+                              {formatThinkingOptionLabel(lvl)}
                             </button>
                           );
                         })}
@@ -801,7 +805,7 @@ export function ModelsTab({
                               }
                               options={bulkThinkingLevels.map((lvl) => ({
                                 value: lvl,
-                                label: `Default: ${lvl}`,
+                                label: `Default: ${formatThinkingOptionLabel(lvl)}`,
                               }))}
                             />
                           </div>
@@ -1140,7 +1144,7 @@ export function ModelsTab({
                                                 : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)]'
                                             }`}
                                           >
-                                            {lvl}
+                                            {formatThinkingOptionLabel(lvl)}
                                           </button>
                                         );
                                       })}

@@ -10,9 +10,11 @@ import {
   deletePortForward,
   getPortForwardById,
   getSiteSettings,
+  getUserById,
   getUserConversation,
   listConversationArtifacts,
   listUserPortForwards,
+  resolveModelOrAgentForUser,
   upsertConversationArtifact,
 } from './db.js';
 import { scanConversationListeningPorts } from './port-scanner.js';
@@ -305,6 +307,15 @@ export async function handleEnsembleMcpHttp(
     return;
   }
 
+  const userRecord = getUserById(scoped.userId);
+  const resolvedAgent = resolveModelOrAgentForUser(
+    conv.modelEntryId,
+    scoped.userId,
+    userRecord?.role ?? 'user'
+  )?.agent;
+  const allowPorts = resolvedAgent ? resolvedAgent.enabledTools.ports : true;
+  const allowArtifacts = resolvedAgent ? resolvedAgent.enabledTools.artifacts : true;
+
   const socketConvId = (req as Request & { ensembleSocketConvId?: string }).ensembleSocketConvId;
   if (socketConvId && socketConvId !== conv.id) {
     res.status(403).json(jsonRpcError(null, -32003, 'MCP token does not match container scope'));
@@ -342,7 +353,9 @@ export async function handleEnsembleMcpHttp(
 
   if (rpc.method === 'tools/list') {
     const settings = getSiteSettings();
-    const tools = settings.artifactsEnabled ? [...MCP_TOOLS, ...ARTIFACT_MCP_TOOLS] : MCP_TOOLS;
+    const portTools = allowPorts ? MCP_TOOLS : [];
+    const artTools = settings.artifactsEnabled && allowArtifacts ? ARTIFACT_MCP_TOOLS : [];
+    const tools = [...portTools, ...artTools];
     res.json(jsonRpcResult(id, { tools }));
     return;
   }
@@ -368,6 +381,7 @@ export async function handleEnsembleMcpHttp(
 
     try {
       if (toolName === 'scan_ports') {
+        if (!allowPorts) throw new Error('Port tools are disabled for this agent.');
         const detected = await scanConversationListeningPorts(conv.id, scoped.userId);
         const forwards = listUserPortForwards(scoped.userId, conv.id);
         res.json(
@@ -379,6 +393,7 @@ export async function handleEnsembleMcpHttp(
       }
 
       if (toolName === 'list_port_forwards') {
+        if (!allowPorts) throw new Error('Port tools are disabled for this agent.');
         const baseUrl = resolvePublicBaseUrl(conv.id);
         const forwards = listUserPortForwards(scoped.userId, conv.id).map((f) => ({
           ...f,
@@ -393,6 +408,7 @@ export async function handleEnsembleMcpHttp(
       }
 
       if (toolName === 'expose_port') {
+        if (!allowPorts) throw new Error('Port tools are disabled for this agent.');
         if (!settings.portForwardingEnabled) {
           throw new Error('Port forwarding is currently disabled by an administrator.');
         }
@@ -474,6 +490,7 @@ export async function handleEnsembleMcpHttp(
       }
 
       if (toolName === 'remove_port_forward') {
+        if (!allowPorts) throw new Error('Port tools are disabled for this agent.');
         const forwardId = typeof args.forwardId === 'string' ? args.forwardId.trim() : '';
         const existing = getPortForwardById(forwardId);
         if (!existing || existing.userId !== scoped.userId || existing.conversationId !== conv.id) {
@@ -494,6 +511,7 @@ export async function handleEnsembleMcpHttp(
       }
 
       if (toolName === 'list_artifacts') {
+        if (!allowArtifacts) throw new Error('Artifact tools are disabled for this agent.');
         if (!settings.artifactsEnabled) {
           throw new Error('Artifacts are currently disabled by an administrator.');
         }
@@ -514,6 +532,7 @@ export async function handleEnsembleMcpHttp(
       }
 
       if (toolName === 'present_artifact') {
+        if (!allowArtifacts) throw new Error('Artifact tools are disabled for this agent.');
         if (!settings.artifactsEnabled) {
           throw new Error('Artifacts are currently disabled by an administrator.');
         }

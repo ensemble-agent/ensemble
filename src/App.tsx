@@ -10,18 +10,15 @@ import {
   Globe,
   ListChecks,
   ListPlus,
-  Moon,
   Network,
   PanelLeft,
   Power,
-  Settings,
   Shield,
   ShieldCheck,
   Sparkles,
   Square,
   SquarePen,
   SquareTerminal,
-  Sun,
   X,
 } from 'lucide-react';
 import type {
@@ -62,6 +59,7 @@ import { AuthView } from './components/AuthView';
 import { ContainerProgress } from './components/ContainerProgress';
 import { PortForwardPopover } from './components/PortForwardPopover';
 import { AdminPanel } from './components/AdminPanel';
+import { UserSettingsModal, type UserSettingsTab } from './components/UserSettingsModal';
 import { ArtifactViewer } from './components/ArtifactViewer';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import { ModelIcon } from './components/ModelIcon';
@@ -179,6 +177,7 @@ export function App() {
   const swipeStartRef = useRef<{ x: number; y: number; ignored: boolean } | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<UserSettingsTab>('general');
   const [pendingCloseSettings, setPendingCloseSettings] = useState(false);
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
@@ -428,6 +427,7 @@ export function App() {
             if (idx < 0) return [...prev, msg.message];
             const existing = prev[idx];
             if (
+              !msg.replace &&
               existing.isStreaming &&
               msg.message.isStreaming &&
               messageCompletenessScore(existing) > messageCompletenessScore(msg.message)
@@ -1322,6 +1322,14 @@ export function App() {
               splitByProvider={modelPickerSplitByProvider}
               onSelectModel={handleSelectModel}
               onSelectThinkingLevel={handleSelectThinkingLevel}
+              onManageAgents={() => {
+                setSettingsTab('agents');
+                setSettingsOpen(true);
+              }}
+              onManageVisibility={() => {
+                setSettingsTab('models');
+                setSettingsOpen(true);
+              }}
             />
           </div>
 
@@ -1639,88 +1647,22 @@ export function App() {
         />
       )}
 
-      {/* User Settings Modal (opened from bottom-left account menu) */}
-      <AnimatePresence>
-        {settingsOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setPendingCloseSettings(true)}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-          >
-            <motion.div
-              initial={{ opacity: 0, scale: 0.96, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 8 }}
-              transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-              onClick={(e) => e.stopPropagation()}
-              className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] shadow-2xl"
-            >
-              <div className="flex shrink-0 items-center justify-between border-b border-[var(--cgpt-border)] px-5 py-3.5">
-                <div className="flex items-center gap-2">
-                  <Settings className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
-                  <h2 className="text-[15px] font-semibold">Settings</h2>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSettingsOpen(false)}
-                  aria-label="Close Settings"
-                  className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 text-xs">
-                <div className="flex items-center justify-between rounded-xl border border-[var(--cgpt-border)] p-3">
-                  <div>
-                    <div className="font-medium text-[var(--cgpt-text)]">Account</div>
-                    <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                      {user.username} • {user.email}
-                    </div>
-                  </div>
-                  <span className="rounded-full bg-[var(--cgpt-surface)] px-2.5 py-0.5 text-[11px] capitalize text-[var(--cgpt-text-secondary)]">
-                    {user.role}
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between rounded-xl border border-[var(--cgpt-border)] p-3">
-                  <div>
-                    <div className="font-medium text-[var(--cgpt-text)]">Appearance</div>
-                    <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                      Switch between dark and light theme
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setDarkMode((d) => !d)}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-3 py-1.5 font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
-                  >
-                    {darkMode ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-                    <span>{darkMode ? 'Dark' : 'Light'}</span>
-                  </button>
-                </div>
-
-                <div className="rounded-xl border border-[var(--cgpt-border)] p-3">
-                  <div className="mb-1.5 font-medium text-[var(--cgpt-text)]">
-                    Tool Permission Policy
-                  </div>
-                  <ThemedSelect<PermissionPolicy>
-                    value={permissionPolicy}
-                    onChange={handleChangePermissionPolicy}
-                    options={[
-                      { value: 'ask', label: 'Ask', description: 'Prompt before running tools or edits' },
-                      { value: 'auto-read', label: 'Auto reads', description: 'Allow reads; ask for writes' },
-                      { value: 'auto-all', label: 'Auto all', description: 'Auto-approve tool requests' },
-                    ]}
-                  />
-                </div>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {/* User Settings Modal (opened from bottom-left account menu or model picker shortcuts) */}
+      <UserSettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        user={user}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        permissionPolicy={permissionPolicy}
+        onChangePermissionPolicy={handleChangePermissionPolicy}
+        onModelsUpdated={refreshModels}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsTab('general');
+        }}
+        onRequestBackdropClose={() => setPendingCloseSettings(true)}
+      />
 
       <ConfirmDialog
         open={pendingCloseSettings}
@@ -1732,6 +1674,7 @@ export function App() {
         onConfirm={() => {
           setPendingCloseSettings(false);
           setSettingsOpen(false);
+          setSettingsTab('general');
           notifySaved('Settings saved');
         }}
       />

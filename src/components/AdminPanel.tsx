@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, motion } from 'framer-motion';
 import {
+  Bot,
   Box,
   Check,
   CheckCircle2,
@@ -16,6 +17,7 @@ import {
   LogOut,
   Network,
   Package,
+  Plug,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -34,8 +36,10 @@ import type {
   AcpAuthFlowState,
   AcpRegistryAgent,
   AdminUserSummary,
+  AgentConfig,
   ApiFormat,
   ManagedContainerInfo,
+  McpServerConfig,
   ModelEntry,
   PortForward,
   ProviderAccount,
@@ -50,8 +54,10 @@ import {
   adminDeleteProvider,
   adminDiscoverAccountAuth,
   adminFetchAccounts,
+  adminFetchAgents,
   adminFetchContainers,
   adminFetchForwards,
+  adminFetchMcpServers,
   adminFetchModels,
   adminFetchProviders,
   adminFetchRegistry,
@@ -78,6 +84,8 @@ import { AuthShellTerminal } from './AuthShellTerminal';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ModelIcon } from './ModelIcon';
 import { ThemedSelect } from './ThemedSelect';
+import { AgentsTab } from './admin/AgentsTab';
+import { McpServersTab } from './admin/McpServersTab';
 import { ModelsTab } from './admin/ModelsTab';
 import { UsersTab } from './admin/UsersTab';
 import {
@@ -92,6 +100,8 @@ import {
 
 type AdminTab =
   | 'models'
+  | 'agents'
+  | 'mcp'
   | 'providers'
   | 'accounts'
   | 'registry'
@@ -164,6 +174,8 @@ export function AdminPanel({
   const [tab, setTab] = useState<AdminTab>('models');
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [models, setModels] = useState<ModelEntry[]>([]);
+  const [agents, setAgents] = useState<AgentConfig[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
   const [accounts, setAccounts] = useState<ProviderAccount[]>([]);
   const [containers, setContainers] = useState<ManagedContainerInfo[]>([]);
   const [forwards, setForwards] = useState<PortForward[]>([]);
@@ -226,9 +238,11 @@ export function AdminPanel({
   } | null>(null);
 
   const loadAll = useCallback(async () => {
-    const [p, m, a, c, f, u, s] = await Promise.all([
+    const [p, m, ag, mcp, a, c, f, u, s] = await Promise.all([
       adminFetchProviders(),
       adminFetchModels(),
+      adminFetchAgents(),
+      adminFetchMcpServers(),
       adminFetchAccounts(),
       adminFetchContainers(),
       adminFetchForwards(),
@@ -237,6 +251,8 @@ export function AdminPanel({
     ]);
     setProviders(p);
     setModels(m);
+    setAgents(ag);
+    setMcpServers(mcp);
     setAccounts(a);
     setContainers(c);
     setForwards(f);
@@ -531,6 +547,20 @@ export function AdminPanel({
       subtitle: 'Group models by lab, assign icons, configure permissions & bulk-edit settings',
       icon: Layers,
       badge: models.length,
+    },
+    {
+      id: 'agents',
+      label: 'Agents',
+      subtitle: 'Create shared custom agents with prompts, tools, reasoning levels & files',
+      icon: Bot,
+      badge: agents.length,
+    },
+    {
+      id: 'mcp',
+      label: 'MCP Servers',
+      subtitle: 'Connect shared pre-authenticated or per-user credential & OAuth MCP servers',
+      icon: Plug,
+      badge: mcpServers.length,
     },
     {
       id: 'providers',
@@ -853,6 +883,41 @@ export function AdminPanel({
                         accounts={accounts}
                         onReload={loadAll}
                         onModelsUpdated={onModelsUpdated}
+                        onConfirm={({ title, description, label, run }) =>
+                          setConfirmAction({
+                            title,
+                            description,
+                            label,
+                            run,
+                          })
+                        }
+                      />
+                    )}
+
+                    {/* TAB: SHARED AGENTS */}
+                    {tab === 'agents' && (
+                      <AgentsTab
+                        agents={agents}
+                        models={models}
+                        mcpServers={mcpServers}
+                        onReload={loadAll}
+                        onModelsUpdated={onModelsUpdated}
+                        onConfirm={({ title, description, label, run }) =>
+                          setConfirmAction({
+                            title,
+                            description,
+                            label,
+                            run,
+                          })
+                        }
+                      />
+                    )}
+
+                    {/* TAB: CUSTOM MCP SERVERS */}
+                    {tab === 'mcp' && (
+                      <McpServersTab
+                        servers={mcpServers}
+                        onReload={loadAll}
                         onConfirm={({ title, description, label, run }) =>
                           setConfirmAction({
                             title,
@@ -1994,6 +2059,22 @@ export function AdminPanel({
                               }
                               label="Split Model Selector by Lab"
                               description="Group models into lab tabs (Anthropic, OpenAI, Google, etc.)"
+                            />
+                            <AdminSwitch
+                              checked={settings.customAgentsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ customAgentsEnabled: checked })
+                              }
+                              label="Allow Personal Custom Agents"
+                              description="Let signed-in users build private agents under Your Agents"
+                            />
+                            <AdminSwitch
+                              checked={settings.customMcpEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ customMcpEnabled: checked })
+                              }
+                              label="Enable Custom MCP Servers"
+                              description="Expose admin-configured custom MCP servers to user sessions"
                             />
                           </div>
                           <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-3">

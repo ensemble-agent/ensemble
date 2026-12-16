@@ -35,6 +35,14 @@ interface HarnessMessage {
   toolCalls?: Array<{ id: string; name: string; argumentsJson: string }>;
 }
 
+interface AgentToolFlags {
+  workspaceRead?: boolean;
+  workspaceWrite?: boolean;
+  terminal?: boolean;
+  ports?: boolean;
+  artifacts?: boolean;
+}
+
 interface DemoSession {
   id: string;
   cwd: string;
@@ -45,6 +53,7 @@ interface DemoSession {
   abortController: AbortController | null;
   history: HarnessMessage[];
   mcpTools: McpToolDef[];
+  agentTools?: AgentToolFlags;
 }
 
 const sessions = new Map<string, DemoSession>();
@@ -119,6 +128,7 @@ function buildConfigOptions(session: DemoSession): SessionConfigOption[] {
         { value: 'low', name: 'Low' },
         { value: 'medium', name: 'Medium' },
         { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'XHigh' },
         { value: 'max', name: 'Max' },
       ],
     },
@@ -210,35 +220,54 @@ interface ToolDefinition {
 
 function getWorkspaceTools(session: DemoSession): ToolDefinition[] {
   if (session.modeId === 'ask') return [];
-  const readTools: ToolDefinition[] = [
-    {
-      name: 'read_file',
-      description: 'Read a text file inside the /workspace directory.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Path to file (e.g. /workspace/index.html)' },
-          line: { type: 'integer', description: 'Optional 1-based start line' },
-          limit: { type: 'integer', description: 'Optional max lines to read' },
+  const flags = session.agentTools;
+  const allowRead = flags?.workspaceRead !== false;
+  const allowWrite = flags?.workspaceWrite !== false;
+  const allowTerminal = flags?.terminal !== false;
+  const allowPorts = flags?.ports !== false;
+  const allowArtifacts = flags?.artifacts !== false;
+
+  const readTools: ToolDefinition[] = allowRead
+    ? [
+        {
+          name: 'read_file',
+          description: 'Read a text file inside the /workspace directory.',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Path to file (e.g. /workspace/index.html)' },
+              line: { type: 'integer', description: 'Optional 1-based start line' },
+              limit: { type: 'integer', description: 'Optional max lines to read' },
+            },
+            required: ['path'],
+          },
         },
-        required: ['path'],
-      },
-    },
-    {
-      name: 'list_files',
-      description: 'List files inside /workspace or a subdirectory.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Directory path (defaults to /workspace)' },
+        {
+          name: 'list_files',
+          description: 'List files inside /workspace or a subdirectory.',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Directory path (defaults to /workspace)' },
+            },
+          },
         },
-      },
-    },
-  ];
+      ]
+    : [];
 
   const mcpReadOnly = new Set(['scan_ports', 'list_port_forwards', 'list_artifacts']);
   const mcpDefs: ToolDefinition[] = session.mcpTools
-    .filter((t) => session.modeId !== 'architect' || mcpReadOnly.has(t.name))
+    .filter((t) => {
+      if (t.serverName === 'ensemble') {
+        if (!allowPorts && ['scan_ports', 'list_port_forwards', 'expose_port', 'remove_port_forward'].includes(t.name)) {
+          return false;
+        }
+        if (!allowArtifacts && ['present_artifact', 'list_artifacts'].includes(t.name)) {
+          return false;
+        }
+      }
+      return session.modeId !== 'architect' || mcpReadOnly.has(t.name);
+    })
     .map((t) => ({
       name: t.fullName,
       description: t.description,
@@ -249,9 +278,9 @@ function getWorkspaceTools(session: DemoSession): ToolDefinition[] {
     return [...readTools, ...mcpDefs];
   }
 
-  return [
-    ...readTools,
-    {
+  const out: ToolDefinition[] = [...readTools];
+  if (allowWrite) {
+    out.push({
       name: 'write_file',
       description: 'Create or overwrite a text file inside /workspace.',
       parameters: {
@@ -262,8 +291,10 @@ function getWorkspaceTools(session: DemoSession): ToolDefinition[] {
         },
         required: ['path', 'content'],
       },
-    },
-    {
+    });
+  }
+  if (allowTerminal) {
+    out.push({
       name: 'run_command',
       description: 'Run a shell command inside the isolated /workspace container.',
       parameters: {
@@ -274,9 +305,10 @@ function getWorkspaceTools(session: DemoSession): ToolDefinition[] {
         },
         required: ['command'],
       },
-    },
-    ...mcpDefs,
-  ];
+    });
+  }
+  out.push(...mcpDefs);
+  return out;
 }
 
 async function requestPermissionForTool(
@@ -324,6 +356,9 @@ async function executeHarnessTool(
   };
 
   if (name === 'read_file') {
+    if (session.agentTools?.workspaceRead === false) {
+      return { ok: false, output: 'Workspace read tool is disabled for this agent.' };
+    }
     const targetPath = normalizePath(rawArgs.path);
     await sendUpdate({
       sessionUpdate: 'tool_call',
@@ -370,6 +405,9 @@ async function executeHarnessTool(
   }
 
   if (name === 'write_file') {
+    if (session.agentTools?.workspaceWrite === false) {
+      return { ok: false, output: 'Workspace write tool is disabled for this agent.' };
+    }
     const targetPath = normalizePath(rawArgs.path);
     const content = typeof rawArgs.content === 'string' ? rawArgs.content : '';
     await sendUpdate({
@@ -417,6 +455,12 @@ async function executeHarnessTool(
 
   if (name === 'list_files' || name === 'run_command') {
     const isList = name === 'list_files';
+    if (isList && session.agentTools?.workspaceRead === false) {
+      return { ok: false, output: 'Workspace read tool is disabled for this agent.' };
+    }
+    if (!isList && session.agentTools?.terminal === false) {
+      return { ok: false, output: 'Terminal command tool is disabled for this agent.' };
+    }
     const targetDir = normalizePath(rawArgs.path);
     const cmd = isList ? 'ls' : 'bash';
     const args = isList ? ['-la', targetDir] : ['-c', String(rawArgs.command || '')];
@@ -588,6 +632,7 @@ async function callModelRound(params: {
       low: 2048,
       medium: 6144,
       high: 16384,
+      xhigh: 24576,
       max: 32768,
     };
     const thinkingBudget = budgetByLevel[thoughtLevel];
@@ -680,6 +725,7 @@ async function callModelRound(params: {
       low: 2048,
       medium: 8192,
       high: 16384,
+      xhigh: 20480,
       max: 24576,
     };
     const contents: Array<Record<string, unknown>> = [];
@@ -1040,11 +1086,15 @@ const app = agent({ name: 'Ensemble Harness' })
               temperature?: number;
               rawUserPrompt?: string;
               history?: Array<{ role?: string; content?: string }>;
+              agentTools?: AgentToolFlags;
             };
           };
         }
       )._meta?.ensemble
     );
+    if (metaEnsemble?.agentTools) {
+      session.agentTools = metaEnsemble.agentTools;
+    }
     const activeModel = metaEnsemble?.model || session.model;
     const rawUserText =
       metaEnsemble?.rawUserPrompt ??

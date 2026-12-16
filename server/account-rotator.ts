@@ -2,15 +2,46 @@ import type { ModelEntry, ProviderAccount, ProviderConfig } from '../shared/type
 import { getSiteSettings, listProviderAccounts, upsertProviderAccount } from './db.js';
 
 export function isRateLimitError(message: string): boolean {
-  return /429|rate[_\s-]?limit|quota|too many requests|resource[_\s-]?exhausted|limit reached|overloaded/i.test(
+  return /429|rate[_\s-]?limit|quota|too many requests|resource[_\s-]?exhausted|limit reached|usage limit|overloaded|resets in \d+\s*[hms]/i.test(
     message
   );
+}
+
+/**
+ * Detects when an ACP agent streams a quota/rate-limit error as regular assistant text
+ * and ends the turn normally instead of throwing a JSON-RPC error.
+ */
+export function isRateLimitResponseText(text: string, toolCallCount = 0): boolean {
+  if (toolCallCount > 0) return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 600) return false;
+  if (
+    /^(?:⚠\uFE0F?\s*|⚠️\s*|error:\s*|\[error\]\s*)?(?:individual\s+quota\s+(?:reached|exceeded)|quota\s+(?:reached|exceeded)|rate[_\s-]?limit(?:ed)?(?:\s+reached|\s+exceeded)?|too\s+many\s+requests|resource[_\s-]?exhausted|usage\s+limit(?:\s+reached|\s+exceeded)?|you(?:'ve|\s+have)\s+reached\s+your\b.*\blimit\b|please\s+upgrade\s+your\s+subscription)/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+  if ((/^⚠/.test(trimmed) || /resets?\s+in\s+\d+\s*[hms]/i.test(trimmed)) && isRateLimitError(trimmed)) {
+    return true;
+  }
+  return false;
 }
 
 export function parseResetTimeMs(message: string, fallbackMinutes = 60): number {
   const retrySecMatch = message.match(/retry[-_\s]?after[:\s]+(\d+)/i);
   if (retrySecMatch) {
     return Date.now() + Number(retrySecMatch[1]) * 1000;
+  }
+  const resetsInMatch = message.match(
+    /resets?\s+in\s+(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:utes?)?)?\s*)?(?:(\d+)\s*s(?:ec(?:onds?)?)?)?/i
+  );
+  if (resetsInMatch && (resetsInMatch[1] || resetsInMatch[2] || resetsInMatch[3])) {
+    const h = Number(resetsInMatch[1] || 0);
+    const m = Number(resetsInMatch[2] || 0);
+    const s = Number(resetsInMatch[3] || 0);
+    const totalMs = (h * 3600 + m * 60 + s) * 1000;
+    if (totalMs > 0) return Date.now() + totalMs;
   }
   const minMatch = message.match(/(\d+)\s*(?:min|minute|minutes)\b/i);
   if (minMatch) {
@@ -101,7 +132,8 @@ export async function handleRateLimitAndRotate(
   provider: ProviderConfig,
   failedAccount: ProviderAccount,
   errorText: string,
-  onDelayNotice?: (msg: string) => void
+  onDelayNotice?: (msg: string) => void,
+  modelEntry?: ModelEntry | null
 ): Promise<ProviderAccount | null> {
   const resetAt = parseResetTimeMs(errorText, 60);
   upsertProviderAccount({
@@ -113,8 +145,10 @@ export async function handleRateLimitAndRotate(
     lastError: errorText.slice(0, 300),
   });
 
-  const nextAccount = selectActiveAccount(provider.id);
-  if (!nextAccount) return null;
+  const nextAccount = modelEntry
+    ? selectActiveAccountForModel(provider.id, modelEntry)
+    : selectActiveAccount(provider.id);
+  if (!nextAccount || nextAccount.id === failedAccount.id) return null;
 
   const settings = getSiteSettings();
   const delaySec = Math.max(

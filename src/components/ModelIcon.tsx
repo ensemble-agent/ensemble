@@ -1,5 +1,5 @@
 import { useId } from 'react';
-import { Sparkles } from 'lucide-react';
+import { Bot, Sparkles } from 'lucide-react';
 import type { ModelIconKey } from '../../shared/types';
 
 function GradientDef({
@@ -451,6 +451,9 @@ export function ModelIcon({
           />
         </svg>
       );
+
+    case 'agent':
+      return <Bot className={`${className} shrink-0 text-emerald-400`} />;
 
     default:
       return <Sparkles className={`${className} shrink-0 text-[var(--cgpt-text-secondary)]`} />;

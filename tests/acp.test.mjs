@@ -12,17 +12,23 @@ const { AcpManager, mapContainerPathToHost } = await import('../dist/server/acp-
 const {
   bulkDeleteModels,
   bulkUpdateModels,
+  canUserAccessMcpServer,
   canUserAccessModel,
   createConversation,
   createPortForward,
   createUser,
   db,
+  deleteAgent,
+  deleteAgentFile,
+  deleteMcpServer,
   deleteModelEntry,
   deleteProvider,
   deleteProviderAccount,
   deleteUserConversation,
+  deleteUserMcpCredential,
   deleteUserMessagesFrom,
   findEmptyUserConversation,
+  getMcpServer,
   getModelEntry,
   getPortForwardById,
   getProvider,
@@ -32,19 +38,33 @@ const {
   getUserConversation,
   getUserWorkspaceDir,
   listAdminUsers,
+  listAgentFiles,
   listConversationArtifacts,
+  listUserMcpServers,
   listUserMessages,
   listUserModels,
+  listUserModelsAndAgents,
   pruneExpiredPortForwards,
+  resolveModelOrAgentForUser,
+  saveAgentFile,
   saveMessage,
+  setUserHiddenModelIds,
+  setUserModelHidden,
   updateConversation,
   updateSiteSettings,
   updateUserEmail,
   updateUserPassword,
+  upsertAgent,
+  upsertMcpServer,
   upsertModelEntry,
   upsertProvider,
   upsertProviderAccount,
+  upsertUserMcpCredential,
 } = await import('../dist/server/db.js');
+const {
+  buildAgentContextAddon,
+  syncAgentFilesToWorkspace,
+} = await import('../dist/server/agent-runtime.js');
 const {
   createWorkspaceDirectory,
   deleteWorkspaceEntry,
@@ -2152,5 +2172,407 @@ test('admin user management summarizes disk/container stats and supports email &
     deleteUserConversation(convRunningId, created.id);
     deleteUserConversation(convStoppedId, created.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(created.id);
+  }
+});
+
+test('custom MCP servers support pre_authenticated and per-user credentials with access scopes', () => {
+  const userA = createUser({
+    username: `mcp_uA_${Date.now()}`,
+    email: `mcp_uA_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const adminU = createUser({
+    username: `mcp_adm_${Date.now()}`,
+    email: `mcp_adm_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'admin',
+  });
+
+  const sharedSrv = upsertMcpServer({
+    name: 'Playwright Shared',
+    description: 'Headless browser',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@playwright/mcp@latest'],
+    authMode: 'pre_authenticated',
+    sharedSecret: { bearerToken: 'super-secret-shared-token' },
+    accessScope: 'all',
+    enabled: true,
+    defaultEnabled: true,
+  });
+
+  const userCredSrv = upsertMcpServer({
+    name: 'GitHub User MCP',
+    description: 'User PAT server',
+    transport: 'http',
+    url: 'https://api.example.com/mcp',
+    authMode: 'user_credentials',
+    credentialFields: [
+      { key: 'bearerToken', label: 'Personal Token', target: 'bearer', secret: true, required: true },
+    ],
+    accessScope: 'all',
+    enabled: true,
+    defaultEnabled: true,
+  });
+
+  const adminOnlySrv = upsertMcpServer({
+    name: 'Admin Ops MCP',
+    transport: 'http',
+    url: 'https://ops.example.com/mcp',
+    authMode: 'none',
+    accessScope: 'admin_only',
+    enabled: true,
+    defaultEnabled: true,
+  });
+
+  try {
+    // Public view strips shared secrets while keeping hasSecret flag
+    const pubShared = getMcpServer(sharedSrv.id, false);
+    assert.ok(pubShared);
+    assert.equal(pubShared.sharedSecret?.hasSecret, true);
+    assert.equal(pubShared.sharedSecret?.bearerToken, undefined);
+
+    // Internal view decrypts shared secret
+    const privShared = getMcpServer(sharedSrv.id, true);
+    assert.equal(privShared?._decryptedSharedSecret?.bearerToken, 'super-secret-shared-token');
+
+    // User A sees shared & user-cred servers, NOT admin_only
+    const listA1 = listUserMcpServers(userA.id, 'user');
+    assert.equal(listA1.some((s) => s.id === sharedSrv.id && s.userStatus === 'ready_shared'), true);
+    assert.equal(listA1.some((s) => s.id === userCredSrv.id && s.userStatus === 'needs_setup'), true);
+    assert.equal(listA1.some((s) => s.id === adminOnlySrv.id), false);
+    assert.equal(canUserAccessMcpServer('user', adminOnlySrv), false);
+    assert.equal(canUserAccessMcpServer('admin', adminOnlySrv), true);
+
+    // User A sets up per-user credentials; Admin still sees needs_setup for their own account
+    upsertUserMcpCredential({
+      userId: userA.id,
+      serverId: userCredSrv.id,
+      creds: { values: { bearerToken: 'user-a-pat' } },
+      status: 'connected',
+      accountLabel: 'userA-pat',
+    });
+
+    const listA2 = listUserMcpServers(userA.id, 'user');
+    const aUserSrv = listA2.find((s) => s.id === userCredSrv.id);
+    assert.equal(aUserSrv?.userStatus, 'connected');
+    assert.equal(aUserSrv?.accountLabel, 'userA-pat');
+
+    const listAdm = listUserMcpServers(adminU.id, 'admin');
+    const admUserSrv = listAdm.find((s) => s.id === userCredSrv.id);
+    assert.equal(admUserSrv?.userStatus, 'needs_setup');
+    assert.equal(listAdm.some((s) => s.id === adminOnlySrv.id), true);
+
+    deleteUserMcpCredential(userA.id, userCredSrv.id);
+    const listA3 = listUserMcpServers(userA.id, 'user');
+    assert.equal(listA3.find((s) => s.id === userCredSrv.id)?.userStatus, 'needs_setup');
+  } finally {
+    deleteMcpServer(sharedSrv.id);
+    deleteMcpServer(userCredSrv.id);
+    deleteMcpServer(adminOnlySrv.id);
+    db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(userA.id, adminU.id);
+  }
+});
+
+test('personal and global agents, knowledge files, xhigh thinking, and per-user hidden models', () => {
+  const user1 = createUser({
+    username: `ag_u1_${Date.now()}`,
+    email: `ag_u1_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const user2 = createUser({
+    username: `ag_u2_${Date.now()}`,
+    email: `ag_u2_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const adminU = createUser({
+    username: `ag_adm_${Date.now()}`,
+    email: `ag_adm_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'admin',
+  });
+
+  const provId = `prov_ag_${Date.now()}`;
+  const baseModelId = `mdl_ag_base_${Date.now()}`;
+  upsertProvider({ id: provId, name: 'Agent Base Provider', kind: 'anthropic', enabled: true });
+  upsertModelEntry({
+    id: baseModelId,
+    providerId: provId,
+    rawModelId: 'claude-opus-4-6',
+    thinkingLevels: ['off', 'low', 'medium', 'high', 'xhigh'],
+    defaultThinkingLevel: 'xhigh',
+    accessScope: 'all',
+    enabled: true,
+  });
+
+  const personalAgent = upsertAgent({
+    ownerUserId: user1.id,
+    isGlobal: false,
+    name: 'My Code Reviewer',
+    description: 'Reviews diffs carefully',
+    iconKey: 'agent',
+    baseModelId,
+    systemPrompt: 'Focus on security bugs.',
+    temperature: 0.2,
+    defaultThinkingLevel: 'xhigh',
+    enabledTools: {
+      workspaceRead: true,
+      workspaceWrite: false,
+      terminal: false,
+      ports: false,
+      artifacts: true,
+      mcpServerIds: null,
+    },
+    enabled: true,
+  });
+
+  const globalAllAgent = upsertAgent({
+    ownerUserId: adminU.id,
+    isGlobal: true,
+    accessScope: 'all',
+    name: 'Shared Architect',
+    baseModelId,
+    systemPrompt: 'Design scalable systems.',
+    defaultThinkingLevel: 'high',
+    enabled: true,
+  });
+
+  const globalAdminAgent = upsertAgent({
+    ownerUserId: adminU.id,
+    isGlobal: true,
+    accessScope: 'admin_only',
+    name: 'Admin Auditor',
+    baseModelId,
+    systemPrompt: 'Audit host operations.',
+    enabled: true,
+  });
+
+  const convId = `conv_ag_${Date.now()}`;
+  createConversation({ id: convId, userId: user1.id, title: 'Agent Files Test', modelEntryId: personalAgent.id });
+
+  try {
+    const savedFile = saveAgentFile({
+      agentId: personalAgent.id,
+      filename: 'checklist.md',
+      mimeType: 'text/markdown',
+      data: Buffer.from('# Security Checklist\n- Check tenant isolation\n', 'utf8'),
+    });
+    assert.equal(listAgentFiles(personalAgent.id).length, 1);
+
+    const copiedPaths = syncAgentFilesToWorkspace({
+      agentId: personalAgent.id,
+      userId: user1.id,
+      conversationId: convId,
+    });
+    assert.deepEqual(copiedPaths, ['/workspace/agent-files/checklist.md']);
+
+    const addon = buildAgentContextAddon({ agent: personalAgent, workspaceCwd: '/workspace' });
+    assert.match(addon, /workspace file writing\/editing, terminal\/shell execution, port forwarding/);
+    assert.match(addon, /Security Checklist/);
+
+    // User 1 sees base model + personal agent ("Your Agents") + globalAllAgent ("Shared Agents"), not globalAdminAgent
+    const u1Models = listUserModelsAndAgents(user1.id, 'user', false);
+    const u1Personal = u1Models.find((m) => m.id === personalAgent.id);
+    assert.equal(u1Personal?.providerGroup, 'Your Agents');
+    assert.equal(u1Personal?.defaultThinkingLevel, 'xhigh');
+    assert.equal(u1Personal?.thinkingLevels?.includes('xhigh'), true);
+    assert.equal(u1Models.some((m) => m.id === globalAllAgent.id && m.providerGroup === 'Shared Agents'), true);
+    assert.equal(u1Models.some((m) => m.id === globalAdminAgent.id), false);
+
+    // User 2 cannot see User 1's personal agent
+    const u2Models = listUserModelsAndAgents(user2.id, 'user', false);
+    assert.equal(u2Models.some((m) => m.id === personalAgent.id), false);
+    assert.equal(resolveModelOrAgentForUser(personalAgent.id, user2.id, 'user'), null);
+
+    // Admin sees globalAdminAgent
+    const admModels = listUserModelsAndAgents(adminU.id, 'admin', false);
+    assert.equal(admModels.some((m) => m.id === globalAdminAgent.id), true);
+
+    // Per-user model hiding affects only User 1
+    setUserModelHidden(user1.id, baseModelId, true);
+    setUserModelHidden(user1.id, personalAgent.id, true);
+    const u1Filtered = listUserModelsAndAgents(user1.id, 'user', false);
+    assert.equal(u1Filtered.some((m) => m.id === baseModelId), false);
+    assert.equal(u1Filtered.some((m) => m.id === personalAgent.id), false);
+    assert.equal(u1Filtered.some((m) => m.id === globalAllAgent.id), true);
+
+    const u1WithHidden = listUserModelsAndAgents(user1.id, 'user', true);
+    assert.equal(u1WithHidden.find((m) => m.id === baseModelId)?.isHidden, true);
+    assert.equal(u1WithHidden.find((m) => m.id === personalAgent.id)?.isHidden, true);
+
+    // User 2 still sees baseModelId
+    assert.equal(listUserModelsAndAgents(user2.id, 'user', false).some((m) => m.id === baseModelId), true);
+
+    setUserHiddenModelIds(user1.id, []);
+    assert.equal(listUserModelsAndAgents(user1.id, 'user', false).some((m) => m.id === baseModelId), true);
+
+    assert.equal(deleteAgentFile(savedFile.id, personalAgent.id), true);
+  } finally {
+    deleteAgent(personalAgent.id);
+    deleteAgent(globalAllAgent.id);
+    deleteAgent(globalAdminAgent.id);
+    deleteUserConversation(convId, user1.id);
+    deleteModelEntry(baseModelId);
+    deleteProvider(provId);
+    db.prepare('DELETE FROM users WHERE id IN (?, ?, ?)').run(user1.id, user2.id, adminU.id);
+  }
+});
+
+test('AcpManager rotates to backup account when ACP streams quota message as end_turn text', async () => {
+  const { isRateLimitResponseText, parseResetTimeMs } = await import('../dist/server/account-rotator.js');
+  assert.equal(
+    isRateLimitResponseText(
+      '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h41m53s.',
+      0
+    ),
+    true
+  );
+  assert.equal(
+    isRateLimitResponseText(
+      'Here is how you handle individual quota reached errors in your app...',
+      0
+    ),
+    false
+  );
+  const resetAt = parseResetTimeMs('Resets in 2h41m53s.', 60);
+  const deltaSec = Math.round((resetAt - Date.now()) / 1000);
+  assert.ok(deltaSec >= 9700 && deltaSec <= 9730, `expected ~9713s, got ${deltaSec}s`);
+
+  const user = createUser({
+    username: `rot_${Date.now()}`,
+    email: `rot_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+
+  const scriptDir = mkdtempSync(join(tmpdir(), 'ensemble-mock-quota-'));
+  const agentScript = join(scriptDir, 'agent.mjs');
+  writeFileSync(
+    agentScript,
+    `
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    return send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  }
+  if (msg.method === 'session/new') {
+    return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_rot_' + (process.env.MOCK_ACC || 'none') } });
+  }
+  if (msg.method === 'session/prompt') {
+    const accTag = process.env.MOCK_ACC || 'unknown';
+    const text = accTag === 'acc1'
+      ? '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h41m53s.'
+      : 'Success from ' + accTag;
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess_rot_' + accTag,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }
+      }
+    });
+    return send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+    'utf8'
+  );
+
+  const provId = `prov_rot_${Date.now()}`;
+  const modelId = `mdl_rot_${Date.now()}`;
+  const acc1Id = `acc_rot_1_${Date.now()}`;
+  const acc2Id = `acc_rot_2_${Date.now()}`;
+  const convId = `conv_rot_${Date.now()}`;
+
+  const provider = upsertProvider({
+    id: provId,
+    name: 'Mock Quota ACP',
+    kind: 'acp',
+    command: process.execPath,
+    args: [agentScript],
+    rateLimitSwitchDelaySeconds: 0,
+    enabled: true,
+  });
+  const modelEntry = upsertModelEntry({
+    id: modelId,
+    providerId: provId,
+    rawModelId: 'mock-quota-model',
+    enabled: true,
+  });
+  upsertProviderAccount({
+    id: acc1Id,
+    providerId: provId,
+    label: 'Antigravity 1',
+    priority: 1,
+    env: { MOCK_ACC: 'acc1' },
+    status: 'active',
+  });
+  upsertProviderAccount({
+    id: acc2Id,
+    providerId: provId,
+    label: 'Antigravity 2',
+    priority: 2,
+    env: { MOCK_ACC: 'acc2' },
+    status: 'active',
+  });
+  createConversation({ id: convId, userId: user.id, title: 'Quota Failover', modelEntryId: modelId });
+
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+  const events = [];
+  const manager = new AcpManager((cId, msg) => events.push({ cId, msg }));
+
+  try {
+    const assistantMsg = {
+      id: `msg_rot_a_${Date.now()}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      modelEntryId: modelId,
+      modelDisplayName: 'Mock Quota Model',
+      isStreaming: true,
+      createdAt: Date.now(),
+    };
+    saveMessage(assistantMsg);
+
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider,
+      modelEntry,
+      permissionPolicy: 'auto-all',
+      promptText: 'Hello?',
+      assistantMessage: assistantMsg,
+    });
+
+    const saved = listUserMessages(convId, user.id).find((m) => m.id === assistantMsg.id);
+    assert.equal(saved?.content, 'Success from acc2');
+    assert.equal(getProviderAccount(acc1Id)?.status, 'rate_limited');
+    assert.equal(getProviderAccount(acc2Id)?.status, 'active');
+    assert.equal(
+      events.some((e) => e.msg.type === 'message_snapshot' && e.msg.replace === true),
+      true
+    );
+  } finally {
+    await manager.closeActiveAcpProcess(convId);
+    if (prevDisableDocker === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    deleteProviderAccount(acc1Id);
+    deleteProviderAccount(acc2Id);
+    deleteModelEntry(modelId);
+    deleteProvider(provId);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    rmSync(scriptDir, { recursive: true, force: true });
   }
 });

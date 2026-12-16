@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Brain, Check, ChevronDown, Search, X } from 'lucide-react';
+import { Brain, Check, ChevronDown, Eye, Plus, Search, X } from 'lucide-react';
 import {
   groupModelsByProvider,
   resolveModelProviderGroup,
@@ -14,6 +14,7 @@ const THINKING_LABELS: Record<ThinkingLevel, string> = {
   low: 'Low',
   medium: 'Med',
   high: 'High',
+  xhigh: 'XHigh',
   max: 'Max',
 };
 
@@ -24,6 +25,8 @@ interface ModelPickerProps {
   splitByProvider?: boolean;
   onSelectModel: (model: UserModelOption) => void;
   onSelectThinkingLevel: (level: ThinkingLevel) => void;
+  onManageAgents?: () => void;
+  onManageVisibility?: () => void;
 }
 
 export function ModelPicker({
@@ -33,6 +36,8 @@ export function ModelPicker({
   splitByProvider = true,
   onSelectModel,
   onSelectThinkingLevel,
+  onManageAgents,
+  onManageVisibility,
 }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -454,6 +459,38 @@ export function ModelPicker({
                 </div>
               </div>
             )}
+              {(onManageAgents || onManageVisibility) && (
+                <div className="flex items-center justify-between gap-2 border-t border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/40 px-2.5 py-1.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                  {onManageAgents ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        onManageAgents();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>Your Agents</span>
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  {onManageVisibility && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        onManageVisibility();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                    >
+                      <Eye className="h-3 w-3" />
+                      <span>Hide Models</span>
+                    </button>
+                  )}
+                </div>
+              )}
               </div>
             </motion.div>
           </motion.div>

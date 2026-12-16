@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,12 +9,22 @@ import type {
   AcpAuthMethodInfo,
   AcpAuthState,
   AdminUserSummary,
+  AgentConfig,
+  AgentFileInfo,
+  AgentToolsConfig,
   ApiFormat,
   ArtifactItem,
   ArtifactType,
   ChatMessage,
   ContainerLifecycleStatus,
   Conversation,
+  McpCredentialField,
+  McpOAuthConfigInput,
+  McpServerAuthMode,
+  McpServerConfig,
+  McpServerTransport,
+  McpSharedSecretInput,
+  McpToolSummary,
   ModelAccessScope,
   ModelEntry,
   ModelIconKey,
@@ -24,6 +34,7 @@ import type {
   ProviderConfig,
   SiteSettings,
   ThinkingLevel,
+  UserMcpServerView,
   UserModelOption,
   UserPublic,
   UserRole,
@@ -39,12 +50,14 @@ export const DATA_DIR = resolve(process.env.ENSEMBLE_DATA_DIR || resolve(default
 export const WORKSPACES_DIR = resolve(DATA_DIR, 'workspaces');
 export const ACCOUNTS_DIR = resolve(DATA_DIR, 'accounts');
 export const TOOLS_DIR = resolve(DATA_DIR, 'tools');
+export const AGENT_FILES_DIR = resolve(DATA_DIR, 'agent-files');
 export const DEFAULT_SESSION_IMAGE = process.env.ENSEMBLE_SESSION_IMAGE || 'ensemble-acp-session:latest';
 
 mkdirSync(DATA_DIR, { recursive: true });
 mkdirSync(WORKSPACES_DIR, { recursive: true });
 mkdirSync(ACCOUNTS_DIR, { recursive: true });
 mkdirSync(TOOLS_DIR, { recursive: true });
+mkdirSync(AGENT_FILES_DIR, { recursive: true });
 
 export const db = new DatabaseSync(resolve(DATA_DIR, 'ensemble.db'));
 
@@ -262,6 +275,8 @@ ensureColumn('site_settings', 'public_base_url', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('site_settings', 'title_generation_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'title_generation_model_id', 'TEXT');
 ensureColumn('site_settings', 'model_picker_split_by_provider', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'custom_agents_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'custom_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('port_forwards', 'expires_at', 'INTEGER');
 ensureColumn('provider_accounts', 'api_format', 'TEXT');
 ensureColumn('provider_accounts', 'base_url', 'TEXT');
@@ -295,10 +310,81 @@ db.exec(`
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    transport TEXT NOT NULL DEFAULT 'http',
+    url TEXT,
+    command TEXT,
+    args_json TEXT,
+    headers_json TEXT,
+    env_json TEXT,
+    auth_mode TEXT NOT NULL DEFAULT 'none',
+    shared_secret_enc TEXT,
+    credential_fields_json TEXT,
+    oauth_config_enc TEXT,
+    access_scope TEXT NOT NULL DEFAULT 'all',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    default_enabled INTEGER NOT NULL DEFAULT 1,
+    last_status TEXT NOT NULL DEFAULT 'unknown',
+    last_error TEXT,
+    last_tools_json TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS user_mcp_credentials (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+    credentials_enc TEXT,
+    status TEXT NOT NULL DEFAULT 'connected',
+    account_label TEXT,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(user_id, server_id)
+  );
+  CREATE TABLE IF NOT EXISTS agents (
+    id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    is_global INTEGER NOT NULL DEFAULT 0,
+    access_scope TEXT NOT NULL DEFAULT 'all',
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    icon_key TEXT NOT NULL DEFAULT 'agent',
+    provider_group TEXT,
+    base_model_id TEXT NOT NULL,
+    system_prompt TEXT NOT NULL DEFAULT '',
+    temperature REAL,
+    default_thinking_level TEXT,
+    enabled_tools_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS agent_files (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    stored_name TEXT NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    created_at INTEGER NOT NULL,
+    UNIQUE(agent_id, filename)
+  );
+  CREATE TABLE IF NOT EXISTS user_hidden_models (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    entry_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, entry_id)
+  );
   CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at ASC);
   CREATE INDEX IF NOT EXISTS idx_forwards_conv ON port_forwards(conversation_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id, user_id, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_agents_owner ON agents(owner_user_id, is_global, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_agent_files_agent ON agent_files(agent_id, created_at ASC);
 `);
 
 // Normalize any scanned models whose icon_key predates raw-model-first inference
@@ -477,7 +563,7 @@ function seedDefaults(): void {
       providerId: 'claude-code-acp',
       desc: 'Claude Sonnet 4.5 via official ACP harness.',
       enabled: true,
-      thinkingLevels: ['off', 'low', 'medium', 'high'],
+      thinkingLevels: ['off', 'low', 'medium', 'high', 'xhigh'],
       defaultThinkingLevel: 'medium',
     },
   ];
@@ -766,6 +852,10 @@ export function getSiteSettings(): SiteSettings {
         : Boolean(row.model_picker_split_by_provider),
     rateLimitSwitchDelaySeconds: Number(row.rate_limit_switch_delay_seconds),
     accountResetCheckMinutes: Number(row.account_reset_check_minutes),
+    customAgentsEnabled:
+      row.custom_agents_enabled === undefined ? true : Boolean(row.custom_agents_enabled),
+    customMcpEnabled:
+      row.custom_mcp_enabled === undefined ? true : Boolean(row.custom_mcp_enabled),
   };
 }
 
@@ -797,7 +887,9 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       title_generation_model_id = ?,
       model_picker_split_by_provider = ?,
       rate_limit_switch_delay_seconds = ?,
-      account_reset_check_minutes = ?
+      account_reset_check_minutes = ?,
+      custom_agents_enabled = ?,
+      custom_mcp_enabled = ?
     WHERE id = 1`
   ).run(
     next.allowRegistration ? 1 : 0,
@@ -818,7 +910,9 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.titleGenerationModelId ? next.titleGenerationModelId.trim() : null,
     next.modelPickerSplitByProvider ? 1 : 0,
     next.rateLimitSwitchDelaySeconds,
-    next.accountResetCheckMinutes
+    next.accountResetCheckMinutes,
+    next.customAgentsEnabled ? 1 : 0,
+    next.customMcpEnabled ? 1 : 0
   );
   return getSiteSettings();
 }
@@ -1823,4 +1917,839 @@ export function deleteConversationArtifact(
     .prepare('DELETE FROM artifacts WHERE id = ? AND conversation_id = ? AND user_id = ?')
     .run(artifactId, conversationId, userId);
   return res.changes > 0;
+}
+
+// ---- Custom MCP Servers (Admin configured + Per-user encrypted auth) ----
+export interface DecryptedSharedMcpSecrets {
+  bearerToken?: string;
+  apiKey?: string;
+  headerName?: string;
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+}
+
+export interface DecryptedMcpOAuthConfig {
+  authorizationUrl?: string;
+  tokenUrl?: string;
+  clientId?: string;
+  clientSecret?: string;
+  scopes?: string;
+  usePkce?: boolean;
+  autoDiscover?: boolean;
+}
+
+export interface StoredUserMcpCreds {
+  values?: Record<string, string>;
+  accessToken?: string;
+  refreshToken?: string;
+  tokenType?: string;
+  expiresAt?: number;
+  scope?: string;
+  accountLabel?: string;
+}
+
+function sanitizeMcpId(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return cleaned || `mcp-${randomBytes(3).toString('hex')}`;
+}
+
+function parseJsonSafe<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function mapMcpServer(
+  r: Record<string, unknown>,
+  includeSecrets: boolean
+): McpServerConfig & {
+  _decryptedSharedSecret?: DecryptedSharedMcpSecrets | null;
+  _decryptedOAuthConfig?: DecryptedMcpOAuthConfig | null;
+} {
+  const rawShared = decryptSecret(r.shared_secret_enc ? String(r.shared_secret_enc) : null);
+  const parsedShared = rawShared ? parseJsonSafe<DecryptedSharedMcpSecrets | null>(rawShared, null) : null;
+
+  const rawOAuth = decryptSecret(r.oauth_config_enc ? String(r.oauth_config_enc) : null);
+  const parsedOAuth = rawOAuth ? parseJsonSafe<DecryptedMcpOAuthConfig | null>(rawOAuth, null) : null;
+
+  const accessScope = normalizeAccessScope(r.access_scope, Boolean(r.enabled));
+  const id = String(r.id);
+  const countRow = db
+    .prepare("SELECT COUNT(*) AS cnt FROM user_mcp_credentials WHERE server_id = ? AND status = 'connected'")
+    .get(id) as { cnt: number } | undefined;
+
+  const sharedHasSecret = Boolean(
+    parsedShared &&
+      (parsedShared.bearerToken ||
+        parsedShared.apiKey ||
+        (parsedShared.headers && Object.keys(parsedShared.headers).length > 0) ||
+        (parsedShared.env && Object.keys(parsedShared.env).length > 0))
+  );
+
+  const sanitizedOAuth: McpOAuthConfigInput | null = parsedOAuth
+    ? {
+        authorizationUrl: parsedOAuth.authorizationUrl || '',
+        tokenUrl: parsedOAuth.tokenUrl || '',
+        clientId: parsedOAuth.clientId || '',
+        scopes: parsedOAuth.scopes || '',
+        usePkce: parsedOAuth.usePkce !== false,
+        autoDiscover: parsedOAuth.autoDiscover !== false,
+        hasClientSecret: Boolean(parsedOAuth.clientSecret),
+        ...(includeSecrets ? { clientSecret: parsedOAuth.clientSecret } : {}),
+      }
+    : null;
+
+  const sanitizedShared: McpSharedSecretInput | null = parsedShared
+    ? includeSecrets
+      ? { ...parsedShared, hasSecret: sharedHasSecret }
+      : {
+          headerName: parsedShared.headerName,
+          hasSecret: sharedHasSecret,
+        }
+    : null;
+
+  return {
+    id,
+    name: String(r.name),
+    description: r.description ? String(r.description) : '',
+    transport: (r.transport as McpServerTransport) || 'http',
+    url: r.url ? String(r.url) : null,
+    command: r.command ? String(r.command) : null,
+    args: parseJsonSafe<string[]>(r.args_json, []),
+    headers: parseJsonSafe<Record<string, string>>(r.headers_json, {}),
+    env: parseJsonSafe<Record<string, string>>(r.env_json, {}),
+    authMode: (r.auth_mode as McpServerAuthMode) || 'none',
+    credentialFields: parseJsonSafe<McpCredentialField[]>(r.credential_fields_json, []),
+    oauthConfig: sanitizedOAuth,
+    sharedSecret: sanitizedShared,
+    accessScope,
+    enabled: Boolean(r.enabled) && accessScope !== 'hidden',
+    defaultEnabled: r.default_enabled === undefined ? true : Boolean(r.default_enabled),
+    lastStatus: (r.last_status as McpServerConfig['lastStatus']) || 'unknown',
+    lastError: r.last_error ? String(r.last_error) : null,
+    lastTools: parseJsonSafe<McpToolSummary[]>(r.last_tools_json, []),
+    connectedUsersCount: Number(countRow?.cnt || 0),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+    ...(includeSecrets
+      ? {
+          _decryptedSharedSecret: parsedShared,
+          _decryptedOAuthConfig: parsedOAuth,
+        }
+      : {}),
+  };
+}
+
+export function listAllMcpServers(includeSecrets = false): McpServerConfig[] {
+  const rows = db
+    .prepare('SELECT * FROM mcp_servers ORDER BY created_at ASC')
+    .all() as Array<Record<string, unknown>>;
+  return rows.map((r) => mapMcpServer(r, includeSecrets));
+}
+
+export function getMcpServer(
+  id: string,
+  includeSecrets = false
+): ReturnType<typeof mapMcpServer> | null {
+  const row = db.prepare('SELECT * FROM mcp_servers WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapMcpServer(row, includeSecrets) : null;
+}
+
+export function canUserAccessMcpServer(
+  userRole: UserRole,
+  server: McpServerConfig | null | undefined
+): boolean {
+  if (!server || !server.enabled || server.accessScope === 'hidden') return false;
+  if (server.accessScope === 'admin_only' && userRole !== 'admin') return false;
+  return true;
+}
+
+export function upsertMcpServer(
+  input: Partial<McpServerConfig> & { name: string }
+): McpServerConfig {
+  const now = Date.now();
+  const id = input.id?.trim() ? sanitizeMcpId(input.id) : sanitizeMcpId(input.name);
+  const existing = getMcpServer(id, true);
+
+  let nextShared = existing?._decryptedSharedSecret ?? null;
+  if (input.sharedSecret !== undefined) {
+    if (input.sharedSecret === null) {
+      nextShared = null;
+    } else {
+      nextShared = {
+        bearerToken:
+          input.sharedSecret.bearerToken !== undefined
+            ? input.sharedSecret.bearerToken.trim() || undefined
+            : existing?._decryptedSharedSecret?.bearerToken,
+        apiKey:
+          input.sharedSecret.apiKey !== undefined
+            ? input.sharedSecret.apiKey.trim() || undefined
+            : existing?._decryptedSharedSecret?.apiKey,
+        headerName:
+          input.sharedSecret.headerName !== undefined
+            ? input.sharedSecret.headerName.trim() || undefined
+            : existing?._decryptedSharedSecret?.headerName,
+        headers:
+          input.sharedSecret.headers !== undefined
+            ? input.sharedSecret.headers
+            : existing?._decryptedSharedSecret?.headers,
+        env:
+          input.sharedSecret.env !== undefined
+            ? input.sharedSecret.env
+            : existing?._decryptedSharedSecret?.env,
+      };
+    }
+  }
+
+  let nextOAuth = existing?._decryptedOAuthConfig ?? null;
+  if (input.oauthConfig !== undefined) {
+    if (input.oauthConfig === null) {
+      nextOAuth = null;
+    } else {
+      nextOAuth = {
+        authorizationUrl:
+          input.oauthConfig.authorizationUrl !== undefined
+            ? input.oauthConfig.authorizationUrl.trim() || undefined
+            : existing?._decryptedOAuthConfig?.authorizationUrl,
+        tokenUrl:
+          input.oauthConfig.tokenUrl !== undefined
+            ? input.oauthConfig.tokenUrl.trim() || undefined
+            : existing?._decryptedOAuthConfig?.tokenUrl,
+        clientId:
+          input.oauthConfig.clientId !== undefined
+            ? input.oauthConfig.clientId.trim() || undefined
+            : existing?._decryptedOAuthConfig?.clientId,
+        clientSecret:
+          input.oauthConfig.clientSecret !== undefined && input.oauthConfig.clientSecret !== ''
+            ? input.oauthConfig.clientSecret
+            : existing?._decryptedOAuthConfig?.clientSecret,
+        scopes:
+          input.oauthConfig.scopes !== undefined
+            ? input.oauthConfig.scopes.trim() || undefined
+            : existing?._decryptedOAuthConfig?.scopes,
+        usePkce:
+          input.oauthConfig.usePkce !== undefined
+            ? input.oauthConfig.usePkce
+            : existing?._decryptedOAuthConfig?.usePkce ?? true,
+        autoDiscover:
+          input.oauthConfig.autoDiscover !== undefined
+            ? input.oauthConfig.autoDiscover
+            : existing?._decryptedOAuthConfig?.autoDiscover ?? true,
+      };
+    }
+  }
+
+  const accessScope = normalizeAccessScope(
+    input.accessScope ?? existing?.accessScope ?? 'all',
+    input.enabled ?? existing?.enabled ?? true
+  );
+  const enabledInt = accessScope !== 'hidden' && (input.enabled ?? existing?.enabled ?? true) ? 1 : 0;
+
+  db.prepare(
+    `INSERT INTO mcp_servers (
+      id, name, description, transport, url, command, args_json, headers_json, env_json,
+      auth_mode, shared_secret_enc, credential_fields_json, oauth_config_enc,
+      access_scope, enabled, default_enabled, last_status, last_error, last_tools_json,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      description = excluded.description,
+      transport = excluded.transport,
+      url = excluded.url,
+      command = excluded.command,
+      args_json = excluded.args_json,
+      headers_json = excluded.headers_json,
+      env_json = excluded.env_json,
+      auth_mode = excluded.auth_mode,
+      shared_secret_enc = excluded.shared_secret_enc,
+      credential_fields_json = excluded.credential_fields_json,
+      oauth_config_enc = excluded.oauth_config_enc,
+      access_scope = excluded.access_scope,
+      enabled = excluded.enabled,
+      default_enabled = excluded.default_enabled,
+      last_status = excluded.last_status,
+      last_error = excluded.last_error,
+      last_tools_json = excluded.last_tools_json,
+      updated_at = excluded.updated_at`
+  ).run(
+    id,
+    input.name.trim(),
+    (input.description ?? existing?.description ?? '').trim(),
+    input.transport ?? existing?.transport ?? 'http',
+    input.url !== undefined ? input.url?.trim() || null : existing?.url ?? null,
+    input.command !== undefined ? input.command?.trim() || null : existing?.command ?? null,
+    JSON.stringify(input.args ?? existing?.args ?? []),
+    JSON.stringify(input.headers ?? existing?.headers ?? {}),
+    JSON.stringify(input.env ?? existing?.env ?? {}),
+    input.authMode ?? existing?.authMode ?? 'none',
+    nextShared ? encryptSecret(JSON.stringify(nextShared)) : null,
+    JSON.stringify(input.credentialFields ?? existing?.credentialFields ?? []),
+    nextOAuth ? encryptSecret(JSON.stringify(nextOAuth)) : null,
+    accessScope,
+    enabledInt,
+    (input.defaultEnabled ?? existing?.defaultEnabled ?? true) ? 1 : 0,
+    input.lastStatus ?? existing?.lastStatus ?? 'unknown',
+    input.lastError !== undefined ? input.lastError : existing?.lastError ?? null,
+    JSON.stringify(input.lastTools ?? existing?.lastTools ?? []),
+    existing?.createdAt ?? now,
+    now
+  );
+
+  return getMcpServer(id, false)!;
+}
+
+export function deleteMcpServer(id: string): boolean {
+  const res = db.prepare('DELETE FROM mcp_servers WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+export function updateMcpServerProbeStatus(
+  id: string,
+  status: 'unknown' | 'connected' | 'error',
+  tools: McpToolSummary[],
+  error: string | null = null
+): void {
+  db.prepare(
+    `UPDATE mcp_servers SET last_status = ?, last_tools_json = ?, last_error = ?, updated_at = ? WHERE id = ?`
+  ).run(status, JSON.stringify(tools), error, Date.now(), id);
+}
+
+export function getUserMcpCredential(
+  userId: string,
+  serverId: string
+): {
+  status: 'connected' | 'expired' | 'error';
+  accountLabel: string | null;
+  disabled: boolean;
+  creds: StoredUserMcpCreds | null;
+  updatedAt: number;
+} | null {
+  const row = db
+    .prepare('SELECT * FROM user_mcp_credentials WHERE user_id = ? AND server_id = ?')
+    .get(userId, serverId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  const rawEnc = decryptSecret(row.credentials_enc ? String(row.credentials_enc) : null);
+  const creds = rawEnc ? parseJsonSafe<StoredUserMcpCreds | null>(rawEnc, null) : null;
+  return {
+    status: (row.status as 'connected' | 'expired' | 'error') || 'connected',
+    accountLabel: row.account_label ? String(row.account_label) : null,
+    disabled: Boolean(row.disabled),
+    creds,
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+export function upsertUserMcpCredential(input: {
+  userId: string;
+  serverId: string;
+  creds?: StoredUserMcpCreds | null;
+  status?: 'connected' | 'expired' | 'error';
+  accountLabel?: string | null;
+  disabled?: boolean;
+}): void {
+  const now = Date.now();
+  const existing = getUserMcpCredential(input.userId, input.serverId);
+  const id = `umcp_${input.userId}_${input.serverId}`;
+  const nextCreds = input.creds !== undefined ? input.creds : existing?.creds ?? null;
+  const enc = nextCreds ? encryptSecret(JSON.stringify(nextCreds)) : null;
+  db.prepare(
+    `INSERT INTO user_mcp_credentials (
+      id, user_id, server_id, credentials_enc, status, account_label, disabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id, server_id) DO UPDATE SET
+      credentials_enc = excluded.credentials_enc,
+      status = excluded.status,
+      account_label = excluded.account_label,
+      disabled = excluded.disabled,
+      updated_at = excluded.updated_at`
+  ).run(
+    id,
+    input.userId,
+    input.serverId,
+    enc,
+    input.status ?? existing?.status ?? 'connected',
+    input.accountLabel !== undefined ? input.accountLabel : existing?.accountLabel ?? null,
+    (input.disabled ?? existing?.disabled ?? false) ? 1 : 0,
+    now,
+    now
+  );
+}
+
+export function deleteUserMcpCredential(userId: string, serverId: string): boolean {
+  const res = db
+    .prepare('DELETE FROM user_mcp_credentials WHERE user_id = ? AND server_id = ?')
+    .run(userId, serverId);
+  return res.changes > 0;
+}
+
+export function listUserMcpServers(userId: string, userRole: UserRole): UserMcpServerView[] {
+  if (!getSiteSettings().customMcpEnabled) return [];
+  const servers = listAllMcpServers(false).filter((s) => canUserAccessMcpServer(userRole, s));
+  return servers.map((s) => {
+    const userRow = getUserMcpCredential(userId, s.id);
+    let userStatus: UserMcpServerView['userStatus'] = 'needs_setup';
+    if (s.authMode === 'none' || s.authMode === 'pre_authenticated') {
+      userStatus = s.lastStatus === 'error' ? 'error' : 'ready_shared';
+    } else if (userRow && userRow.creds) {
+      userStatus = userRow.status;
+    }
+    const defaultFields: McpCredentialField[] =
+      s.authMode === 'user_credentials' && (!s.credentialFields || s.credentialFields.length === 0)
+        ? [
+            {
+              key: 'bearerToken',
+              label: 'API Key / Bearer Token',
+              target: 'bearer',
+              secret: true,
+              placeholder: 'Paste your token or API key',
+              required: true,
+            },
+          ]
+        : s.credentialFields ?? [];
+
+    return {
+      id: s.id,
+      name: s.name,
+      description: s.description,
+      transport: s.transport,
+      authMode: s.authMode,
+      credentialFields: defaultFields,
+      defaultEnabled: s.defaultEnabled,
+      userStatus,
+      accountLabel: userRow?.accountLabel ?? null,
+      userDisabled: userRow?.disabled ?? !s.defaultEnabled,
+      tools: s.lastTools ?? [],
+      lastError: s.lastError ?? null,
+    };
+  });
+}
+
+// ---- Agents & Attached Knowledge Files ----
+const DEFAULT_AGENT_TOOLS: AgentToolsConfig = {
+  workspaceRead: true,
+  workspaceWrite: true,
+  terminal: true,
+  ports: true,
+  artifacts: true,
+  mcpServerIds: null,
+};
+
+function normalizeAgentTools(raw: unknown): AgentToolsConfig {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    workspaceRead: obj.workspaceRead !== undefined ? Boolean(obj.workspaceRead) : true,
+    workspaceWrite: obj.workspaceWrite !== undefined ? Boolean(obj.workspaceWrite) : true,
+    terminal: obj.terminal !== undefined ? Boolean(obj.terminal) : true,
+    ports: obj.ports !== undefined ? Boolean(obj.ports) : true,
+    artifacts: obj.artifacts !== undefined ? Boolean(obj.artifacts) : true,
+    mcpServerIds: Array.isArray(obj.mcpServerIds)
+      ? obj.mcpServerIds.filter((x): x is string => typeof x === 'string')
+      : null,
+  };
+}
+
+function getAgentFilesRoot(agentId: string): string {
+  const safe = agentId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const dir = resolve(AGENT_FILES_DIR, safe);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function listAgentFiles(agentId: string): AgentFileInfo[] {
+  const rows = db
+    .prepare('SELECT * FROM agent_files WHERE agent_id = ? ORDER BY created_at ASC')
+    .all(agentId) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    agentId: String(r.agent_id),
+    filename: String(r.filename),
+    size: Number(r.size),
+    mimeType: String(r.mime_type || 'application/octet-stream'),
+    createdAt: Number(r.created_at),
+  }));
+}
+
+export function getAgentFileHostPath(fileId: string, agentId: string): {
+  info: AgentFileInfo;
+  hostPath: string;
+} | null {
+  const row = db
+    .prepare('SELECT * FROM agent_files WHERE id = ? AND agent_id = ?')
+    .get(fileId, agentId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  const hostPath = resolve(getAgentFilesRoot(agentId), String(row.stored_name));
+  if (!existsSync(hostPath)) return null;
+  return {
+    info: {
+      id: String(row.id),
+      agentId: String(row.agent_id),
+      filename: String(row.filename),
+      size: Number(row.size),
+      mimeType: String(row.mime_type || 'application/octet-stream'),
+      createdAt: Number(row.created_at),
+    },
+    hostPath,
+  };
+}
+
+export function saveAgentFile(input: {
+  agentId: string;
+  filename: string;
+  mimeType: string;
+  data: Buffer;
+}): AgentFileInfo {
+  const safeName = basename(input.filename.replace(/\\/g, '/')).replace(/[\0<>:"|?*]/g, '').trim();
+  if (!safeName || safeName === '.' || safeName === '..') {
+    throw new Error('Invalid filename');
+  }
+  const now = Date.now();
+  const dir = getAgentFilesRoot(input.agentId);
+  const existing = db
+    .prepare('SELECT id, stored_name FROM agent_files WHERE agent_id = ? AND filename = ?')
+    .get(input.agentId, safeName) as { id: string; stored_name: string } | undefined;
+
+  const id = existing?.id ?? `agf_${randomBytes(6).toString('hex')}`;
+  const storedName = existing?.stored_name ?? `${id}_${safeName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+  writeFileSync(resolve(dir, storedName), input.data);
+
+  db.prepare(
+    `INSERT INTO agent_files (id, agent_id, filename, stored_name, size, mime_type, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       size = excluded.size,
+       mime_type = excluded.mime_type,
+       created_at = excluded.created_at`
+  ).run(id, input.agentId, safeName, storedName, input.data.length, input.mimeType || 'application/octet-stream', now);
+
+  return {
+    id,
+    agentId: input.agentId,
+    filename: safeName,
+    size: input.data.length,
+    mimeType: input.mimeType || 'application/octet-stream',
+    createdAt: now,
+  };
+}
+
+export function deleteAgentFile(fileId: string, agentId: string): boolean {
+  const row = db
+    .prepare('SELECT stored_name FROM agent_files WHERE id = ? AND agent_id = ?')
+    .get(fileId, agentId) as { stored_name: string } | undefined;
+  if (!row) return false;
+  try {
+    rmSync(resolve(getAgentFilesRoot(agentId), row.stored_name), { force: true });
+  } catch {
+    // ignore
+  }
+  const res = db.prepare('DELETE FROM agent_files WHERE id = ? AND agent_id = ?').run(fileId, agentId);
+  return res.changes > 0;
+}
+
+function mapAgent(r: Record<string, unknown>): AgentConfig {
+  const id = String(r.id);
+  const baseModelId = String(r.base_model_id);
+  const baseModel = getModelEntry(baseModelId);
+  const accessScope = normalizeAccessScope(r.access_scope, Boolean(r.enabled));
+  return {
+    id,
+    ownerUserId: String(r.owner_user_id),
+    isGlobal: Boolean(r.is_global),
+    accessScope,
+    name: String(r.name),
+    description: r.description ? String(r.description) : '',
+    iconKey: (r.icon_key as ModelIconKey) || 'agent',
+    providerGroup: r.provider_group ? String(r.provider_group) : null,
+    baseModelId,
+    baseModelDisplayName: baseModel?.displayName,
+    systemPrompt: r.system_prompt ? String(r.system_prompt) : '',
+    temperature: r.temperature !== null && r.temperature !== undefined ? Number(r.temperature) : null,
+    defaultThinkingLevel: r.default_thinking_level
+      ? (String(r.default_thinking_level) as ThinkingLevel)
+      : null,
+    thinkingLevels: baseModel?.thinkingLevels ?? null,
+    enabledTools: normalizeAgentTools(parseJsonSafe(r.enabled_tools_json, DEFAULT_AGENT_TOOLS)),
+    enabled: Boolean(r.enabled) && accessScope !== 'hidden',
+    files: listAgentFiles(id),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+  };
+}
+
+export function getAgentById(id: string): AgentConfig | null {
+  const row = db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapAgent(row) : null;
+}
+
+export function listGlobalAgents(): AgentConfig[] {
+  const rows = db
+    .prepare('SELECT * FROM agents WHERE is_global = 1 ORDER BY updated_at DESC')
+    .all() as Array<Record<string, unknown>>;
+  return rows.map(mapAgent);
+}
+
+export function listUserOwnedAgents(userId: string): AgentConfig[] {
+  const rows = db
+    .prepare('SELECT * FROM agents WHERE owner_user_id = ? AND is_global = 0 ORDER BY updated_at DESC')
+    .all(userId) as Array<Record<string, unknown>>;
+  return rows.map(mapAgent);
+}
+
+export function upsertAgent(input: {
+  id?: string;
+  ownerUserId: string;
+  isGlobal: boolean;
+  accessScope?: ModelAccessScope;
+  name: string;
+  description?: string;
+  iconKey?: ModelIconKey;
+  providerGroup?: string | null;
+  baseModelId: string;
+  systemPrompt?: string;
+  temperature?: number | null;
+  defaultThinkingLevel?: ThinkingLevel | null;
+  enabledTools?: AgentToolsConfig;
+  enabled?: boolean;
+}): AgentConfig {
+  const existing = input.id ? getAgentById(input.id) : null;
+  const id = existing?.id ?? input.id ?? `agent_${randomBytes(6).toString('hex')}`;
+  const now = Date.now();
+  const accessScope = normalizeAccessScope(
+    input.accessScope ?? existing?.accessScope ?? 'all',
+    input.enabled ?? existing?.enabled ?? true
+  );
+  const enabledInt =
+    accessScope !== 'hidden' && (input.enabled ?? existing?.enabled ?? true) ? 1 : 0;
+  const tools = normalizeAgentTools(input.enabledTools ?? existing?.enabledTools ?? DEFAULT_AGENT_TOOLS);
+
+  db.prepare(
+    `INSERT INTO agents (
+      id, owner_user_id, is_global, access_scope, name, description, icon_key, provider_group,
+      base_model_id, system_prompt, temperature, default_thinking_level, enabled_tools_json,
+      enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      is_global = excluded.is_global,
+      access_scope = excluded.access_scope,
+      name = excluded.name,
+      description = excluded.description,
+      icon_key = excluded.icon_key,
+      provider_group = excluded.provider_group,
+      base_model_id = excluded.base_model_id,
+      system_prompt = excluded.system_prompt,
+      temperature = excluded.temperature,
+      default_thinking_level = excluded.default_thinking_level,
+      enabled_tools_json = excluded.enabled_tools_json,
+      enabled = excluded.enabled,
+      updated_at = excluded.updated_at`
+  ).run(
+    id,
+    existing?.ownerUserId ?? input.ownerUserId,
+    input.isGlobal ? 1 : 0,
+    accessScope,
+    input.name.trim() || 'Untitled Agent',
+    (input.description ?? existing?.description ?? '').trim(),
+    input.iconKey ?? existing?.iconKey ?? 'agent',
+    input.providerGroup !== undefined
+      ? input.providerGroup?.trim() || null
+      : existing?.providerGroup ?? null,
+    input.baseModelId,
+    input.systemPrompt !== undefined ? input.systemPrompt : existing?.systemPrompt ?? '',
+    input.temperature !== undefined ? input.temperature : existing?.temperature ?? null,
+    input.defaultThinkingLevel !== undefined
+      ? input.defaultThinkingLevel
+      : existing?.defaultThinkingLevel ?? null,
+    JSON.stringify(tools),
+    enabledInt,
+    existing?.createdAt ?? now,
+    now
+  );
+
+  return getAgentById(id)!;
+}
+
+export function deleteAgent(id: string): boolean {
+  try {
+    rmSync(resolve(AGENT_FILES_DIR, id.replace(/[^a-zA-Z0-9_-]/g, '')), {
+      recursive: true,
+      force: true,
+    });
+  } catch {
+    // ignore
+  }
+  const res = db.prepare('DELETE FROM agents WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+// ---- Per-User Model & Agent Visibility ----
+export function listUserHiddenModelIds(userId: string): string[] {
+  const rows = db
+    .prepare('SELECT entry_id FROM user_hidden_models WHERE user_id = ? ORDER BY created_at ASC')
+    .all(userId) as Array<{ entry_id: string }>;
+  return rows.map((r) => r.entry_id);
+}
+
+export function setUserModelHidden(userId: string, entryId: string, hidden: boolean): string[] {
+  if (hidden) {
+    db.prepare(
+      'INSERT OR IGNORE INTO user_hidden_models (user_id, entry_id, created_at) VALUES (?, ?, ?)'
+    ).run(userId, entryId, Date.now());
+  } else {
+    db.prepare('DELETE FROM user_hidden_models WHERE user_id = ? AND entry_id = ?').run(
+      userId,
+      entryId
+    );
+  }
+  return listUserHiddenModelIds(userId);
+}
+
+export function setUserHiddenModelIds(userId: string, entryIds: string[]): string[] {
+  const unique = Array.from(new Set(entryIds.filter((id) => typeof id === 'string' && id.trim())));
+  db.exec('BEGIN');
+  try {
+    db.prepare('DELETE FROM user_hidden_models WHERE user_id = ?').run(userId);
+    const stmt = db.prepare(
+      'INSERT INTO user_hidden_models (user_id, entry_id, created_at) VALUES (?, ?, ?)'
+    );
+    const now = Date.now();
+    for (const id of unique) {
+      stmt.run(userId, id, now);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return listUserHiddenModelIds(userId);
+}
+
+export function canUserAccessAgent(
+  userId: string,
+  userRole: UserRole,
+  agent: AgentConfig | null | undefined
+): {
+  allowed: boolean;
+  baseModel: ModelEntry | null;
+  provider: ProviderConfig | null;
+} {
+  if (!agent || !agent.enabled || agent.accessScope === 'hidden') {
+    return { allowed: false, baseModel: null, provider: null };
+  }
+  if (!getSiteSettings().customAgentsEnabled && !agent.isGlobal) {
+    return { allowed: false, baseModel: null, provider: null };
+  }
+  const baseModel = getModelEntry(agent.baseModelId);
+  const provider = baseModel ? getProvider(baseModel.providerId) : null;
+  if (!baseModel || !provider || !provider.enabled || !baseModel.enabled || baseModel.accessScope === 'hidden') {
+    return { allowed: false, baseModel: null, provider: null };
+  }
+
+  if (agent.isGlobal) {
+    if (agent.accessScope === 'admin_only' && userRole !== 'admin') {
+      return { allowed: false, baseModel: null, provider: null };
+    }
+    return { allowed: true, baseModel, provider };
+  }
+
+  if (agent.ownerUserId !== userId) {
+    return { allowed: false, baseModel: null, provider: null };
+  }
+  if (!canUserAccessModel(userRole, baseModel, provider)) {
+    return { allowed: false, baseModel: null, provider: null };
+  }
+  return { allowed: true, baseModel, provider };
+}
+
+export function listUserModelsAndAgents(
+  userId: string,
+  userRole: UserRole,
+  includeHidden = false
+): UserModelOption[] {
+  const hiddenSet = new Set(listUserHiddenModelIds(userId));
+  const baseModels: UserModelOption[] = listUserModels(userRole).map((m) => ({
+    ...m,
+    kind: 'model',
+    isHidden: hiddenSet.has(m.id),
+  }));
+
+  const agentRows = db
+    .prepare(
+      `SELECT * FROM agents
+       WHERE (is_global = 1 OR owner_user_id = ?)
+       ORDER BY is_global ASC, updated_at DESC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const agentOptions: UserModelOption[] = [];
+  for (const row of agentRows) {
+    const ag = mapAgent(row);
+    const check = canUserAccessAgent(userId, userRole, ag);
+    if (!check.allowed || !check.baseModel) continue;
+    agentOptions.push({
+      id: ag.id,
+      displayName: ag.name,
+      iconKey: ag.iconKey,
+      providerGroup: ag.isGlobal ? ag.providerGroup || 'Shared Agents' : 'Your Agents',
+      description: ag.description || `Agent · ${check.baseModel.displayName}`,
+      thinkingLevels: check.baseModel.thinkingLevels ?? null,
+      defaultThinkingLevel: ag.defaultThinkingLevel ?? check.baseModel.defaultThinkingLevel ?? null,
+      accessScope: ag.accessScope,
+      kind: 'agent',
+      agentId: ag.id,
+      baseModelId: ag.baseModelId,
+      isGlobalAgent: ag.isGlobal,
+      isHidden: hiddenSet.has(ag.id),
+    });
+  }
+
+  const combined = [...agentOptions, ...baseModels];
+  return includeHidden ? combined : combined.filter((item) => !item.isHidden);
+}
+
+export function resolveModelOrAgentForUser(
+  entryId: string,
+  userId: string,
+  userRole: UserRole
+): {
+  modelEntry: ModelEntry;
+  provider: ProviderConfig;
+  agent: AgentConfig | null;
+} | null {
+  const direct = getModelEntry(entryId);
+  if (direct) {
+    const provider = getProvider(direct.providerId);
+    if (!canUserAccessModel(userRole, direct, provider)) return null;
+    return { modelEntry: direct, provider: provider!, agent: null };
+  }
+
+  const ag = getAgentById(entryId);
+  if (!ag) return null;
+  const check = canUserAccessAgent(userId, userRole, ag);
+  if (!check.allowed || !check.baseModel || !check.provider) return null;
+
+  const mergedSystem = [check.baseModel.systemPrompt?.trim() || '', ag.systemPrompt.trim()]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const effectiveModel: ModelEntry = {
+    ...check.baseModel,
+    displayName: ag.name,
+    systemPrompt: mergedSystem || null,
+    temperature: ag.temperature ?? check.baseModel.temperature ?? null,
+    defaultThinkingLevel: ag.defaultThinkingLevel ?? check.baseModel.defaultThinkingLevel ?? null,
+  };
+
+  return { modelEntry: effectiveModel, provider: check.provider, agent: ag };
 }

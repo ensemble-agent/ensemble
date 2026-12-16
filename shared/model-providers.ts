@@ -66,6 +66,7 @@ export const MODEL_ICON_OPTIONS: Array<{ value: ModelIconKey; label: string }> =
   { value: 'phi', label: 'Phi (Microsoft)' },
   { value: 'nova', label: 'Nova (Amazon)' },
   { value: 'sandbox', label: 'Ensemble' },
+  { value: 'agent', label: 'Agent / Bot' },
   { value: 'spark', label: 'Other / Spark' },
 ];
 
@@ -88,6 +89,7 @@ const ICON_TO_GROUP: Record<Exclude<ModelIconKey, 'spark'>, ModelProviderGroup> 
   cohere: { key: 'cohere', label: 'Cohere', iconKey: 'cohere', order: 96 },
   perplexity: { key: 'perplexity', label: 'Perplexity', iconKey: 'perplexity', order: 97 },
   nova: { key: 'nova', label: 'Nova', iconKey: 'nova', order: 98 },
+  agent: { key: 'your-agents', label: 'Your Agents', iconKey: 'agent', order: 5 },
   ensemble: { key: 'ensemble', label: 'Ensemble', iconKey: 'ensemble', order: 100 },
   sandbox: { key: 'ensemble', label: 'Ensemble', iconKey: 'ensemble', order: 100 },
 };
@@ -227,8 +229,20 @@ export function resolveModelProviderGroup(model: {
   const custom = model.providerGroup?.trim();
   if (custom) {
     const slug = custom.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'custom';
-    const matchedIcon = matchModelIconText(custom) ?? model.iconKey;
-    const order = slug === 'opencode-go' ? 85 : slug === 'opencode-zen' ? 88 : 500;
+    const matchedIcon =
+      slug === 'your-agents' || slug === 'shared-agents'
+        ? 'agent'
+        : matchModelIconText(custom) ?? model.iconKey;
+    const order =
+      slug === 'your-agents'
+        ? 5
+        : slug === 'shared-agents'
+          ? 7
+          : slug === 'opencode-go'
+            ? 85
+            : slug === 'opencode-zen'
+              ? 88
+              : 500;
     return {
       key: `custom:${slug}`,
       label: custom,
