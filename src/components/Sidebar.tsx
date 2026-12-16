@@ -1,0 +1,324 @@
+import { useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  Blocks,
+  Moon,
+  PanelLeftClose,
+  Pin,
+  Search,
+  SquarePen,
+  Sun,
+  Trash2,
+} from 'lucide-react';
+import type { Conversation } from '../../shared/types';
+
+interface SidebarProps {
+  open: boolean;
+  conversations: Conversation[];
+  activeConversationId: string;
+  darkMode: boolean;
+  onToggleTheme: () => void;
+  onSelectConversation: (id: string) => void;
+  onNewChat: () => void;
+  onDeleteConversation: (id: string) => void;
+  onTogglePin: (conv: Conversation) => void;
+  onOpenStudio: () => void;
+  onClose: () => void;
+}
+
+function groupConversations(items: Conversation[]) {
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfYesterday = startOfToday - 86_400_000;
+  const startOfWeek = startOfToday - 6 * 86_400_000;
+
+  const pinned: Conversation[] = [];
+  const today: Conversation[] = [];
+  const yesterday: Conversation[] = [];
+  const week: Conversation[] = [];
+  const older: Conversation[] = [];
+
+  for (const c of items) {
+    if (c.pinned) pinned.push(c);
+    else if (c.updatedAt >= startOfToday) today.push(c);
+    else if (c.updatedAt >= startOfYesterday) yesterday.push(c);
+    else if (c.updatedAt >= startOfWeek) week.push(c);
+    else older.push(c);
+  }
+
+  return [
+    { label: 'Pinned', items: pinned },
+    { label: 'Today', items: today },
+    { label: 'Yesterday', items: yesterday },
+    { label: 'Previous 7 Days', items: week },
+    { label: 'Older', items: older },
+  ].filter((g) => g.items.length > 0);
+}
+
+export function Sidebar({
+  open,
+  conversations,
+  activeConversationId,
+  darkMode,
+  onToggleTheme,
+  onSelectConversation,
+  onNewChat,
+  onDeleteConversation,
+  onTogglePin,
+  onOpenStudio,
+  onClose,
+}: SidebarProps) {
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 767px)');
+    const update = () => setIsMobile(mq.matches);
+    update();
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
+  }, []);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return conversations;
+    return conversations.filter((c) => c.title.toLowerCase().includes(q));
+  }, [conversations, query]);
+
+  const groups = useMemo(() => groupConversations(filtered), [filtered]);
+
+  const sidebarContent = (
+    <div className="flex h-full w-full flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+      {/* Top Icon Row (exact ChatGPT sidebar header) */}
+      <div className="flex h-14 items-center justify-between px-3">
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close sidebar"
+          className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+        >
+          <PanelLeftClose className="h-5 w-5" />
+        </button>
+
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => {
+              setSearchOpen((v) => !v);
+              if (searchOpen) setQuery('');
+            }}
+            aria-label="Search chats"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+          >
+            <Search className="h-[18px] w-[18px]" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onNewChat();
+              if (isMobile) onClose();
+            }}
+            aria-label="New chat"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+          >
+            <SquarePen className="h-[18px] w-[18px]" />
+          </button>
+        </div>
+      </div>
+
+      {/* Quick Nav Rows */}
+      <div className="space-y-0.5 px-2 pb-2">
+        <button
+          type="button"
+          onClick={() => {
+            onNewChat();
+            if (isMobile) onClose();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-[14px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+        >
+          <SquarePen className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+          <span>New chat</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            onOpenStudio();
+            if (isMobile) onClose();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-[14px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+        >
+          <Blocks className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+          <span>Harnesses & Models</span>
+        </button>
+      </div>
+
+      <AnimatePresence initial={false}>
+        {searchOpen && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+            className="overflow-hidden px-2.5 pb-2"
+          >
+            <div className="flex items-center gap-2 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-[13.5px]">
+              <Search className="h-3.5 w-3.5 text-[var(--cgpt-text-muted)]" />
+              <input
+                autoFocus
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search chats..."
+                className="w-full bg-transparent text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
+              />
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Chat History Groups */}
+      <div className="flex-1 space-y-4 overflow-y-auto px-2 py-1">
+        {groups.length === 0 ? (
+          <div className="px-3 py-8 text-center text-xs text-[var(--cgpt-text-muted)]">
+            No chats yet
+          </div>
+        ) : (
+          groups.map((group) => (
+            <div key={group.label}>
+              <div className="mb-1 px-2.5 pt-1 text-[11.5px] font-medium text-[var(--cgpt-text-muted)]">
+                {group.label}
+              </div>
+              <div className="space-y-0.5">
+                {group.items.map((conv) => {
+                  const isActive = conv.id === activeConversationId;
+                  return (
+                    <div
+                      key={conv.id}
+                      className={`group relative flex items-center rounded-lg px-2.5 py-2 text-[14px] md:text-[13.5px] transition ${
+                        isActive
+                          ? 'bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
+                          : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/70'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectConversation(conv.id)}
+                        className="min-w-0 flex-1 truncate py-0.5 text-left"
+                      >
+                        {conv.title}
+                      </button>
+
+                      <div
+                        className={`ml-1 flex shrink-0 items-center gap-0.5 transition-opacity ${
+                          isActive
+                            ? 'opacity-100'
+                            : 'opacity-80 md:opacity-0 md:group-hover:opacity-100'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onTogglePin(conv)}
+                          aria-label={conv.pinned ? 'Unpin' : 'Pin'}
+                          className={`rounded-md p-1.5 hover:bg-black/10 dark:hover:bg-white/10 ${
+                            conv.pinned ? 'text-[var(--cgpt-text)]' : 'text-[var(--cgpt-text-muted)]'
+                          }`}
+                        >
+                          <Pin className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteConversation(conv.id)}
+                          aria-label="Delete chat"
+                          className="rounded-md p-1.5 text-[var(--cgpt-text-muted)] hover:bg-black/10 hover:text-rose-500 dark:hover:bg-white/10"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      {/* Bottom Account / Theme Row */}
+      <div className="border-t border-[var(--cgpt-border)] p-2">
+        <div className="flex items-center justify-between rounded-lg px-2 py-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenStudio();
+              if (isMobile) onClose();
+            }}
+            className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg p-1 text-left transition hover:bg-[var(--cgpt-surface-hover)]"
+          >
+            <img src="/icon.svg" alt="Ensemble" className="h-7 w-7 rounded-full" />
+            <div className="min-w-0">
+              <div className="truncate text-[13.5px] font-medium text-[var(--cgpt-text)]">
+                Ensemble
+              </div>
+              <div className="truncate text-[11px] text-[var(--cgpt-text-muted)]">
+                Official ACP Workspace
+              </div>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+          >
+            {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  if (isMobile) {
+    return (
+      <AnimatePresence>
+        {open && (
+          <>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={onClose}
+              className="fixed inset-0 z-40 bg-black/55 backdrop-blur-[2px]"
+            />
+            <motion.aside
+              initial={{ x: '-100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '-100%' }}
+              transition={{ type: 'spring', stiffness: 400, damping: 38 }}
+              className="fixed inset-y-0 left-0 z-50 flex w-[280px] max-w-[82vw] flex-col bg-[var(--cgpt-sidebar)] shadow-2xl dark:border-r dark:border-white/[0.06]"
+            >
+              {sidebarContent}
+            </motion.aside>
+          </>
+        )}
+      </AnimatePresence>
+    );
+  }
+
+  return (
+    <AnimatePresence initial={false}>
+      {open && (
+        <motion.aside
+          initial={{ width: 0, opacity: 0 }}
+          animate={{ width: 260, opacity: 1 }}
+          exit={{ width: 0, opacity: 0 }}
+          transition={{ type: 'spring', stiffness: 400, damping: 38 }}
+          className="relative z-40 flex h-full shrink-0 flex-col overflow-hidden bg-[var(--cgpt-sidebar)] dark:border-r dark:border-white/[0.04]"
+        >
+          <div className="h-full w-[260px]">{sidebarContent}</div>
+        </motion.aside>
+      )}
+    </AnimatePresence>
+  );
+}

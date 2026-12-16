@@ -1,0 +1,472 @@
+import { useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  Activity,
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  Circle,
+  Copy,
+  FileText,
+  ListChecks,
+  Loader2,
+  Pencil,
+  RotateCcw,
+  ShieldAlert,
+  Terminal,
+  Wrench,
+  XCircle,
+} from 'lucide-react';
+import type { ChatMessage, HarnessConfig, PermissionRequestItem, ToolCallItem } from '../../shared/types';
+import { MarkdownRenderer } from './MarkdownRenderer';
+
+interface MessageItemProps {
+  message: ChatMessage;
+  harness?: HarnessConfig;
+  onCopy: (text: string) => void;
+  onRegenerate?: () => void;
+  onEditUserMessage?: (newText: string) => void;
+  onResolvePermission?: (requestId: string, optionId?: string, cancelled?: boolean) => void;
+}
+
+function ToolCallRow({ tool }: { tool: ToolCallItem }) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/55">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]/50"
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="text-[var(--cgpt-text-secondary)]">
+            {tool.kind === 'read' ? (
+              <FileText className="h-4 w-4" />
+            ) : tool.kind === 'execute' ? (
+              <Terminal className="h-4 w-4" />
+            ) : (
+              <Wrench className="h-4 w-4" />
+            )}
+          </span>
+          <span className="truncate font-medium text-[var(--cgpt-text)]">{tool.title}</span>
+          {tool.name && (
+            <span className="hidden truncate font-mono text-[11px] text-[var(--cgpt-text-muted)] sm:inline">
+              {tool.name}
+            </span>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {tool.status === 'completed' ? (
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+          ) : tool.status === 'failed' ? (
+            <XCircle className="h-3.5 w-3.5 text-rose-500" />
+          ) : (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--cgpt-text-secondary)]" />
+          )}
+          <ChevronRight
+            className={`h-3.5 w-3.5 text-[var(--cgpt-text-muted)] transition-transform duration-200 ${
+              expanded ? 'rotate-90' : ''
+            }`}
+          />
+        </div>
+      </button>
+
+      <AnimatePresence initial={false}>
+        {expanded && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+            className="overflow-hidden border-t border-[var(--cgpt-border)]"
+          >
+            <div className="space-y-2 p-3 font-mono text-[11.5px]">
+              {tool.locations && tool.locations.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {tool.locations.map((loc, idx) => (
+                    <span
+                      key={idx}
+                      className="rounded-md bg-[var(--cgpt-bg)] px-2 py-0.5 text-[11px] text-[var(--cgpt-text-secondary)]"
+                    >
+                      {loc.path}
+                      {loc.line ? `:${loc.line}` : ''}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {tool.rawInput !== undefined && (
+                <pre className="max-h-40 overflow-auto rounded-lg bg-[var(--cgpt-code-bg)] p-2.5 text-[var(--cgpt-text-secondary)]">
+                  {JSON.stringify(tool.rawInput, null, 2)}
+                </pre>
+              )}
+              {tool.rawOutput !== undefined && (
+                <pre className="max-h-48 overflow-auto rounded-lg bg-[var(--cgpt-code-bg)] p-2.5 text-[var(--cgpt-text-secondary)]">
+                  {typeof tool.rawOutput === 'string'
+                    ? tool.rawOutput
+                    : JSON.stringify(tool.rawOutput, null, 2)}
+                </pre>
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function PermissionCard({
+  perm,
+  onResolve,
+}: {
+  perm: PermissionRequestItem;
+  onResolve?: (requestId: string, optionId?: string, cancelled?: boolean) => void;
+}) {
+  const isPending = perm.status === 'pending';
+  const chosen = perm.options.find((o) => o.optionId === perm.selectedOptionId);
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 6, scale: 0.99 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+      className="rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] p-4"
+    >
+      <div className="flex items-start gap-3">
+        <ShieldAlert className="mt-0.5 h-4.5 w-4.5 shrink-0 text-[var(--cgpt-text)]" />
+        <div className="min-w-0 flex-1">
+          <div className="text-[13.5px] font-semibold text-[var(--cgpt-text)]">
+            {perm.toolCall.title || perm.toolCall.name || 'Permission Request'}
+          </div>
+          <div className="mt-0.5 text-[12.5px] text-[var(--cgpt-text-secondary)]">
+            {isPending
+              ? 'This ACP harness needs your approval before running this action.'
+              : perm.status === 'cancelled'
+                ? 'Permission request cancelled.'
+                : `Approved: ${chosen?.name ?? perm.selectedOptionId}`}
+          </div>
+
+          {perm.toolCall.rawInput !== undefined && (
+            <pre className="mt-2.5 max-h-28 overflow-auto rounded-xl bg-[var(--cgpt-code-bg)] p-2.5 font-mono text-[11.5px] text-[var(--cgpt-text-secondary)]">
+              {JSON.stringify(perm.toolCall.rawInput, null, 2)}
+            </pre>
+          )}
+
+          {isPending && onResolve && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {perm.options.map((opt) => {
+                const isReject = opt.kind.startsWith('reject');
+                return (
+                  <button
+                    key={opt.optionId}
+                    type="button"
+                    onClick={() => onResolve(perm.requestId, opt.optionId, false)}
+                    className={`rounded-full px-4 py-1.5 text-[12.5px] font-medium transition ${
+                      isReject
+                        ? 'border border-[var(--cgpt-border)] bg-transparent text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
+                        : 'bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] hover:opacity-85'
+                    }`}
+                  >
+                    {opt.name}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => onResolve(perm.requestId, undefined, true)}
+                className="rounded-full px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-muted)] transition hover:text-[var(--cgpt-text)]"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </motion.div>
+  );
+}
+
+export function MessageItem({
+  message,
+  harness,
+  onCopy,
+  onRegenerate,
+  onEditUserMessage,
+  onResolvePermission,
+}: MessageItemProps) {
+  const [copied, setCopied] = useState(false);
+  const [thoughtOpen, setThoughtOpen] = useState(Boolean(message.isStreaming));
+  const [traceOpen, setTraceOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(message.content);
+
+  const handleCopy = () => {
+    onCopy(message.content);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
+  if (message.role === 'user') {
+    return (
+      <motion.div
+        initial={{ opacity: 0, y: 8 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+        className="group flex justify-end"
+      >
+        <div className="max-w-[88%] space-y-1 sm:max-w-[75%]">
+          {editing ? (
+            <div className="rounded-3xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] p-3.5">
+              <textarea
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                rows={3}
+                className="w-full min-w-0 resize-none bg-transparent text-[15px] text-[var(--cgpt-text)] outline-none sm:min-w-[280px]"
+              />
+              <div className="mt-2.5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditing(false);
+                    setDraft(message.content);
+                  }}
+                  className="rounded-full border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditing(false);
+                    if (draft.trim() && onEditUserMessage) onEditUserMessage(draft.trim());
+                  }}
+                  className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-bg)] hover:opacity-85"
+                >
+                  Send
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-[24px] bg-[var(--cgpt-surface)] px-5 py-2.5 text-[15.5px] leading-[1.6] text-[var(--cgpt-text)]">
+              <div className="whitespace-pre-wrap">{message.content}</div>
+            </div>
+          )}
+
+          {!editing && (
+            <div className="flex justify-end gap-0.5 opacity-80 transition-opacity duration-150 sm:opacity-0 sm:group-hover:opacity-100">
+              <button
+                type="button"
+                onClick={handleCopy}
+                title="Copy"
+                className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+              >
+                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              </button>
+              {onEditUserMessage && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraft(message.content);
+                    setEditing(true);
+                  }}
+                  title="Edit message"
+                  className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </motion.div>
+    );
+  }
+
+  const hasThought = Boolean(message.thought && message.thought.trim().length > 0);
+  const hasTools = Boolean(message.toolCalls && message.toolCalls.length > 0);
+  const hasPlan = Boolean(message.plan && message.plan.length > 0);
+  const hasPermissions = Boolean(message.permissions && message.permissions.length > 0);
+  const hasTrace = Boolean(message.trace && message.trace.length > 0);
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 10 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ type: 'spring', stiffness: 400, damping: 36 }}
+      className="group flex items-start gap-2.5 sm:gap-4"
+    >
+      {/* ChatGPT-style crisp monochrome avatar */}
+      <div
+        title={harness?.name ?? 'Ensemble'}
+        className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] sm:h-7 sm:w-7"
+      >
+        <span className="text-[10px] font-bold tracking-tight text-[var(--cgpt-text)] sm:text-[11px]">E</span>
+      </div>
+
+      <div className="min-w-0 flex-1 space-y-3">
+        {/* ChatGPT o1/o3-style minimal inline Thought disclosure */}
+        {hasThought && (
+          <div>
+            <button
+              type="button"
+              onClick={() => setThoughtOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--cgpt-text-secondary)] transition hover:text-[var(--cgpt-text)]"
+            >
+              <span className={message.isStreaming ? 'thinking-shimmer' : ''}>
+                {message.isStreaming ? 'Thinking' : 'Thought process'}
+              </span>
+              <ChevronRight
+                className={`h-3.5 w-3.5 transition-transform duration-200 ${thoughtOpen ? 'rotate-90' : ''}`}
+              />
+            </button>
+            <AnimatePresence initial={false}>
+              {thoughtOpen && (
+                <motion.div
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+                  className="overflow-hidden"
+                >
+                  <div className="mt-2 border-l-2 border-[var(--cgpt-border)] pl-3.5 text-[13px] leading-relaxed text-[var(--cgpt-text-muted)] whitespace-pre-wrap">
+                    {message.thought}
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+        )}
+
+        {/* Execution Plan */}
+        {hasPlan && (
+          <div className="rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 p-3.5">
+            <div className="mb-2 flex items-center gap-2 text-[12.5px] font-semibold text-[var(--cgpt-text)]">
+              <ListChecks className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+              <span>Plan</span>
+            </div>
+            <div className="space-y-1.5">
+              {message.plan!.map((step, i) => (
+                <div key={i} className="flex items-start gap-2 text-[13px]">
+                  {step.status === 'completed' ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                  ) : step.status === 'in_progress' ? (
+                    <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text)]" />
+                  ) : (
+                    <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-muted)]" />
+                  )}
+                  <span
+                    className={
+                      step.status === 'completed'
+                        ? 'text-[var(--cgpt-text-muted)] line-through'
+                        : 'text-[var(--cgpt-text)]'
+                    }
+                  >
+                    {step.content}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Tool Calls */}
+        {hasTools && (
+          <div className="space-y-2">
+            {message.toolCalls!.map((tool) => (
+              <ToolCallRow key={tool.toolCallId} tool={tool} />
+            ))}
+          </div>
+        )}
+
+        {/* Interactive Permission Cards */}
+        {hasPermissions && (
+          <div className="space-y-2">
+            {message.permissions!.map((perm) => (
+              <PermissionCard key={perm.requestId} perm={perm} onResolve={onResolvePermission} />
+            ))}
+          </div>
+        )}
+
+        {/* Main Assistant Markdown */}
+        {message.content ? (
+          <MarkdownRenderer content={message.content} />
+        ) : message.isStreaming && !message.error ? (
+          <div className="flex items-center gap-1.5 py-2">
+            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--cgpt-text)]" />
+          </div>
+        ) : null}
+
+        {message.error && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">{message.error}</div>
+          </div>
+        )}
+
+        {/* ChatGPT-style compact bottom action icons */}
+        {!message.isStreaming && (
+          <div className="flex items-center gap-1 pt-0.5">
+            {message.content && (
+              <button
+                type="button"
+                onClick={handleCopy}
+                title="Copy"
+                className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+              >
+                {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+              </button>
+            )}
+            {onRegenerate && (
+              <button
+                type="button"
+                onClick={onRegenerate}
+                title="Regenerate"
+                className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+              >
+                <RotateCcw className="h-4 w-4" />
+              </button>
+            )}
+            {hasTrace && (
+              <button
+                type="button"
+                onClick={() => setTraceOpen((v) => !v)}
+                title="Inspect ACP JSON-RPC Trace"
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] transition ${
+                  traceOpen
+                    ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                    : 'text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                }`}
+              >
+                <Activity className="h-3.5 w-3.5" />
+                <span>ACP ({message.trace!.length})</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        <AnimatePresence>
+          {traceOpen && hasTrace && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+              className="overflow-hidden rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-code-bg)]"
+            >
+              <div className="max-h-56 space-y-1 overflow-y-auto p-3 font-mono text-[11px]">
+                {message.trace!.map((entry, idx) => (
+                  <div key={idx} className="flex items-start gap-2 leading-snug">
+                    <span className="shrink-0 text-[var(--cgpt-text-muted)]">{entry.direction}</span>
+                    <span className="shrink-0 font-semibold text-[var(--cgpt-text)]">{entry.method}</span>
+                    <span className="text-[var(--cgpt-text-secondary)]">{entry.summary}</span>
+                  </div>
+                ))}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    </motion.div>
+  );
+}

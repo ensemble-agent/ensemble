@@ -1,0 +1,838 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  ArrowUp,
+  Box,
+  FileSearch,
+  FolderOpen,
+  ListChecks,
+  PanelLeft,
+  Settings2,
+  Shield,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  SquarePen,
+} from 'lucide-react';
+import type {
+  ChatMessage,
+  Conversation,
+  HarnessConfig,
+  PermissionPolicy,
+  SessionRuntimeState,
+  WsClientMessage,
+  WsServerMessage,
+} from '../shared/types';
+import {
+  createConversation,
+  fetchConversationDetail,
+  fetchConversations,
+  fetchHarnesses,
+  fetchHealth,
+  patchConversation,
+  removeConversation,
+  truncateConversationMessages,
+} from './lib/api';
+import { Sidebar } from './components/Sidebar';
+import { HarnessSelector } from './components/HarnessSelector';
+import { MessageItem } from './components/MessageItem';
+import { HarnessesModal } from './components/HarnessesModal';
+import { WorkspacePickerModal } from './components/WorkspacePickerModal';
+import { ThemedSelect } from './components/ThemedSelect';
+import { ConfirmDialog } from './components/ConfirmDialog';
+
+const STARTER_CHIPS = [
+  {
+    label: 'Inspect README.md',
+    icon: FileSearch,
+    prompt: '/inspect Read README.md and summarize this project over ACP.',
+  },
+  {
+    label: 'Create an execution plan',
+    icon: ListChecks,
+    prompt: '/plan Create a step-by-step plan to audit this workspace.',
+  },
+  {
+    label: 'Test permission prompt',
+    icon: ShieldCheck,
+    prompt: '/permission Demonstrate the interactive ACP permission approval sheet.',
+  },
+  {
+    label: 'Why ACP prevents bans',
+    icon: Sparkles,
+    prompt:
+      'Explain how running official harnesses over ACP avoids account bans compared to unofficial OAuth proxies.',
+  },
+];
+
+export function App() {
+  const [darkMode, setDarkMode] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
+  const [harnesses, setHarnesses] = useState<HarnessConfig[]>([]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeId, setActiveId] = useState<string>('');
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [runtimeState, setRuntimeState] = useState<SessionRuntimeState | null>(null);
+  const [defaultCwd, setDefaultCwd] = useState<string>('');
+
+  const [selectedHarnessId, setSelectedHarnessId] = useState<string>('ensemble-sandbox');
+  const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
+  const [cwd, setCwd] = useState<string>('');
+  const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('ask');
+
+  const [input, setInput] = useState('');
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
+  const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const activeIdRef = useRef<string>('');
+  const scrollEndRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  activeIdRef.current = activeId;
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+  }, [darkMode]);
+
+  const sendWs = useCallback((payload: WsClientMessage) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }, []);
+
+  const loadHarnesses = useCallback(async () => {
+    const list = await fetchHarnesses();
+    setHarnesses(list);
+  }, []);
+
+  const openConversation = useCallback(
+    async (convId: string) => {
+      setActiveId(convId);
+      sendWs({ type: 'subscribe', conversationId: convId });
+      const detail = await fetchConversationDetail(convId);
+      setMessages(detail.messages);
+      setRuntimeState(detail.runtimeState);
+      setSelectedHarnessId(detail.conversation.harnessId);
+      setSelectedModelId(detail.conversation.modelId ?? null);
+      setCwd(detail.conversation.cwd);
+      setPermissionPolicy(detail.conversation.permissionPolicy);
+    },
+    [sendWs]
+  );
+
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      const [health, harnessList, convList] = await Promise.all([
+        fetchHealth(),
+        fetchHarnesses(),
+        fetchConversations(),
+      ]);
+      if (!mounted) return;
+      setDefaultCwd(health.projectRoot);
+      setHarnesses(harnessList);
+
+      if (convList.length > 0) {
+        setConversations(convList);
+        await openConversation(convList[0].id);
+      } else {
+        const created = await createConversation({
+          harnessId: 'ensemble-sandbox',
+          cwd: health.projectRoot,
+        });
+        if (!mounted) return;
+        setConversations([created]);
+        await openConversation(created.id);
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, [openConversation]);
+
+  useEffect(() => {
+    let closedByCleanup = false;
+    let reconnectTimer: number | undefined;
+
+    const connect = () => {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (activeIdRef.current) {
+          ws.send(JSON.stringify({ type: 'subscribe', conversationId: activeIdRef.current }));
+        }
+      };
+
+      ws.onmessage = (evt) => {
+        let msg: WsServerMessage;
+        try {
+          msg = JSON.parse(evt.data) as WsServerMessage;
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'conversation_updated') {
+          setConversations((prev) => {
+            const exists = prev.some((c) => c.id === msg.conversation.id);
+            const next = exists
+              ? prev.map((c) => (c.id === msg.conversation.id ? msg.conversation : c))
+              : [msg.conversation, ...prev];
+            return [...next].sort(
+              (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
+            );
+          });
+          return;
+        }
+
+        if (msg.type === 'session_state') {
+          if (msg.state.conversationId === activeIdRef.current) {
+            setRuntimeState(msg.state);
+          }
+          return;
+        }
+
+        if (msg.type === 'message_created') {
+          if (msg.message.conversationId !== activeIdRef.current) return;
+          setMessages((prev) => {
+            if (prev.some((m) => m.id === msg.message.id)) return prev;
+            return [...prev, msg.message];
+          });
+          return;
+        }
+
+        if (msg.type === 'turn_delta') {
+          if (msg.conversationId !== activeIdRef.current) return;
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== msg.messageId) return m;
+              if (msg.deltaType === 'thought') {
+                return { ...m, thought: (m.thought ?? '') + msg.delta };
+              }
+              return { ...m, content: m.content + msg.delta };
+            })
+          );
+          return;
+        }
+
+        if (msg.type === 'tool_call_update') {
+          if (msg.conversationId !== activeIdRef.current) return;
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== msg.messageId) return m;
+              const list = [...(m.toolCalls ?? [])];
+              const idx = list.findIndex((t) => t.toolCallId === msg.toolCall.toolCallId);
+              if (idx >= 0) list[idx] = msg.toolCall;
+              else list.push(msg.toolCall);
+              return { ...m, toolCalls: list };
+            })
+          );
+          return;
+        }
+
+        if (msg.type === 'plan_update') {
+          if (msg.conversationId !== activeIdRef.current) return;
+          setMessages((prev) =>
+            prev.map((m) => (m.id === msg.messageId ? { ...m, plan: msg.plan } : m))
+          );
+          return;
+        }
+
+        if (msg.type === 'permission_request') {
+          if (msg.conversationId !== activeIdRef.current) return;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === msg.messageId
+                ? { ...m, permissions: [...(m.permissions ?? []), msg.permission] }
+                : m
+            )
+          );
+          return;
+        }
+
+        if (msg.type === 'permission_resolved') {
+          if (msg.conversationId !== activeIdRef.current) return;
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== msg.messageId) return m;
+              return {
+                ...m,
+                permissions: (m.permissions ?? []).map((p) =>
+                  p.requestId === msg.requestId
+                    ? { ...p, status: msg.status, selectedOptionId: msg.selectedOptionId }
+                    : p
+                ),
+              };
+            })
+          );
+          return;
+        }
+
+        if (msg.type === 'acp_trace') {
+          if (msg.conversationId !== activeIdRef.current) return;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === msg.messageId ? { ...m, trace: [...(m.trace ?? []), msg.entry] } : m
+            )
+          );
+          return;
+        }
+
+        if (msg.type === 'turn_complete') {
+          if (msg.conversationId !== activeIdRef.current) return;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === msg.messageId
+                ? {
+                    ...m,
+                    isStreaming: false,
+                    stopReason: msg.stopReason,
+                    error: msg.error ?? m.error,
+                  }
+                : m
+            )
+          );
+        }
+      };
+
+      ws.onclose = () => {
+        if (!closedByCleanup) {
+          reconnectTimer = window.setTimeout(connect, 1200);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closedByCleanup = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [
+    messages.length,
+    messages[messages.length - 1]?.content,
+    messages[messages.length - 1]?.permissions?.length,
+  ]);
+
+  const isStreaming = useMemo(
+    () => messages.some((m) => m.isStreaming) || runtimeState?.status === 'streaming',
+    [messages, runtimeState?.status]
+  );
+
+  const selectedHarness = useMemo(
+    () => harnesses.find((h) => h.id === selectedHarnessId) ?? harnesses[0],
+    [harnesses, selectedHarnessId]
+  );
+
+  const handleNewChat = useCallback(async () => {
+    const created = await createConversation({
+      harnessId: selectedHarnessId,
+      modelId: selectedModelId,
+      cwd: cwd || defaultCwd,
+      permissionPolicy,
+    });
+    setConversations((prev) => [created, ...prev]);
+    await openConversation(created.id);
+    textareaRef.current?.focus();
+  }, [selectedHarnessId, selectedModelId, cwd, defaultCwd, permissionPolicy, openConversation]);
+
+  const handleDeleteConversation = async (id: string) => {
+    await removeConversation(id);
+    const remaining = conversations.filter((c) => c.id !== id);
+    setConversations(remaining);
+    if (id === activeId) {
+      if (remaining.length > 0) {
+        await openConversation(remaining[0].id);
+      } else {
+        await handleNewChat();
+      }
+    }
+  };
+
+  const handleTogglePin = async (conv: Conversation) => {
+    const updated = await patchConversation(conv.id, { pinned: !conv.pinned });
+    setConversations((prev) =>
+      prev
+        .map((c) => (c.id === updated.id ? updated : c))
+        .sort((a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt)
+    );
+  };
+
+  const handleSelectHarness = async (harness: HarnessConfig, modelId?: string) => {
+    setSelectedHarnessId(harness.id);
+    const nextModel =
+      modelId ?? (harness.kind !== 'acp' ? harness.defaultModel ?? harness.models?.[0] ?? null : null);
+    setSelectedModelId(nextModel);
+    if (activeId) {
+      await patchConversation(activeId, {
+        harnessId: harness.id,
+        modelId: nextModel,
+      });
+      setRuntimeState(null);
+      if (harness.kind === 'acp') {
+        sendWs({
+          type: 'init_session',
+          conversationId: activeId,
+          harnessId: harness.id,
+          cwd: cwd || defaultCwd,
+        });
+      }
+    }
+  };
+
+  const handleChangeCwd = async (nextCwd: string) => {
+    setCwd(nextCwd);
+    if (activeId) {
+      await patchConversation(activeId, { cwd: nextCwd });
+      setRuntimeState(null);
+    }
+  };
+
+  const handleChangePermissionPolicy = async (policy: PermissionPolicy) => {
+    setPermissionPolicy(policy);
+    if (activeId) {
+      await patchConversation(activeId, { permissionPolicy: policy });
+    }
+  };
+
+  const sendPrompt = (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed || !activeId || isStreaming) return;
+    setInput('');
+    if (textareaRef.current) textareaRef.current.style.height = 'auto';
+
+    sendWs({
+      type: 'send_prompt',
+      conversationId: activeId,
+      content: trimmed,
+      harnessId: selectedHarnessId,
+      modelId: selectedModelId,
+      cwd: cwd || defaultCwd,
+      permissionPolicy,
+    });
+  };
+
+  const handleRegenerate = async (assistantMessage: ChatMessage) => {
+    if (!activeId || isStreaming) return;
+    const idx = messages.findIndex((m) => m.id === assistantMessage.id);
+    const prevUser = [...messages.slice(0, idx)].reverse().find((m) => m.role === 'user');
+    if (!prevUser) return;
+    const remaining = await truncateConversationMessages(activeId, prevUser.createdAt);
+    setMessages(remaining);
+    sendPrompt(prevUser.content);
+  };
+
+  const handleEditUserMessage = async (userMessage: ChatMessage, newText: string) => {
+    if (!activeId || isStreaming) return;
+    const remaining = await truncateConversationMessages(activeId, userMessage.createdAt);
+    setMessages(remaining);
+    sendPrompt(newText);
+  };
+
+  const harnessMap = useMemo(() => new Map(harnesses.map((h) => [h.id, h])), [harnesses]);
+
+  const slashSuggestions = useMemo(() => {
+    if (!input.startsWith('/')) return [];
+    const commands = runtimeState?.availableCommands ?? [];
+    const term = input.slice(1).toLowerCase();
+    return commands.filter((c) => c.name.toLowerCase().startsWith(term));
+  }, [input, runtimeState?.availableCommands]);
+
+  const isEmpty = messages.length === 0;
+
+  const composerElement = (
+    <motion.div
+      layoutId="chatgptComposer"
+      transition={{ type: 'spring', stiffness: 360, damping: 34 }}
+      className="relative mx-auto w-full max-w-[48rem]"
+    >
+      <AnimatePresence>
+        {slashSuggestions.length > 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 6, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 4, scale: 0.98 }}
+            transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+            className="mb-2 overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-xl"
+          >
+            {slashSuggestions.map((cmd) => (
+              <button
+                key={cmd.name}
+                type="button"
+                onClick={() => {
+                  setInput(`/${cmd.name} `);
+                  textareaRef.current?.focus();
+                }}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]"
+              >
+                <span className="font-mono font-semibold text-[var(--cgpt-text)]">/{cmd.name}</span>
+                <span className="text-[var(--cgpt-text-secondary)]">{cmd.description}</span>
+              </button>
+            ))}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <div className="rounded-[28px] border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] px-3.5 pb-2.5 pt-2 shadow-sm transition focus-within:border-black/20 dark:focus-within:border-white/20">
+        <textarea
+          ref={textareaRef}
+          value={input}
+          rows={1}
+          onChange={(e) => {
+            setInput(e.target.value);
+            e.target.style.height = 'auto';
+            e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              sendPrompt(input);
+            }
+          }}
+          placeholder="Ask anything"
+          className="max-h-[192px] w-full resize-none bg-transparent px-1.5 py-2 text-[15.5px] leading-relaxed text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
+        />
+
+        <div className="mt-1 flex items-center justify-between gap-2">
+          {/* Left Composer Pills (matching ChatGPT Search/Tools pill buttons) */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {selectedHarness?.kind === 'acp' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceModalOpen(true)}
+                  title={`Workspace: ${cwd}`}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-3 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span className="max-w-[110px] truncate">
+                    {cwd.split('/').filter(Boolean).pop() || '/'}
+                  </span>
+                </button>
+
+                <ThemedSelect<PermissionPolicy>
+                  variant="pill"
+                  placement="top"
+                  ariaLabel="ACP Permission Policy"
+                  icon={<Shield className="h-3.5 w-3.5" />}
+                  value={permissionPolicy}
+                  onChange={handleChangePermissionPolicy}
+                  menuWidthClass="min-w-[230px]"
+                  options={[
+                    {
+                      value: 'ask',
+                      label: 'Ask',
+                      description: 'Prompt before running tools or edits',
+                    },
+                    {
+                      value: 'auto-read',
+                      label: 'Auto reads',
+                      description: 'Allow file reads; ask for writes & commands',
+                    },
+                    {
+                      value: 'auto-all',
+                      label: 'Auto all',
+                      description: 'Auto-approve all tool permission requests',
+                    },
+                  ]}
+                />
+
+                {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (
+                  <>
+                    <div className="sm:hidden">
+                      <ThemedSelect
+                        variant="pill"
+                        placement="top"
+                        ariaLabel="ACP Session Mode"
+                        value={runtimeState.modes.currentModeId}
+                        onChange={(modeId) =>
+                          activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
+                        }
+                        menuWidthClass="min-w-[210px]"
+                        options={runtimeState.modes.availableModes.map((m) => ({
+                          value: m.id,
+                          label: m.name,
+                          description: m.description ?? undefined,
+                        }))}
+                      />
+                    </div>
+                    <div className="hidden items-center gap-0.5 rounded-full border border-[var(--cgpt-border)] p-0.5 sm:inline-flex">
+                      {runtimeState.modes.availableModes.map((mode) => {
+                        const active = runtimeState.modes?.currentModeId === mode.id;
+                        return (
+                          <button
+                            key={mode.id}
+                            type="button"
+                            onClick={() =>
+                              activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId: mode.id })
+                            }
+                            className={`relative rounded-full px-2.5 py-1 text-[11.5px] font-medium transition ${
+                              active
+                                ? 'text-[var(--cgpt-bg)]'
+                                : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
+                            }`}
+                          >
+                            {active && (
+                              <motion.span
+                                layoutId="composerModePill"
+                                transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                                className="absolute inset-0 rounded-full bg-[var(--cgpt-text)]"
+                              />
+                            )}
+                            <span className="relative z-10">{mode.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Right Circular Send / Stop Button (exact ChatGPT circle button) */}
+          {isStreaming ? (
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.92 }}
+              onClick={() => activeId && sendWs({ type: 'cancel_turn', conversationId: activeId })}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85"
+              title="Stop generating"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" />
+            </motion.button>
+          ) : (
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.92 }}
+              disabled={!input.trim()}
+              onClick={() => sendPrompt(input)}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
+              title="Send message"
+            >
+              <ArrowUp className="h-4.5 w-4.5 stroke-[2.25]" />
+            </motion.button>
+          )}
+        </div>
+      </div>
+    </motion.div>
+  );
+
+  return (
+    <div className="flex h-dvh w-full overflow-hidden bg-[var(--cgpt-bg)] text-[var(--cgpt-text)]">
+      <Sidebar
+        open={sidebarOpen}
+        conversations={conversations}
+        activeConversationId={activeId}
+        darkMode={darkMode}
+        onToggleTheme={() => setDarkMode((d) => !d)}
+        onSelectConversation={(id) => {
+          openConversation(id);
+          if (window.innerWidth < 768) setSidebarOpen(false);
+        }}
+        onNewChat={handleNewChat}
+        onDeleteConversation={(id) => {
+          const target = conversations.find((c) => c.id === id) ?? null;
+          setPendingDeleteConv(target);
+        }}
+        onTogglePin={handleTogglePin}
+        onOpenStudio={() => setStudioOpen(true)}
+        onClose={() => setSidebarOpen(false)}
+      />
+
+      <main className="relative flex min-w-0 flex-1 flex-col bg-[var(--cgpt-bg)]">
+        {/* ChatGPT Minimal Header */}
+        <header className="relative z-20 flex min-h-14 shrink-0 items-center justify-between gap-1 px-2 pt-[env(safe-area-inset-top)] sm:px-3">
+          <div className="flex min-w-0 items-center gap-0.5 sm:gap-1">
+            {!sidebarOpen && (
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSidebarOpen(true)}
+                  aria-label="Open sidebar"
+                  className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
+                >
+                  <PanelLeft className="h-5 w-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleNewChat}
+                  aria-label="New chat"
+                  className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
+                >
+                  <SquarePen className="h-[18px] w-[18px]" />
+                </button>
+              </div>
+            )}
+
+            <HarnessSelector
+              harnesses={harnesses}
+              selectedHarnessId={selectedHarnessId}
+              selectedModelId={selectedModelId}
+              runtimeState={runtimeState}
+              onSelectHarness={handleSelectHarness}
+              onSelectConfigOption={(configId, value) => {
+                if (activeId) {
+                  sendWs({
+                    type: 'set_config_option',
+                    conversationId: activeId,
+                    configId,
+                    value,
+                  });
+                }
+              }}
+              onOpenStudio={() => setStudioOpen(true)}
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5 pr-1">
+            {runtimeState?.containerMode === 'docker' && runtimeState.containerName && (
+              <button
+                type="button"
+                onClick={() => setStudioOpen(true)}
+                title={`Isolated session container: ${runtimeState.containerName}`}
+                className="hidden items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-3 py-1 text-[12px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] md:inline-flex"
+              >
+                <Box className="h-3.5 w-3.5" />
+                <span className="max-w-[140px] truncate font-mono">{runtimeState.containerName}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setStudioOpen(true)}
+              aria-label="Harnesses & API Studio"
+              className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
+            >
+              <Settings2 className="h-[18px] w-[18px]" />
+            </button>
+          </div>
+        </header>
+
+        {isEmpty ? (
+          /* ChatGPT Centered Empty State */
+          <div className="flex flex-1 flex-col items-center justify-center px-3 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16">
+            <motion.div
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+              className="w-full max-w-[48rem]"
+            >
+              <h1 className="mb-5 text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:mb-7 sm:text-[32px]">
+                What can I help with?
+              </h1>
+
+              {composerElement}
+
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
+                {STARTER_CHIPS.map((chip) => {
+                  const Icon = chip.icon;
+                  return (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      onClick={() => sendPrompt(chip.prompt)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <span>{chip.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </motion.div>
+          </div>
+        ) : (
+          /* ChatGPT Conversation Thread + Bottom Composer */
+          <>
+            <div className="flex-1 overflow-y-auto px-3 pb-4 pt-3 sm:px-4 sm:pb-6 sm:pt-4">
+              <div className="mx-auto max-w-[48rem] space-y-5 pb-2 sm:space-y-6 sm:pb-4">
+                {messages.map((msg) => (
+                  <MessageItem
+                    key={msg.id}
+                    message={msg}
+                    harness={harnessMap.get(msg.harnessId ?? selectedHarnessId)}
+                    onCopy={(text) => navigator.clipboard.writeText(text)}
+                    onRegenerate={
+                      msg.role === 'assistant' ? () => handleRegenerate(msg) : undefined
+                    }
+                    onEditUserMessage={
+                      msg.role === 'user'
+                        ? (newText) => handleEditUserMessage(msg, newText)
+                        : undefined
+                    }
+                    onResolvePermission={(requestId, optionId, cancelled) => {
+                      if (!activeId) return;
+                      sendWs({
+                        type: 'resolve_permission',
+                        conversationId: activeId,
+                        requestId,
+                        optionId,
+                        cancelled,
+                      });
+                    }}
+                  />
+                ))}
+                <div ref={scrollEndRef} />
+              </div>
+            </div>
+
+            <div className="shrink-0 bg-[var(--cgpt-bg)] px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:px-4 sm:pb-3">
+              {composerElement}
+              <p className="mt-2 hidden text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block">
+                Ensemble connects to official harnesses in isolated ACP containers. Verify important actions.
+              </p>
+            </div>
+          </>
+        )}
+      </main>
+
+      <HarnessesModal
+        open={studioOpen}
+        harnesses={harnesses}
+        onClose={() => setStudioOpen(false)}
+        onHarnessesChanged={loadHarnesses}
+        onUseHarness={(h) => handleSelectHarness(h)}
+      />
+
+      <WorkspacePickerModal
+        open={workspaceModalOpen}
+        currentPath={cwd || defaultCwd}
+        onSelect={handleChangeCwd}
+        onClose={() => setWorkspaceModalOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingDeleteConv)}
+        title="Delete chat?"
+        description={
+          pendingDeleteConv
+            ? `This will delete "${pendingDeleteConv.title}" and close its ACP session container.`
+            : ''
+        }
+        confirmLabel="Delete"
+        destructive
+        onCancel={() => setPendingDeleteConv(null)}
+        onConfirm={async () => {
+          const target = pendingDeleteConv;
+          setPendingDeleteConv(null);
+          if (target) await handleDeleteConversation(target.id);
+        }}
+      />
+    </div>
+  );
+}
+
+export default App;

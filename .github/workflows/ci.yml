@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Typecheck, Build & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck (client & server)
+        run: npm run typecheck
+
+      - name: Production build (Vite & tsc)
+        run: npm run build
+
+      - name: Run unit & local ACP lifecycle tests
+        env:
+          ENSEMBLE_DISABLE_DOCKER: '1'
+        run: node --test tests/*.test.mjs
+
+  docker:
+    name: Docker Images & Container Smoke Test
+    runs-on: ubuntu-latest
+    needs: checks
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build lightweight per-session ACP image
+        run: docker build -t ensemble-acp-session:latest -f Dockerfile.acp-session .
+
+      - name: Build main Ensemble web container image
+        run: docker build -t ensemble-web:latest -f Dockerfile .
+
+      - name: Start container and verify HTTP & health endpoints
+        run: |
+          docker run -d --name ensemble-ci-test \
+            -p 3001:3001 \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -e ENSEMBLE_SESSION_IMAGE=ensemble-acp-session:latest \
+            ensemble-web:latest
+
+          trap 'docker logs ensemble-ci-test || true; docker rm -f ensemble-ci-test || true' EXIT
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://localhost:3001/api/health; then
+              echo ""
+              curl -fsSI http://localhost:3001/ | head -n 5
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Ensemble container failed to become healthy" >&2
+          exit 1

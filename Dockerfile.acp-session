@@ -1,0 +1,25 @@
+FROM node:24-bookworm-slim AS builder
+WORKDIR /build
+COPY package.json package-lock.json tsconfig.server.json ./
+COPY shared ./shared
+COPY server/stream-utils.ts server/demo-acp-agent.ts ./server/
+RUN npm ci --ignore-scripts \
+    && ./node_modules/.bin/tsc -p tsconfig.server.json --outDir /build/out
+
+FROM node:24-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/acp-sandbox
+RUN npm init -y >/dev/null 2>&1 \
+    && npm pkg set type=module \
+    && npm install --omit=dev --no-audit --no-fund @agentclientprotocol/sdk@^2.15.0
+
+COPY --from=builder /build/out/server/demo-acp-agent.js /opt/acp-sandbox/demo-acp-agent.js
+COPY --from=builder /build/out/server/stream-utils.js /opt/acp-sandbox/stream-utils.js
+
+ENV NODE_ENV=production
+ENTRYPOINT []
+CMD ["node", "/opt/acp-sandbox/demo-acp-agent.js"]

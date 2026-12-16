@@ -1,0 +1,32 @@
+services:
+  ensemble:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ensemble-web
+    restart: unless-stopped
+    security_opt:
+      - label=disable
+    ports:
+      - "3001:3001"
+    environment:
+      - NODE_ENV=production
+      - PORT=3001
+      - DOCKER_HOST=unix:///var/run/docker.sock
+      - ENSEMBLE_PROJECT_ROOT=/var/roothome/.t3/projects/ensemble
+      - ENSEMBLE_DATA_DIR=/app/data
+      - ENSEMBLE_HOST_HOME=/var/roothome
+      - ENSEMBLE_SESSION_IMAGE=ensemble-acp-session:latest
+      - PATH=/root/.local/bin:/root/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/app/data
+      - /var/roothome/.t3/projects:/var/roothome/.t3/projects
+      - /var/roothome/.claude:/root/.claude
+      - /var/roothome/.local/share/claude:/root/.local/share/claude:ro
+      - /var/roothome/.codex:/root/.codex
+      - /var/roothome/.codex:/var/roothome/.codex:ro
+      - /var/roothome/.opencode:/root/.opencode
+      - /var/roothome/.config/opencode:/root/.config/opencode
+      - /var/roothome/.gemini:/root/.gemini
+      - /var/roothome/.local/bin:/root/.local/bin:ro

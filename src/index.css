@@ -1,0 +1,136 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --font-sans: 'Inter', ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* ChatGPT Light Mode Tokens */
+  --cgpt-bg: #ffffff;
+  --cgpt-sidebar: #f9f9f9;
+  --cgpt-surface: #f4f4f4;
+  --cgpt-surface-hover: #ececec;
+  --cgpt-popover: #ffffff;
+  --cgpt-border: rgba(0, 0, 0, 0.08);
+  --cgpt-text: #0d0d0d;
+  --cgpt-text-secondary: #5d5d5d;
+  --cgpt-text-muted: #8f8f8f;
+  --cgpt-code-bg: #f9f9f9;
+  --cgpt-code-header: #efefef;
+}
+
+.dark {
+  /* ChatGPT Dark Mode Tokens */
+  --cgpt-bg: #212121;
+  --cgpt-sidebar: #171717;
+  --cgpt-surface: #2f2f2f;
+  --cgpt-surface-hover: #3a3a3a;
+  --cgpt-popover: #2f2f2f;
+  --cgpt-border: rgba(255, 255, 255, 0.09);
+  --cgpt-text: #ececec;
+  --cgpt-text-secondary: #b4b4b4;
+  --cgpt-text-muted: #8e8e8e;
+  --cgpt-code-bg: #0d0d0d;
+  --cgpt-code-header: #1e1e1e;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  font-family: var(--font-sans);
+  background: var(--cgpt-bg);
+  color: var(--cgpt-text);
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre {
+  font-family: var(--font-mono);
+}
+
+/* Subtle ChatGPT-style scrollbar */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(142, 142, 142, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(142, 142, 142, 0.48);
+}
+
+/* Apple-inspired subtle shimmer for active thinking indicator */
+@keyframes cgpt-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.thinking-shimmer {
+  background: linear-gradient(90deg, var(--cgpt-text-muted) 25%, var(--cgpt-text) 50%, var(--cgpt-text-muted) 75%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: cgpt-shimmer 2.2s linear infinite;
+}
+
+/* Highlight.js ChatGPT code block syntax tokens */
+.hljs {
+  color: #e4e4e7;
+  background: transparent;
+}
+:root:not(.dark) .hljs {
+  color: #1f2937;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #6b7280;
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst {
+  color: #df3079;
+}
+:root:not(.dark) .hljs-keyword {
+  color: #b91c1c;
+}
+.hljs-string,
+.hljs-title,
+.hljs-section,
+.hljs-attribute {
+  color: #00a67d;
+}
+:root:not(.dark) .hljs-string {
+  color: #047857;
+}
+.hljs-number,
+.hljs-literal,
+.hljs-variable {
+  color: #e9950c;
+}
+:root:not(.dark) .hljs-number {
+  color: #b45309;
+}
+.hljs-type,
+.hljs-built_in {
+  color: #2e95d3;
+}
+:root:not(.dark) .hljs-type {
+  color: #1d4ed8;
+}
