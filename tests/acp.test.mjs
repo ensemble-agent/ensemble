@@ -26,6 +26,7 @@ const {
   getUserConversation,
   getUserWorkspaceDir,
   pruneExpiredPortForwards,
+  saveMessage,
   updateSiteSettings,
   upsertModelEntry,
   upsertProvider,
@@ -971,5 +972,151 @@ test('system/harness ports are filtered, public URL resolves for exposed ports w
     deleteUserConversation(conv.id, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
     await new Promise((r) => titleSrv.close(r));
+  }
+});
+
+test('AcpManager restores prior conversation history when resuming an ended chat session', async () => {
+  const http = await import('node:http');
+  const prevPort = process.env.PORT;
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  const seenBodies = [];
+  const mockUpstream = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString(); });
+    req.on('end', () => {
+      try {
+        seenBodies.push(JSON.parse(body));
+      } catch {}
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Your secret code is 42.' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+  await new Promise((r) => mockUpstream.listen(0, '127.0.0.1', r));
+  const upAddr = mockUpstream.address();
+  const upPort = typeof upAddr === 'object' && upAddr ? upAddr.port : 0;
+
+  const { handleGatewayHttp } = await import('../dist/server/secret-gateway.js');
+  const gwSrv = http.createServer((req, res) => {
+    void handleGatewayHttp(req, res);
+  });
+  await new Promise((r) => gwSrv.listen(0, '127.0.0.1', r));
+  const gwAddr = gwSrv.address();
+  const gwPort = typeof gwAddr === 'object' && gwAddr ? gwAddr.port : 0;
+  process.env.PORT = String(gwPort);
+
+  const user = createUser({
+    username: `resumetest_${Date.now()}`,
+    email: `resumetest_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const ensembleProv = getProvider('ensemble-sandbox');
+  assert.ok(ensembleProv);
+  const acc = upsertProviderAccount({
+    id: `acc_resume_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'Resume API',
+    priority: 1,
+    apiFormat: 'openai-compatible',
+    baseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKey: 'sk-resume-key',
+    authState: 'not_required',
+  });
+  const model = upsertModelEntry({
+    id: `m_resume_${Date.now()}`,
+    rawModelId: 'resume-model',
+    providerId: 'ensemble-sandbox',
+    accountId: acc.id,
+    displayName: 'Resume Model',
+    iconKey: 'openai',
+    source: 'manual',
+    enabled: true,
+  });
+  const convId = `conv_resume_${Date.now()}`;
+  createConversation({
+    id: convId,
+    userId: user.id,
+    modelEntryId: model.id,
+    title: 'Resume Test',
+  });
+
+  // Simulate prior turns saved in SQLite before container/session stopped
+  const t0 = Date.now() - 10_000;
+  saveMessage({
+    id: `msg_u_prev_${t0}`,
+    conversationId: convId,
+    userId: user.id,
+    role: 'user',
+    content: 'Remember my secret code is 42.',
+    createdAt: t0,
+  });
+  saveMessage({
+    id: `msg_a_prev_${t0}`,
+    conversationId: convId,
+    userId: user.id,
+    role: 'assistant',
+    content: 'Got it, I will remember 42.',
+    createdAt: t0 + 1,
+  });
+
+  const manager = new AcpManager(() => {});
+  try {
+    const t1 = Date.now();
+    saveMessage({
+      id: `msg_u_cur_${t1}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'user',
+      content: 'What was my secret code?',
+      createdAt: t1,
+    });
+    const assistantMsg = {
+      id: `msg_a_cur_${t1}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      permissions: [],
+      trace: [],
+      blocks: [],
+      isStreaming: true,
+      createdAt: t1 + 1,
+    };
+
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider: ensembleProv,
+      modelEntry: model,
+      permissionPolicy: 'auto-all',
+      promptText: 'What was my secret code?',
+      assistantMessage: assistantMsg,
+    });
+
+    assert.equal(seenBodies.length, 1);
+    const sentMessages = seenBodies[0].messages;
+    assert.ok(sentMessages.some((m) => m.role === 'user' && m.content.includes('secret code is 42')));
+    assert.ok(sentMessages.some((m) => m.role === 'assistant' && m.content.includes('remember 42')));
+    assert.ok(sentMessages.some((m) => m.role === 'user' && m.content === 'What was my secret code?'));
+  } finally {
+    await manager.closeAll();
+    if (prevPort === undefined) delete process.env.PORT;
+    else process.env.PORT = prevPort;
+    if (prevDisableDocker === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    deleteModelEntry(model.id);
+    deleteProviderAccount(acc.id);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    await new Promise((r) => gwSrv.close(r));
+    await new Promise((r) => mockUpstream.close(r));
   }
 });

@@ -1025,8 +1025,19 @@ const app = agent({ name: 'Ensemble Harness' })
     session.cancelled = false;
 
     const metaEnsemble = (
-      (params as { _meta?: { ensemble?: { model?: string; systemPrompt?: string; temperature?: number; rawUserPrompt?: string } } })
-        ._meta?.ensemble
+      (
+        params as {
+          _meta?: {
+            ensemble?: {
+              model?: string;
+              systemPrompt?: string;
+              temperature?: number;
+              rawUserPrompt?: string;
+              history?: Array<{ role?: string; content?: string }>;
+            };
+          };
+        }
+      )._meta?.ensemble
     );
     const activeModel = metaEnsemble?.model || session.model;
     const rawUserText =
@@ -1035,6 +1046,14 @@ const app = agent({ name: 'Ensemble Harness' })
         .map((block) => (block.type === 'text' ? block.text : `[${block.type}]`))
         .join('\n')
         .trim();
+
+    if (session.history.length === 0 && Array.isArray(metaEnsemble?.history)) {
+      for (const item of metaEnsemble.history) {
+        if ((item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string' && item.content.trim()) {
+          session.history.push({ role: item.role, content: item.content });
+        }
+      }
+    }
 
     const gatewayUrl = process.env.ENSEMBLE_HARNESS_GATEWAY_URL;
     const apiFormat = (process.env.ENSEMBLE_HARNESS_API_FORMAT || 'openai-compatible') as ApiFormat;

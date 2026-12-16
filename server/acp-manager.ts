@@ -66,6 +66,7 @@ import {
   listAllPortForwards,
   listProviderAccounts,
   listStoppedContainersDueForRemoval,
+  listUserMessages,
   pruneExpiredPortForwards,
   saveMessage,
   updateConversation,
@@ -136,6 +137,7 @@ interface LiveAcpSession {
   child: ChildProcessWithoutNullStreams;
   connection: ClientConnection;
   acpSessionId: string;
+  historyNeedsReplay: boolean;
   state: SessionRuntimeState;
   activeTurn: ActiveTurn | null;
   pendingPermissions: Map<string, PendingPermission>;
@@ -939,6 +941,7 @@ export class AcpManager {
       child,
       connection: null as unknown as ClientConnection,
       acpSessionId: '',
+      historyNeedsReplay: false,
       state: connectingState,
       activeTurn: null,
       pendingPermissions: new Map(),
@@ -1189,10 +1192,51 @@ export class AcpManager {
         }
       }
 
-      const sessionRes = await connection.agent.request(AGENT_METHODS.session_new, {
-        cwd: containerCwd,
-        mcpServers: mcpServers as never,
-      });
+      const prevConv = getConversationInternal(params.conversationId);
+      const prevAcpSessionId = prevConv?.acpSessionId || null;
+      const canTryLoadSession = Boolean(
+        prevAcpSessionId &&
+          initRes.agentCapabilities?.loadSession &&
+          params.provider.id !== 'ensemble-sandbox'
+      );
+
+      let sessionRes: {
+        sessionId: string;
+        modes?: unknown;
+        configOptions?: SessionConfigOption[] | null;
+      } | null = null;
+
+      if (canTryLoadSession && prevAcpSessionId) {
+        try {
+          const loadRes = await connection.agent.request(AGENT_METHODS.session_load, {
+            sessionId: prevAcpSessionId,
+            cwd: containerCwd,
+            mcpServers: mcpServers as never,
+          });
+          sessionRes = {
+            sessionId: prevAcpSessionId,
+            modes: (loadRes as { modes?: unknown }).modes,
+            configOptions: (loadRes as { configOptions?: SessionConfigOption[] | null }).configOptions,
+          };
+          liveSession.historyNeedsReplay = false;
+        } catch {
+          // Fall back to creating a fresh ACP session and replaying SQLite conversation history
+          sessionRes = null;
+        }
+      }
+
+      if (!sessionRes) {
+        const createdSession = await connection.agent.request(AGENT_METHODS.session_new, {
+          cwd: containerCwd,
+          mcpServers: mcpServers as never,
+        });
+        sessionRes = {
+          sessionId: createdSession.sessionId,
+          modes: createdSession.modes,
+          configOptions: createdSession.configOptions,
+        };
+        liveSession.historyNeedsReplay = true;
+      }
 
       liveSession.acpSessionId = sessionRes.sessionId;
 
@@ -1659,10 +1703,41 @@ export class AcpManager {
         session.state = { ...session.state, status: 'streaming', notice: null, error: null };
         this.emitState(session);
 
+        const priorHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+        if (session.historyNeedsReplay) {
+          const pastMsgs = listUserMessages(params.conversationId, params.userId).filter(
+            (m) =>
+              m.id !== params.assistantMessage.id &&
+              !m.isStreaming &&
+              m.createdAt < params.assistantMessage.createdAt - 1 &&
+              m.content.trim().length > 0
+          );
+          let totalChars = 0;
+          const selectedReversed: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+          for (let i = pastMsgs.length - 1; i >= 0 && selectedReversed.length < 30; i -= 1) {
+            const m = pastMsgs[i];
+            const clipped = m.content.trim().slice(0, 6000);
+            if (totalChars + clipped.length > 28_000 && selectedReversed.length > 0) break;
+            totalChars += clipped.length;
+            selectedReversed.push({ role: m.role, content: clipped });
+          }
+          priorHistory.push(...selectedReversed.reverse());
+          session.historyNeedsReplay = false;
+        }
+
+        const isSandbox = params.provider.id === 'ensemble-sandbox';
+        let userTurnText = params.promptText;
+        if (!isSandbox && priorHistory.length > 0) {
+          const transcript = priorHistory
+            .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+            .join('\n\n');
+          userTurnText = `[Restored conversation history from earlier in this chat]\n${transcript}\n\n[Current user message]\n${params.promptText}`;
+        }
+
         const finalPrompt =
           params.modelEntry.systemPrompt?.trim()
-            ? `[System instructions]\n${params.modelEntry.systemPrompt.trim()}\n\n[User message]\n${params.promptText}`
-            : params.promptText;
+            ? `[System instructions]\n${params.modelEntry.systemPrompt.trim()}\n\n[User message]\n${userTurnText}`
+            : userTurnText;
 
         const res = await session.connection.agent.request(AGENT_METHODS.session_prompt, {
           sessionId: session.acpSessionId,
@@ -1673,6 +1748,7 @@ export class AcpManager {
               systemPrompt: params.modelEntry.systemPrompt ?? undefined,
               temperature: params.modelEntry.temperature ?? undefined,
               rawUserPrompt: params.promptText,
+              history: isSandbox && priorHistory.length > 0 ? priorHistory : undefined,
             },
           },
         } as never);
