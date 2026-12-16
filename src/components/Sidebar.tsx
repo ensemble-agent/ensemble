@@ -13,11 +13,13 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react';
-import type { Conversation, UserPublic } from '../../shared/types';
+import type { Conversation, ModelIconKey, UserModelOption, UserPublic } from '../../shared/types';
+import { ModelIcon } from './ModelIcon';
 
 interface SidebarProps {
   open: boolean;
   user: UserPublic;
+  models: UserModelOption[];
   conversations: Conversation[];
   activeConversationId: string;
   darkMode: boolean;
@@ -64,6 +66,7 @@ function groupConversations(items: Conversation[]) {
 export function Sidebar({
   open,
   user,
+  models,
   conversations,
   activeConversationId,
   darkMode,
@@ -117,19 +120,43 @@ export function Sidebar({
     return conversations.filter((c) => c.title.toLowerCase().includes(q));
   }, [conversations, query]);
 
+  const modelIconMap = useMemo(() => {
+    const map = new Map<string, ModelIconKey>();
+    for (const m of models) {
+      map.set(m.id, m.iconKey);
+    }
+    return map;
+  }, [models]);
+
   const groups = useMemo(() => groupConversations(filtered), [filtered]);
 
   const sidebarContent = (
     <div className="flex h-full w-full flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
       <div className="flex h-14 items-center justify-between px-3">
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close sidebar"
-          className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
-        >
-          <PanelLeftClose className="h-5 w-5" />
-        </button>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close sidebar"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+          >
+            <PanelLeftClose className="h-5 w-5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onNewChat();
+              if (isMobile) onClose();
+            }}
+            className="flex items-center gap-2 rounded-lg px-1.5 py-1 text-left transition hover:bg-[var(--cgpt-surface-hover)]"
+            title="Ensemble"
+          >
+            <ModelIcon iconKey="ensemble" className="h-5 w-5" />
+            <span className="text-[14px] font-semibold tracking-tight text-[var(--cgpt-text)]">
+              Ensemble
+            </span>
+          </button>
+        </div>
 
         <div className="flex items-center gap-0.5">
           <button
@@ -220,9 +247,13 @@ export function Sidebar({
                       <button
                         type="button"
                         onClick={() => onSelectConversation(conv.id)}
-                        className="min-w-0 flex-1 truncate py-0.5 text-left"
+                        className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
                       >
-                        {conv.title}
+                        <ModelIcon
+                          iconKey={modelIconMap.get(conv.modelEntryId) ?? 'ensemble'}
+                          className="h-4 w-4 shrink-0"
+                        />
+                        <span className="truncate">{conv.title}</span>
                       </button>
 
                       <div
@@ -304,7 +335,7 @@ export function Sidebar({
                     }}
                     className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
                   >
-                    <ShieldCheck className="h-4 w-4 text-emerald-500" />
+                    <ShieldCheck className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
                     <span>Admin Panel</span>
                   </button>
                 )}

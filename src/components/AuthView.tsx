@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { Loader2, ShieldCheck } from 'lucide-react';
 import type { UserPublic } from '../../shared/types';
 import { loginAccount, registerAccount } from '../lib/api';
+import { ModelIcon } from './ModelIcon';
 
 interface AuthViewProps {
   hasUsers: boolean;
@@ -47,7 +48,12 @@ export function AuthView({ hasUsers, allowRegistration, onAuthenticated }: AuthV
         className="w-full max-w-sm rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 p-6 shadow-2xl"
       >
         <div className="mb-6 flex flex-col items-center text-center">
-          <img src="/icon.svg" alt="Ensemble" className="mb-3 h-11 w-11 rounded-2xl shadow-sm" />
+          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] shadow-sm">
+            <ModelIcon iconKey="ensemble" className="h-7 w-7" />
+          </div>
+          <div className="mb-1 text-[11px] font-semibold uppercase tracking-[0.16em] text-[var(--cgpt-text-muted)]">
+            Ensemble
+          </div>
           <h1 className="text-xl font-semibold tracking-tight">
             {mode === 'register' ? 'Create your account' : 'Welcome back'}
           </h1>

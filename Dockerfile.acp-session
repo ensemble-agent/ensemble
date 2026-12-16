@@ -16,20 +16,28 @@ RUN npm ci --ignore-scripts \
 
 FROM node:24-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    apt \
     ca-certificates \
+    curl \
+    dpkg \
     git \
+    python3 \
+    python3-pip \
+    python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 acp \
     && useradd -u 10001 -g 10001 -d /var/lib/ensemble-acp -s /usr/sbin/nologin acp \
     && groupadd -g 10002 sandbox \
     && useradd -u 10002 -g 10002 -d /home/sandbox -s /bin/bash sandbox \
     && usermod -aG sandbox acp \
-    && mkdir -p /workspace /home/sandbox /var/lib/ensemble-acp \
-    && chown 10002:10002 /workspace /home/sandbox \
+    && mkdir -p /workspace /home/sandbox/.local/npm/bin /home/sandbox/.local/bin /home/sandbox/.local/apt/root /var/lib/ensemble-acp \
+    && chown -R 10002:10002 /workspace /home/sandbox \
     && chmod 0775 /workspace \
     && chmod 0770 /home/sandbox \
     && chown 10001:10001 /var/lib/ensemble-acp \
-    && chmod 0700 /var/lib/ensemble-acp
+    && chmod 0700 /var/lib/ensemble-acp \
+    && printf '[global]\nbreak-system-packages = true\nno-cache-dir = true\n' > /etc/pip.conf \
+    && printf 'prefix=/home/sandbox/.local/npm\ncache=/home/sandbox/.npm\n' > /etc/npmrc
 
 WORKDIR /opt/acp-sandbox
 RUN npm init -y >/dev/null 2>&1 \
@@ -43,15 +51,23 @@ COPY --from=builder /build/out/server/port-dial.js /opt/acp-sandbox/port-dial.js
 COPY --from=builder /build/acp-exec /usr/local/bin/acp-exec
 COPY --from=builder /build/libensemble_nodump.so /usr/local/lib/libensemble_nodump.so
 COPY --from=builder /build/shell-scrub /usr/local/bin/shell-scrub
+COPY docker/apt-sandbox /usr/local/bin/apt
 
 RUN cp /bin/dash /bin/dash.real \
     && cp /bin/bash /bin/bash.real \
     && rm -f /bin/sh /bin/bash \
     && cp /usr/local/bin/shell-scrub /bin/sh \
     && cp /usr/local/bin/shell-scrub /bin/bash \
-    && chmod 0755 /bin/sh /bin/bash /bin/dash.real /bin/bash.real /usr/local/bin/acp-exec /usr/local/lib/libensemble_nodump.so
+    && cp /usr/local/bin/apt /usr/local/bin/apt-get \
+    && chmod 0755 /bin/sh /bin/bash /bin/dash.real /bin/bash.real /usr/local/bin/acp-exec /usr/local/lib/libensemble_nodump.so /usr/local/bin/apt /usr/local/bin/apt-get
 
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    PYTHONUSERBASE=/home/sandbox/.local \
+    NPM_CONFIG_PREFIX=/home/sandbox/.local/npm \
+    PYTHONPATH=/home/sandbox/.local/apt/root/usr/lib/python3/dist-packages \
+    PATH="/home/sandbox/.local/npm/bin:/home/sandbox/.local/bin:/home/sandbox/.local/apt/root/usr/local/bin:/home/sandbox/.local/apt/root/usr/bin:/home/sandbox/.local/apt/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    LD_LIBRARY_PATH="/home/sandbox/.local/apt/root/usr/lib:/home/sandbox/.local/apt/root/usr/lib/x86_64-linux-gnu:/home/sandbox/.local/apt/root/usr/lib/aarch64-linux-gnu"
 USER 10002:10002
 ENTRYPOINT []
 CMD ["node", "/opt/acp-sandbox/container-init.js"]

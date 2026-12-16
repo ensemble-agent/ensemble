@@ -39,7 +39,11 @@ export interface SiteSettings {
   autoScanIntervalMinutes: number;
   portForwardingEnabled: boolean;
   maxPortForwardsPerUser: number;
+  portForwardRetentionHours: number;
+  publicBaseUrl: string;
   ensembleMcpEnabled: boolean;
+  titleGenerationEnabled: boolean;
+  titleGenerationModelId: string | null;
   rateLimitSwitchDelaySeconds: number;
   accountResetCheckMinutes: number;
 }
@@ -206,6 +210,7 @@ export interface PortForward {
   publicAccess: boolean;
   shareToken: string;
   status: 'active' | 'stopped';
+  expiresAt?: number | null;
   createdAt: number;
 }
 

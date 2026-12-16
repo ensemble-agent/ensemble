@@ -535,7 +535,7 @@ export function AdminPanel({
             {/* Header */}
             <div className="flex items-center justify-between border-b border-[var(--cgpt-border)] px-4 py-3.5 sm:px-6">
               <div className="flex items-center gap-2.5">
-                <ShieldCheck className="h-5 w-5 text-emerald-500" />
+                <ShieldCheck className="h-5 w-5 text-[var(--cgpt-text-secondary)]" />
                 <div>
                   <h2 className="text-[15px] font-semibold">Admin Panel</h2>
                   <p className="text-[11.5px] text-[var(--cgpt-text-muted)]">
@@ -1754,6 +1754,60 @@ export function AdminPanel({
                           Save
                         </button>
                       </div>
+                      <div className="flex items-center gap-2">
+                        <span>Port exposure limit (hours, 0 = unlimited):</span>
+                        <input
+                          type="number"
+                          min={0}
+                          step={0.5}
+                          value={settings.portForwardRetentionHours}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              portForwardRetentionHours: Number(e.target.value),
+                            })
+                          }
+                          className="w-20 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1 text-xs outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleSaveSettings({
+                              portForwardRetentionHours: settings.portForwardRetentionHours,
+                            })
+                          }
+                          className="rounded-full bg-[var(--cgpt-text)] px-3 py-1 text-xs font-semibold text-[var(--cgpt-bg)]"
+                        >
+                          Save
+                        </button>
+                      </div>
+                    </div>
+                    <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[var(--cgpt-border)]/70 pt-3 text-xs">
+                      <span className="text-[var(--cgpt-text-secondary)]">
+                        Public Site URL (optional, blank = auto-detect from browser requests):
+                      </span>
+                      <input
+                        value={settings.publicBaseUrl || ''}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            publicBaseUrl: e.target.value,
+                          })
+                        }
+                        placeholder="https://chat.example.com"
+                        className="min-w-[220px] flex-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1 font-mono text-xs outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleSaveSettings({
+                            publicBaseUrl: settings.publicBaseUrl,
+                          })
+                        }
+                        className="rounded-full bg-[var(--cgpt-text)] px-3 py-1 text-xs font-semibold text-[var(--cgpt-bg)]"
+                      >
+                        Save URL
+                      </button>
                     </div>
                   </div>
 
@@ -1774,6 +1828,7 @@ export function AdminPanel({
                               </div>
                               <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
                                 /p/{f.id}/ • {f.containerName || 'local'} • {f.publicAccess ? 'Public' : 'Private'}
+                                {f.expiresAt ? ` • expires ${new Date(f.expiresAt).toLocaleString()}` : ''}
                               </div>
                             </div>
                             <button
@@ -1843,6 +1898,53 @@ export function AdminPanel({
                         >
                           Save
                         </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-[var(--cgpt-border)] p-4">
+                    <h3 className="text-sm font-semibold">Chat Title Generation</h3>
+                    <p className="mt-0.5 text-xs text-[var(--cgpt-text-muted)]">
+                      Automatically generate descriptive titles after the first exchange using the chat&apos;s own model or a dedicated fast model.
+                    </p>
+                    <div className="mt-3 flex flex-wrap items-center gap-4 text-xs">
+                      <label className="inline-flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={settings.titleGenerationEnabled}
+                          onChange={(e) =>
+                            handleSaveSettings({ titleGenerationEnabled: e.target.checked })
+                          }
+                          className="h-4 w-4 rounded"
+                        />
+                        <span>Enable Automatic Title Generation</span>
+                      </label>
+                      <div className="flex min-w-[240px] flex-1 items-center gap-2">
+                        <span className="shrink-0 text-[var(--cgpt-text-secondary)]">Title Model:</span>
+                        <div className="w-64 max-w-full">
+                          <ThemedSelect
+                            value={settings.titleGenerationModelId || '__same__'}
+                            onChange={(val) =>
+                              handleSaveSettings({
+                                titleGenerationModelId: val === '__same__' ? null : val,
+                              })
+                            }
+                            options={[
+                              {
+                                value: '__same__',
+                                label: 'Same model as chat (Default)',
+                                description: 'Uses whichever model the user is chatting with',
+                              },
+                              ...models
+                                .filter((m) => m.enabled)
+                                .map((m) => ({
+                                  value: m.id,
+                                  label: m.displayName,
+                                  description: m.rawModelId,
+                                })),
+                            ]}
+                          />
+                        </div>
                       </div>
                     </div>
                   </div>

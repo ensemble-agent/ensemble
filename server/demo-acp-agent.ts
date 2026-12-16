@@ -1050,7 +1050,7 @@ const app = agent({ name: 'Ensemble Harness' })
       session.history.push({ role: 'user', content: rawUserText });
 
       const baseSystem = [
-        `You are Ensemble, an AI coding and research assistant running inside an isolated per-chat workspace at ${session.cwd}.`,
+        `You are Ensemble, an AI coding and research assistant running inside an isolated per-chat workspace at ${session.cwd}. When you expose a running port via the Ensemble MCP server, share the full \`url\` returned by \`expose_port\` with the user (for example: "The website is running on <url>"). You can install packages unprivileged via apt, pip, and npm.`,
         metaEnsemble?.systemPrompt?.trim() || '',
       ]
         .filter(Boolean)

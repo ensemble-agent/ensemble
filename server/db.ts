@@ -173,6 +173,7 @@ db.exec(`
     public_access INTEGER NOT NULL DEFAULT 0,
     share_token TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
+    expires_at INTEGER,
     created_at INTEGER NOT NULL
   );
 `);
@@ -249,6 +250,11 @@ ensureColumn('models', 'default_thinking_level', 'TEXT');
 ensureColumn('conversations', 'thinking_level', 'TEXT');
 ensureColumn('messages', 'blocks_json', 'TEXT');
 ensureColumn('site_settings', 'ensemble_mcp_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'port_forward_retention_hours', 'REAL NOT NULL DEFAULT 6');
+ensureColumn('site_settings', 'public_base_url', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('site_settings', 'title_generation_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'title_generation_model_id', 'TEXT');
+ensureColumn('port_forwards', 'expires_at', 'INTEGER');
 ensureColumn('provider_accounts', 'api_format', 'TEXT');
 ensureColumn('provider_accounts', 'base_url', 'TEXT');
 ensureColumn('models', 'account_id', 'TEXT');
@@ -604,7 +610,17 @@ export function getSiteSettings(): SiteSettings {
     autoScanIntervalMinutes: Number(row.auto_scan_interval_minutes),
     portForwardingEnabled: Boolean(row.port_forwarding_enabled),
     maxPortForwardsPerUser: Number(row.max_port_forwards_per_user),
+    portForwardRetentionHours:
+      row.port_forward_retention_hours === undefined || row.port_forward_retention_hours === null
+        ? 6
+        : Number(row.port_forward_retention_hours),
+    publicBaseUrl: row.public_base_url ? String(row.public_base_url) : '',
     ensembleMcpEnabled: row.ensemble_mcp_enabled === undefined ? true : Boolean(row.ensemble_mcp_enabled),
+    titleGenerationEnabled:
+      row.title_generation_enabled === undefined ? true : Boolean(row.title_generation_enabled),
+    titleGenerationModelId: row.title_generation_model_id
+      ? String(row.title_generation_model_id)
+      : null,
     rateLimitSwitchDelaySeconds: Number(row.rate_limit_switch_delay_seconds),
     accountResetCheckMinutes: Number(row.account_reset_check_minutes),
   };
@@ -613,6 +629,10 @@ export function getSiteSettings(): SiteSettings {
 export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
   const cur = getSiteSettings();
   const next: SiteSettings = { ...cur, ...patch };
+  const cleanRetention =
+    Number.isFinite(Number(next.portForwardRetentionHours)) && Number(next.portForwardRetentionHours) >= 0
+      ? Number(next.portForwardRetentionHours)
+      : 6;
   db.prepare(
     `UPDATE site_settings SET
       allow_registration = ?,
@@ -623,7 +643,11 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       auto_scan_interval_minutes = ?,
       port_forwarding_enabled = ?,
       max_port_forwards_per_user = ?,
+      port_forward_retention_hours = ?,
+      public_base_url = ?,
       ensemble_mcp_enabled = ?,
+      title_generation_enabled = ?,
+      title_generation_model_id = ?,
       rate_limit_switch_delay_seconds = ?,
       account_reset_check_minutes = ?
     WHERE id = 1`
@@ -636,7 +660,11 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.autoScanIntervalMinutes,
     next.portForwardingEnabled ? 1 : 0,
     next.maxPortForwardsPerUser,
+    cleanRetention,
+    (next.publicBaseUrl || '').trim().replace(/\/+$/, ''),
     next.ensembleMcpEnabled ? 1 : 0,
+    next.titleGenerationEnabled ? 1 : 0,
+    next.titleGenerationModelId ? next.titleGenerationModelId.trim() : null,
     next.rateLimitSwitchDelaySeconds,
     next.accountResetCheckMinutes
   );
@@ -1255,11 +1283,20 @@ function mapPortForward(r: Record<string, unknown>): PortForward {
     publicAccess: Boolean(r.public_access),
     shareToken: String(r.share_token),
     status: r.status as 'active' | 'stopped',
+    expiresAt: r.expires_at === null || r.expires_at === undefined ? null : Number(r.expires_at),
     createdAt: Number(r.created_at),
   };
 }
 
+export function pruneExpiredPortForwards(now = Date.now()): number {
+  const res = db
+    .prepare('DELETE FROM port_forwards WHERE expires_at IS NOT NULL AND expires_at <= ?')
+    .run(now);
+  return Number(res.changes);
+}
+
 export function listUserPortForwards(userId: string, conversationId?: string): PortForward[] {
+  pruneExpiredPortForwards();
   const rows = (
     conversationId
       ? db
@@ -1271,11 +1308,13 @@ export function listUserPortForwards(userId: string, conversationId?: string): P
 }
 
 export function listAllPortForwards(): PortForward[] {
+  pruneExpiredPortForwards();
   const rows = db.prepare('SELECT * FROM port_forwards ORDER BY created_at DESC').all() as Array<Record<string, unknown>>;
   return rows.map(mapPortForward);
 }
 
 export function getPortForwardById(id: string): PortForward | null {
+  pruneExpiredPortForwards();
   const row = db.prepare('SELECT * FROM port_forwards WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   return row ? mapPortForward(row) : null;
 }
@@ -1288,13 +1327,17 @@ export function createPortForward(input: {
   label?: string;
   publicAccess?: boolean;
 }): PortForward {
+  pruneExpiredPortForwards();
   const id = `pf_${randomBytes(4).toString('hex')}`;
   const shareToken = randomBytes(12).toString('hex');
   const now = Date.now();
+  const settings = getSiteSettings();
+  const hours = Number(settings.portForwardRetentionHours ?? 6);
+  const expiresAt = hours > 0 ? now + Math.round(hours * 3_600_000) : null;
   db.prepare(
     `INSERT INTO port_forwards (
-      id, user_id, conversation_id, container_name, container_port, label, public_access, share_token, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`
+      id, user_id, conversation_id, container_name, container_port, label, public_access, share_token, status, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`
   ).run(
     id,
     input.userId,
@@ -1304,6 +1347,7 @@ export function createPortForward(input: {
     input.label?.trim() || `Port ${input.containerPort}`,
     input.publicAccess ? 1 : 0,
     shareToken,
+    expiresAt,
     now
   );
   return getPortForwardById(id)!;

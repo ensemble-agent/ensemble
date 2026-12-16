@@ -66,6 +66,7 @@ import {
   listAllPortForwards,
   listProviderAccounts,
   listStoppedContainersDueForRemoval,
+  pruneExpiredPortForwards,
   saveMessage,
   updateConversation,
   updatePortForward,
@@ -453,6 +454,7 @@ export class AcpManager {
   }
 
   async reapExpiredContainers(): Promise<number> {
+    pruneExpiredPortForwards();
     if (!isDockerAvailable()) return 0;
     const due = listStoppedContainersDueForRemoval(Date.now());
     let removed = 0;
@@ -595,13 +597,13 @@ export class AcpManager {
       '256',
       '--read-only',
       '--tmpfs',
-      '/tmp:rw,nosuid,nodev,size=512m',
+      '/tmp:rw,exec,nosuid,nodev,size=512m',
       '--tmpfs',
       '/var/tmp:rw,nosuid,nodev,size=64m',
       '--tmpfs',
       '/run:rw,noexec,nosuid,nodev,size=16m',
       '--tmpfs',
-      `/home/sandbox:rw,nosuid,nodev,size=128m,uid=${SANDBOX_UID},gid=${SANDBOX_GID},mode=0770`,
+      `/home/sandbox:rw,exec,nosuid,nodev,size=512m,uid=${SANDBOX_UID},gid=${SANDBOX_GID},mode=0770`,
       '--ulimit',
       'core=0:0',
       '--ulimit',
@@ -1037,7 +1039,17 @@ export class AcpManager {
             '-e',
             'HOME=/home/sandbox',
             '-e',
-            'PATH=/usr/local/bin:/usr/bin:/bin',
+            'PATH=/home/sandbox/.local/npm/bin:/home/sandbox/.local/bin:/home/sandbox/.local/apt/root/usr/local/bin:/home/sandbox/.local/apt/root/usr/bin:/home/sandbox/.local/apt/root/bin:/usr/local/bin:/usr/bin:/bin',
+            '-e',
+            'LD_LIBRARY_PATH=/home/sandbox/.local/apt/root/usr/lib:/home/sandbox/.local/apt/root/usr/lib/x86_64-linux-gnu:/home/sandbox/.local/apt/root/usr/lib/aarch64-linux-gnu',
+            '-e',
+            'NPM_CONFIG_PREFIX=/home/sandbox/.local/npm',
+            '-e',
+            'PYTHONUSERBASE=/home/sandbox/.local',
+            '-e',
+            'PIP_BREAK_SYSTEM_PACKAGES=1',
+            '-e',
+            'PYTHONPATH=/home/sandbox/.local/apt/root/usr/lib/python3/dist-packages',
             '-e',
             'TERM=xterm-256color',
           ];

@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { existsSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -62,6 +62,8 @@ import { cancelApiTurn, runDirectApiTurn } from './api-runner.js';
 import { refreshExpiredRateLimits } from './account-rotator.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
 import { handleEnsembleMcpHttp } from './ensemble-mcp.js';
+import { recordExternalOrigin, setConversationOrigin } from './public-url.js';
+import { maybeGenerateConversationTitle } from './title-generator.js';
 import { closeAllSocketServers, handleGatewayExpress } from './secret-gateway.js';
 import { scanConversationListeningPorts } from './port-scanner.js';
 import {
@@ -88,6 +90,10 @@ const PORT = Number(process.env.PORT ?? 3001);
 const app = express();
 app.disable('x-powered-by');
 app.use(securityHeaders);
+app.use((req, _res, next) => {
+  recordExternalOrigin(req);
+  next();
+});
 app.use(
   cors({
     origin: true,
@@ -814,6 +820,22 @@ app.all('/api/mcp/ensemble', (req, res) => {
 app.all('/p/:forwardId', handleHttpPortProxy);
 app.all('/p/:forwardId/*splat', handleHttpPortProxy);
 
+app.get('/favicon.ico', (_req, res) => {
+  const candidates = [
+    resolve(__dirname, '../../public/icon.svg'),
+    resolve(__dirname, '../public/icon.svg'),
+    resolve(__dirname, '../icon.svg'),
+  ];
+  const iconPath = candidates.find((p) => existsSync(p));
+  if (!iconPath) {
+    res.status(404).end();
+    return;
+  }
+  res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(readFileSync(iconPath, 'utf8'));
+});
+
 // ---- Production Static Assets ----
 if (process.env.NODE_ENV === 'production') {
   const candidates = [
@@ -855,6 +877,7 @@ server.on('upgrade', (req, socket, head) => {
     return;
   }
   if (url.startsWith('/ws')) {
+    const origin = recordExternalOrigin(req);
     const user = authenticateCookieHeader(req.headers.cookie);
     if (!user) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -862,14 +885,14 @@ server.on('upgrade', (req, socket, head) => {
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, user);
+      wss.emit('connection', ws, user, origin);
     });
     return;
   }
   socket.destroy();
 });
 
-wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' }) => {
+wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' }, wsOrigin?: string | null) => {
   const clientState: WsClientState = {
     userId: user.id,
     role: user.role,
@@ -889,6 +912,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       const conv = getUserConversation(msg.conversationId, clientState.userId);
       if (!conv) return;
       clientState.conversations.add(conv.id);
+      if (wsOrigin) setConversationOrigin(conv.id, wsOrigin);
       const state = acpManager.getRuntimeState(conv.id);
       if (state) {
         ws.send(JSON.stringify({ type: 'session_state', state } satisfies WsServerMessage));
@@ -949,6 +973,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
         });
       }
       clientState.conversations.add(conv.id);
+      if (wsOrigin) setConversationOrigin(conv.id, wsOrigin);
 
       const modelEntry = getModelEntry(msg.modelEntryId);
       const provider = modelEntry ? getProvider(modelEntry.providerId) : null;
@@ -1016,6 +1041,20 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       saveMessage(assistantMsg);
       broadcast(conv.id, { type: 'message_created', message: assistantMsg });
 
+      const triggerTitleGeneration = () => {
+        if (!shouldUpdateTitle || assistantMsg.error || !assistantMsg.content.trim()) return;
+        void maybeGenerateConversationTitle({
+          conversationId: conv!.id,
+          userId: clientState.userId,
+          expectedProvisionalTitle: autoTitle,
+          chatProvider: provider,
+          chatModelEntry: modelEntry,
+          userText: msg.content,
+          assistantText: assistantMsg.content,
+          broadcast,
+        });
+      };
+
       if (provider.kind === 'acp') {
         acpManager
           .runPrompt({
@@ -1028,6 +1067,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
             promptText: msg.content,
             assistantMessage: assistantMsg,
           })
+          .then(triggerTitleGeneration)
           .catch((err) => {
             assistantMsg.error = err instanceof Error ? err.message : String(err);
             assistantMsg.isStreaming = false;
@@ -1048,7 +1088,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
           thinkingLevel,
           assistantMessage: assistantMsg,
           broadcast,
-        });
+        }).then(triggerTitleGeneration);
       }
     }
   });

@@ -11,6 +11,7 @@ process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 const { AcpManager, mapContainerPathToHost } = await import('../dist/server/acp-manager.js');
 const {
   createConversation,
+  createPortForward,
   createUser,
   db,
   deleteModelEntry,
@@ -18,9 +19,15 @@ const {
   deleteProviderAccount,
   deleteUserConversation,
   getModelEntry,
+  getPortForwardById,
   getProvider,
   getProviderAccount,
+  getSiteSettings,
+  getUserConversation,
   getUserWorkspaceDir,
+  pruneExpiredPortForwards,
+  updateSiteSettings,
+  upsertModelEntry,
   upsertProvider,
   upsertProviderAccount,
 } = await import('../dist/server/db.js');
@@ -44,7 +51,15 @@ const {
 } = await import('../dist/server/acp-registry.js');
 const { createMcpSessionToken, hashPassword, verifyMcpSessionToken } = await import('../dist/server/auth.js');
 const { handleEnsembleMcpHttp } = await import('../dist/server/ensemble-mcp.js');
-const { scanConversationListeningPorts } = await import('../dist/server/port-scanner.js');
+const {
+  isSystemOrHarnessPort,
+  scanConversationListeningPorts,
+} = await import('../dist/server/port-scanner.js');
+const { resolvePublicBaseUrl, setConversationOrigin } = await import('../dist/server/public-url.js');
+const {
+  maybeGenerateConversationTitle,
+  sanitizeGeneratedTitle,
+} = await import('../dist/server/title-generator.js');
 const {
   handleGatewayHttp,
   registerSessionGateway,
@@ -804,5 +819,157 @@ test('normalizeAuthMethods, server auth presets, and completeManualAccountAuth s
   } finally {
     deleteProviderAccount(customAcc.id);
     deleteProvider(customPid);
+  }
+});
+
+test('system/harness ports are filtered, public URL resolves for exposed ports with 6h TTL, and title generation works with default or admin-chosen model', async () => {
+  // 1. Port filtering
+  assert.equal(isSystemOrHarnessPort(18080, 'node', 'node /opt/acp-sandbox/container-init.js'), true);
+  assert.equal(isSystemOrHarnessPort(43210, 'node', 'node /opt/acp-tools/codex-acp/dist/index.js'), true);
+  assert.equal(isSystemOrHarnessPort(49100, 'agy', 'antigravity --acp'), true);
+  assert.equal(isSystemOrHarnessPort(22, 'sshd', '/usr/sbin/sshd -D'), true);
+  assert.equal(isSystemOrHarnessPort(4173, 'node', 'node /workspace/server.js'), false);
+  assert.equal(isSystemOrHarnessPort(8000, 'python3', 'python3 -m http.server 8000'), false);
+
+  // 2. Public URL resolution + 6h port forward expiration
+  const prevSettings = getSiteSettings();
+  const user = createUser({
+    username: `urltest_${Date.now()}`,
+    email: `urltest_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const conv = createConversation({
+    id: `conv_url_${Date.now()}`,
+    userId: user.id,
+    modelEntryId: 'model-ensemble-sandbox-pro',
+    title: 'New chat',
+  });
+  setConversationOrigin(conv.id, 'https://ensemble.example.test');
+  assert.equal(resolvePublicBaseUrl(conv.id), 'https://ensemble.example.test');
+
+  updateSiteSettings({ publicBaseUrl: 'https://custom.ensemble.dev/' });
+  assert.equal(resolvePublicBaseUrl(conv.id), 'https://custom.ensemble.dev');
+
+  const pf = createPortForward({
+    userId: user.id,
+    conversationId: conv.id,
+    containerName: '',
+    containerPort: 5173,
+    label: 'Vite',
+    publicAccess: true,
+  });
+  assert.ok(pf.expiresAt && pf.expiresAt > Date.now() + 5 * 3_600_000, 'Default ~6h TTL expected');
+  // Simulate expiration past deadline
+  db.prepare('UPDATE port_forwards SET expires_at = ? WHERE id = ?').run(Date.now() - 1000, pf.id);
+  assert.equal(pruneExpiredPortForwards(), 1);
+  assert.equal(getPortForwardById(pf.id), null);
+
+  // 3. Title generation (default chat model vs admin chosen model)
+  assert.equal(sanitizeGeneratedTitle('  "Build REST API!"  ', 'fallback'), 'Build REST API');
+  const http = await import('node:http');
+  let usedModel = '';
+  const titleSrv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString(); });
+    req.on('end', () => {
+      try {
+        usedModel = JSON.parse(body).model || '';
+      } catch {}
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'Interactive Weather Dashboard' } }] }));
+    });
+  });
+  await new Promise((r) => titleSrv.listen(0, '127.0.0.1', r));
+  const addr = titleSrv.address();
+  const titlePort = typeof addr === 'object' && addr ? addr.port : 0;
+
+  const ensembleProv = getProvider('ensemble-sandbox');
+  assert.ok(ensembleProv);
+  const titleAcc = upsertProviderAccount({
+    id: `acc_title_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'Title API',
+    priority: 9,
+    apiFormat: 'openai-compatible',
+    baseUrl: `http://127.0.0.1:${titlePort}/v1`,
+    apiKey: 'sk-title',
+    authState: 'not_required',
+  });
+  const chatModel = upsertModelEntry({
+    id: `m_chat_${Date.now()}`,
+    rawModelId: 'chat-main-model',
+    providerId: 'ensemble-sandbox',
+    accountId: titleAcc.id,
+    displayName: 'Chat Main',
+    iconKey: 'openai',
+    source: 'manual',
+    enabled: true,
+  });
+  const adminTitleModel = upsertModelEntry({
+    id: `m_title_${Date.now()}`,
+    rawModelId: 'fast-title-model',
+    providerId: 'ensemble-sandbox',
+    accountId: titleAcc.id,
+    displayName: 'Fast Title Model',
+    iconKey: 'gemini',
+    source: 'manual',
+    enabled: true,
+  });
+
+  const emitted = [];
+  const captureBroadcast = (_cid, msg) => emitted.push(msg);
+
+  try {
+    updateSiteSettings({ titleGenerationEnabled: true, titleGenerationModelId: null });
+    const title1 = await maybeGenerateConversationTitle({
+      conversationId: conv.id,
+      userId: user.id,
+      expectedProvisionalTitle: 'New chat',
+      chatProvider: ensembleProv,
+      chatModelEntry: chatModel,
+      userText: 'Build me a live weather dashboard in React',
+      assistantText: 'Sure! Here is a React weather dashboard component...',
+      broadcast: captureBroadcast,
+    });
+    assert.equal(usedModel, 'chat-main-model');
+    assert.equal(title1, 'Interactive Weather Dashboard');
+    assert.equal(getUserConversation(conv.id, user.id)?.title, 'Interactive Weather Dashboard');
+    assert.ok(emitted.some((m) => m.type === 'conversation_updated'));
+
+    // Now test Admin-chosen single model for title generation on a fresh conversation
+    const conv2 = createConversation({
+      id: `conv_url2_${Date.now()}`,
+      userId: user.id,
+      modelEntryId: chatModel.id,
+      title: 'New chat',
+    });
+    updateSiteSettings({ titleGenerationEnabled: true, titleGenerationModelId: adminTitleModel.id });
+    const title2 = await maybeGenerateConversationTitle({
+      conversationId: conv2.id,
+      userId: user.id,
+      expectedProvisionalTitle: 'New chat',
+      chatProvider: ensembleProv,
+      chatModelEntry: chatModel,
+      userText: 'Build me a weather app',
+      assistantText: 'Created the weather app...',
+      broadcast: captureBroadcast,
+    });
+    assert.equal(usedModel, 'fast-title-model');
+    assert.equal(title2, 'Interactive Weather Dashboard');
+    deleteUserConversation(conv2.id, user.id);
+  } finally {
+    updateSiteSettings({
+      publicBaseUrl: prevSettings.publicBaseUrl,
+      portForwardRetentionHours: prevSettings.portForwardRetentionHours,
+      titleGenerationEnabled: prevSettings.titleGenerationEnabled,
+      titleGenerationModelId: prevSettings.titleGenerationModelId,
+    });
+    deleteModelEntry(chatModel.id);
+    deleteModelEntry(adminTitleModel.id);
+    deleteProviderAccount(titleAcc.id);
+    deleteUserConversation(conv.id, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    await new Promise((r) => titleSrv.close(r));
   }
 });

@@ -302,6 +302,12 @@ export function PortForwardPopover({
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--cgpt-text-muted)]">
                             /p/{f.id}/
+                            {f.expiresAt
+                              ? ` • exp ${new Date(f.expiresAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}`
+                              : ''}
                           </div>
                         </div>
 

@@ -2,10 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowUp,
+  Check,
+  Copy,
+  ExternalLink,
   FileSearch,
   Globe,
   ListChecks,
   Moon,
+  Network,
   PanelLeft,
   Power,
   Settings,
@@ -51,6 +55,7 @@ import { AuthView } from './components/AuthView';
 import { ContainerProgress } from './components/ContainerProgress';
 import { PortForwardPopover } from './components/PortForwardPopover';
 import { AdminPanel } from './components/AdminPanel';
+import { ModelIcon } from './components/ModelIcon';
 import { copyToClipboard } from './lib/clipboard';
 
 const STARTER_CHIPS = [
@@ -105,6 +110,9 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
+  const [portNotification, setPortNotification] = useState<PortForward | null>(null);
+  const [copiedToastId, setCopiedToastId] = useState<string | null>(null);
+  const knownForwardIdsRef = useRef<Set<string>>(new Set());
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeIdRef = useRef<string>('');
@@ -143,20 +151,42 @@ export function App() {
     setAuthChecked(true);
   }, []);
 
+  const syncForwardsWithNotification = useCallback((nextForwards: PortForward[], notifyNew: boolean) => {
+    if (notifyNew) {
+      const newlyAdded = nextForwards.find(
+        (f) => f.status === 'active' && !knownForwardIdsRef.current.has(f.id)
+      );
+      if (newlyAdded) {
+        setPortNotification(newlyAdded);
+      }
+    }
+    knownForwardIdsRef.current = new Set(nextForwards.map((f) => f.id));
+    setForwards(nextForwards);
+  }, []);
+
+  useEffect(() => {
+    if (!portNotification) return;
+    const timer = window.setTimeout(() => {
+      setPortNotification((cur) => (cur?.id === portNotification.id ? null : cur));
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [portNotification]);
+
   const openConversation = useCallback(
     async (convId: string) => {
       setActiveId(convId);
       setContainerProgress(null);
+      setPortNotification(null);
       sendWs({ type: 'subscribe', conversationId: convId });
       const detail = await fetchConversationDetail(convId);
       setMessages(detail.messages);
-      setForwards(detail.forwards);
+      syncForwardsWithNotification(detail.forwards, false);
       setRuntimeState(detail.runtimeState);
       setSelectedModelId(detail.conversation.modelEntryId);
       setPermissionPolicy(detail.conversation.permissionPolicy);
       setThinkingLevel(detail.conversation.thinkingLevel ?? null);
     },
-    [sendWs]
+    [sendWs, syncForwardsWithNotification]
   );
 
   useEffect(() => {
@@ -239,7 +269,7 @@ export function App() {
 
         if (msg.type === 'forwards_updated') {
           if (msg.conversationId === activeIdRef.current) {
-            setForwards(msg.forwards);
+            syncForwardsWithNotification(msg.forwards, true);
           }
           return;
         }
@@ -402,6 +432,11 @@ export function App() {
     [conversations, activeId]
   );
 
+  useEffect(() => {
+    const t = activeConversation?.title?.trim();
+    document.title = t && t !== 'New chat' ? `${t} — Ensemble` : 'Ensemble';
+  }, [activeConversation?.title]);
+
   const isStreaming = useMemo(
     () => messages.some((m) => m.isStreaming) || runtimeState?.status === 'streaming',
     [messages, runtimeState?.status]
@@ -450,7 +485,11 @@ export function App() {
         : model.defaultThinkingLevel ?? supported[0] ?? null;
     setThinkingLevel(nextThinking);
     if (activeId) {
-      await patchConversation(activeId, { modelEntryId: model.id, thinkingLevel: nextThinking });
+      const updated = await patchConversation(activeId, {
+        modelEntryId: model.id,
+        thinkingLevel: nextThinking,
+      });
+      setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
     }
   };
 
@@ -511,8 +550,9 @@ export function App() {
 
   if (!authChecked) {
     return (
-      <div className="flex h-dvh w-full items-center justify-center bg-[var(--cgpt-bg)] text-sm text-[var(--cgpt-text-muted)]">
-        Loading Ensemble...
+      <div className="flex h-dvh w-full flex-col items-center justify-center gap-3 bg-[var(--cgpt-bg)] text-sm text-[var(--cgpt-text-muted)]">
+        <ModelIcon iconKey="ensemble" className="h-8 w-8 animate-pulse" />
+        <span>Loading Ensemble...</span>
       </div>
     );
   }
@@ -684,6 +724,7 @@ export function App() {
       <Sidebar
         open={sidebarOpen}
         user={user}
+        models={models}
         conversations={conversations}
         activeConversationId={activeId}
         darkMode={darkMode}
@@ -772,7 +813,7 @@ export function App() {
                 conversationId={activeId}
                 enabled={portForwardingEnabled}
                 forwards={forwards}
-                onForwardsChange={setForwards}
+                onForwardsChange={(next) => syncForwardsWithNotification(next, true)}
               />
             )}
 
@@ -1028,6 +1069,77 @@ export function App() {
           }
         }}
       />
+
+      {/* Floating Port Exposed Notification Popup */}
+      <AnimatePresence>
+        {portNotification && (() => {
+          const url = `${window.location.origin}/p/${portNotification.id}/${
+            portNotification.publicAccess ? '' : `?token=${portNotification.shareToken}`
+          }`;
+          return (
+            <motion.div
+              key={portNotification.id}
+              initial={{ opacity: 0, y: 16, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 12, scale: 0.96 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              className="fixed bottom-4 right-4 z-50 w-[min(92vw,360px)] rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-3.5 text-xs shadow-2xl shadow-black/30"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]">
+                    <Network className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[var(--cgpt-text)]">
+                      Port {portNotification.containerPort} Exposed
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
+                      {url}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPortNotification(null)}
+                  aria-label="Dismiss port notification"
+                  className="rounded-lg p-1 text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="mt-2.5 flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyToClipboard(url);
+                    if (!ok) return;
+                    setCopiedToastId(portNotification.id);
+                    setTimeout(() => setCopiedToastId(null), 1500);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--cgpt-surface)]"
+                >
+                  {copiedToastId === portNotification.id ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  {copiedToastId === portNotification.id ? 'Copied' : 'Copy URL'}
+                </button>
+                <a
+                  href={url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--cgpt-text)] px-3 py-1 text-[11px] font-semibold text-[var(--cgpt-bg)] hover:opacity-90"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  Open
+                </a>
+              </div>
+            </motion.div>
+          );
+        })()}
+      </AnimatePresence>
     </div>
   );
 }

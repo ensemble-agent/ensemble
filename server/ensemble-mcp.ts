@@ -13,6 +13,15 @@ import {
   listUserPortForwards,
 } from './db.js';
 import { scanConversationListeningPorts } from './port-scanner.js';
+import { resolvePublicBaseUrl } from './public-url.js';
+
+function buildForwardPublicUrl(baseUrl: string, f: { id: string; publicAccess: boolean; shareToken: string }): {
+  proxyPath: string;
+  url: string;
+} {
+  const proxyPath = f.publicAccess ? `/p/${f.id}/` : `/p/${f.id}/?token=${f.shareToken}`;
+  return { proxyPath, url: `${baseUrl}${proxyPath}` };
+}
 
 type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
 
@@ -33,7 +42,7 @@ const MCP_TOOLS = [
   {
     name: 'expose_port',
     description:
-      'Expose a running web server or API port inside your chat container through the Ensemble web domain (/p/<id>/). Note: the server inside the container should bind to 0.0.0.0 so Ensemble can proxy traffic to it.',
+      'Expose a running web server or API port inside your chat container through Ensemble and return the full public URL (including host) to share with the user (e.g. "The website is running on <url>"). Note: the server inside the container should bind to 0.0.0.0 so Ensemble can proxy traffic to it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -246,10 +255,14 @@ export async function handleEnsembleMcpHttp(
       }
 
       if (toolName === 'list_port_forwards') {
-        const forwards = listUserPortForwards(scoped.userId, conv.id);
+        const baseUrl = resolvePublicBaseUrl(conv.id);
+        const forwards = listUserPortForwards(scoped.userId, conv.id).map((f) => ({
+          ...f,
+          ...buildForwardPublicUrl(baseUrl, f),
+        }));
         res.json(
           jsonRpcResult(id, {
-            content: [{ type: 'text', text: JSON.stringify({ forwards }, null, 2) }],
+            content: [{ type: 'text', text: JSON.stringify({ baseUrl, forwards }, null, 2) }],
           })
         );
         return;
@@ -263,15 +276,28 @@ export async function handleEnsembleMcpHttp(
         if (!Number.isInteger(port) || port < 1 || port > 65535) {
           throw new Error('port must be an integer between 1 and 65535.');
         }
+        const baseUrl = resolvePublicBaseUrl(conv.id);
         const existingForwards = listUserPortForwards(scoped.userId, conv.id);
         const already = existingForwards.find((f) => f.containerPort === port && f.status === 'active');
         if (already) {
-          const urlPath = already.publicAccess
-            ? `/p/${already.id}/`
-            : `/p/${already.id}/?token=${already.shareToken}`;
+          const { proxyPath, url } = buildForwardPublicUrl(baseUrl, already);
           res.json(
             jsonRpcResult(id, {
-              content: [{ type: 'text', text: JSON.stringify({ forward: already, proxyPath: urlPath }, null, 2) }],
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      forward: already,
+                      url,
+                      proxyPath,
+                      message: `The website is running on ${url}`,
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
             })
           );
           return;
@@ -299,13 +325,25 @@ export async function handleEnsembleMcpHttp(
           conversationId: conv.id,
           forwards: listUserPortForwards(scoped.userId, conv.id),
         });
-        const proxyPath = created.publicAccess
-          ? `/p/${created.id}/`
-          : `/p/${created.id}/?token=${created.shareToken}`;
+        const { proxyPath, url } = buildForwardPublicUrl(baseUrl, created);
 
         res.json(
           jsonRpcResult(id, {
-            content: [{ type: 'text', text: JSON.stringify({ forward: created, proxyPath }, null, 2) }],
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    forward: created,
+                    url,
+                    proxyPath,
+                    message: `The website is running on ${url}`,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
           })
         );
         return;

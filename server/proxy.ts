@@ -150,6 +150,9 @@ function authorizeForward(forward: PortForward, req: http.IncomingMessage): bool
   if (!settings.portForwardingEnabled || forward.status !== 'active') {
     return false;
   }
+  if (forward.expiresAt && forward.expiresAt <= Date.now()) {
+    return false;
+  }
 
   const user = authenticateCookieHeader(req.headers.cookie);
   if (user && (user.id === forward.userId || user.role === 'admin')) {

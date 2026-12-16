@@ -63,23 +63,83 @@ function parseProcNetFile(content: string, isV6: boolean): RawSocketEntry[] {
   return entries;
 }
 
-function resolveLocalProcessByInode(): Map<string, string> {
-  const map = new Map<string, string>();
+interface ProcInfo {
+  comm: string;
+  cmdline: string;
+}
+
+const SYSTEM_DAEMON_COMMS = new Set([
+  'sshd',
+  'systemd',
+  'systemd-resolve',
+  'systemd-timesyn',
+  'dbus-daemon',
+  'dockerd',
+  'containerd',
+  'containerd-shim',
+  'rpcbind',
+  'avahi-daemon',
+  'cupsd',
+  'cron',
+  'dhclient',
+  'dnsmasq',
+  'ntpd',
+  'chronyd',
+  'container-init',
+  'acp-exec',
+]);
+
+const HARNESS_BINARY_RE =
+  /(?:^|[\s/])(antigravity|agy|claude-acp|claude-code|codex-acp|codex|opencode|gemini|qwen-code|goose|mistral-vibe|auggie|kiro-cli|cursor-agent)(?:[\s/]|$)/i;
+
+/** Returns true when a listening port belongs to internal container plumbing, OS daemons, or ACP harnesses itself. */
+export function isSystemOrHarnessPort(port: number, comm: string, cmdline: string): boolean {
+  if (port === 18080) return true;
+  const lcComm = (comm || '').trim().toLowerCase();
+  const lcCmd = (cmdline || '').trim().toLowerCase();
+  if (SYSTEM_DAEMON_COMMS.has(lcComm)) return true;
+  if (
+    lcCmd.includes('/opt/acp-sandbox/') ||
+    lcCmd.includes('/opt/acp-tools/') ||
+    lcCmd.includes('/opt/ensemble-mcp/') ||
+    lcCmd.includes('container-init.js') ||
+    lcCmd.includes('demo-acp-agent') ||
+    lcCmd.includes('bridge.mjs') ||
+    lcCmd.includes('acp-exec')
+  ) {
+    return true;
+  }
+  // Filter ACP harness runtime listeners (e.g. OAuth loopback callbacks / internal agent RPCs)
+  // while keeping user-launched dev servers in /workspace.
+  if (!lcCmd.includes('/workspace/') && (HARNESS_BINARY_RE.test(lcCmd) || /\s--acp(?:\s|$)/.test(lcCmd))) {
+    return true;
+  }
+  return false;
+}
+
+function resolveLocalProcessByInode(): Map<string, ProcInfo> {
+  const map = new Map<string, ProcInfo>();
   try {
     for (const pid of readdirSync('/proc')) {
       if (!/^\d+$/.test(pid)) continue;
       let comm = 'server';
+      let cmdline = '';
       try {
         comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim() || 'server';
       } catch {
         continue;
       }
       try {
+        cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0+/g, ' ').trim();
+      } catch {
+        cmdline = '';
+      }
+      try {
         for (const fd of readdirSync(`/proc/${pid}/fd`)) {
           try {
             const target = readlinkSync(`/proc/${pid}/fd/${fd}`);
             const m = target.match(/^socket:\[(\d+)\]$/);
-            if (m) map.set(m[1], comm);
+            if (m) map.set(m[1], { comm, cmdline });
           } catch {
             // ignore inaccessible fd
           }
@@ -126,6 +186,25 @@ function execDockerScan(containerName: string): Promise<Array<Omit<DetectedConta
   const inlineNode = `
 const fs = require('node:fs');
 const http = require('node:http');
+const SYS_COMMS = new Set(${JSON.stringify(Array.from(SYSTEM_DAEMON_COMMS))});
+const HARNESS_RE = ${HARNESS_BINARY_RE.toString()};
+function isFiltered(port, comm, cmd) {
+  if (port === 18080) return true;
+  const lcComm = (comm || '').trim().toLowerCase();
+  const lcCmd = (cmd || '').trim().toLowerCase();
+  if (SYS_COMMS.has(lcComm)) return true;
+  if (
+    lcCmd.includes('/opt/acp-sandbox/') ||
+    lcCmd.includes('/opt/acp-tools/') ||
+    lcCmd.includes('/opt/ensemble-mcp/') ||
+    lcCmd.includes('container-init.js') ||
+    lcCmd.includes('demo-acp-agent') ||
+    lcCmd.includes('bridge.mjs') ||
+    lcCmd.includes('acp-exec')
+  ) return true;
+  if (!lcCmd.includes('/workspace/') && (HARNESS_RE.test(lcCmd) || /\\s--acp(?:\\s|$)/.test(lcCmd))) return true;
+  return false;
+}
 function parseIp(hex, v6) {
   if (!v6) {
     const n = parseInt(hex, 16);
@@ -142,13 +221,15 @@ try {
   for (const pid of fs.readdirSync('/proc')) {
     if (!/^\\d+$/.test(pid)) continue;
     let comm = 'server';
-    try { comm = fs.readFileSync('/proc/' + pid + '/comm', 'utf8').trim() || 'server'; } catch {}
+    let cmd = '';
+    try { comm = fs.readFileSync('/proc/' + pid + '/comm', 'utf8').trim() || 'server'; } catch { continue; }
+    try { cmd = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').replace(/\\0+/g, ' ').trim(); } catch {}
     try {
       for (const fd of fs.readdirSync('/proc/' + pid + '/fd')) {
         try {
           const l = fs.readlinkSync('/proc/' + pid + '/fd/' + fd);
           const m = l.match(/^socket:\\[(\\d+)\\]$/);
-          if (m) inodes.set(m[1], comm);
+          if (m) inodes.set(m[1], { comm, cmd });
         } catch {}
       }
     } catch {}
@@ -165,13 +246,16 @@ for (const [p, v6] of [['/proc/net/tcp', false], ['/proc/net/tcp6', true]]) {
       if (idx <= 0) continue;
       const port = parseInt(cols[1].slice(idx + 1), 16);
       if (!port) continue;
+      const info = inodes.get(cols[9]);
+      const procName = info ? info.comm : 'server';
+      const procCmd = info ? info.cmd : '';
+      if (isFiltered(port, procName, procCmd)) continue;
       const { ip, lo } = parseIp(cols[1].slice(0, idx), v6);
       const prev = found.get(port);
-      const procName = inodes.get(cols[9]) || (prev ? prev.processName : 'server');
       found.set(port, {
         port,
         address: prev && !prev.loopbackOnly ? prev.address : ip,
-        processName: procName,
+        processName: info ? info.comm : (prev ? prev.processName : 'server'),
         loopbackOnly: prev ? (prev.loopbackOnly && lo) : lo,
       });
     }
@@ -254,13 +338,17 @@ export async function scanConversationListeningPorts(
       const entries = parseProcNetFile(readFileSync(path, 'utf8'), isV6);
       for (const e of entries) {
         if (e.port === serverPort) continue;
+        const info = procMap.get(e.inode);
+        const procName = info?.comm || 'server';
+        const procCmd = info?.cmdline || '';
+        if (isSystemOrHarnessPort(e.port, procName, procCmd)) continue;
         const prev = found.get(e.port);
         found.set(e.port, {
           ...e,
           address: prev && !prev.loopbackOnly ? prev.address : e.address,
           loopbackOnly: prev ? prev.loopbackOnly && e.loopbackOnly : e.loopbackOnly,
           inode: e.inode || prev?.inode || '',
-          processName: procMap.get(e.inode) || prev?.processName || 'server',
+          processName: info?.comm || prev?.processName || 'server',
         });
       }
     }
