@@ -752,7 +752,7 @@ export function App() {
 
       <main
         onTouchStart={(e) => {
-          if (window.innerWidth >= 768 || e.touches.length !== 1) return;
+          if (e.touches.length !== 1) return;
           const t = e.touches[0];
           const target = e.target as HTMLElement | null;
           const ignored = Boolean(target?.closest('pre, table, input, textarea, [data-no-swipe]'));
@@ -761,14 +761,14 @@ export function App() {
         onTouchEnd={(e) => {
           const start = swipeStartRef.current;
           swipeStartRef.current = null;
-          if (!start || start.ignored || window.innerWidth >= 768 || e.changedTouches.length !== 1) return;
+          if (!start || start.ignored || e.changedTouches.length !== 1) return;
           const t = e.changedTouches[0];
           const dx = t.clientX - start.x;
           const dy = t.clientY - start.y;
-          if (Math.abs(dx) < Math.abs(dy) * 1.35) return;
-          if (!sidebarOpen && dx > 48 && (start.x <= 72 || dx > 88)) {
+          if (Math.abs(dx) < Math.abs(dy) * 1.25) return;
+          if (!sidebarOpen && dx > 48 && (start.x <= 80 || dx > 84)) {
             setSidebarOpen(true);
-          } else if (sidebarOpen && dx < -56) {
+          } else if (sidebarOpen && dx < -48) {
             setSidebarOpen(false);
           }
         }}
@@ -777,26 +777,37 @@ export function App() {
         {/* Minimal ChatGPT Top Bar */}
         <header className="relative z-20 flex min-h-14 shrink-0 items-center justify-between gap-1 px-2 pt-[env(safe-area-inset-top)] sm:px-3">
           <div className="flex min-w-0 items-center gap-0.5 sm:gap-1">
-            {!sidebarOpen && (
-              <div className="flex shrink-0 items-center gap-0.5">
-                <button
-                  type="button"
-                  onClick={() => setSidebarOpen(true)}
-                  aria-label="Open sidebar"
-                  className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
+            <AnimatePresence initial={false}>
+              {!sidebarOpen && (
+                <motion.div
+                  key="header-sidebar-controls"
+                  initial={{ width: 0, opacity: 0 }}
+                  animate={{ width: 'auto', opacity: 1 }}
+                  exit={{ width: 0, opacity: 0 }}
+                  transition={{ type: 'spring', stiffness: 400, damping: 38 }}
+                  className="flex shrink-0 items-center overflow-hidden"
                 >
-                  <PanelLeft className="h-5 w-5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleNewChat}
-                  aria-label="New chat"
-                  className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
-                >
-                  <SquarePen className="h-[18px] w-[18px]" />
-                </button>
-              </div>
-            )}
+                  <div className="flex shrink-0 items-center gap-0.5 pr-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setSidebarOpen(true)}
+                      aria-label="Open sidebar"
+                      className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
+                    >
+                      <PanelLeft className="h-5 w-5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleNewChat}
+                      aria-label="New chat"
+                      className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
+                    >
+                      <SquarePen className="h-[18px] w-[18px]" />
+                    </button>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             <ModelPicker
               models={models}

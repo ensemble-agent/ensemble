@@ -84,9 +84,39 @@ export function Sidebar({
   const [query, setQuery] = useState('');
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
+  const touchSwipeRef = useRef<{ x: number; y: number } | null>(null);
+  const wheelSwipeTriggeredRef = useRef(0);
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
+
+  const handleSwipeTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('input, textarea')) return;
+    touchSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  };
+
+  const handleSwipeTouchEnd = (e: React.TouchEvent) => {
+    const start = touchSwipeRef.current;
+    touchSwipeRef.current = null;
+    if (!start || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - start.x;
+    const dy = e.changedTouches[0].clientY - start.y;
+    if (dx < -44 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+      onClose();
+    }
+  };
+
+  const handleSidebarWheel = (e: React.WheelEvent) => {
+    if (e.deltaX > 36 && Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.8) {
+      const now = Date.now();
+      if (now - wheelSwipeTriggeredRef.current > 450) {
+        wheelSwipeTriggeredRef.current = now;
+        onClose();
+      }
+    }
+  };
 
   useEffect(() => {
     if (!accountMenuOpen) return;
@@ -413,6 +443,8 @@ export function Sidebar({
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={onClose}
+              onTouchStart={handleSwipeTouchStart}
+              onTouchEnd={handleSwipeTouchEnd}
               className="fixed inset-0 z-40 bg-black/55 backdrop-blur-[2px]"
             />
             <motion.aside
@@ -424,10 +456,13 @@ export function Sidebar({
               dragConstraints={{ left: -300, right: 0 }}
               dragElastic={{ left: 0.08, right: 0 }}
               onDragEnd={(_e, info) => {
-                if (info.offset.x < -70 || info.velocity.x < -280) {
+                if (info.offset.x < -55 || info.velocity.x < -220) {
                   onClose();
                 }
               }}
+              onTouchStart={handleSwipeTouchStart}
+              onTouchEnd={handleSwipeTouchEnd}
+              onWheel={handleSidebarWheel}
               transition={{ type: 'spring', stiffness: 400, damping: 38 }}
               className="touch-pan-y fixed inset-y-0 left-0 z-50 flex w-[280px] max-w-[82vw] flex-col bg-[var(--cgpt-sidebar)] shadow-2xl dark:border-r dark:border-white/[0.06]"
             >
@@ -447,6 +482,9 @@ export function Sidebar({
           animate={{ width: 260, opacity: 1 }}
           exit={{ width: 0, opacity: 0 }}
           transition={{ type: 'spring', stiffness: 400, damping: 38 }}
+          onTouchStart={handleSwipeTouchStart}
+          onTouchEnd={handleSwipeTouchEnd}
+          onWheel={handleSidebarWheel}
           className="relative z-40 flex h-full shrink-0 flex-col overflow-hidden bg-[var(--cgpt-sidebar)] dark:border-r dark:border-white/[0.04]"
         >
           <div className="h-full w-[260px]">{sidebarContent}</div>
