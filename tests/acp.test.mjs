@@ -48,6 +48,7 @@ const {
   getUserConversation,
   getUserProject,
   getUserWorkspaceDir,
+  hasAppFlag,
   installMarketplaceMcpServer,
   listAdminUsers,
   listAgentFiles,
@@ -55,6 +56,7 @@ const {
   listAllMcpServers,
   listConversationArtifacts,
   listMarketplaceMcpServers,
+  listProviderAccounts,
   listUserMcpServers,
   listUserMessages,
   listUserModels,
@@ -66,6 +68,7 @@ const {
   resolveModelOrAgentForUser,
   saveAgentFile,
   saveMessage,
+  seedDefaultProviderAccounts,
   setUserHiddenModelIds,
   setUserModelHidden,
   setUserSkillEnabled,
@@ -3895,4 +3898,19 @@ test('Copilot & Kiro auth presets, terminal-auth spawn resolution, plaintext con
     () => discoverAccountAuth(acc.id),
     /missing auth configuration/
   );
+});
+
+test('deleted default provider accounts stay deleted across server reseeding restarts', () => {
+  const accId = 'acc-gemini-primary';
+  const before = listProviderAccounts('gemini-acp');
+  assert.equal(before.some((a) => a.id === accId), true);
+
+  assert.equal(deleteProviderAccount(accId), true);
+  assert.equal(listProviderAccounts('gemini-acp').some((a) => a.id === accId), false);
+  assert.equal(hasAppFlag(`deleted_default_account:${accId}`), true);
+  assert.equal(hasAppFlag('provider_account_deleted:gemini-acp'), true);
+
+  // Simulate server restart reseeding
+  seedDefaultProviderAccounts();
+  assert.equal(listProviderAccounts('gemini-acp').some((a) => a.id === accId), false);
 });
