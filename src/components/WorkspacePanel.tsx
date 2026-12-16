@@ -62,6 +62,39 @@ interface OpenFileState {
   highlightLine?: number;
 }
 
+const DEFAULT_EXPLORER_WIDTH_PCT = 32;
+const MIN_EXPLORER_WIDTH_PCT = 18;
+const MAX_EXPLORER_WIDTH_PCT = 55;
+const DEFAULT_TERMINAL_HEIGHT_PX = 280;
+const MIN_TERMINAL_HEIGHT_PX = 140;
+const EXPLORER_PCT_STORAGE_KEY = 'ensemble_workspace_explorer_pct';
+const TERMINAL_PX_STORAGE_KEY = 'ensemble_workspace_terminal_px';
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function readStoredNumber(key: string, fallback: number, min: number, max: number): number {
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampNumber(parsed, min, max) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function persistSplitValue(key: string, value: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, String(Math.round(value * 10) / 10));
+  } catch {
+    // ignore storage failures
+  }
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -112,9 +145,100 @@ export function WorkspacePanel({
   const [pendingDelete, setPendingDelete] = useState<WorkspaceFileEntry | null>(null);
   const [terminalExpanded, setTerminalExpanded] = useState(false);
   const [mobilePane, setMobilePane] = useState<'files' | 'editor' | 'terminal'>('files');
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : true
+  );
+  const [explorerWidthPct, setExplorerWidthPct] = useState(() =>
+    readStoredNumber(
+      EXPLORER_PCT_STORAGE_KEY,
+      DEFAULT_EXPLORER_WIDTH_PCT,
+      MIN_EXPLORER_WIDTH_PCT,
+      MAX_EXPLORER_WIDTH_PCT
+    )
+  );
+  const [terminalHeightPx, setTerminalHeightPx] = useState(() =>
+    readStoredNumber(TERMINAL_PX_STORAGE_KEY, DEFAULT_TERMINAL_HEIGHT_PX, MIN_TERMINAL_HEIGHT_PX, 720)
+  );
+  const [rightPaneHeight, setRightPaneHeight] = useState(0);
+  const [draggingSplit, setDraggingSplit] = useState<'vertical' | 'horizontal' | null>(null);
 
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const splitContainerRef = useRef<HTMLDivElement>(null);
+  const rightPaneRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const sync = () => setIsDesktop(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  useEffect(() => {
+    const el = rightPaneRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateHeight = () => {
+      const h = el.clientHeight;
+      if (h > 0) setRightPaneHeight(h);
+    };
+    updateHeight();
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const startSplitDrag = useCallback(
+    (kind: 'vertical' | 'horizontal', e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      if (kind === 'horizontal' && terminalExpanded) return;
+      e.preventDefault();
+
+      const containerEl = kind === 'vertical' ? splitContainerRef.current : rightPaneRef.current;
+      if (!containerEl) return;
+
+      setDraggingSplit(kind);
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = kind === 'vertical' ? 'col-resize' : 'row-resize';
+      document.body.style.userSelect = 'none';
+
+      let latestValue = kind === 'vertical' ? explorerWidthPct : terminalHeightPx;
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        const rect = containerEl.getBoundingClientRect();
+        if (kind === 'vertical') {
+          const pct = ((moveEvent.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+          latestValue = clampNumber(pct, MIN_EXPLORER_WIDTH_PCT, MAX_EXPLORER_WIDTH_PCT);
+          setExplorerWidthPct(latestValue);
+        } else {
+          const maxTerminalHeight = Math.max(MIN_TERMINAL_HEIGHT_PX + 40, rect.height - 140);
+          const heightPx = rect.bottom - moveEvent.clientY;
+          latestValue = clampNumber(heightPx, MIN_TERMINAL_HEIGHT_PX, maxTerminalHeight);
+          setTerminalHeightPx(latestValue);
+        }
+      };
+
+      const onPointerUp = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerUp);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        setDraggingSplit(null);
+        persistSplitValue(
+          kind === 'vertical' ? EXPLORER_PCT_STORAGE_KEY : TERMINAL_PX_STORAGE_KEY,
+          latestValue
+        );
+      };
+
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerUp);
+    },
+    [explorerWidthPct, terminalExpanded, terminalHeightPx]
+  );
 
   const loadDirectory = useCallback(
     async (dirPath: string) => {
@@ -401,10 +525,13 @@ export function WorkspacePanel({
         )}
       </AnimatePresence>
 
-      {/* Main Split Grid */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-12">
+      {/* Main Split Panes */}
+      <div
+        ref={splitContainerRef}
+        className="flex min-h-0 flex-1 flex-col lg:flex-row"
+      >
         {/* LEFT: File Explorer */}
-        <div
+        <motion.div
           onDragOver={(e) => {
             e.preventDefault();
             setDragOver(true);
@@ -417,9 +544,17 @@ export function WorkspacePanel({
               void handleUploadFiles(e.dataTransfer.files);
             }
           }}
-          className={`relative flex min-h-0 flex-col overflow-hidden rounded-2xl border bg-[var(--cgpt-surface)]/30 transition lg:col-span-4 ${
+          animate={isDesktop ? { width: `${explorerWidthPct}%` } : { width: '100%' }}
+          transition={
+            draggingSplit === 'vertical'
+              ? { duration: 0 }
+              : { type: 'spring', stiffness: 420, damping: 36 }
+          }
+          className={`relative flex min-h-0 shrink-0 flex-col overflow-hidden rounded-2xl border bg-[var(--cgpt-surface)]/30 transition-colors ${
             dragOver ? 'border-emerald-500 bg-emerald-500/5' : 'border-[var(--cgpt-border)]'
-          } ${mobilePane === 'files' ? 'flex' : 'hidden lg:flex'}`}
+          } ${mobilePane === 'files' ? 'flex-1 lg:flex-none flex' : 'hidden lg:flex'} ${
+            draggingSplit ? 'select-none' : ''
+          }`}
         >
           {/* Explorer Header */}
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--cgpt-border)] px-3 py-2.5">
@@ -626,21 +761,54 @@ export function WorkspacePanel({
               })
             )}
           </div>
+        </motion.div>
+
+        {/* Vertical Split Resize Handle */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize workspace file explorer and editor panes"
+          title="Drag to resize panes (double-click to reset)"
+          onPointerDown={(e) => startSplitDrag('vertical', e)}
+          onDoubleClick={() => {
+            setExplorerWidthPct(DEFAULT_EXPLORER_WIDTH_PCT);
+            persistSplitValue(EXPLORER_PCT_STORAGE_KEY, DEFAULT_EXPLORER_WIDTH_PCT);
+          }}
+          className="group hidden w-3 shrink-0 cursor-col-resize touch-none select-none items-center justify-center lg:flex"
+        >
+          <div
+            className={`rounded-full transition-all duration-150 ${
+              draggingSplit === 'vertical'
+                ? 'h-14 w-1.5 bg-[var(--cgpt-text)]'
+                : 'h-10 w-1 bg-[var(--cgpt-border)] group-hover:h-12 group-hover:bg-[var(--cgpt-text-secondary)]'
+            }`}
+          />
         </div>
 
         {/* RIGHT: File Editor/Viewer + Bash Terminal */}
         <div
-          className={`flex min-h-0 flex-col gap-3 lg:col-span-8 ${
+          ref={rightPaneRef}
+          className={`flex min-h-0 min-w-0 flex-1 flex-col ${
             mobilePane === 'files' ? 'hidden lg:flex' : 'flex'
           }`}
         >
           {/* File Viewer / Editor Card */}
-          {!terminalExpanded && (
-            <div
-              className={`flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/25 ${
-                mobilePane === 'editor' ? 'flex' : 'hidden lg:flex'
-              }`}
-            >
+          <motion.div
+            animate={
+              isDesktop
+                ? {
+                    opacity: terminalExpanded ? 0 : 1,
+                    scale: terminalExpanded ? 0.985 : 1,
+                  }
+                : { opacity: 1, scale: 1 }
+            }
+            transition={{ type: 'spring', stiffness: 380, damping: 34 }}
+            aria-hidden={isDesktop && terminalExpanded}
+            className={`min-h-0 flex-1 flex-col overflow-hidden ${
+              mobilePane === 'editor' ? 'flex' : 'hidden lg:flex'
+            } ${isDesktop && terminalExpanded ? 'pointer-events-none' : ''}`}
+          >
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/25">
               {loadingFile ? (
                 <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--cgpt-text-muted)]">
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -758,7 +926,11 @@ export function WorkspacePanel({
                     </div>
                   </div>
 
-                  <div className="min-h-0 flex-1 overflow-auto bg-[var(--cgpt-bg)]">
+                  <div
+                    className={`min-h-0 flex-1 overflow-auto bg-[var(--cgpt-bg)] ${
+                      draggingSplit ? 'pointer-events-none' : ''
+                    }`}
+                  >
                     {openFile.mimeType.startsWith('image/') && !openFile.mimeType.includes('svg') ? (
                       <div className="flex h-full items-center justify-center p-6">
                         <img
@@ -829,15 +1001,63 @@ export function WorkspacePanel({
                 </>
               )}
             </div>
-          )}
+          </motion.div>
+
+          {/* Horizontal Split Resize Handle */}
+          <motion.div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize workspace editor and terminal panes"
+            title="Drag to resize terminal (double-click to reset)"
+            onPointerDown={(e) => startSplitDrag('horizontal', e)}
+            onDoubleClick={() => {
+              if (terminalExpanded) return;
+              setTerminalHeightPx(DEFAULT_TERMINAL_HEIGHT_PX);
+              persistSplitValue(TERMINAL_PX_STORAGE_KEY, DEFAULT_TERMINAL_HEIGHT_PX);
+            }}
+            animate={{
+              height: terminalExpanded ? 0 : 12,
+              opacity: terminalExpanded ? 0 : 1,
+            }}
+            transition={{ type: 'spring', stiffness: 380, damping: 34 }}
+            className={`group hidden shrink-0 cursor-row-resize touch-none select-none items-center justify-center overflow-hidden lg:flex ${
+              terminalExpanded ? 'pointer-events-none' : ''
+            }`}
+          >
+            <div
+              className={`rounded-full transition-all duration-150 ${
+                draggingSplit === 'horizontal'
+                  ? 'h-1.5 w-14 bg-[var(--cgpt-text)]'
+                  : 'h-1 w-10 bg-[var(--cgpt-border)] group-hover:w-12 group-hover:bg-[var(--cgpt-text-secondary)]'
+              }`}
+            />
+          </motion.div>
 
           {/* Bash Terminal */}
-          <div
-            className={`${
-              terminalExpanded
-                ? 'min-h-0 flex-1'
-                : 'h-[260px] shrink-0 sm:h-[290px]'
-            } ${mobilePane === 'terminal' ? 'flex-1 min-h-0 flex' : 'hidden lg:block'}`}
+          <motion.div
+            animate={
+              isDesktop
+                ? {
+                    height: terminalExpanded
+                      ? Math.max(240, rightPaneHeight || 560)
+                      : rightPaneHeight > 0
+                        ? clampNumber(
+                            terminalHeightPx,
+                            MIN_TERMINAL_HEIGHT_PX,
+                            Math.max(MIN_TERMINAL_HEIGHT_PX + 40, rightPaneHeight - 140)
+                          )
+                        : terminalHeightPx,
+                  }
+                : { height: '100%' }
+            }
+            transition={
+              draggingSplit === 'horizontal'
+                ? { duration: 0 }
+                : { type: 'spring', stiffness: 380, damping: 34 }
+            }
+            className={`shrink-0 overflow-hidden ${
+              mobilePane === 'terminal' ? 'flex-1 min-h-0 flex flex-col' : 'hidden lg:flex lg:flex-col'
+            } ${draggingSplit ? 'pointer-events-none select-none' : ''}`}
           >
             {activeConversationId && (
               <WorkspaceTerminal
@@ -847,7 +1067,7 @@ export function WorkspacePanel({
                 onCommandComplete={() => void loadDirectory(currentDir)}
               />
             )}
-          </div>
+          </motion.div>
         </div>
       </div>
 

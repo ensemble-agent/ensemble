@@ -90,14 +90,40 @@ case "$CMD" in
     /usr/bin/apt-get "${COMMON_OPTS[@]}" -y --no-install-recommends --download-only install "${PKGS[@]}"
 
     count=0
+    declare -a installed_cmds=()
+    mkdir -p /home/sandbox/.local/bin
     shopt -s nullglob
     for deb in "$APT_CACHE/archives/"*.deb; do
       dpkg-deb -x "$deb" "$APT_ROOT"
       record_deb_status "$deb"
+      while IFS= read -r entry; do
+        case "$entry" in
+          ./usr/local/bin/*|./usr/bin/*|./bin/*)
+            cmd="${entry##*/}"
+            if [[ -n "$cmd" && ( -e "$APT_ROOT/${entry#./}" || -L "$APT_ROOT/${entry#./}" ) ]]; then
+              installed_cmds+=("$cmd")
+            fi
+            ;;
+          ./usr/sbin/*|./sbin/*|./usr/games/*)
+            cmd="${entry##*/}"
+            target="$APT_ROOT/${entry#./}"
+            if [[ -n "$cmd" && ( -e "$target" || -L "$target" ) && ! -e "/home/sandbox/.local/bin/$cmd" && ! -L "/home/sandbox/.local/bin/$cmd" ]]; then
+              ln -sf "$target" "/home/sandbox/.local/bin/$cmd"
+              installed_cmds+=("$cmd")
+            fi
+            ;;
+        esac
+      done < <(dpkg-deb -c "$deb" | awk '{print $6}' | grep -E '^\./(usr/(local/|games)?|)(s?bin|games)/[^/]+$' || true)
       count=$((count + 1))
     done
     rm -f "$APT_CACHE/archives/"*.deb
-    echo "[ensemble-apt] Extracted $count package(s) into $APT_ROOT"
+
+    if (( ${#installed_cmds[@]} > 0 )); then
+      mapfile -t unique_cmds < <(printf '%s\n' "${installed_cmds[@]}" | sort -u)
+      echo "[ensemble-apt] Installed $count package(s). Ready to run immediately from PATH: ${unique_cmds[*]}"
+    else
+      echo "[ensemble-apt] Installed $count package(s). All installed binaries and libraries are ready immediately in PATH."
+    fi
     ;;
   *)
     /usr/bin/apt-get "${COMMON_OPTS[@]}" "$CMD" "$@"

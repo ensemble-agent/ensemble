@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -66,9 +67,11 @@ export function WorkspaceTerminal({
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
-    const sendResize = () => {
+    let fitRafId: number | null = null;
+    let resizeDebounceId: number | null = null;
+
+    const sendWsResize = () => {
       try {
-        fitAddon.fit();
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(
             JSON.stringify({
@@ -83,10 +86,42 @@ export function WorkspaceTerminal({
       }
     };
 
+    const sendResize = (immediate = false) => {
+      if (immediate) {
+        try {
+          fitAddon.fit();
+          sendWsResize();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      if (fitRafId !== null) {
+        window.cancelAnimationFrame(fitRafId);
+      }
+      fitRafId = window.requestAnimationFrame(() => {
+        fitRafId = null;
+        try {
+          fitAddon.fit();
+        } catch {
+          // ignore
+        }
+      });
+
+      if (resizeDebounceId !== null) {
+        window.clearTimeout(resizeDebounceId);
+      }
+      resizeDebounceId = window.setTimeout(() => {
+        resizeDebounceId = null;
+        sendWsResize();
+      }, 90);
+    };
+
     ws.onopen = () => {
       setConnected(true);
       setError(null);
-      sendResize();
+      sendResize(true);
     };
 
     ws.onmessage = (event) => {
@@ -100,7 +135,7 @@ export function WorkspaceTerminal({
         };
         if (msg.type === 'ready') {
           setDockerMode(Boolean(msg.dockerMode));
-          sendResize();
+          sendResize(true);
         } else if (msg.type === 'output' && typeof msg.data === 'string') {
           term.write(msg.data);
           // When prompt returns or newline finishes, let parent refresh file tree gently if needed
@@ -141,6 +176,8 @@ export function WorkspaceTerminal({
 
     return () => {
       observer.disconnect();
+      if (fitRafId !== null) window.cancelAnimationFrame(fitRafId);
+      if (resizeDebounceId !== null) window.clearTimeout(resizeDebounceId);
       dataSub.dispose();
       try {
         ws.close();
@@ -221,18 +258,33 @@ export function WorkspaceTerminal({
             <RotateCcw className="h-3.5 w-3.5" />
           </button>
           {onToggleExpand && (
-            <button
+            <motion.button
               type="button"
               onClick={onToggleExpand}
+              whileHover={{ scale: 1.06 }}
+              whileTap={{ scale: 0.9 }}
+              transition={{ type: 'spring', stiffness: 480, damping: 28 }}
+              aria-label={expanded ? 'Restore split height' : 'Expand terminal'}
               title={expanded ? 'Restore split height' : 'Expand terminal'}
-              className="rounded-md p-1.5 text-zinc-300 transition hover:bg-white/10 hover:text-white"
+              className="hidden items-center justify-center rounded-md p-1.5 text-zinc-300 transition-colors hover:bg-white/10 hover:text-white lg:inline-flex"
             >
-              {expanded ? (
-                <Minimize2 className="h-3.5 w-3.5" />
-              ) : (
-                <Maximize2 className="h-3.5 w-3.5" />
-              )}
-            </button>
+              <AnimatePresence mode="wait" initial={false}>
+                <motion.span
+                  key={expanded ? 'minimize' : 'maximize'}
+                  initial={{ opacity: 0, scale: 0.65, rotate: expanded ? -45 : 45 }}
+                  animate={{ opacity: 1, scale: 1, rotate: 0 }}
+                  exit={{ opacity: 0, scale: 0.65, rotate: expanded ? 45 : -45 }}
+                  transition={{ type: 'spring', stiffness: 500, damping: 28 }}
+                  className="inline-flex"
+                >
+                  {expanded ? (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  )}
+                </motion.span>
+              </AnimatePresence>
+            </motion.button>
           )}
         </div>
       </div>
