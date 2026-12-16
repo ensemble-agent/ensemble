@@ -75,6 +75,7 @@ import {
   previewModelIcon,
 } from '../lib/api';
 import { ModelIcon } from './ModelIcon';
+import { copyToClipboard } from '../lib/clipboard';
 import { ThemedSelect } from './ThemedSelect';
 import { ConfirmDialog } from './ConfirmDialog';
 
@@ -1805,7 +1806,8 @@ export function AdminPanel({
                               type="button"
                               onClick={async () => {
                                 if (!activeAuthFlow.authorizationUrl) return;
-                                await navigator.clipboard.writeText(activeAuthFlow.authorizationUrl);
+                                const ok = await copyToClipboard(activeAuthFlow.authorizationUrl);
+                                if (!ok) return;
                                 setCopiedAuthUrl(true);
                                 setTimeout(() => setCopiedAuthUrl(false), 1800);
                               }}

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Check, Copy, ExternalLink, Globe, Loader2, Lock, Network, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { DetectedContainerPort, PortForward } from '../../shared/types';
+import { copyToClipboard } from '../lib/clipboard';
 import { createPortForward, deletePortForward, scanConversationPorts, updatePortForward } from '../lib/api';
 
 interface PortForwardPopoverProps {
@@ -320,7 +321,8 @@ export function PortForwardPopover({
                           <button
                             type="button"
                             onClick={async () => {
-                              await navigator.clipboard.writeText(url);
+                              const ok = await copyToClipboard(url);
+                              if (!ok) return;
                               setCopiedId(f.id);
                               setTimeout(() => setCopiedId(null), 1500);
                             }}

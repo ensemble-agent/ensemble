@@ -25,7 +25,7 @@ import { ModelIcon } from './ModelIcon';
 interface MessageItemProps {
   message: ChatMessage;
   modelIcon?: ModelIconKey;
-  onCopy: (text: string) => void;
+  onCopy: (text: string) => Promise<boolean> | boolean | void;
   onRegenerate?: () => void;
   onEditUserMessage?: (newText: string) => void;
   onResolvePermission?: (requestId: string, optionId?: string, cancelled?: boolean) => void;
@@ -246,8 +246,16 @@ export function MessageItem({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
 
-  const handleCopy = () => {
-    onCopy(message.content);
+  const copyableContent =
+    message.content ||
+    (message.blocks ?? [])
+      .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+      .map((b) => b.text)
+      .join('');
+
+  const handleCopy = async () => {
+    const res = await onCopy(copyableContent);
+    if (res === false) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
@@ -467,7 +475,7 @@ export function MessageItem({
         {/* ChatGPT-style compact bottom action icons */}
         {!message.isStreaming && (
           <div className="flex items-center gap-1 pt-0.5">
-            {message.content && (
+            {copyableContent && (
               <button
                 type="button"
                 onClick={handleCopy}

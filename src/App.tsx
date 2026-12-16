@@ -51,6 +51,7 @@ import { AuthView } from './components/AuthView';
 import { ContainerProgress } from './components/ContainerProgress';
 import { PortForwardPopover } from './components/PortForwardPopover';
 import { AdminPanel } from './components/AdminPanel';
+import { copyToClipboard } from './lib/clipboard';
 
 const STARTER_CHIPS = [
   {
@@ -574,7 +575,7 @@ export function App() {
             e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
               e.preventDefault();
               sendPrompt(input);
             }
@@ -828,7 +829,7 @@ export function App() {
                     key={msg.id}
                     message={msg}
                     modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
-                    onCopy={(text) => navigator.clipboard.writeText(text)}
+                    onCopy={(text) => copyToClipboard(text)}
                     onRegenerate={
                       msg.role === 'assistant' ? () => handleRegenerate(msg) : undefined
                     }
