@@ -177,6 +177,7 @@ export function App() {
   const [models, setModels] = useState<UserModelOption[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string>('');
+  const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
   const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
@@ -329,6 +330,7 @@ export function App() {
         progressClearTimerRef.current = null;
       }
       if (switching) {
+        setDraftProjectId(null);
         const knownTarget = conversationsRef.current.find((c) => c.id === convId);
         const expectMessages = !knownTarget || (knownTarget.messageCount ?? 0) > 0;
         setLoadingConvId(expectMessages ? convId : null);
@@ -407,10 +409,14 @@ export function App() {
         const targetId = savedId && convList.some((c) => c.id === savedId) ? savedId : convList[0].id;
         await openConversation(targetId);
       } else {
-        const created = await createConversation({ modelEntryId: fallbackModel });
-        if (!mounted) return;
-        setConversations([created]);
-        await openConversation(created.id);
+        setConversations([]);
+        activeIdRef.current = '';
+        setActiveId('');
+        setDraftProjectId(null);
+        setSelectedModelId(fallbackModel);
+        setThinkingLevel(
+          modelList[0]?.defaultThinkingLevel ?? modelList[0]?.thinkingLevels?.[0] ?? null
+        );
       }
     })();
     return () => {
@@ -778,36 +784,31 @@ export function App() {
     [activeId]
   );
 
-  const handleNewChat = useCallback(
-    async (projectId: string | null = null) => {
-      if (creatingNewChatRef.current) return;
-      creatingNewChatRef.current = true;
-      setMainTab('chat');
-      setActiveArtifactId(null);
-
+  const handleNewChat = useCallback((projectId: string | null = null) => {
+    openSeqRef.current += 1;
+    activeIdRef.current = '';
+    setActiveId('');
+    setDraftProjectId(projectId ?? null);
+    setMainTab('chat');
+    setMessages([]);
+    setArtifacts([]);
+    setActiveArtifactId(null);
+    setForwards([]);
+    setRuntimeState(null);
+    setQueuedPrompts([]);
+    setContainerProgress(null);
+    setPortNotification(null);
+    setLoadingConvId(null);
+    setPromptPickerOpen(false);
+    if (userIdRef.current) {
       try {
-        const created = await createConversation({
-          modelEntryId: selectedModelId || models[0]?.id,
-          permissionPolicy,
-          projectId: projectId ?? null,
-          reuseEmpty: false,
-        });
-        setConversations((prev) => {
-          const next = prev.some((c) => c.id === created.id)
-            ? prev.map((c) => (c.id === created.id ? created : c))
-            : [created, ...prev];
-          return [...next].sort(
-            (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
-          );
-        });
-        await openConversation(created.id);
-        textareaRef.current?.focus();
-      } finally {
-        creatingNewChatRef.current = false;
+        window.localStorage.removeItem(`ensemble.activeConversation.${userIdRef.current}`);
+      } catch {
+        // ignore storage errors
       }
-    },
-    [selectedModelId, models, permissionPolicy, openConversation]
-  );
+    }
+    textareaRef.current?.focus();
+  }, []);
 
   const handleCreateProject = useCallback(async (name: string) => {
     const created = await saveProject({ name });
@@ -822,9 +823,10 @@ export function App() {
       setProjects((prev) => prev.filter((p) => p.id !== proj.id));
       if (deleteChats) {
         setConversations((prev) => prev.filter((c) => c.projectId !== proj.id));
-        if (activeConversation?.projectId === proj.id) {
+        if (activeConversation?.projectId === proj.id || draftProjectId === proj.id) {
           const fallback = conversations.find((c) => c.projectId !== proj.id);
           if (fallback) await openConversation(fallback.id);
+          else handleNewChat();
         }
       } else {
         setConversations((prev) =>
@@ -836,7 +838,7 @@ export function App() {
         setMainTab('chat');
       }
     },
-    [activeConversation?.projectId, activeProjectId, conversations, openConversation]
+    [activeConversation?.projectId, activeProjectId, conversations, draftProjectId, handleNewChat, openConversation]
   );
 
   const handleDeleteConversation = async (id: string) => {
@@ -847,7 +849,7 @@ export function App() {
       if (remaining.length > 0) {
         await openConversation(remaining[0].id);
       } else {
-        await handleNewChat();
+        handleNewChat();
       }
     }
   };
@@ -910,16 +912,60 @@ export function App() {
     [customPrompts]
   );
 
-  const sendPrompt = (text: string, deliveryMode: 'steer' | 'queue' = 'steer') => {
+  const sendPrompt = async (text: string, deliveryMode: 'steer' | 'queue' = 'steer') => {
     const trimmed = expandCustomPromptText(text);
-    if (!trimmed || !activeId) return;
-    setInput('');
-    setPromptPickerOpen(false);
-    if (textareaRef.current) textareaRef.current.style.height = 'auto';
+    if (!trimmed) return;
+
+    let targetConvId = activeIdRef.current;
+    if (!targetConvId) {
+      if (creatingNewChatRef.current) return;
+      creatingNewChatRef.current = true;
+      setInput('');
+      setPromptPickerOpen(false);
+      if (textareaRef.current) textareaRef.current.style.height = 'auto';
+      try {
+        const created = await createConversation({
+          modelEntryId: selectedModelId || models[0]?.id,
+          permissionPolicy,
+          thinkingLevel,
+          projectId: draftProjectId ?? null,
+          reuseEmpty: false,
+        });
+        targetConvId = created.id;
+        activeIdRef.current = created.id;
+        setActiveId(created.id);
+        setDraftProjectId(null);
+        if (userIdRef.current) {
+          try {
+            window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, created.id);
+          } catch {
+            // ignore storage errors
+          }
+        }
+        setConversations((prev) => {
+          const next = prev.some((c) => c.id === created.id)
+            ? prev.map((c) => (c.id === created.id ? created : c))
+            : [created, ...prev];
+          return [...next].sort(
+            (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
+          );
+        });
+        sendWs({ type: 'subscribe', conversationId: created.id });
+      } catch (err) {
+        setInput(text);
+        throw err;
+      } finally {
+        creatingNewChatRef.current = false;
+      }
+    } else {
+      setInput('');
+      setPromptPickerOpen(false);
+      if (textareaRef.current) textareaRef.current.style.height = 'auto';
+    }
 
     sendWs({
       type: 'send_prompt',
-      conversationId: activeId,
+      conversationId: targetConvId,
       content: trimmed,
       modelEntryId: selectedModelId,
       permissionPolicy,
@@ -1589,8 +1635,10 @@ export function App() {
               }}
             />
 
-            {activeConversation?.projectId && (() => {
-              const proj = projects.find((p) => p.id === activeConversation.projectId);
+            {(() => {
+              const headerProjId = activeConversation?.projectId ?? draftProjectId;
+              if (!headerProjId) return null;
+              const proj = projects.find((p) => p.id === headerProjId);
               if (!proj) return null;
               return (
                 <button

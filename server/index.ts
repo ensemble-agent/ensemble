@@ -485,6 +485,7 @@ app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
     title: typeof req.body?.title === 'string' ? req.body.title : 'New chat',
     modelEntryId: requestedModel,
     permissionPolicy: requestedPolicy,
+    thinkingLevel: typeof req.body?.thinkingLevel === 'string' ? req.body.thinkingLevel : null,
   });
   res.json({ conversation: conv, reused: false });
 });
