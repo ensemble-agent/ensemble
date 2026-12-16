@@ -204,7 +204,28 @@ db.exec(`
     expires_at INTEGER,
     created_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS app_flags (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
 `);
+
+export function getAppFlag(key: string): string | null {
+  const row = db.prepare('SELECT value FROM app_flags WHERE key = ?').get(key) as { value?: string } | undefined;
+  return typeof row?.value === 'string' ? row.value : null;
+}
+
+export function setAppFlag(key: string, value: string): void {
+  db.prepare(
+    `INSERT INTO app_flags (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+  ).run(key, value);
+}
+
+export function hasAppFlag(key: string): boolean {
+  return getAppFlag(key) !== null;
+}
 
 function ensureColumn(table: string, col: string, defSql: string): void {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
@@ -505,6 +526,56 @@ for (const row of db
   }
 }
 
+export function seedDefaultProviderAccounts(): void {
+  const now = Date.now();
+  const accountCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM provider_accounts').get() as { cnt: number };
+  const userCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
+  const alreadySeeded =
+    hasAppFlag('seeded_default_accounts_v1') ||
+    accountCountRow.cnt > 0 ||
+    userCountRow.cnt > 0;
+  if (alreadySeeded) {
+    if (!hasAppFlag('seeded_default_accounts_v1')) {
+      setAppFlag('seeded_default_accounts_v1', '1');
+    }
+    return;
+  }
+
+  // Seed initial default accounts for a fresh DB only; deleted default accounts stay deleted across restarts
+  if (!hasAppFlag('provider_account_deleted:ensemble-sandbox') && !hasAppFlag('deleted_default_account:acc-sandbox-primary')) {
+    mkdirSync(resolve(ACCOUNTS_DIR, 'acc-sandbox-primary'), { recursive: true });
+    db.prepare(
+      `INSERT OR IGNORE INTO provider_accounts (
+        id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
+      ) VALUES ('acc-sandbox-primary', 'ensemble-sandbox', 'Sandbox Account 1', 1, 'acc-sandbox-primary', 'active', 'authenticated', ?, ?)`
+    ).run(now, now);
+  }
+
+  const acpDefaultAccounts: Array<[string, string, string]> = [
+    ['acc-antigravity-primary', 'antigravity-acp', 'Primary OAuth Account'],
+    ['acc-claude-primary', 'claude-code-acp', 'Primary OAuth Account'],
+    ['acc-opencode-primary', 'opencode-acp', 'Primary OAuth Account'],
+    ['acc-codex-primary', 'codex-acp', 'Primary OAuth Account'],
+    ['acc-gemini-primary', 'gemini-acp', 'Primary OAuth Account'],
+  ];
+  for (const [accId, provId, label] of acpDefaultAccounts) {
+    if (
+      hasAppFlag(`provider_account_deleted:${provId}`) ||
+      hasAppFlag(`deleted_default_account:${accId}`)
+    ) {
+      continue;
+    }
+    mkdirSync(resolve(ACCOUNTS_DIR, accId), { recursive: true });
+    db.prepare(
+      `INSERT OR IGNORE INTO provider_accounts (
+        id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, ?, 'active', 'unauthenticated', ?, ?)`
+    ).run(accId, provId, label, accId, now, now);
+  }
+
+  setAppFlag('seeded_default_accounts_v1', '1');
+}
+
 function seedDefaults(): void {
   const now = Date.now();
   db.prepare(`INSERT OR IGNORE INTO site_settings (id, default_container_image) VALUES (1, ?)`).run(
@@ -700,29 +771,7 @@ function seedDefaults(): void {
     }
   }
 
-  // Seed default accounts for built-in ACP harnesses so OAuth / ACP login is ready immediately
-  mkdirSync(resolve(ACCOUNTS_DIR, 'acc-sandbox-primary'), { recursive: true });
-  db.prepare(
-    `INSERT OR IGNORE INTO provider_accounts (
-      id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
-    ) VALUES ('acc-sandbox-primary', 'ensemble-sandbox', 'Sandbox Account 1', 1, 'acc-sandbox-primary', 'active', 'authenticated', ?, ?)`
-  ).run(now, now);
-
-  const acpDefaultAccounts: Array<[string, string, string]> = [
-    ['acc-antigravity-primary', 'antigravity-acp', 'Primary OAuth Account'],
-    ['acc-claude-primary', 'claude-code-acp', 'Primary OAuth Account'],
-    ['acc-opencode-primary', 'opencode-acp', 'Primary OAuth Account'],
-    ['acc-codex-primary', 'codex-acp', 'Primary OAuth Account'],
-    ['acc-gemini-primary', 'gemini-acp', 'Primary OAuth Account'],
-  ];
-  for (const [accId, provId, label] of acpDefaultAccounts) {
-    mkdirSync(resolve(ACCOUNTS_DIR, accId), { recursive: true });
-    db.prepare(
-      `INSERT OR IGNORE INTO provider_accounts (
-        id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
-      ) VALUES (?, ?, ?, 1, ?, 'active', 'unauthenticated', ?, ?)`
-    ).run(accId, provId, label, accId, now, now);
-  }
+  seedDefaultProviderAccounts();
 }
 
 seedDefaults();
@@ -1458,7 +1507,13 @@ export function upsertProviderAccount(
 }
 
 export function deleteProviderAccount(id: string): boolean {
+  const existing = getProviderAccount(id, false);
   const res = db.prepare('DELETE FROM provider_accounts WHERE id = ?').run(id);
+  if (res.changes > 0 && existing) {
+    setAppFlag(`deleted_default_account:${id}`, '1');
+    setAppFlag(`provider_account_deleted:${existing.providerId}`, '1');
+    setAppFlag('seeded_default_accounts_v1', '1');
+  }
   return res.changes > 0;
 }
 

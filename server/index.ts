@@ -57,6 +57,7 @@ import {
   getUserConversation,
   getUserProject,
   getUserWorkspaceDir,
+  hasAppFlag,
   installMarketplaceMcpServer,
   isUserMcpInstalled,
   listAdminUsers,
@@ -2049,8 +2050,15 @@ app.post('/api/admin/providers', requireAuth, requireAdmin, (req, res) => {
   const id =
     body.id?.trim() ||
     `${body.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${Math.random().toString(36).slice(2, 6)}`;
+  const existingBeforeSave = getProvider(id);
   const saved = upsertProvider({ ...body, id });
-  if (saved.kind === 'acp' && saved.id !== 'ensemble-sandbox' && listProviderAccounts(saved.id).length === 0) {
+  if (
+    !existingBeforeSave &&
+    saved.kind === 'acp' &&
+    saved.id !== 'ensemble-sandbox' &&
+    listProviderAccounts(saved.id).length === 0 &&
+    !hasAppFlag(`provider_account_deleted:${saved.id}`)
+  ) {
     upsertProviderAccount({
       id: `acc_${saved.id}_1`,
       providerId: saved.id,
@@ -2201,8 +2209,8 @@ app.get('/api/admin/registry', requireAuth, requireAdmin, async (req, res) => {
 app.post('/api/admin/registry/:agentId/install', requireAuth, requireAdmin, async (req, res) => {
   try {
     const provider = await installRegistryAgent(String(req.params.agentId));
-    let account = listProviderAccounts(provider.id)[0];
-    if (!account) {
+    let account = listProviderAccounts(provider.id)[0] ?? null;
+    if (!account && !hasAppFlag(`provider_account_deleted:${provider.id}`)) {
       account = upsertProviderAccount({
         id: `acc_${provider.id}_1`,
         providerId: provider.id,
@@ -2210,11 +2218,13 @@ app.post('/api/admin/registry/:agentId/install', requireAuth, requireAdmin, asyn
         priority: 1,
       });
     }
-    try {
-      const discovered = await discoverAccountAuth(account.id);
-      account = discovered.account;
-    } catch {
-      // Initial auth probe is best-effort (agent may require login before responding cleanly)
+    if (account) {
+      try {
+        const discovered = await discoverAccountAuth(account.id);
+        account = discovered.account;
+      } catch {
+        // Initial auth probe is best-effort (agent may require login before responding cleanly)
+      }
     }
     const scan = await acpManager.scanProviderModels(provider.id).catch(() => ({ added: [] }));
     res.json({ provider, scannedModels: scan.added.length, account });
