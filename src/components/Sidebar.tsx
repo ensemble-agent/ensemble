@@ -306,8 +306,8 @@ export function Sidebar({
         key="unsent-new-chat-draft"
         className={`group relative flex items-center rounded-lg border px-2.5 py-2 text-[13.5px] transition ${
           isNewChatActive
-            ? 'border-amber-500/50 bg-amber-500/15 font-medium text-[var(--cgpt-text)]'
-            : 'border-amber-500/35 bg-amber-500/10 text-[var(--cgpt-text)] hover:bg-amber-500/15'
+            ? 'border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
+            : 'border-[var(--cgpt-border)]/75 bg-[var(--cgpt-surface)]/45 text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
         }`}
       >
         <button
@@ -315,11 +315,12 @@ export function Sidebar({
           onClick={() => onSelectNewChatDraft?.()}
           className="flex min-w-0 flex-1 items-start gap-2 py-0.5 text-left"
         >
-          <PenLine className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+          <PenLine className="mt-0.5 h-4 w-4 shrink-0 text-amber-500/75" />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
               <span className="truncate font-medium">Unsent Draft</span>
-              <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-500">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/60 px-1.5 py-0.5 text-[10px] font-medium text-[var(--cgpt-text-secondary)]">
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-500/70" />
                 Draft
               </span>
             </div>
@@ -357,8 +358,8 @@ export function Sidebar({
         className={`group relative flex items-center rounded-lg px-2.5 py-2 text-[14px] transition md:text-[13.5px] ${
           hasDraft
             ? isActive
-              ? 'border border-amber-500/45 bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
-              : 'border border-amber-500/35 bg-amber-500/10 text-[var(--cgpt-text)] hover:bg-amber-500/15'
+              ? 'border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
+              : 'border border-[var(--cgpt-border)]/75 bg-[var(--cgpt-surface)]/45 text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
             : isActive
               ? 'bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
               : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/70'
@@ -377,7 +378,8 @@ export function Sidebar({
             <div className="flex items-center gap-1.5">
               <span className="min-w-0 flex-1 truncate">{conv.title}</span>
               {hasDraft && (
-                <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-500">
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/60 px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--cgpt-text-secondary)]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500/70" />
                   Draft
                 </span>
               )}
@@ -697,7 +699,7 @@ export function Sidebar({
 
         {hasNewChatDraft && !newChatDraftProjectMatched && (
           <div>
-            <div className="mb-1 px-2.5 pt-1 text-[11.5px] font-medium text-amber-500">
+            <div className="mb-1 px-2.5 pt-1 text-[11.5px] font-medium text-[var(--cgpt-text-muted)]">
               Draft
             </div>
             <div className="space-y-0.5">{renderNewChatDraftRow()}</div>
