@@ -56,6 +56,7 @@ export interface SiteSettings {
   defaultContainerImage: string;
   defaultContainerMemory: string;
   defaultContainerCpus: string;
+  containerIdleTimeoutMinutes: number;
   containerRetentionHours: number;
   autoScanIntervalMinutes: number;
   portForwardingEnabled: boolean;

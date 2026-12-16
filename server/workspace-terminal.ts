@@ -4,7 +4,14 @@ import type { IncomingMessage } from 'node:http';
 import { StringDecoder } from 'node:string_decoder';
 import type { WebSocket } from 'ws';
 import { buildSafeBaseProcessEnv } from './acp-auth.js';
-import { AcpManager, SANDBOX_GID, SANDBOX_UID, isDockerAvailable } from './acp-manager.js';
+import {
+  AcpManager,
+  SANDBOX_GID,
+  SANDBOX_UID,
+  isDockerAvailable,
+  markConversationTerminalActive,
+  recordConversationContainerActivity,
+} from './acp-manager.js';
 import {
   getSiteSettings,
   getUserConversation,
@@ -274,10 +281,12 @@ export async function handleWorkspaceTerminalWs(
   let cleanedUp = false;
   let lineBuffer = '';
   const utf8Decoder = new StringDecoder('utf8');
+  markConversationTerminalActive(conv.id, 1);
 
   const cleanup = () => {
     if (cleanedUp) return;
     cleanedUp = true;
+    markConversationTerminalActive(conv.id, -1);
     try {
       if (!child.killed && child.exitCode === null) {
         child.kill('SIGTERM');
@@ -368,6 +377,7 @@ export async function handleWorkspaceTerminalWs(
         signal?: 'SIGINT' | 'SIGTERM';
       };
       if (!child.stdin.writable) return;
+      recordConversationContainerActivity(conv.id);
 
       if (useFramedPty) {
         if (msg.type === 'input' && typeof msg.data === 'string') {

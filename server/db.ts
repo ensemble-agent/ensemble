@@ -321,6 +321,7 @@ ensureColumn('site_settings', 'tts_api_key_enc', 'TEXT');
 ensureColumn('site_settings', 'drafts_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'blocked_port_forwards', "TEXT NOT NULL DEFAULT '18080, 22'");
 ensureColumn('site_settings', 'file_uploads_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'container_idle_timeout_minutes', 'INTEGER NOT NULL DEFAULT 30');
 ensureColumn('messages', 'attachments_json', 'TEXT');
 ensureColumn('conversations', 'project_id', 'TEXT');
 ensureColumn('conversations', 'mcp_server_ids_json', 'TEXT');
@@ -926,6 +927,10 @@ export function getSiteSettings(): SiteSettings {
     defaultContainerImage: String(row.default_container_image),
     defaultContainerMemory: String(row.default_container_memory),
     defaultContainerCpus: String(row.default_container_cpus),
+    containerIdleTimeoutMinutes:
+      row.container_idle_timeout_minutes === undefined || row.container_idle_timeout_minutes === null
+        ? 30
+        : Math.max(0, Number(row.container_idle_timeout_minutes)),
     containerRetentionHours: Number(row.container_retention_hours),
     autoScanIntervalMinutes: Number(row.auto_scan_interval_minutes),
     portForwardingEnabled: Boolean(row.port_forwarding_enabled),
@@ -1047,6 +1052,10 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     if (trimmed === '__CLEAR__') nextTtsKeyEnc = null;
     else if (trimmed.length > 0) nextTtsKeyEnc = encryptSecret(trimmed);
   }
+  const cleanIdleTimeoutMinutes = Math.max(
+    0,
+    Math.round(Number(next.containerIdleTimeoutMinutes ?? 30))
+  );
   const cleanRetention =
     Number.isFinite(Number(next.portForwardRetentionHours)) && Number(next.portForwardRetentionHours) >= 0
       ? Number(next.portForwardRetentionHours)
@@ -1080,6 +1089,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       default_container_image = ?,
       default_container_memory = ?,
       default_container_cpus = ?,
+      container_idle_timeout_minutes = ?,
       container_retention_hours = ?,
       auto_scan_interval_minutes = ?,
       port_forwarding_enabled = ?,
@@ -1130,6 +1140,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.defaultContainerImage,
     next.defaultContainerMemory,
     next.defaultContainerCpus,
+    cleanIdleTimeoutMinutes,
     next.containerRetentionHours,
     next.autoScanIntervalMinutes,
     next.portForwardingEnabled ? 1 : 0,
@@ -1844,6 +1855,13 @@ export function getConversationInternal(id: string): Conversation | null {
   return row ? mapConversation(row) : null;
 }
 
+export function getConversationByContainerName(containerName: string): Conversation | null {
+  const row = db
+    .prepare('SELECT * FROM conversations WHERE container_name = ? LIMIT 1')
+    .get(containerName) as Record<string, unknown> | undefined;
+  return row ? mapConversation(row) : null;
+}
+
 export function listStoppedContainersDueForRemoval(now = Date.now()): Conversation[] {
   const rows = db
     .prepare(
@@ -1854,6 +1872,17 @@ export function listStoppedContainersDueForRemoval(now = Date.now()): Conversati
          AND remove_after_at <= ?`
     )
     .all(now) as Array<Record<string, unknown>>;
+  return rows.map(mapConversation);
+}
+
+export function listActiveContainerConversations(): Conversation[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM conversations
+       WHERE container_name IS NOT NULL
+         AND container_status IN ('ready', 'starting', 'provisioning')`
+    )
+    .all() as Array<Record<string, unknown>>;
   return rows.map(mapConversation);
 }
 

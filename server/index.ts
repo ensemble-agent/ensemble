@@ -42,6 +42,7 @@ import {
   findEmptyUserConversation,
   getAgentById,
   getConversationArtifact,
+  getConversationByContainerName,
   getConversationInternal,
   getCustomPromptById,
   getMcpServer,
@@ -115,7 +116,7 @@ import {
   verifyPassword,
   type AuthedRequest,
 } from './auth.js';
-import { AcpManager, isDockerAvailable, mapContainerPathToHost } from './acp-manager.js';
+import { AcpManager, isDockerAvailable, mapContainerPathToHost, recordConversationContainerActivity } from './acp-manager.js';
 import {
   cancelApiTurn,
   getActiveApiTurnMessage,
@@ -271,6 +272,7 @@ function broadcastUser(userId: string, msg: WsServerMessage): void {
 }
 
 const acpManager = new AcpManager(broadcast, internalIpcApp, broadcastUser);
+acpManager.registerBusyChecker((conversationId) => isApiTurnRunning(conversationId));
 acpManager.startReaper();
 
 function isConversationRunning(conversationId: string): boolean {
@@ -1121,6 +1123,7 @@ app.post(
         data: payload,
         maxBytes: settings.maxUploadSizeMb * 1024 * 1024,
       });
+      recordConversationContainerActivity(conv.id);
       res.status(201).json({ attachment });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Attachment upload failed' });
@@ -2370,7 +2373,14 @@ app.get('/api/admin/containers', requireAuth, requireAdmin, (_req, res) => {
 });
 
 app.post('/api/admin/containers/:name/stop', requireAuth, requireAdmin, async (req, res) => {
-  const ok = await acpManager.stopContainerByName(String(req.params.name));
+  const containerName = String(req.params.name);
+  const conv = getConversationByContainerName(containerName);
+  if (conv) {
+    await acpManager.endChatSession(conv.id, conv.userId);
+    res.json({ ok: true });
+    return;
+  }
+  const ok = await acpManager.stopContainerByName(containerName);
   res.json({ ok });
 });
 
@@ -3417,18 +3427,23 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
       });
     }
   } else {
-    await runDirectApiTurn({
-      conversationId: conv.id,
-      userId: item.userId,
-      userRole,
-      provider,
-      modelEntry,
-      agent,
-      thinkingLevel,
-      assistantMessage: assistantMsg,
-      broadcast,
-      userBroadcast: broadcastUser,
-    });
+    recordConversationContainerActivity(conv.id);
+    try {
+      await runDirectApiTurn({
+        conversationId: conv.id,
+        userId: item.userId,
+        userRole,
+        provider,
+        modelEntry,
+        agent,
+        thinkingLevel,
+        assistantMessage: assistantMsg,
+        broadcast,
+        userBroadcast: broadcastUser,
+      });
+    } finally {
+      recordConversationContainerActivity(conv.id);
+    }
     triggerTitleGeneration();
     if (!assistantMsg.error && assistantMsg.stopReason !== 'cancelled') {
       await maybeAutoCompactConversation({

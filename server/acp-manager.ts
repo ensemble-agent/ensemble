@@ -79,6 +79,7 @@ import {
   ACCOUNTS_DIR,
   DEFAULT_SESSION_IMAGE,
   defaultProjectRoot,
+  getConversationByContainerName,
   getConversationInternal,
   getProjectWorkspaceDir,
   getProvider,
@@ -86,6 +87,7 @@ import {
   getSiteSettings,
   getUserProject,
   getUserWorkspaceDir,
+  listActiveContainerConversations,
   listAllPortForwards,
   listProviderAccounts,
   listStoppedContainersDueForRemoval,
@@ -553,6 +555,28 @@ function destroyChild(child: ChildProcessWithoutNullStreams): void {
   }
 }
 
+const conversationContainerActivityMap = new Map<string, number>();
+const conversationTerminalCountMap = new Map<string, number>();
+
+export function recordConversationContainerActivity(conversationId: string, at = Date.now()): void {
+  if (!conversationId) return;
+  const prev = conversationContainerActivityMap.get(conversationId) ?? 0;
+  if (at > prev) {
+    conversationContainerActivityMap.set(conversationId, at);
+  }
+}
+
+export function markConversationTerminalActive(conversationId: string, delta: 1 | -1): void {
+  if (!conversationId) return;
+  const next = Math.max(0, (conversationTerminalCountMap.get(conversationId) ?? 0) + delta);
+  if (next === 0) {
+    conversationTerminalCountMap.delete(conversationId);
+  } else {
+    conversationTerminalCountMap.set(conversationId, next);
+  }
+  recordConversationContainerActivity(conversationId);
+}
+
 type UserBroadcastFn = (userId: string, msg: WsServerMessage) => void;
 
 export class AcpManager {
@@ -561,6 +585,9 @@ export class AcpManager {
   private userBroadcast: UserBroadcastFn | null;
   private ipcHandler: InternalIpcHandler | null;
   private reaperTimer: NodeJS.Timeout | null = null;
+  private startupReaperTimer: NodeJS.Timeout | null = null;
+  private reapInFlight: Promise<number> | null = null;
+  private externalBusyChecker: ((conversationId: string) => boolean) | null = null;
   private activeProgress = new Map<string, ContainerProgress>();
   private activePromptRuns = new Set<string>();
   private lastRunningState = new Map<string, boolean>();
@@ -577,7 +604,32 @@ export class AcpManager {
     this.userBroadcast = userBroadcast;
   }
 
+  registerBusyChecker(fn: (conversationId: string) => boolean): void {
+    this.externalBusyChecker = fn;
+  }
+
+  touchConversationActivity(conversationId: string, at = Date.now()): void {
+    recordConversationContainerActivity(conversationId, at);
+  }
+
+  private isConversationBusy(conversationId: string): boolean {
+    if (this.activePromptRuns.has(conversationId)) return true;
+    const session = this.sessions.get(conversationId);
+    if (session?.activeTurn) return true;
+    if (session && session.pendingPermissions.size > 0) return true;
+    if ((conversationTerminalCountMap.get(conversationId) ?? 0) > 0) return true;
+    if (this.externalBusyChecker?.(conversationId)) return true;
+    return false;
+  }
+
   startReaper(): void {
+    if (!this.startupReaperTimer) {
+      this.startupReaperTimer = setTimeout(() => {
+        this.startupReaperTimer = null;
+        this.reapExpiredContainers().catch(() => {});
+      }, 5_000);
+      this.startupReaperTimer.unref();
+    }
     if (this.reaperTimer) return;
     this.reaperTimer = setInterval(() => {
       this.reapExpiredContainers().catch(() => {});
@@ -586,6 +638,10 @@ export class AcpManager {
   }
 
   stopReaper(): void {
+    if (this.startupReaperTimer) {
+      clearTimeout(this.startupReaperTimer);
+      this.startupReaperTimer = null;
+    }
     if (this.reaperTimer) {
       clearInterval(this.reaperTimer);
       this.reaperTimer = null;
@@ -795,23 +851,152 @@ export class AcpManager {
     }
   }
 
-  async reapExpiredContainers(): Promise<number> {
+  async reapExpiredContainers(nowOverride?: number): Promise<number> {
+    if (this.reapInFlight) return this.reapInFlight;
+    const run = this.performReapExpiredContainers(nowOverride).finally(() => {
+      if (this.reapInFlight === run) {
+        this.reapInFlight = null;
+      }
+    });
+    this.reapInFlight = run;
+    return run;
+  }
+
+  private async performReapExpiredContainers(nowOverride?: number): Promise<number> {
     pruneExpiredPortForwards();
-    if (!isDockerAvailable()) return 0;
-    const due = listStoppedContainersDueForRemoval(Date.now());
-    let removed = 0;
-    for (const conv of due) {
-      if (conv.containerName) {
-        await this.removeContainerByName(conv.containerName);
+    const now = nowOverride ?? Date.now();
+    const settings = getSiteSettings();
+    const idleTimeoutMinutes = Math.max(0, Number(settings.containerIdleTimeoutMinutes ?? 30));
+    const idleCutoffMs = idleTimeoutMinutes * 60_000;
+    const retentionMs = Math.max(0, Number(settings.containerRetentionHours ?? 6)) * 3_600_000;
+    const dockerOk = isDockerAvailable();
+
+    let affected = 0;
+    const seenConvIds = new Set<string>();
+
+    if (dockerOk) {
+      try {
+        const psOut = await execDocker(
+          [
+            'ps',
+            '-a',
+            '--filter',
+            'label=ensemble.managed=true',
+            '--format',
+            '{{.Names}}\t{{.State}}\t{{.Label "ensemble.conversation"}}\t{{.Label "ensemble.user"}}',
+          ],
+          8_000
+        );
+        const lines = psOut
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean);
+
+        for (const line of lines) {
+          const [name = '', state = '', labelConvId = ''] = line.split('\t');
+          if (!name.startsWith('ensemble-chat-')) continue;
+          const conv =
+            (labelConvId ? getConversationInternal(labelConvId) : null) ||
+            getConversationByContainerName(name);
+
+          if (!conv) {
+            // Orphan container whose conversation no longer exists in SQLite
+            await this.removeContainerByName(name);
+            if (labelConvId) {
+              await closeConversationSocketServer(labelConvId).catch(() => {});
+              removeConversationSocketDir(labelConvId);
+            }
+            affected++;
+            continue;
+          }
+
+          seenConvIds.add(conv.id);
+
+          if (state === 'running') {
+            if (this.isConversationBusy(conv.id)) {
+              this.touchConversationActivity(conv.id, now);
+              continue;
+            }
+            if (idleTimeoutMinutes > 0) {
+              const lastActive = Math.max(
+                conversationContainerActivityMap.get(conv.id) ?? 0,
+                conv.updatedAt ?? 0
+              );
+              if (now - lastActive >= idleCutoffMs) {
+                await this.endChatSession(conv.id, conv.userId);
+                affected++;
+                continue;
+              }
+            }
+            if (conv.containerStatus !== 'ready' && conv.containerStatus !== 'starting' && conv.containerStatus !== 'provisioning') {
+              updateConversation(conv.id, conv.userId, {
+                containerName: name,
+                containerStatus: 'ready',
+                endedAt: null,
+                removeAfterAt: null,
+              });
+            }
+          } else {
+            // Container is already exited/created/stopped in Docker
+            if (conv.containerStatus === 'none') {
+              await this.removeContainerByName(name);
+              affected++;
+            } else if (conv.containerStatus !== 'stopped') {
+              const stoppedAt = conv.endedAt ?? conv.updatedAt ?? now;
+              updateConversation(conv.id, conv.userId, {
+                containerName: name,
+                containerStatus: 'stopped',
+                endedAt: stoppedAt,
+                removeAfterAt: stoppedAt + retentionMs,
+              });
+            }
+          }
+        }
+      } catch {
+        // Ignore transient Docker ps failures and continue with DB sweep below
+      }
+    }
+
+    for (const conv of listActiveContainerConversations()) {
+      if (seenConvIds.has(conv.id)) continue;
+      if (!dockerOk) {
+        if (this.isConversationBusy(conv.id)) continue;
+        if (idleTimeoutMinutes > 0) {
+          const lastActive = Math.max(
+            conversationContainerActivityMap.get(conv.id) ?? 0,
+            conv.updatedAt ?? 0
+          );
+          if (now - lastActive >= idleCutoffMs) {
+            await this.endChatSession(conv.id, conv.userId);
+            affected++;
+          }
+        }
+      } else {
+        // Docker is available yet the container no longer exists on the daemon
         updateConversation(conv.id, conv.userId, {
           containerName: null,
           containerStatus: 'none',
           removeAfterAt: null,
         });
-        removed++;
       }
     }
-    return removed;
+
+    // Check DB-tracked stopped containers whose retention TTL has expired
+    const due = listStoppedContainersDueForRemoval(now);
+    for (const conv of due) {
+      if (conv.containerName) {
+        if (dockerOk) {
+          await this.removeContainerByName(conv.containerName);
+        }
+        updateConversation(conv.id, conv.userId, {
+          containerName: null,
+          containerStatus: 'none',
+          removeAfterAt: null,
+        });
+        affected++;
+      }
+    }
+    return affected;
   }
 
   /**
@@ -826,6 +1011,7 @@ export class AcpManager {
     standalone?: boolean;
   }): Promise<{ containerName: string | null; workspaceHostDir: string; containerCwd: string; dockerMode: boolean }> {
     const workspaceHostDir = getUserWorkspaceDir(params.userId, params.conversationId);
+    this.touchConversationActivity(params.conversationId);
     const dockerOk = isDockerAvailable();
 
     if (!dockerOk) {
@@ -2489,6 +2675,7 @@ export class AcpManager {
       )
     );
     this.activePromptRuns.add(params.conversationId);
+    this.touchConversationActivity(params.conversationId);
     this.syncRunningStatus(params.conversationId, params.userId);
 
     try {
@@ -2812,6 +2999,7 @@ export class AcpManager {
       }
     } finally {
       this.activePromptRuns.delete(params.conversationId);
+      this.touchConversationActivity(params.conversationId);
       this.syncRunningStatus(params.conversationId, params.userId);
     }
   }

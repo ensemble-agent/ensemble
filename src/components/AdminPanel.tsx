@@ -1939,7 +1939,7 @@ export function AdminPanel({
                               Each chat runs in its own isolated container. Stopped containers are cleaned up after retention while persistent workspace files remain.
                             </p>
                           </div>
-                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
                             <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
                               Default Session Image
                               <input
@@ -1968,6 +1968,23 @@ export function AdminPanel({
                                   setSettings({ ...settings, defaultContainerCpus: e.target.value })
                                 }
                                 className={`${ADMIN_INPUT} mt-1 font-mono`}
+                              />
+                            </label>
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Idle Auto-Stop (mins)
+                              <input
+                                type="number"
+                                min={0}
+                                step={5}
+                                title="Minutes of inactivity before a chat container automatically stops (0 = never)"
+                                value={settings.containerIdleTimeoutMinutes}
+                                onChange={(e) =>
+                                  setSettings({
+                                    ...settings,
+                                    containerIdleTimeoutMinutes: Number(e.target.value),
+                                  })
+                                }
+                                className={`${ADMIN_INPUT} mt-1`}
                               />
                             </label>
                             <label className="text-[11px] text-[var(--cgpt-text-secondary)]">

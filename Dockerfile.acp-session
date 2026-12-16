@@ -1,4 +1,5 @@
-FROM node:24-bookworm-slim AS builder
+ARG NODE_IMAGE=node:24-bookworm-slim
+FROM ${NODE_IMAGE} AS builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
@@ -14,7 +15,7 @@ RUN npm ci --ignore-scripts \
     && gcc -O2 -Wall -Wextra -shared -fPIC -o /build/libensemble_nodump.so docker/libensemble_nodump.c \
     && gcc -O2 -Wall -Wextra -o /build/shell-scrub docker/shell-scrub.c
 
-FROM node:24-bookworm-slim
+FROM ${NODE_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends \
     apt \
     ca-certificates \

@@ -5,7 +5,7 @@ import type { Request, Response } from 'express';
 import type { PortForward } from '../shared/types.js';
 import { authenticateCookieHeader, parseCookies } from './auth.js';
 import { getPortForwardById, getSiteSettings } from './db.js';
-import { isDockerAvailable } from './acp-manager.js';
+import { isDockerAvailable, recordConversationContainerActivity } from './acp-manager.js';
 import { getBlockedInternalPorts } from './port-scanner.js';
 
 const SANDBOX_UID = 10002;
@@ -197,6 +197,7 @@ export function handleHttpPortProxy(req: Request, res: Response): void {
     res.status(403).send('Forbidden: port forward is private or disabled');
     return;
   }
+  recordConversationContainerActivity(forward.conversationId);
 
   const prefix = `/p/${forwardId}`;
   const rawUrl = req.originalUrl || req.url || '/';
@@ -261,6 +262,7 @@ export function handleWsPortProxy(req: http.IncomingMessage, socket: Duplex, hea
     socket.destroy();
     return true;
   }
+  recordConversationContainerActivity(forward.conversationId);
 
   const subPath = match[2] || '/';
   const wsHeaders: http.OutgoingHttpHeaders = {

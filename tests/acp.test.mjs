@@ -3733,3 +3733,63 @@ test('file input uploads save all types under /workspace/uploads and attach text
     updateSiteSettings(prevSettings);
   }
 });
+
+test('reapExpiredContainers auto-stops idle chat containers after containerIdleTimeoutMinutes and skips busy ones', async () => {
+  const prevSettings = getSiteSettings();
+  const user = createUser({
+    username: `idle_u_${Date.now()}`,
+    email: `idle_u_${Date.now()}@example.com`,
+    passwordHash: hashPassword('Password123!'),
+    role: 'user',
+  });
+  const mgr = new AcpManager(() => {});
+  let busyId = '';
+  mgr.registerBusyChecker((id) => id === busyId);
+
+  try {
+    updateSiteSettings({ containerIdleTimeoutMinutes: 30, containerRetentionHours: 6 });
+
+    const idleConv = createConversation({
+      id: `conv_idle_${Date.now()}`,
+      userId: user.id,
+      title: 'Idle Container Chat',
+    });
+    const activeConv = createConversation({
+      id: `conv_busy_${Date.now()}`,
+      userId: user.id,
+      title: 'Busy Container Chat',
+    });
+    busyId = activeConv.id;
+
+    updateConversation(idleConv.id, user.id, {
+      containerName: `ensemble-chat-${idleConv.id}`,
+      containerStatus: 'ready',
+    });
+    updateConversation(activeConv.id, user.id, {
+      containerName: `ensemble-chat-${activeConv.id}`,
+      containerStatus: 'ready',
+    });
+
+    // Not idle yet (5 minutes later)
+    const now = Date.now();
+    await mgr.reapExpiredContainers(now + 5 * 60_000);
+    assert.equal(getUserConversation(idleConv.id, user.id)?.containerStatus, 'ready');
+    assert.equal(getUserConversation(activeConv.id, user.id)?.containerStatus, 'ready');
+
+    // Past 30-minute idle threshold: idleConv stops, busy activeConv stays ready
+    await mgr.reapExpiredContainers(now + 35 * 60_000);
+    const stoppedIdle = getUserConversation(idleConv.id, user.id);
+    assert.equal(stoppedIdle?.containerStatus, 'stopped');
+    assert.ok(typeof stoppedIdle?.removeAfterAt === 'number' && stoppedIdle.removeAfterAt > Date.now());
+    assert.equal(getUserConversation(activeConv.id, user.id)?.containerStatus, 'ready');
+
+    // Past 6-hour retention after stop: idleConv transitions to none
+    await mgr.reapExpiredContainers(Date.now() + 7 * 3_600_000);
+    const cleanedIdle = getUserConversation(idleConv.id, user.id);
+    assert.equal(cleanedIdle?.containerStatus, 'none');
+    assert.equal(cleanedIdle?.containerName, null);
+  } finally {
+    mgr.stopReaper();
+    updateSiteSettings(prevSettings);
+  }
+});
