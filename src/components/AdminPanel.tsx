@@ -86,10 +86,12 @@ import {
   adminStopContainer,
   adminUninstallRegistryAgent,
   adminUpdateSettings,
+  transcribeAudioBlob,
 } from '../lib/api';
+import { encodeWavPcm16 } from '../lib/audio';
 import { copyToClipboard } from '../lib/clipboard';
 import { notifySaved } from '../lib/toast';
-import { speakTextWithMode } from '../lib/tts';
+import { speakTextWithMode, clearSpeechAudioCache, unlockSpeechAudio } from '../lib/tts';
 import { AuthShellTerminal } from './AuthShellTerminal';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ModelIcon } from './ModelIcon';
@@ -252,6 +254,7 @@ export function AdminPanel({
   const [sttApiKeyInput, setSttApiKeyInput] = useState('');
   const [ttsApiKeyInput, setTtsApiKeyInput] = useState('');
   const [testingTts, setTestingTts] = useState(false);
+  const [testingStt, setTestingStt] = useState(false);
   const authSwitchSeqRef = useRef(0);
 
   // Confirmations
@@ -593,8 +596,28 @@ export function AdminPanel({
     const updated = await adminUpdateSettings(patch);
     setSettings(updated);
     setSavedSettingsSnapshot(updated);
+    clearSpeechAudioCache();
     await onSettingsUpdated();
     notifySaved('Settings saved');
+  };
+
+  const saveVoiceSettings = async () => {
+    if (!settings) return;
+    await handleSaveSettings({
+      sttMode: settings.sttMode,
+      sttPreset: settings.sttPreset,
+      sttBaseUrl: settings.sttBaseUrl,
+      sttModel: settings.sttModel,
+      ...(sttApiKeyInput.trim() ? { sttApiKey: sttApiKeyInput.trim() } : {}),
+      ttsMode: settings.ttsMode,
+      ttsPreset: settings.ttsPreset,
+      ttsBaseUrl: settings.ttsBaseUrl,
+      ttsModel: settings.ttsModel,
+      ttsVoice: settings.ttsVoice,
+      ...(ttsApiKeyInput.trim() ? { ttsApiKey: ttsApiKeyInput.trim() } : {}),
+    });
+    setSttApiKeyInput('');
+    setTtsApiKeyInput('');
   };
 
   const tabs: Array<{
@@ -2873,8 +2896,8 @@ export function AdminPanel({
                                           },
                                           openrouter: {
                                             baseUrl: 'https://openrouter.ai/api/v1',
-                                            model: 'openai/gpt-4o-mini-tts',
-                                            voice: 'alloy',
+                                            model: 'google/gemini-3.8-flash-lite-tts',
+                                            voice: 'zephyr',
                                           },
                                           custom: {
                                             baseUrl: settings.ttsBaseUrl || 'https://api.openai.com/v1',
@@ -2924,7 +2947,7 @@ export function AdminPanel({
                                         }
                                         placeholder={
                                           settings.ttsPreset === 'openrouter'
-                                            ? 'openai/gpt-4o-mini-tts'
+                                            ? 'google/gemini-3.8-flash-lite-tts'
                                             : settings.ttsPreset === 'groqcloud'
                                               ? 'canopylabs/orpheus-v1-english'
                                               : 'tts-1'
@@ -2940,7 +2963,11 @@ export function AdminPanel({
                                           setSettings({ ...settings, ttsVoice: e.target.value })
                                         }
                                         placeholder={
-                                          settings.ttsPreset === 'groqcloud' ? 'troy' : 'alloy'
+                                          settings.ttsPreset === 'openrouter'
+                                            ? 'zephyr'
+                                            : settings.ttsPreset === 'groqcloud'
+                                              ? 'troy'
+                                              : 'alloy'
                                         }
                                         className={`${ADMIN_INPUT} mt-1 font-mono`}
                                       />
@@ -2982,31 +3009,52 @@ export function AdminPanel({
                           </div>
 
                           <div className="flex flex-wrap items-center justify-end gap-2">
+                            {settings.sttMode === 'openai' && (
+                              <button
+                                type="button"
+                                disabled={testingStt}
+                                onClick={async () => {
+                                  setTestingStt(true);
+                                  try {
+                                    await saveVoiceSettings();
+                                    const samples = new Float32Array(16_000 * 0.4);
+                                    const wav = encodeWavPcm16(samples, 16_000);
+                                    const resText = await transcribeAudioBlob(
+                                      new Blob([wav], { type: 'audio/wav' })
+                                    );
+                                    notifySaved(
+                                      resText ? `STT verified: "${resText}"` : 'STT endpoint verified (200 OK)',
+                                      'success'
+                                    );
+                                  } catch (err) {
+                                    notifySaved(err instanceof Error ? err.message : 'STT test failed', 'info');
+                                  } finally {
+                                    setTestingStt(false);
+                                  }
+                                }}
+                                className={ADMIN_BTN.secondary}
+                              >
+                                {testingStt ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Sparkles className="h-3.5 w-3.5" />
+                                )}
+                                Test STT
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={testingTts}
                               onClick={async () => {
+                                unlockSpeechAudio();
                                 setTestingTts(true);
                                 try {
-                                  await handleSaveSettings({
-                                    sttMode: settings.sttMode,
-                                    sttPreset: settings.sttPreset,
-                                    sttBaseUrl: settings.sttBaseUrl,
-                                    sttModel: settings.sttModel,
-                                    ...(sttApiKeyInput.trim() ? { sttApiKey: sttApiKeyInput.trim() } : {}),
-                                    ttsMode: settings.ttsMode,
-                                    ttsPreset: settings.ttsPreset,
-                                    ttsBaseUrl: settings.ttsBaseUrl,
-                                    ttsModel: settings.ttsModel,
-                                    ttsVoice: settings.ttsVoice,
-                                    ...(ttsApiKeyInput.trim() ? { ttsApiKey: ttsApiKeyInput.trim() } : {}),
-                                  });
-                                  setSttApiKeyInput('');
-                                  setTtsApiKeyInput('');
+                                  await saveVoiceSettings();
                                   await speakTextWithMode(
                                     'Ensemble text to speech is working.',
                                     settings.ttsMode,
                                     {
+                                      bypassCache: true,
                                       onError: (msg) => notifySaved(msg, 'info'),
                                     }
                                   );
@@ -3025,23 +3073,7 @@ export function AdminPanel({
                             </button>
                             <button
                               type="button"
-                              onClick={async () => {
-                                await handleSaveSettings({
-                                  sttMode: settings.sttMode,
-                                  sttPreset: settings.sttPreset,
-                                  sttBaseUrl: settings.sttBaseUrl,
-                                  sttModel: settings.sttModel,
-                                  ...(sttApiKeyInput.trim() ? { sttApiKey: sttApiKeyInput.trim() } : {}),
-                                  ttsMode: settings.ttsMode,
-                                  ttsPreset: settings.ttsPreset,
-                                  ttsBaseUrl: settings.ttsBaseUrl,
-                                  ttsModel: settings.ttsModel,
-                                  ttsVoice: settings.ttsVoice,
-                                  ...(ttsApiKeyInput.trim() ? { ttsApiKey: ttsApiKeyInput.trim() } : {}),
-                                });
-                                setSttApiKeyInput('');
-                                setTtsApiKeyInput('');
-                              }}
+                              onClick={() => void saveVoiceSettings()}
                               className={ADMIN_BTN.primary}
                             >
                               <Save className="h-3.5 w-3.5" />

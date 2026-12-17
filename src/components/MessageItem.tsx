@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Activity,
@@ -13,9 +13,12 @@ import {
   FileText,
   Film,
   Loader2,
+  Pause,
   Pencil,
+  Play,
   RotateCcw,
   ShieldAlert,
+  Square,
   Terminal,
   Volume2,
   VolumeX,
@@ -30,6 +33,14 @@ import type {
   PermissionRequestItem,
   ToolCallItem,
 } from '../../shared/types';
+import { extractSpeakableMessageText } from '../../shared/speech-text';
+import {
+  getSpeechPlaybackState,
+  seekSpeechAudio,
+  setSpeechPlaybackRate,
+  subscribeSpeechPlayback,
+  togglePauseSpeaking,
+} from '../lib/tts';
 import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
 import { artifactIcon } from './ArtifactViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -500,6 +511,145 @@ function ThoughtBlockDisclosure({
   );
 }
 
+function formatAudioDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
+  const total = Math.floor(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function InlineSpeechPlayerBar({
+  isLoading,
+  onStop,
+}: {
+  isLoading: boolean;
+  onStop: () => void;
+}) {
+  const playback = useSyncExternalStore(subscribeSpeechPlayback, getSpeechPlaybackState);
+  const [scrubTime, setScrubTime] = useState<number | null>(null);
+
+  const effectiveTime = scrubTime ?? playback.currentTime;
+  const duration = playback.duration > 0 ? playback.duration : 0;
+  const progressPct =
+    duration > 0 ? Math.min(100, Math.max(0, (effectiveTime / duration) * 100)) : 0;
+  const speedPct = ((playback.playbackRate - 0.5) / 2.5) * 100;
+
+  return (
+    <motion.div
+      initial={{ height: 0, opacity: 0, y: 4 }}
+      animate={{ height: 'auto', opacity: 1, y: 0 }}
+      exit={{ height: 0, opacity: 0 }}
+      transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+      className="overflow-hidden"
+    >
+      <div
+        data-no-swipe
+        className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/80 px-3 py-2 text-xs text-[var(--cgpt-text)]"
+      >
+        <div className="flex min-w-0 flex-1 basis-full items-center gap-2 sm:basis-auto">
+          {isLoading ? (
+            <>
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+              <span className="truncate text-[11.5px] font-medium text-[var(--cgpt-text-secondary)]">
+                Synthesizing audio…
+              </span>
+              <div className="flex-1" />
+            </>
+          ) : playback.mode === 'openai' ? (
+            <>
+              <button
+                type="button"
+                onClick={togglePauseSpeaking}
+                aria-label={playback.status === 'paused' ? 'Resume playback' : 'Pause playback'}
+                title={playback.status === 'paused' ? 'Resume' : 'Pause'}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+              >
+                {playback.status === 'paused' ? (
+                  <Play className="h-3 w-3 translate-x-[0.5px]" />
+                ) : (
+                  <Pause className="h-3 w-3" />
+                )}
+              </button>
+              <span className="w-8 shrink-0 font-mono text-[11px] tabular-nums text-[var(--cgpt-text-secondary)]">
+                {formatAudioDuration(effectiveTime)}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={duration > 0 ? duration : 1}
+                step={0.02}
+                disabled={!playback.seekable}
+                value={Math.min(effectiveTime, duration > 0 ? duration : 1)}
+                onPointerDown={() => setScrubTime(playback.currentTime)}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setScrubTime(val);
+                  seekSpeechAudio(val);
+                }}
+                onPointerUp={() => setScrubTime(null)}
+                onPointerCancel={() => setScrubTime(null)}
+                onBlur={() => setScrubTime(null)}
+                aria-label="Audio progress"
+                data-no-swipe
+                style={{
+                  background: `linear-gradient(to right, var(--cgpt-text) ${progressPct}%, var(--cgpt-border) ${progressPct}%)`,
+                }}
+                className="ensemble-range min-w-[80px] flex-1 disabled:opacity-50"
+              />
+              <span className="w-8 shrink-0 text-right font-mono text-[11px] tabular-nums text-[var(--cgpt-text-muted)]">
+                {formatAudioDuration(duration)}
+              </span>
+            </>
+          ) : (
+            <span className="flex-1 truncate text-[11.5px] font-medium text-[var(--cgpt-text-secondary)]">
+              Reading aloud…
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={onStop}
+            aria-label="Stop audio"
+            title="Stop"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+          >
+            <Square className="h-2.5 w-2.5 fill-current" />
+          </button>
+        </div>
+
+        <div className="flex w-full items-center gap-2 sm:w-auto">
+          <span className="shrink-0 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+            Speed
+          </span>
+          <input
+            type="range"
+            min={0.5}
+            max={3}
+            step={0.1}
+            value={playback.playbackRate}
+            onChange={(e) => setSpeechPlaybackRate(Number(e.target.value))}
+            aria-label="Playback speed"
+            data-no-swipe
+            style={{
+              background: `linear-gradient(to right, var(--cgpt-text) ${speedPct}%, var(--cgpt-border) ${speedPct}%)`,
+            }}
+            className="ensemble-range min-w-0 flex-1 sm:w-24 sm:flex-initial"
+          />
+          <button
+            type="button"
+            onClick={() => setSpeechPlaybackRate(1)}
+            title="Reset speed to 1.0x"
+            className="w-9 shrink-0 rounded-md border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-1 py-0.5 text-center font-mono text-[10.5px] font-medium tabular-nums text-[var(--cgpt-text-secondary)] transition hover:text-[var(--cgpt-text)]"
+          >
+            {playback.playbackRate.toFixed(1)}x
+          </button>
+        </div>
+      </div>
+    </motion.div>
+  );
+}
+
 export function MessageItem({
   message,
   modelIcon = 'spark',
@@ -528,6 +678,7 @@ export function MessageItem({
       .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
       .map((b) => b.text)
       .join('');
+  const speakableContent = extractSpeakableMessageText(message);
 
   const handleCopy = async () => {
     const res = await onCopy(copyableContent);
@@ -950,10 +1101,10 @@ export function MessageItem({
                 {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
               </button>
             )}
-            {ttsEnabled && onToggleSpeak && copyableContent && (
+            {ttsEnabled && onToggleSpeak && speakableContent && (
               <button
                 type="button"
-                onClick={() => onToggleSpeak(copyableContent)}
+                onClick={() => onToggleSpeak(speakableContent)}
                 aria-label={isSpeaking ? 'Stop speaking' : 'Read aloud'}
                 title={isSpeaking ? 'Stop reading' : 'Read aloud'}
                 className={`rounded-lg p-1.5 transition ${
@@ -997,6 +1148,15 @@ export function MessageItem({
               </button>
             )}
             </motion.div>
+          )}
+        </AnimatePresence>
+
+        <AnimatePresence initial={false}>
+          {!message.isStreaming && ttsEnabled && onToggleSpeak && speakableContent && (isSpeaking || isSpeakLoading) && (
+            <InlineSpeechPlayerBar
+              isLoading={isSpeakLoading}
+              onStop={() => onToggleSpeak(speakableContent)}
+            />
           )}
         </AnimatePresence>
 
