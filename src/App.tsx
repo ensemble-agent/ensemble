@@ -436,7 +436,7 @@ export function App() {
   const smoothScrollUntilRef = useRef<number>(0);
   // Messages loaded from history on conversation open render without an enter animation.
   const historicalMessageIdsRef = useRef<Set<string>>(new Set());
-  const composerWrapperRef = useRef<HTMLDivElement>(null);
+  const composerObserverRef = useRef<ResizeObserver | null>(null);
   const [composerHeight, setComposerHeight] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -1304,15 +1304,18 @@ export function App() {
   }, [activeId, messages, lastMessage]);
 
   // Keeps the empty-state overlay (heading above, starter chips below) anchored to the
-  // composer's centred position whatever height the composer currently has.
-  useLayoutEffect(() => {
-    const el = composerWrapperRef.current;
+  // composer's centred position whatever height the composer currently has. A callback
+  // ref is required because the chat column mounts only after auth/conversations load.
+  const setComposerWrapperEl = useCallback((el: HTMLDivElement | null) => {
+    composerObserverRef.current?.disconnect();
+    composerObserverRef.current = null;
     if (!el) return;
-    const update = () => setComposerHeight((prev) => (prev === el.offsetHeight ? prev : el.offsetHeight));
+    const update = () =>
+      setComposerHeight((prev) => (prev === el.offsetHeight ? prev : el.offsetHeight));
     update();
     const observer = new ResizeObserver(update);
     observer.observe(el);
-    return () => observer.disconnect();
+    composerObserverRef.current = observer;
   }, []);
 
   const activeConversation = useMemo(
@@ -3716,33 +3719,39 @@ export function App() {
                   transition={{ duration: 0.18, ease: 'easeOut' }}
                   className="pointer-events-none absolute inset-0 z-10 flex flex-col"
                 >
-                  <div className="flex flex-1 flex-col items-center justify-end px-3 pb-5 sm:px-4 sm:pb-7">
-                    <h1 className="w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]">
-                      What can I help with?
-                    </h1>
+                  {/* These flex regions mirror the column's upper area and empty footer exactly:
+                      min-h-0 + only-padding base sizes keep the heading above and chips below
+                      the measured composer box, wherever it sits. */}
+                  <div className="relative min-h-0 flex-1 pb-4 pt-3 sm:pb-6 sm:pt-4">
+                    <div className="absolute inset-x-0 bottom-0 px-3 pb-5 sm:px-4 sm:pb-7">
+                      <h1 className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]">
+                        What can I help with?
+                      </h1>
+                    </div>
                   </div>
                   <div aria-hidden style={{ height: composerHeight }} className="shrink-0" />
-                  {/* Same bottom padding as the empty footer so flex distribution matches the composer's box. */}
-                  <div className="flex flex-1 items-start justify-center px-3 pb-[max(2.5rem,env(safe-area-inset-bottom))] pt-4 sm:px-4 sm:pb-16">
-                    <div
-                      className={`flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2 ${
-                        isEmpty ? 'pointer-events-auto' : 'pointer-events-none'
-                      }`}
-                    >
-                      {STARTER_CHIPS.map((chip) => {
-                        const Icon = chip.icon;
-                        return (
-                          <button
-                            key={chip.label}
-                            type="button"
-                            onClick={() => sendPrompt(chip.prompt)}
-                            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
-                          >
-                            <Icon className="h-3.5 w-3.5 shrink-0" />
-                            <span>{chip.label}</span>
-                          </button>
-                        );
-                      })}
+                  <div className="min-h-0 flex-1 px-3 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16">
+                    <div className="flex justify-center pt-4">
+                      <div
+                        className={`flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2 ${
+                          isEmpty ? 'pointer-events-auto' : 'pointer-events-none'
+                        }`}
+                      >
+                        {STARTER_CHIPS.map((chip) => {
+                          const Icon = chip.icon;
+                          return (
+                            <button
+                              key={chip.label}
+                              type="button"
+                              onClick={() => sendPrompt(chip.prompt)}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
+                            >
+                              <Icon className="h-3.5 w-3.5 shrink-0" />
+                              <span>{chip.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   </div>
                 </motion.div>
@@ -3827,7 +3836,7 @@ export function App() {
             </div>
 
             <motion.div
-              ref={composerWrapperRef}
+              ref={setComposerWrapperEl}
               layout="position"
               transition={{ type: 'spring', stiffness: 380, damping: 36, mass: 0.9 }}
               style={{ willChange: 'transform' }}
