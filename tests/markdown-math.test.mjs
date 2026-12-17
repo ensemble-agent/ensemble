@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ReactMarkdown from 'react-markdown';
@@ -157,6 +158,23 @@ test('invalid LaTeX degrades to readable text instead of throwing', () => {
   assert.equal(count(html, 'katex-error'), 1);
   assert.match(html, /\\frac\{1\}\{/);
   assert.equal(inlineMath(html), 1);
+});
+
+test('rendered KaTeX markup is styled by the bundled KaTeX stylesheet', () => {
+  // rehype-katex and the `katex/dist/katex.min.css` import must resolve to the same
+  // KaTeX version: 0.19 renamed sizing/base classes, so a mismatch leaves script-size
+  // spans unstyled and nested fractions overlap.
+  const html = render('$$\\frac{x}{\\frac{6}{13}}$$');
+  const match = html.match(/class="((?:katex-)?sizing) reset-size/);
+  assert.ok(match, 'expected a KaTeX sizing class in rendered HTML');
+  const css = readFileSync(
+    new URL('../node_modules/katex/dist/katex.min.css', import.meta.url),
+    'utf8'
+  );
+  assert.ok(
+    css.includes(`.katex .${match[1]}.reset-size6.size3`),
+    `bundled CSS must style .${match[1]}`
+  );
 });
 
 test('plain markdown without math is returned unchanged', () => {
