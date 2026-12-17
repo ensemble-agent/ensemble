@@ -1,8 +1,9 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Activity,
   AlertCircle,
+  Brain,
   Check,
   CheckCircle2,
   ChevronRight,
@@ -22,6 +23,7 @@ import {
   Terminal,
   Volume2,
   VolumeX,
+  Workflow,
   Wrench,
   XCircle,
 } from 'lucide-react';
@@ -33,6 +35,7 @@ import type {
   PermissionRequestItem,
   ToolCallItem,
 } from '../../shared/types';
+import { buildChatTimeline } from '../../shared/chat-timeline';
 import { extractSpeakableMessageText } from '../../shared/speech-text';
 import {
   getSpeechPlaybackState,
@@ -213,7 +216,8 @@ function ToolCallRow({
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]/50"
+        aria-expanded={expanded}
+        className="flex h-10 w-full items-center justify-between gap-3 px-3.5 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]/50"
       >
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="text-[var(--cgpt-text-secondary)]">
@@ -466,47 +470,173 @@ function PermissionCard({
   );
 }
 
-function ThoughtBlockDisclosure({
-  text,
-  isStreaming,
-  defaultOpen = false,
-}: {
-  text: string;
-  isStreaming: boolean;
-  defaultOpen?: boolean;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
+type WorkSectionEntry =
+  | {
+      type: 'thought';
+      id: string;
+      text: string;
+      isStreaming: boolean;
+    }
+  | {
+      type: 'tool_call';
+      id: string;
+      tool: ToolCallItem;
+    };
+
+function ThoughtWorkRow({ text, isStreaming }: { text: string; isStreaming: boolean }) {
+  const [expanded, setExpanded] = useState(false);
   if (!text.trim()) return null;
 
   return (
-    <div>
+    <div className="overflow-hidden rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/55">
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--cgpt-text-secondary)] transition hover:text-[var(--cgpt-text)]"
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+        className="flex h-10 w-full items-center justify-between gap-3 px-3.5 text-left text-[13px] transition hover:bg-[var(--cgpt-surface-hover)]/50"
       >
-        <span className={isStreaming ? 'thinking-shimmer' : ''}>
-          {isStreaming ? 'Thinking' : 'Thought process'}
-        </span>
-        <ChevronRight
-          className={`h-3.5 w-3.5 transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
-        />
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="text-[var(--cgpt-text-secondary)]">
+            <Brain className="h-4 w-4" />
+          </span>
+          <span
+            className={`truncate font-medium text-[var(--cgpt-text)] ${
+              isStreaming ? 'thinking-shimmer' : ''
+            }`}
+          >
+            {isStreaming ? 'Thinking' : 'Reasoning'}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {isStreaming && (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--cgpt-text-secondary)]" />
+          )}
+          <ChevronRight
+            className={`h-3.5 w-3.5 text-[var(--cgpt-text-muted)] transition-transform duration-200 ${
+              expanded ? 'rotate-90' : ''
+            }`}
+          />
+        </div>
       </button>
+
       <AnimatePresence initial={false}>
-        {open && (
+        {expanded && (
           <motion.div
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: 'auto', opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
             transition={{ type: 'spring', stiffness: 420, damping: 36 }}
-            className="overflow-hidden"
+            className="overflow-hidden border-t border-[var(--cgpt-border)]"
           >
-            <div className="mt-2 break-words [overflow-wrap:anywhere] border-l-2 border-[var(--cgpt-border)] pl-3.5 text-[13px] leading-relaxed text-[var(--cgpt-text-muted)] whitespace-pre-wrap">
+            <div className="max-h-72 overflow-auto break-words [overflow-wrap:anywhere] whitespace-pre-wrap p-3 text-[13px] leading-relaxed text-[var(--cgpt-text-muted)]">
               {text}
             </div>
           </motion.div>
         )}
       </AnimatePresence>
+    </div>
+  );
+}
+
+function WorkSection({
+  entries,
+  isLive,
+  onOpenWorkspaceFile,
+}: {
+  entries: WorkSectionEntry[];
+  isLive: boolean;
+  onOpenWorkspaceFile?: (path: string, line?: number) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const wasExpandedRef = useRef(false);
+
+  useLayoutEffect(() => {
+    if (expanded) {
+      wasExpandedRef.current = true;
+      return;
+    }
+    const el = scrollRef.current;
+    if (!el) return;
+    if (wasExpandedRef.current) {
+      wasExpandedRef.current = false;
+      stickToBottomRef.current = true;
+    }
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  });
+
+  return (
+    <div className="overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/25">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+        title={expanded ? 'Collapse work' : 'Expand all work'}
+        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-[var(--cgpt-surface-hover)]/40"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <Workflow className="h-4 w-4 shrink-0 text-[var(--cgpt-text-secondary)]" />
+          <span
+            className={`text-[13px] font-medium text-[var(--cgpt-text)] ${
+              isLive ? 'thinking-shimmer' : ''
+            }`}
+          >
+            Work
+          </span>
+          <span className="shrink-0 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--cgpt-text-secondary)]">
+            {entries.length}
+          </span>
+          {entries.length > 3 && (
+            <span className="hidden truncate text-[11.5px] text-[var(--cgpt-text-muted)] sm:inline">
+              {expanded ? `All ${entries.length} steps` : `Latest 3 of ${entries.length}`}
+            </span>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {isLive && (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--cgpt-text-secondary)]" />
+          )}
+          <span className="hidden text-[11.5px] text-[var(--cgpt-text-muted)] sm:inline">
+            {expanded ? 'Collapse' : 'Expand'}
+          </span>
+          <ChevronRight
+            className={`h-3.5 w-3.5 text-[var(--cgpt-text-muted)] transition-transform duration-200 ${
+              expanded ? 'rotate-90' : ''
+            }`}
+          />
+        </div>
+      </button>
+
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+          stickToBottomRef.current = distance <= 8;
+        }}
+        className={`space-y-1.5 border-t border-[var(--cgpt-border)] p-1.5 ${
+          expanded ? '' : 'max-h-[151px] overflow-y-auto overscroll-contain'
+        }`}
+      >
+        {entries.map((entry) =>
+          entry.type === 'thought' ? (
+            <ThoughtWorkRow
+              key={entry.id}
+              text={entry.text}
+              isStreaming={entry.isStreaming}
+            />
+          ) : (
+            <ToolCallRow
+              key={entry.id}
+              tool={entry.tool}
+              onOpenWorkspaceFile={onOpenWorkspaceFile}
+            />
+          )
+        )}
+      </div>
     </div>
   );
 }
@@ -887,11 +1017,10 @@ export function MessageItem({
   }
 
   const hasBlocks = Boolean(message.blocks && message.blocks.length > 0);
-  const hasThought = Boolean(message.thought && message.thought.trim().length > 0);
-  const hasTools = Boolean(message.toolCalls && message.toolCalls.length > 0);
   const hasPlan = Boolean(message.plan && message.plan.length > 0);
   const hasPermissions = Boolean(message.permissions && message.permissions.length > 0);
   const hasTrace = Boolean(message.trace && message.trace.length > 0);
+  const timeline = buildChatTimeline(message);
   const toolById = new Map((message.toolCalls ?? []).map((t) => [t.toolCallId, t]));
   const artifactById = new Map(artifacts.map((a) => [a.id, a]));
   const blockArtifactIds = new Set(
@@ -945,124 +1074,90 @@ export function MessageItem({
           )}
         </AnimatePresence>
 
-        {/* Chronological interleaved timeline: Thought -> Tool Call -> Thought -> Tool Call -> Markdown */}
-        {hasBlocks ? (
-          <>
-            {message.blocks!.map((block, idx) => {
-              const isLast = idx === message.blocks!.length - 1;
-              if (block.type === 'thought') {
-                return (
-                  <ThoughtBlockDisclosure
-                    key={block.id}
-                    text={block.text}
-                    isStreaming={Boolean(message.isStreaming && isLast)}
-                    defaultOpen={false}
-                  />
-                );
+        {/* Chronological interleaved timeline: collapsible Work sections (reasoning + tool calls) split by agent text */}
+        {timeline.map((segment) => {
+          if (segment.type === 'work') {
+            const entries: WorkSectionEntry[] = [];
+            for (const item of segment.items) {
+              if (item.type === 'thought') {
+                entries.push({
+                  type: 'thought',
+                  id: item.id,
+                  text: item.text,
+                  isStreaming: item.isStreaming,
+                });
+              } else {
+                const tool = toolById.get(item.toolCallId);
+                if (tool) {
+                  entries.push({
+                    type: 'tool_call',
+                    id: item.id,
+                    tool,
+                  });
+                }
               }
-              if (block.type === 'tool_call') {
-                const tool = toolById.get(block.toolCallId);
-                if (!tool) return null;
-                return (
-                  <ToolCallRow
-                    key={block.id}
-                    tool={tool}
-                    onOpenWorkspaceFile={onOpenWorkspaceFile}
-                  />
-                );
-              }
-              if (block.type === 'artifact') {
-                const art = artifactById.get(block.artifactId);
-                if (!art || !onOpenArtifact) return null;
-                return (
-                  <ArtifactCard
-                    key={block.id}
-                    artifact={art}
-                    isActive={activeArtifactId === art.id}
-                    onOpen={() => onOpenArtifact(art)}
-                  />
-                );
-              }
-              return block.text ? (
-                <MarkdownRenderer
-                  key={block.id}
-                  content={block.text}
-                  conversationId={message.conversationId}
-                  onOpenWorkspaceFile={onOpenWorkspaceFile}
-                />
-              ) : null;
-            })}
-
-            {trailingMessageArtifacts.length > 0 && onOpenArtifact && (
-              <div className="space-y-2">
-                {trailingMessageArtifacts.map((art) => (
-                  <ArtifactCard
-                    key={art.id}
-                    artifact={art}
-                    isActive={activeArtifactId === art.id}
-                    onOpen={() => onOpenArtifact(art)}
-                  />
-                ))}
-              </div>
-            )}
-
-            {hasPermissions && (
-              <div className="space-y-2">
-                {message.permissions!.map((perm) => (
-                  <PermissionCard key={perm.requestId} perm={perm} onResolve={onResolvePermission} />
-                ))}
-              </div>
-            )}
-
-            {!message.content && message.isStreaming && !message.error && message.blocks!.every((b) => b.type !== 'text') && (
-              <div className="flex items-center gap-1.5 py-2">
-                <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--cgpt-text)]" />
-              </div>
-            )}
-          </>
-        ) : (
-          <>
-            {hasThought && (
-              <ThoughtBlockDisclosure
-                text={message.thought!}
-                isStreaming={Boolean(message.isStreaming)}
-                defaultOpen={false}
-              />
-            )}
-
-            {hasTools && (
-              <div className="space-y-2">
-                {message.toolCalls!.map((tool) => (
-                  <ToolCallRow
-                    key={tool.toolCallId}
-                    tool={tool}
-                    onOpenWorkspaceFile={onOpenWorkspaceFile}
-                  />
-                ))}
-              </div>
-            )}
-
-            {hasPermissions && (
-              <div className="space-y-2">
-                {message.permissions!.map((perm) => (
-                  <PermissionCard key={perm.requestId} perm={perm} onResolve={onResolvePermission} />
-                ))}
-              </div>
-            )}
-
-            {message.content ? (
-              <MarkdownRenderer
-                content={message.content}
-                conversationId={message.conversationId}
+            }
+            if (entries.length === 0) return null;
+            return (
+              <WorkSection
+                key={segment.id}
+                entries={entries}
+                isLive={segment.isLive}
                 onOpenWorkspaceFile={onOpenWorkspaceFile}
               />
-            ) : message.isStreaming && !message.error ? (
-              <div className="flex items-center gap-1.5 py-2">
-                <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--cgpt-text)]" />
-              </div>
-            ) : null}
-          </>
+            );
+          }
+          if (segment.type === 'artifact') {
+            const art = artifactById.get(segment.artifactId);
+            if (!art || !onOpenArtifact) return null;
+            return (
+              <ArtifactCard
+                key={`artifact-card:${art.id}`}
+                artifact={art}
+                isActive={activeArtifactId === art.id}
+                onOpen={() => onOpenArtifact(art)}
+              />
+            );
+          }
+          return segment.text ? (
+            <MarkdownRenderer
+              key={segment.id}
+              content={segment.text}
+              conversationId={message.conversationId}
+              onOpenWorkspaceFile={onOpenWorkspaceFile}
+            />
+          ) : null;
+        })}
+
+        {hasBlocks && trailingMessageArtifacts.length > 0 && onOpenArtifact && (
+          <div className="space-y-2">
+            {trailingMessageArtifacts.map((art) => (
+              <ArtifactCard
+                key={art.id}
+                artifact={art}
+                isActive={activeArtifactId === art.id}
+                onOpen={() => onOpenArtifact(art)}
+              />
+            ))}
+          </div>
         )}
+
+        {hasPermissions && (
+          <div className="space-y-2">
+            {message.permissions!.map((perm) => (
+              <PermissionCard key={perm.requestId} perm={perm} onResolve={onResolvePermission} />
+            ))}
+          </div>
+        )}
+
+        {!message.content &&
+          message.isStreaming &&
+          !message.error &&
+          (!message.blocks || message.blocks.every((b) => b.type !== 'text')) && (
+            <div className="flex items-center gap-1.5 py-2">
+              <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--cgpt-text)]" />
+            </div>
+          )}
 
         <AnimatePresence initial={false}>
           {message.error && (
