@@ -9,6 +9,8 @@ export function markdownToSpeechText(markdown: string): string {
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/https?:\/\/\S+/g, '')
+    .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
+    .replace(/\$([^$\n]+)\$/g, '$1')
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/[*_~>-]{1,3}/g, ' ')
     .replace(/\s+/g, ' ')
@@ -23,14 +25,40 @@ export function isSpeechSynthesisSupported(): boolean {
   );
 }
 
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+
+let sharedAudioEl: HTMLAudioElement | null = null;
 let activeAudio: HTMLAudioElement | null = null;
 let activeAudioUrl: string | null = null;
 let playbackToken = 0;
+
+/**
+ * Call synchronously inside a click/tap handler before async TTS synthesis so mobile
+ * browsers keep user-gesture activation on the shared audio element.
+ */
+export function unlockSpeechAudio(): HTMLAudioElement | null {
+  if (typeof Audio === 'undefined') return null;
+  if (!sharedAudioEl) {
+    sharedAudioEl = new Audio();
+    sharedAudioEl.preload = 'auto';
+  }
+  try {
+    sharedAudioEl.src = SILENT_WAV_DATA_URI;
+    const p = sharedAudioEl.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch {
+    // ignore
+  }
+  return sharedAudioEl;
+}
 
 export function stopSpeaking(): void {
   playbackToken += 1;
   if (activeAudio) {
     try {
+      activeAudio.onended = null;
+      activeAudio.onerror = null;
       activeAudio.pause();
       activeAudio.src = '';
     } catch {
@@ -75,12 +103,14 @@ export async function speakTextWithMode(
   const myToken = playbackToken;
 
   if (mode === 'openai') {
+    const unlockedAudio = unlockSpeechAudio();
     callbacks.onLoading?.();
     try {
       const blob = await synthesizeSpeechAudio(clean);
       if (myToken !== playbackToken) return false;
       const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
+      const audio = unlockedAudio ?? new Audio();
+      audio.src = url;
       activeAudio = audio;
       activeAudioUrl = url;
       audio.onended = () => {

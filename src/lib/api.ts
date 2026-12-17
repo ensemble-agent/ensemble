@@ -97,8 +97,20 @@ export function fetchAuthStatus(): Promise<{
 
 export async function transcribeAudioBlob(blob: Blob): Promise<string> {
   const mimeType = blob.type || 'audio/webm';
+  const cleanMime = mimeType.split(';')[0].trim().toLowerCase();
+  const ext = cleanMime.includes('wav')
+    ? 'wav'
+    : cleanMime.includes('mpeg') || cleanMime.includes('mp3')
+      ? 'mp3'
+      : cleanMime.includes('mp4') || cleanMime.includes('m4a')
+        ? 'm4a'
+        : cleanMime.includes('ogg')
+          ? 'ogg'
+          : cleanMime.includes('flac')
+            ? 'flac'
+            : 'webm';
   const res = await fetch(
-    `/api/audio/transcribe?mimeType=${encodeURIComponent(mimeType)}`,
+    `/api/audio/transcribe?mimeType=${encodeURIComponent(mimeType)}&filename=${encodeURIComponent(`recording.${ext}`)}`,
     {
       method: 'POST',
       credentials: 'include',

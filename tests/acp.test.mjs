@@ -3627,6 +3627,146 @@ test('OpenAI-compatible STT and TTS use encrypted admin keys and handle GroqClou
   }
 });
 
+test('OpenRouter STT JSON input_audio, Gemini/Voxtral TTS format negotiation, and PCM->WAV wrapping work reliably', async () => {
+  const { createServer } = await import('node:http');
+  const prevSettings = getSiteSettings();
+  const seenSttRequests = [];
+  const seenTtsFormats = [];
+  let ttsScenario = 'reject-mp3-return-wav';
+
+  const srv = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks);
+      if (req.method === 'POST' && req.url === '/v1/audio/transcriptions') {
+        const ct = String(req.headers['content-type'] || '');
+        seenSttRequests.push({
+          ct,
+          xTitle: req.headers['x-title'],
+          body: buf.toString('utf8'),
+        });
+        if (ct.includes('application/json')) {
+          const parsed = JSON.parse(buf.toString('utf8'));
+          assert.equal(parsed.model, 'microsoft/mai-transcribe-2.5');
+          assert.equal(parsed.input_audio?.format, 'wav');
+          assert.equal(
+            Buffer.from(parsed.input_audio?.data || '', 'base64').toString('utf8'),
+            'RIFF_WAV_BYTES'
+          );
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ text: 'Hello from OpenRouter STT' }));
+          return;
+        }
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Expected JSON' } }));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/audio/speech') {
+        const parsed = JSON.parse(buf.toString('utf8'));
+        seenTtsFormats.push(parsed.response_format);
+        if (ttsScenario === 'reject-mp3-return-wav') {
+          if (parsed.response_format === 'mp3') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: {
+                  message: 'response_format "mp3" is not supported by this provider. Supported: pcm, wav.',
+                  code: 400,
+                },
+              })
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'audio/wav' });
+          res.end(Buffer.from('RIFF_OR_WAV'));
+          return;
+        }
+
+        if (ttsScenario === 'pcm-only') {
+          if (parsed.response_format !== 'pcm') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: {
+                  message: `response_format "${parsed.response_format}" is not supported by this provider. Supported: pcm.`,
+                  code: 400,
+                },
+              })
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'audio/pcm;rate=24000;channels=1' });
+          res.end(Buffer.from([1, 2, 3, 4]));
+          return;
+        }
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  try {
+    updateSiteSettings({
+      voiceInputEnabled: true,
+      ttsEnabled: true,
+      sttMode: 'openai',
+      sttPreset: 'openrouter',
+      sttBaseUrl: `http://127.0.0.1:${port}/v1`,
+      sttModel: 'microsoft/mai-transcribe-2.5',
+      sttApiKey: 'sk-or-test-stt',
+      ttsMode: 'openai',
+      ttsPreset: 'openrouter',
+      ttsBaseUrl: `http://127.0.0.1:${port}/v1`,
+      ttsModel: 'google/gemini-3.8-flash-lite-tts',
+      ttsVoice: 'zephyr',
+      ttsApiKey: 'sk-or-test-tts',
+    });
+
+    const sttRes = await transcribeAudioWithSettings({
+      audioBuffer: Buffer.from('RIFF_WAV_BYTES'),
+      mimeType: 'audio/wav',
+      filename: 'recording.wav',
+    });
+    assert.equal(sttRes.text, 'Hello from OpenRouter STT');
+    assert.equal(seenSttRequests.length, 1);
+    assert.equal(seenSttRequests[0].xTitle, 'Ensemble');
+
+    // 1) Gemini model starts directly with 'wav'
+    const geminiRes = await synthesizeSpeechWithSettings({ text: 'Math $x^2 + y^2$' });
+    assert.equal(geminiRes.contentType, 'audio/wav');
+    assert.equal(geminiRes.audioBuffer.toString('utf8'), 'RIFF_OR_WAV');
+    assert.deepEqual(seenTtsFormats, ['wav']);
+
+    // 2) Unknown OpenRouter TTS model starts with 'mp3', negotiates 'wav' from error message
+    updateSiteSettings({ ttsModel: 'custom/new-tts-model' });
+    seenTtsFormats.length = 0;
+    const negRes = await synthesizeSpeechWithSettings({ text: 'Fallback test' });
+    assert.equal(negRes.contentType, 'audio/wav');
+    assert.deepEqual(seenTtsFormats, ['mp3', 'wav']);
+
+    // 3) PCM-only provider gets wrapped into a playable RIFF/WAVE header
+    ttsScenario = 'pcm-only';
+    seenTtsFormats.length = 0;
+    const pcmRes = await synthesizeSpeechWithSettings({ text: 'PCM wrap test' });
+    assert.equal(pcmRes.contentType, 'audio/wav');
+    assert.equal(pcmRes.audioBuffer.slice(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(pcmRes.audioBuffer.slice(8, 12).toString('ascii'), 'WAVE');
+    assert.equal(pcmRes.audioBuffer.readUInt32LE(24), 24000);
+    assert.equal(pcmRes.audioBuffer.length, 48);
+  } finally {
+    updateSiteSettings({
+      ...prevSettings,
+      sttApiKey: '__CLEAR__',
+      ttsApiKey: '__CLEAR__',
+    });
+    srv.close();
+  }
+});
+
 test('file input uploads save all types under /workspace/uploads and attach text/image/video/doc context while keeping databases disk-only', () => {
   const prevSettings = getSiteSettings();
   const owner = createUser({

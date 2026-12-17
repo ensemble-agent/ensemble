@@ -104,6 +104,7 @@ import { TaskProgressCard } from './components/TaskProgressCard';
 import { ContextRingPopover } from './components/ContextRingPopover';
 import { TopToast } from './components/TopToast';
 import { copyToClipboard } from './lib/clipboard';
+import { convertAudioBlobToWav } from './lib/audio';
 import { notifySaved } from './lib/toast';
 import { speakTextWithMode, stopSpeaking } from './lib/tts';
 
@@ -1393,7 +1394,8 @@ export function App() {
           if (blob.size < 128) return;
           setTranscribingVoice(true);
           try {
-            const transcript = await transcribeAudioBlob(blob);
+            const uploadBlob = await convertAudioBlobToWav(blob);
+            const transcript = await transcribeAudioBlob(uploadBlob);
             const clean = transcript.trim();
             if (clean) {
               const base = voiceBaseInputRef.current.trimEnd();
