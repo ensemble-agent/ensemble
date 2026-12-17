@@ -112,6 +112,20 @@ export interface SiteSettings {
   draftsEnabled: boolean;
   blockedPortForwards: string;
   fileUploadsEnabled: boolean;
+  chatSharingEnabled: boolean;
+  allowPublicChatSharing: boolean;
+}
+
+export type ChatShareMode = 'public' | 'registered';
+
+export interface SharedChatPayload {
+  token: string;
+  mode: ChatShareMode;
+  title: string;
+  owner: { username: string };
+  createdAt: number;
+  updatedAt: number;
+  messages: ChatMessage[];
 }
 
 export type SpeechEngineMode = 'web' | 'openai';
@@ -696,6 +710,9 @@ export interface Conversation {
   pinned?: boolean;
   messageCount?: number;
   isRunning?: boolean;
+  shareMode?: ChatShareMode | null;
+  shareToken?: string | null;
+  sharedAt?: number | null;
   createdAt: number;
   updatedAt: number;
 }

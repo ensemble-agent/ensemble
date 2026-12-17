@@ -15,6 +15,7 @@ import {
   Plus,
   Search,
   Settings,
+  Share2,
   ShieldCheck,
   SquarePen,
   SquareTerminal,
@@ -57,6 +58,8 @@ interface SidebarProps {
   onOpenWorkspace: () => void;
   onDeleteConversation: (id: string) => void;
   onTogglePin: (conv: Conversation) => void;
+  sharingEnabled?: boolean;
+  onShareConversation?: (conv: Conversation) => void;
   onOpenAdmin: () => void;
   onOpenSettings: () => void;
   onLogout: () => void;
@@ -148,6 +151,8 @@ export function Sidebar({
   onOpenWorkspace,
   onDeleteConversation,
   onTogglePin,
+  sharingEnabled = false,
+  onShareConversation,
   onOpenAdmin,
   onOpenSettings,
   onLogout,
@@ -405,6 +410,27 @@ export function Sidebar({
               : 'opacity-80 md:opacity-0 md:group-hover:opacity-100'
           }`}
         >
+          {sharingEnabled && onShareConversation && (
+            <button
+              type="button"
+              onClick={() => onShareConversation(conv)}
+              aria-label={conv.shareMode ? 'Manage chat sharing' : 'Share chat'}
+              title={
+                conv.shareMode === 'public'
+                  ? 'Shared with anyone with link'
+                  : conv.shareMode === 'registered'
+                    ? 'Shared with registered users only'
+                    : 'Share chat'
+              }
+              className={`rounded-md p-1.5 hover:bg-black/10 dark:hover:bg-white/10 ${
+                conv.shareMode
+                  ? 'text-sky-500 dark:text-sky-400'
+                  : 'text-[var(--cgpt-text-muted)]'
+              }`}
+            >
+              <Share2 className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onTogglePin(conv)}

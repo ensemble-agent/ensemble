@@ -18,6 +18,7 @@ import type {
   ArtifactType,
   ChatAttachment,
   ChatMessage,
+  ChatShareMode,
   ContainerLifecycleStatus,
   Conversation,
   CustomPrompt,
@@ -355,10 +356,15 @@ ensureColumn('site_settings', 'live_voice_api_key_enc', 'TEXT');
 ensureColumn('site_settings', 'drafts_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'blocked_port_forwards', "TEXT NOT NULL DEFAULT '18080, 22'");
 ensureColumn('site_settings', 'file_uploads_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'chat_sharing_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'allow_public_chat_sharing', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'container_idle_timeout_minutes', 'INTEGER NOT NULL DEFAULT 30');
 ensureColumn('messages', 'attachments_json', 'TEXT');
 ensureColumn('conversations', 'project_id', 'TEXT');
 ensureColumn('conversations', 'mcp_server_ids_json', 'TEXT');
+ensureColumn('conversations', 'share_token', 'TEXT');
+ensureColumn('conversations', 'share_mode', 'TEXT');
+ensureColumn('conversations', 'shared_at', 'INTEGER');
 ensureColumn('port_forwards', 'expires_at', 'INTEGER');
 ensureColumn('provider_accounts', 'api_format', 'TEXT');
 ensureColumn('provider_accounts', 'base_url', 'TEXT');
@@ -519,6 +525,7 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations(user_id, project_id, updated_at DESC);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_share_token ON conversations(share_token) WHERE share_token IS NOT NULL;
   CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at ASC);
   CREATE INDEX IF NOT EXISTS idx_forwards_conv ON port_forwards(conversation_id, user_id);
@@ -1128,6 +1135,12 @@ export function getSiteSettings(): SiteSettings {
         ? row.blocked_port_forwards
         : '18080, 22',
     fileUploadsEnabled: row.file_uploads_enabled === undefined ? true : Boolean(row.file_uploads_enabled),
+    chatSharingEnabled:
+      row.chat_sharing_enabled === undefined ? true : Boolean(row.chat_sharing_enabled),
+    allowPublicChatSharing:
+      row.allow_public_chat_sharing === undefined
+        ? true
+        : Boolean(row.allow_public_chat_sharing),
   };
 }
 
@@ -1271,7 +1284,9 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       live_voice_api_key_enc = ?,
       drafts_enabled = ?,
       blocked_port_forwards = ?,
-      file_uploads_enabled = ?
+      file_uploads_enabled = ?,
+      chat_sharing_enabled = ?,
+      allow_public_chat_sharing = ?
     WHERE id = 1`
   ).run(
     next.allowRegistration ? 1 : 0,
@@ -1330,7 +1345,9 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     nextLiveVoiceKeyEnc,
     next.draftsEnabled ? 1 : 0,
     cleanBlockedPorts,
-    next.fileUploadsEnabled === false ? 0 : 1
+    next.fileUploadsEnabled === false ? 0 : 1,
+    next.chatSharingEnabled === false ? 0 : 1,
+    next.allowPublicChatSharing === false ? 0 : 1
   );
   return getSiteSettings();
 }
@@ -1973,6 +1990,12 @@ function mapConversation(r: Record<string, unknown>): Conversation {
     endedAt: r.ended_at ? Number(r.ended_at) : null,
     removeAfterAt: r.remove_after_at ? Number(r.remove_after_at) : null,
     pinned: Boolean(r.pinned),
+    shareMode:
+      r.share_mode === 'public' || r.share_mode === 'registered'
+        ? (r.share_mode as ChatShareMode)
+        : null,
+    shareToken: r.share_token ? String(r.share_token) : null,
+    sharedAt: r.shared_at ? Number(r.shared_at) : null,
     messageCount:
       r.message_count === undefined || r.message_count === null ? undefined : Number(r.message_count),
     createdAt: Number(r.created_at),
@@ -2207,6 +2230,41 @@ export function updateConversation(
 export function deleteUserConversation(id: string, userId: string): boolean {
   const res = db.prepare('DELETE FROM conversations WHERE id = ? AND user_id = ?').run(id, userId);
   return res.changes > 0;
+}
+
+export function setConversationShare(
+  id: string,
+  userId: string,
+  mode: ChatShareMode | 'off'
+): Conversation | null {
+  const existing = getUserConversation(id, userId);
+  if (!existing) return null;
+  if (mode === 'off') {
+    db.prepare(
+      'UPDATE conversations SET share_mode = NULL, share_token = NULL, shared_at = NULL WHERE id = ? AND user_id = ?'
+    ).run(id, userId);
+    return getUserConversation(id, userId);
+  }
+  const token = existing.shareToken || randomBytes(24).toString('hex');
+  const sharedAt = existing.sharedAt || Date.now();
+  db.prepare(
+    'UPDATE conversations SET share_mode = ?, share_token = ?, shared_at = ? WHERE id = ? AND user_id = ?'
+  ).run(mode, token, sharedAt, id, userId);
+  return getUserConversation(id, userId);
+}
+
+export function getConversationByShareToken(token: string): Conversation | null {
+  if (!token) return null;
+  const row = db
+    .prepare(
+      `SELECT c.*,
+        (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id) AS message_count
+       FROM conversations c
+       WHERE c.share_token = ? AND c.share_mode IN ('public', 'registered')
+       LIMIT 1`
+    )
+    .get(token) as Record<string, unknown> | undefined;
+  return row ? mapConversation(row) : null;
 }
 
 // ---- Messages ----
