@@ -180,6 +180,11 @@ import {
 import { scanConversationListeningPorts, validatePortExposable } from './port-scanner.js';
 import { synthesizeSpeechWithSettings, transcribeAudioWithSettings } from './speech.js';
 import {
+  handleLiveVoiceWs,
+  notifyLiveVoiceBroadcast,
+  testLiveVoiceConnection,
+} from './live-voice.js';
+import {
   getColoredRegistryIconSvg,
   installRegistryAgent,
   isProviderInstalledOrCustom,
@@ -251,6 +256,7 @@ const server = createServer(app);
 const wss = new WebSocketServer({ noServer: true });
 const adminAuthShellWss = new WebSocketServer({ noServer: true });
 const workspaceTerminalWss = new WebSocketServer({ noServer: true });
+const liveVoiceWss = new WebSocketServer({ noServer: true });
 
 interface WsClientState {
   userId: string;
@@ -290,6 +296,7 @@ function broadcast(conversationId: string, msg: WsServerMessage): void {
       ws.send(raw);
     }
   }
+  notifyLiveVoiceBroadcast(conversationId, msg);
 }
 
 function broadcastUser(userId: string, msg: WsServerMessage): void {
@@ -397,6 +404,7 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     ttsEnabled: settings.ttsEnabled,
     sttMode: settings.sttMode,
     ttsMode: settings.ttsMode,
+    liveVoiceEnabled: settings.liveVoiceEnabled,
     draftsEnabled: settings.draftsEnabled,
     fileUploadsEnabled: settings.fileUploadsEnabled,
   });
@@ -1830,6 +1838,7 @@ app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
     ttsEnabled: settings.ttsEnabled,
     sttMode: settings.sttMode,
     ttsMode: settings.ttsMode,
+    liveVoiceEnabled: settings.liveVoiceEnabled,
     draftsEnabled: settings.draftsEnabled,
     fileUploadsEnabled: settings.fileUploadsEnabled,
   });
@@ -2092,6 +2101,17 @@ app.get('/api/admin/settings', requireAuth, requireAdmin, (_req, res) => {
 app.patch('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
   const updated = updateSiteSettings(req.body ?? {});
   res.json({ settings: updated });
+});
+
+app.post('/api/admin/live-voice/test', requireAuth, requireAdmin, async (_req, res) => {
+  try {
+    const result = await testLiveVoiceConnection();
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Live Voice connection failed',
+    });
+  }
 });
 
 app.get('/api/admin/providers', requireAuth, requireAdmin, (_req, res) => {
@@ -3293,6 +3313,25 @@ server.on('upgrade', (req, socket, head) => {
     }
     workspaceTerminalWss.handleUpgrade(req, socket, head, (ws) => {
       void handleWorkspaceTerminalWs(req, ws, user, acpManager);
+    });
+    return;
+  }
+  if (url.startsWith('/ws/realtime')) {
+    const origin = recordExternalOrigin(req);
+    const user = authenticateCookieHeader(req.headers.cookie);
+    if (!user) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    liveVoiceWss.handleUpgrade(req, socket, head, (ws) => {
+      void handleLiveVoiceWs(req, ws, user, origin, {
+        broadcast,
+        submitPrompt: (input) => promptQueue.submit(input, 'steer'),
+        stopPrompt: (cid) => promptQueue.stop(cid),
+        resolvePermission: (cid, reqId, optId, cancelled) =>
+          acpManager.resolvePermission(cid, reqId, optId, cancelled),
+      });
     });
     return;
   }

@@ -344,6 +344,12 @@ ensureColumn('site_settings', 'tts_base_url', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('site_settings', 'tts_model', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('site_settings', 'tts_voice', "TEXT NOT NULL DEFAULT 'alloy'");
 ensureColumn('site_settings', 'tts_api_key_enc', 'TEXT');
+ensureColumn('site_settings', 'live_voice_enabled', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('site_settings', 'live_voice_preset', "TEXT NOT NULL DEFAULT 'openrouter'");
+ensureColumn('site_settings', 'live_voice_base_url', "TEXT NOT NULL DEFAULT 'https://openrouter.ai/api/alpha/realtime'");
+ensureColumn('site_settings', 'live_voice_model', "TEXT NOT NULL DEFAULT 'google/gemini-live-1'");
+ensureColumn('site_settings', 'live_voice_voice', "TEXT NOT NULL DEFAULT 'alloy'");
+ensureColumn('site_settings', 'live_voice_api_key_enc', 'TEXT');
 ensureColumn('site_settings', 'drafts_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'blocked_port_forwards', "TEXT NOT NULL DEFAULT '18080, 22'");
 ensureColumn('site_settings', 'file_uploads_enabled', 'INTEGER NOT NULL DEFAULT 1');
@@ -1090,6 +1096,24 @@ export function getSiteSettings(): SiteSettings {
     ttsModel: typeof row.tts_model === 'string' ? row.tts_model : '',
     ttsVoice: typeof row.tts_voice === 'string' && row.tts_voice.trim() ? row.tts_voice : 'alloy',
     ttsHasApiKey: Boolean(row.tts_api_key_enc),
+    liveVoiceEnabled:
+      row.live_voice_enabled === undefined ? false : Boolean(row.live_voice_enabled),
+    liveVoicePreset: (row.live_voice_preset === 'openai' || row.live_voice_preset === 'custom'
+      ? row.live_voice_preset
+      : 'openrouter') as SiteSettings['liveVoicePreset'],
+    liveVoiceBaseUrl:
+      typeof row.live_voice_base_url === 'string' && row.live_voice_base_url.trim()
+        ? row.live_voice_base_url
+        : 'https://openrouter.ai/api/alpha/realtime',
+    liveVoiceModel:
+      typeof row.live_voice_model === 'string' && row.live_voice_model.trim()
+        ? row.live_voice_model
+        : 'google/gemini-live-1',
+    liveVoiceVoice:
+      typeof row.live_voice_voice === 'string' && row.live_voice_voice.trim()
+        ? row.live_voice_voice
+        : 'alloy',
+    liveVoiceHasApiKey: Boolean(row.live_voice_api_key_enc),
     draftsEnabled: row.drafts_enabled === undefined ? true : Boolean(row.drafts_enabled),
     blockedPortForwards:
       typeof row.blocked_port_forwards === 'string' && row.blocked_port_forwards.trim().length > 0
@@ -1099,13 +1123,19 @@ export function getSiteSettings(): SiteSettings {
   };
 }
 
-export function getSpeechSecretsInternal(): { sttApiKey: string; ttsApiKey: string } {
+export function getSpeechSecretsInternal(): {
+  sttApiKey: string;
+  ttsApiKey: string;
+  liveVoiceApiKey: string;
+} {
   const row = db
-    .prepare('SELECT stt_api_key_enc, tts_api_key_enc FROM site_settings WHERE id = 1')
+    .prepare('SELECT stt_api_key_enc, tts_api_key_enc, live_voice_api_key_enc FROM site_settings WHERE id = 1')
     .get() as Record<string, unknown> | undefined;
   return {
     sttApiKey: decryptSecret(row?.stt_api_key_enc ? String(row.stt_api_key_enc) : null) || '',
     ttsApiKey: decryptSecret(row?.tts_api_key_enc ? String(row.tts_api_key_enc) : null) || '',
+    liveVoiceApiKey:
+      decryptSecret(row?.live_voice_api_key_enc ? String(row.live_voice_api_key_enc) : null) || '',
   };
 }
 
@@ -1119,6 +1149,10 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
   const nextTtsMode: SpeechEngineMode = next.ttsMode === 'openai' ? 'openai' : 'web';
   const nextTtsPreset: SpeechApiPreset =
     next.ttsPreset === 'openrouter' || next.ttsPreset === 'custom' ? next.ttsPreset : 'groqcloud';
+  const nextLiveVoicePreset: SiteSettings['liveVoicePreset'] =
+    next.liveVoicePreset === 'openai' || next.liveVoicePreset === 'custom'
+      ? next.liveVoicePreset
+      : 'openrouter';
 
   let nextSttKeyEnc: string | null = prevSecrets.sttApiKey ? encryptSecret(prevSecrets.sttApiKey) : null;
   if (typeof patch.sttApiKey === 'string') {
@@ -1131,6 +1165,14 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     const trimmed = patch.ttsApiKey.trim();
     if (trimmed === '__CLEAR__') nextTtsKeyEnc = null;
     else if (trimmed.length > 0) nextTtsKeyEnc = encryptSecret(trimmed);
+  }
+  let nextLiveVoiceKeyEnc: string | null = prevSecrets.liveVoiceApiKey
+    ? encryptSecret(prevSecrets.liveVoiceApiKey)
+    : null;
+  if (typeof patch.liveVoiceApiKey === 'string') {
+    const trimmed = patch.liveVoiceApiKey.trim();
+    if (trimmed === '__CLEAR__') nextLiveVoiceKeyEnc = null;
+    else if (trimmed.length > 0) nextLiveVoiceKeyEnc = encryptSecret(trimmed);
   }
   const cleanIdleTimeoutMinutes = Math.max(
     0,
@@ -1211,6 +1253,12 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       tts_model = ?,
       tts_voice = ?,
       tts_api_key_enc = ?,
+      live_voice_enabled = ?,
+      live_voice_preset = ?,
+      live_voice_base_url = ?,
+      live_voice_model = ?,
+      live_voice_voice = ?,
+      live_voice_api_key_enc = ?,
       drafts_enabled = ?,
       blocked_port_forwards = ?,
       file_uploads_enabled = ?
@@ -1262,6 +1310,12 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     (next.ttsModel || '').trim(),
     (next.ttsVoice || 'alloy').trim() || 'alloy',
     nextTtsKeyEnc,
+    next.liveVoiceEnabled ? 1 : 0,
+    nextLiveVoicePreset,
+    (next.liveVoiceBaseUrl || '').trim().replace(/\/+$/, ''),
+    (next.liveVoiceModel || '').trim(),
+    (next.liveVoiceVoice || 'alloy').trim() || 'alloy',
+    nextLiveVoiceKeyEnc,
     next.draftsEnabled ? 1 : 0,
     cleanBlockedPorts,
     next.fileUploadsEnabled === false ? 0 : 1

@@ -24,6 +24,8 @@ import {
   Network,
   PanelLeft,
   Paperclip,
+  Phone,
+  PhoneOff,
   Plug,
   Plus,
   Power,
@@ -103,8 +105,10 @@ import { ModelIcon } from './components/ModelIcon';
 import { TaskProgressCard } from './components/TaskProgressCard';
 import { ContextRingPopover } from './components/ContextRingPopover';
 import { TopToast } from './components/TopToast';
+import { LiveCallBanner } from './components/LiveCallBanner';
 import { copyToClipboard } from './lib/clipboard';
 import { convertAudioBlobToWav } from './lib/audio';
+import { LiveVoiceClient, type LiveVoiceClientState } from './lib/live-voice-client';
 import { notifySaved } from './lib/toast';
 import { speakTextWithMode, stopSpeaking } from './lib/tts';
 
@@ -270,6 +274,9 @@ export function App() {
   const [ttsEnabled, setTtsEnabled] = useState(true);
   const [sttMode, setSttMode] = useState<SpeechEngineMode>('web');
   const [ttsMode, setTtsMode] = useState<SpeechEngineMode>('web');
+  const [liveVoiceEnabled, setLiveVoiceEnabled] = useState(false);
+  const [liveCallState, setLiveCallState] = useState<LiveVoiceClientState | null>(null);
+  const liveClientRef = useRef<LiveVoiceClient | null>(null);
   const [draftsEnabled, setDraftsEnabled] = useState(true);
   const [fileUploadsEnabled, setFileUploadsEnabled] = useState(true);
   const [pendingAttachments, setPendingAttachments] = useState<PendingComposerAttachment[]>([]);
@@ -470,6 +477,7 @@ export function App() {
     setTtsEnabled(st.ttsEnabled ?? true);
     setSttMode(st.sttMode ?? 'web');
     setTtsMode(st.ttsMode ?? 'web');
+    setLiveVoiceEnabled(Boolean(st.liveVoiceEnabled));
     setDraftsEnabled(st.draftsEnabled ?? true);
     setFileUploadsEnabled(st.fileUploadsEnabled ?? true);
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
@@ -1498,6 +1506,58 @@ export function App() {
     },
     [loadingSpeakMessageId, speakingMessageId, ttsMode]
   );
+
+  const stopLiveCall = useCallback(() => {
+    liveClientRef.current?.stop();
+    liveClientRef.current = null;
+    setLiveCallState(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      liveClientRef.current?.stop();
+      liveClientRef.current = null;
+    };
+  }, []);
+
+  const handleToggleLiveCall = useCallback(() => {
+    if (liveClientRef.current) {
+      stopLiveCall();
+      return;
+    }
+    stopSpeaking();
+    setSpeakingMessageId(null);
+    setLoadingSpeakMessageId(null);
+
+    const initialConvId = activeIdRef.current || null;
+    const client = new LiveVoiceClient(initialConvId, (next) => {
+      if (next.status === 'closed') {
+        liveClientRef.current = null;
+        setLiveCallState(null);
+        return;
+      }
+      if (next.status === 'error' && next.error) {
+        notifySaved(next.error, 'info');
+        liveClientRef.current?.stop();
+        liveClientRef.current = null;
+        setLiveCallState(null);
+        return;
+      }
+      setLiveCallState(next);
+      if (next.conversationId && next.conversationId !== activeIdRef.current) {
+        const createdId = next.conversationId;
+        activeIdRef.current = createdId;
+        setActiveId(createdId);
+        sendWs({ type: 'subscribe', conversationId: createdId });
+        void fetchConversations().then((list) => setConversations(list)).catch(() => {});
+      }
+    });
+    liveClientRef.current = client;
+    void client.start({
+      conversationId: initialConvId,
+      modelEntryId: selectedModelId || undefined,
+    });
+  }, [selectedModelId, sendWs, stopLiveCall]);
 
   const handleCompactContext = useCallback(async () => {
     if (!activeIdRef.current) return;
@@ -2978,6 +3038,34 @@ export function App() {
               >
                 <Square className="h-3.5 w-3.5 fill-current" />
               </motion.button>
+            ) : !input.trim() &&
+              !pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged') &&
+              !pendingAttachments.some((p) => p.status === 'uploading') &&
+              liveVoiceEnabled &&
+              !isRecordingVoice &&
+              !transcribingVoice ? (
+              <motion.button
+                key={liveCallState ? 'live-hangup-btn' : 'live-call-btn'}
+                type="button"
+                initial={{ scale: 0.9, opacity: 0.7 }}
+                animate={{ scale: 1, opacity: 1 }}
+                whileTap={{ scale: 0.92 }}
+                transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                onClick={handleToggleLiveCall}
+                aria-label={liveCallState ? 'End live call' : 'Call live voice model'}
+                title={liveCallState ? 'End live call' : 'Call live voice model'}
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition ${
+                  liveCallState
+                    ? 'bg-rose-600 text-white hover:bg-rose-500'
+                    : 'bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] hover:opacity-85'
+                }`}
+              >
+                {liveCallState ? (
+                  <PhoneOff className="h-4 w-4" />
+                ) : (
+                  <Phone className="h-4 w-4" />
+                )}
+              </motion.button>
             ) : (
               <motion.button
                 type="button"
@@ -3052,6 +3140,7 @@ export function App() {
         onOpenAdmin={() => setAdminOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onLogout={async () => {
+          stopLiveCall();
           stopSpeaking();
           setSpeakingMessageId(null);
           try {
@@ -3601,6 +3690,20 @@ export function App() {
                   >
                     <ArrowDown className="h-4 w-4" />
                   </motion.button>
+                )}
+              </AnimatePresence>
+              <AnimatePresence initial={false}>
+                {liveCallState && (
+                  <LiveCallBanner
+                    state={liveCallState}
+                    onToggleMute={() => {
+                      if (liveClientRef.current) {
+                        liveClientRef.current.setMuted(!liveCallState.muted);
+                      }
+                    }}
+                    onInterrupt={() => liveClientRef.current?.interrupt()}
+                    onHangUp={stopLiveCall}
+                  />
                 )}
               </AnimatePresence>
               {composerElement}

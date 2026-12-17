@@ -42,6 +42,7 @@ import type {
   ApiFormat,
   CustomPrompt,
   CustomSkill,
+  LiveVoicePreset,
   ManagedContainerInfo,
   McpServerConfig,
   ModelEntry,
@@ -84,6 +85,7 @@ import {
   adminScanProviderModels,
   adminStartAccountLogin,
   adminStopContainer,
+  adminTestLiveVoice,
   adminUninstallRegistryAgent,
   adminUpdateSettings,
   transcribeAudioBlob,
@@ -253,8 +255,10 @@ export function AdminPanel({
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
   const [sttApiKeyInput, setSttApiKeyInput] = useState('');
   const [ttsApiKeyInput, setTtsApiKeyInput] = useState('');
+  const [liveVoiceApiKeyInput, setLiveVoiceApiKeyInput] = useState('');
   const [testingTts, setTestingTts] = useState(false);
   const [testingStt, setTestingStt] = useState(false);
+  const [testingLiveVoice, setTestingLiveVoice] = useState(false);
   const authSwitchSeqRef = useRef(0);
 
   // Confirmations
@@ -615,9 +619,16 @@ export function AdminPanel({
       ttsModel: settings.ttsModel,
       ttsVoice: settings.ttsVoice,
       ...(ttsApiKeyInput.trim() ? { ttsApiKey: ttsApiKeyInput.trim() } : {}),
+      liveVoiceEnabled: settings.liveVoiceEnabled,
+      liveVoicePreset: settings.liveVoicePreset,
+      liveVoiceBaseUrl: settings.liveVoiceBaseUrl,
+      liveVoiceModel: settings.liveVoiceModel,
+      liveVoiceVoice: settings.liveVoiceVoice,
+      ...(liveVoiceApiKeyInput.trim() ? { liveVoiceApiKey: liveVoiceApiKeyInput.trim() } : {}),
     });
     setSttApiKeyInput('');
     setTtsApiKeyInput('');
+    setLiveVoiceApiKeyInput('');
   };
 
   const tabs: Array<{
@@ -2716,10 +2727,10 @@ export function AdminPanel({
                         <div className={`${ADMIN_CARD} space-y-3`}>
                           <div>
                             <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
-                              Voice: Speech-to-Text (STT) &amp; Text-to-Speech (TTS)
+                              Voice: STT, TTS &amp; Live Call (Realtime)
                             </h3>
                             <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                              Choose browser-native Web Speech or OpenAI-compatible audio endpoints (GroqCloud, OpenRouter, or custom servers).
+                              Configure browser/API dictation (STT), read-aloud synthesis (TTS), and full-duplex Live Voice calls layered on top of any chat model.
                             </p>
                           </div>
 
@@ -3003,12 +3014,188 @@ export function AdminPanel({
                                       </div>
                                     </label>
                                   </div>
+                                  </div>
+                                </SpringCollapse>
+                              </div>
+                            </div>
+
+                            <div className="space-y-2.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/50 p-3">
+                              <div>
+                                <div className="text-[11.5px] font-semibold text-[var(--cgpt-text)]">
+                                  Live Voice Call (Realtime WebSocket)
+                                </div>
+                                <p className="text-[11px] text-[var(--cgpt-text-muted)]">
+                                  When the prompt box is empty, users get a Call button that connects to this live model and delegates workspace/coding tasks to the selected chat model.
+                                </p>
+                              </div>
+
+                              <AdminSwitch
+                                checked={settings.liveVoiceEnabled}
+                                onChange={(checked) =>
+                                  setSettings({ ...settings, liveVoiceEnabled: checked })
+                                }
+                                label="Enable Live Voice Call Button"
+                              />
+
+                              <SpringCollapse open={settings.liveVoiceEnabled}>
+                                <div className="space-y-2.5 pt-1">
+                                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                    <div>
+                                      <label className="mb-1 block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                        Provider Preset
+                                      </label>
+                                      <ThemedSelect<LiveVoicePreset>
+                                        size="sm"
+                                        value={settings.liveVoicePreset}
+                                        onChange={(preset) => {
+                                          const defaults: Record<
+                                            LiveVoicePreset,
+                                            { baseUrl: string; model: string; voice: string }
+                                          > = {
+                                            openrouter: {
+                                              baseUrl: 'https://openrouter.ai/api/alpha/realtime',
+                                              model: 'google/gemini-live-1',
+                                              voice: 'alloy',
+                                            },
+                                            openai: {
+                                              baseUrl: 'wss://api.openai.com/v1/realtime',
+                                              model: 'gpt-realtime',
+                                              voice: 'alloy',
+                                            },
+                                            custom: {
+                                              baseUrl:
+                                                settings.liveVoiceBaseUrl ||
+                                                'wss://api.openai.com/v1/realtime',
+                                              model: settings.liveVoiceModel || 'gpt-realtime',
+                                              voice: settings.liveVoiceVoice || 'alloy',
+                                            },
+                                          };
+                                          setSettings({
+                                            ...settings,
+                                            liveVoicePreset: preset,
+                                            liveVoiceBaseUrl: defaults[preset].baseUrl,
+                                            liveVoiceModel: defaults[preset].model,
+                                            liveVoiceVoice: defaults[preset].voice,
+                                          });
+                                        }}
+                                        options={[
+                                          { value: 'openrouter', label: 'OpenRouter Realtime' },
+                                          { value: 'openai', label: 'OpenAI Realtime' },
+                                          { value: 'custom', label: 'Custom Realtime WebSocket' },
+                                        ]}
+                                      />
+                                    </div>
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      Realtime Endpoint URL
+                                      <input
+                                        value={settings.liveVoiceBaseUrl}
+                                        onChange={(e) =>
+                                          setSettings({ ...settings, liveVoiceBaseUrl: e.target.value })
+                                        }
+                                        placeholder={
+                                          settings.liveVoicePreset === 'openrouter'
+                                            ? 'https://openrouter.ai/api/alpha/realtime'
+                                            : 'wss://api.openai.com/v1/realtime'
+                                        }
+                                        className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                      />
+                                    </label>
+                                  </div>
+                                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      Live Model
+                                      <input
+                                        value={settings.liveVoiceModel}
+                                        onChange={(e) =>
+                                          setSettings({ ...settings, liveVoiceModel: e.target.value })
+                                        }
+                                        placeholder={
+                                          settings.liveVoicePreset === 'openrouter'
+                                            ? 'google/gemini-live-1'
+                                            : 'gpt-realtime'
+                                        }
+                                        className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                      />
+                                    </label>
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      Voice
+                                      <input
+                                        value={settings.liveVoiceVoice}
+                                        onChange={(e) =>
+                                          setSettings({ ...settings, liveVoiceVoice: e.target.value })
+                                        }
+                                        placeholder="alloy"
+                                        className={`${ADMIN_INPUT} mt-1 font-mono`}
+                                      />
+                                    </label>
+                                    <label className="block text-[11px] text-[var(--cgpt-text-secondary)]">
+                                      API Key {settings.liveVoiceHasApiKey ? '(configured)' : ''}
+                                      <div className="mt-1 flex gap-1.5">
+                                        <input
+                                          type="password"
+                                          value={liveVoiceApiKeyInput}
+                                          onChange={(e) => setLiveVoiceApiKeyInput(e.target.value)}
+                                          placeholder={
+                                            settings.liveVoiceHasApiKey
+                                              ? '•••••••• (leave blank to keep)'
+                                              : 'sk-or-... / sk-...'
+                                          }
+                                          className={`${ADMIN_INPUT} font-mono`}
+                                        />
+                                        {settings.liveVoiceHasApiKey && (
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              await handleSaveSettings({
+                                                liveVoiceApiKey: '__CLEAR__',
+                                              });
+                                              setLiveVoiceApiKeyInput('');
+                                            }}
+                                            className={ADMIN_BTN.danger}
+                                          >
+                                            Clear
+                                          </button>
+                                        )}
+                                      </div>
+                                    </label>
+                                  </div>
                                 </div>
                               </SpringCollapse>
                             </div>
-                          </div>
 
                           <div className="flex flex-wrap items-center justify-end gap-2">
+                            {settings.liveVoiceEnabled && (
+                              <button
+                                type="button"
+                                disabled={testingLiveVoice}
+                                onClick={async () => {
+                                  setTestingLiveVoice(true);
+                                  try {
+                                    await saveVoiceSettings();
+                                    const res = await adminTestLiveVoice();
+                                    notifySaved(
+                                      `Live Voice connected (${res.model})`,
+                                      'success'
+                                    );
+                                  } catch (err) {
+                                    notifySaved(
+                                      err instanceof Error ? err.message : 'Live Voice test failed',
+                                      'info'
+                                    );
+                                  } finally {
+                                    setTestingLiveVoice(false);
+                                  }
+                                }}
+                                className={ADMIN_BTN.secondary}
+                              >
+                                {testingLiveVoice ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Sparkles className="h-3.5 w-3.5" />
+                                )}
+                                Test Live Call
+                              </button>
+                            )}
                             {settings.sttMode === 'openai' && (
                               <button
                                 type="button"

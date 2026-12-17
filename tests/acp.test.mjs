@@ -55,6 +55,7 @@ const {
   getProvider,
   getProviderAccount,
   getSiteSettings,
+  getSpeechSecretsInternal,
   getUserByEmailOrUsername,
   getUserConversation,
   getUserProject,
@@ -172,6 +173,12 @@ const {
   extractSpeakableMessageText,
   sanitizeSpeechText,
 } = await import('../dist/shared/speech-text.js');
+const {
+  buildRealtimeWsUrl,
+  handleLiveVoiceWs,
+  notifyLiveVoiceBroadcast,
+} = await import('../dist/server/live-voice.js');
+const { WebSocket, WebSocketServer } = await import('ws');
 const { uploadConversationAttachment } = await import('../dist/server/workspace-files.js');
 const {
   prepareAttachmentContextForPrompt,
@@ -4441,5 +4448,226 @@ test('port forwarding HTTP proxy streams POST JSON bodies intact when mounted be
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
     if (prevDisable === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
     else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisable;
+  }
+});
+
+test('Live Voice: URL normalization, encrypted settings, and WS tool delegation relay', async () => {
+  assert.equal(
+    buildRealtimeWsUrl('https://openrouter.ai/api/alpha/realtime', 'openrouter', 'google/gemini-live-1'),
+    'wss://openrouter.ai/api/alpha/realtime?model=google%2Fgemini-live-1'
+  );
+  assert.equal(
+    buildRealtimeWsUrl('wss://api.openai.com/v1', 'openai', 'gpt-realtime'),
+    'wss://api.openai.com/v1/realtime?model=gpt-realtime'
+  );
+
+  const prevSettings = getSiteSettings();
+  const prevSecrets = getSpeechSecretsInternal();
+  const user = createUser({
+    username: `live_voice_user_${Date.now()}`,
+    email: `live_voice_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const acc = upsertProviderAccount({
+    id: `acc_lv_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'Live Test Account',
+    priority: 1,
+    apiFormat: 'openai-compatible',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-live-test',
+    authState: 'not_required',
+  });
+  const model = upsertModelEntry({
+    id: `model_lv_${Date.now()}`,
+    rawModelId: 'test-model',
+    providerId: 'ensemble-sandbox',
+    accountId: acc.id,
+    displayName: 'Test Coding Agent',
+    iconKey: 'openai',
+    source: 'manual',
+    enabled: true,
+  });
+  const conv = createConversation({
+    id: `conv_lv_${Date.now()}`,
+    userId: user.id,
+    modelEntryId: model.id,
+    title: 'Live Voice Test',
+  });
+
+  // Start mock upstream Realtime WS server
+  const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise((r) => upstreamWss.once('listening', r));
+  const upstreamPort = upstreamWss.address().port;
+
+  let receivedSessionUpdate = null;
+  let receivedFunctionOutputs = [];
+  let agentUpdateForwarded = false;
+  upstreamWss.on('connection', (ws, req) => {
+    assert.ok(req.url?.includes('model=google%2Fgemini-live-1'));
+    assert.equal(req.headers.authorization, 'Bearer live-secret-123');
+    ws.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_test' } }));
+    ws.on('message', (raw) => {
+      const ev = JSON.parse(raw.toString());
+      if (ev.type === 'session.update') {
+        receivedSessionUpdate = ev.session;
+        ws.send(JSON.stringify({ type: 'session.updated', session: ev.session }));
+        // Trigger a response containing audio delta + delegate_to_agent tool call
+        ws.send(JSON.stringify({ type: 'response.created', response: { id: 'resp_1' } }));
+        ws.send(JSON.stringify({
+          type: 'response.output_audio.delta',
+          delta: Buffer.from(new Int16Array([100, -100, 250]).buffer).toString('base64'),
+        }));
+        ws.send(JSON.stringify({
+          type: 'response.output_audio_transcript.delta',
+          delta: 'Checking files now.',
+        }));
+        ws.send(JSON.stringify({
+          type: 'response.function_call_arguments.done',
+          call_id: 'call_del_1',
+          name: 'delegate_to_agent',
+          arguments: JSON.stringify({ prompt: 'Inspect src/App.tsx' }),
+        }));
+        ws.send(JSON.stringify({ type: 'response.output_audio.done' }));
+        ws.send(JSON.stringify({ type: 'response.done' }));
+      } else if (ev.type === 'conversation.item.create' && ev.item?.type === 'function_call_output') {
+        receivedFunctionOutputs.push(ev.item);
+      } else if (
+        ev.type === 'conversation.item.create' &&
+        ev.item?.type === 'message' &&
+        JSON.stringify(ev.item).includes('[Agent update')
+      ) {
+        agentUpdateForwarded = true;
+      }
+    });
+  });
+
+  // Start local proxy WS server simulating /ws/realtime
+  const localWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise((r) => localWss.once('listening', r));
+  const localPort = localWss.address().port;
+
+  const submittedPrompts = [];
+  localWss.on('connection', (ws) => {
+    void handleLiveVoiceWs(
+      { url: `/ws/realtime?conversationId=${conv.id}&modelEntryId=${model.id}` },
+      ws,
+      user,
+      null,
+      {
+        broadcast: () => {},
+        submitPrompt: async ({ conversationId, userId, content }) => {
+          submittedPrompts.push({ conversationId, userId, content });
+          return { action: 'started', item: null };
+        },
+        stopPrompt: async () => true,
+        resolvePermission: () => {},
+      }
+    );
+  });
+
+  try {
+    updateSiteSettings({
+      liveVoiceEnabled: true,
+      liveVoicePreset: 'custom',
+      liveVoiceBaseUrl: `ws://127.0.0.1:${upstreamPort}/realtime`,
+      liveVoiceModel: 'google/gemini-live-1',
+      liveVoiceVoice: 'alloy',
+      liveVoiceApiKey: 'live-secret-123',
+    });
+
+    const updated = getSiteSettings();
+    assert.equal(updated.liveVoiceEnabled, true);
+    assert.equal(updated.liveVoiceHasApiKey, true);
+    assert.equal('liveVoiceApiKey' in updated, false);
+    assert.equal(getSpeechSecretsInternal().liveVoiceApiKey, 'live-secret-123');
+
+    const clientEvents = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${localPort}`);
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`Timed out waiting for Live Voice delegation; events=${JSON.stringify(clientEvents)}`));
+        }, 4000);
+        clientWs.on('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        clientWs.on('close', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`clientWs closed early (${code}); events=${JSON.stringify(clientEvents)}`));
+        });
+        clientWs.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString());
+          clientEvents.push(msg);
+          if (msg.type === 'error') {
+            clearTimeout(timer);
+            reject(new Error(`Live Voice client error: ${msg.error}`));
+            return;
+          }
+          if (msg.type === 'agent_status' && msg.status === 'delegating' && submittedPrompts.length > 0) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      // Wait briefly so output_audio_transcript persistence & function_call_output roundtrip settle
+      await new Promise((r) => setTimeout(r, 80));
+
+      assert.ok(receivedSessionUpdate);
+      assert.ok(Array.isArray(receivedSessionUpdate.tools));
+      assert.equal(receivedSessionUpdate.tools[0].name, 'delegate_to_agent');
+      assert.equal(submittedPrompts.length, 1);
+      assert.equal(submittedPrompts[0].conversationId, conv.id);
+      assert.equal(submittedPrompts[0].content, 'Inspect src/App.tsx');
+      assert.ok(clientEvents.some((e) => e.type === 'ready'));
+      assert.ok(clientEvents.some((e) => e.type === 'audio' && typeof e.data === 'string'));
+      assert.ok(receivedFunctionOutputs.some((f) => f.call_id === 'call_del_1'));
+
+      // Simulate underlying agent turn completion broadcast and ensure bridge forwards [Agent update]
+      const assistantMsg = {
+        id: 'msg-agent-done-1',
+        conversationId: conv.id,
+        userId: user.id,
+        role: 'assistant',
+        content: 'Finished inspecting src/App.tsx.',
+        createdAt: Date.now(),
+      };
+      saveMessage(assistantMsg);
+      notifyLiveVoiceBroadcast(conv.id, {
+        type: 'turn_complete',
+        conversationId: conv.id,
+        messageId: assistantMsg.id,
+        stopReason: 'end_turn',
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(agentUpdateForwarded, true);
+      assert.ok(listUserMessages(conv.id, user.id).some((m) => m.content.includes('Checking files now.')));
+    } finally {
+      try {
+        clientWs.terminate();
+      } catch {
+        // ignore
+      }
+    }
+  } finally {
+    for (const c of localWss.clients) c.terminate();
+    for (const c of upstreamWss.clients) c.terminate();
+    await new Promise((r) => localWss.close(r));
+    await new Promise((r) => upstreamWss.close(r));
+    updateSiteSettings({
+      liveVoiceEnabled: prevSettings.liveVoiceEnabled,
+      liveVoicePreset: prevSettings.liveVoicePreset,
+      liveVoiceBaseUrl: prevSettings.liveVoiceBaseUrl,
+      liveVoiceModel: prevSettings.liveVoiceModel,
+      liveVoiceVoice: prevSettings.liveVoiceVoice,
+      liveVoiceApiKey: prevSecrets.liveVoiceApiKey,
+    });
+    deleteUserConversation(conv.id, user.id);
+    deleteModelEntry(model.id);
+    deleteProviderAccount(acc.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
   }
 });

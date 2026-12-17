@@ -100,6 +100,13 @@ export interface SiteSettings {
   ttsVoice: string;
   ttsHasApiKey?: boolean;
   ttsApiKey?: string;
+  liveVoiceEnabled: boolean;
+  liveVoicePreset: LiveVoicePreset;
+  liveVoiceBaseUrl: string;
+  liveVoiceModel: string;
+  liveVoiceVoice: string;
+  liveVoiceHasApiKey?: boolean;
+  liveVoiceApiKey?: string;
   draftsEnabled: boolean;
   blockedPortForwards: string;
   fileUploadsEnabled: boolean;
@@ -107,6 +114,7 @@ export interface SiteSettings {
 
 export type SpeechEngineMode = 'web' | 'openai';
 export type SpeechApiPreset = 'openrouter' | 'groqcloud' | 'custom';
+export type LiveVoicePreset = 'openrouter' | 'openai' | 'custom';
 
 export interface ProviderConfig {
   id: string;

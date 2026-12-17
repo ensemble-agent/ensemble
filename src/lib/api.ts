@@ -89,6 +89,7 @@ export function fetchAuthStatus(): Promise<{
   ttsEnabled?: boolean;
   sttMode?: SpeechEngineMode;
   ttsMode?: SpeechEngineMode;
+  liveVoiceEnabled?: boolean;
   draftsEnabled?: boolean;
   fileUploadsEnabled?: boolean;
 }> {
@@ -688,6 +689,14 @@ export async function adminUpdateSettings(patch: Partial<SiteSettings>): Promise
     body: JSON.stringify(patch),
   });
   return data.settings;
+}
+
+export async function adminTestLiveVoice(): Promise<{
+  ok: boolean;
+  endpoint: string;
+  model: string;
+}> {
+  return apiFetch('/api/admin/live-voice/test', { method: 'POST' });
 }
 
 export async function adminFetchProviders(): Promise<ProviderConfig[]> {
