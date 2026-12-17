@@ -9,6 +9,7 @@ import type {
   ChatAttachment,
   ChatMessage,
   Conversation,
+  SiteSettings,
   WsClientMessage,
   WsServerMessage,
 } from '../shared/types.js';
@@ -205,6 +206,15 @@ import {
   startAccountLoginFlow,
 } from './acp-auth.js';
 import { handleAdminAuthShellWs } from './acp-auth-shell.js';
+import {
+  cancelAllDeviceCallsOnShutdown,
+  getDeviceControlSettings,
+  handleDeviceSocketClosed,
+  handleDeviceWsMessage,
+  listAllOnlineDevicesForAdmin,
+  listUserDevices,
+  onDeviceStateChange,
+} from './device-bridge.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3001);
@@ -315,6 +325,13 @@ function broadcastUser(userId: string, msg: WsServerMessage): void {
     }
   }
 }
+
+onDeviceStateChange((userId) => {
+  broadcastUser(userId, {
+    type: 'device_state',
+    devices: listUserDevices(userId),
+  });
+});
 
 const acpManager = new AcpManager(broadcast, internalIpcApp, broadcastUser);
 acpManager.registerBusyChecker((conversationId) => isApiTurnRunning(conversationId));
@@ -2278,6 +2295,53 @@ app.patch('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
   res.json({ settings: updated });
 });
 
+app.put('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
+  const updated = updateSiteSettings(req.body ?? {});
+  res.json({ settings: updated });
+});
+
+app.get('/api/admin/devices', requireAuth, requireAdmin, (_req, res) => {
+  const userDevices = listAllOnlineDevicesForAdmin().map(({ userId, devices }) => {
+    const user = getUserById(userId);
+    return {
+      userId,
+      username: user?.username ?? userId,
+      email: user?.email ?? '',
+      devices,
+    };
+  });
+  res.json({
+    settings: getDeviceControlSettings(),
+    userDevices,
+  });
+});
+
+app.put('/api/admin/devices/settings', requireAuth, requireAdmin, (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const patch: Partial<SiteSettings> = {};
+  if (typeof body.enabled === 'boolean') patch.deviceControlEnabled = body.enabled;
+  if (typeof body.deviceControlEnabled === 'boolean') {
+    patch.deviceControlEnabled = body.deviceControlEnabled;
+  }
+  if (body.toolTimeoutMs !== undefined) patch.deviceToolTimeoutMs = Number(body.toolTimeoutMs);
+  if (body.deviceToolTimeoutMs !== undefined) {
+    patch.deviceToolTimeoutMs = Number(body.deviceToolTimeoutMs);
+  }
+  if (body.allowedTools !== undefined) {
+    patch.deviceAllowedTools = Array.isArray(body.allowedTools) ? body.allowedTools : null;
+  }
+  if (body.deviceAllowedTools !== undefined) {
+    patch.deviceAllowedTools = Array.isArray(body.deviceAllowedTools)
+      ? body.deviceAllowedTools
+      : null;
+  }
+  const updated = updateSiteSettings(patch);
+  res.json({
+    settings: getDeviceControlSettings(),
+    siteSettings: updated,
+  });
+});
+
 app.post('/api/admin/live-voice/test', requireAuth, requireAdmin, async (_req, res) => {
   try {
     const result = await testLiveVoiceConnection();
@@ -3800,6 +3864,15 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       } satisfies WsServerMessage)
     );
   }
+  const userDevicesList = listUserDevices(user.id);
+  if (userDevicesList.length > 0) {
+    ws.send(
+      JSON.stringify({
+        type: 'device_state',
+        devices: userDevicesList,
+      } satisfies WsServerMessage)
+    );
+  }
 
   ws.on('message', async (raw) => {
     clientState.isAlive = true;
@@ -3814,6 +3887,10 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       if (ws.readyState === ws.OPEN) {
         ws.send(JSON.stringify({ type: 'pong' } satisfies WsServerMessage));
       }
+      return;
+    }
+
+    if (handleDeviceWsMessage(ws, clientState, msg)) {
       return;
     }
 
@@ -4003,16 +4080,19 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
 
   ws.on('close', () => {
     wsClients.delete(ws);
+    handleDeviceSocketClosed(ws);
   });
 });
 
 process.on('SIGINT', async () => {
+  cancelAllDeviceCallsOnShutdown();
   acpManager.stopReaper();
   await acpManager.closeAll();
   await closeAllSocketServers();
   process.exit(0);
 });
 process.on('SIGTERM', async () => {
+  cancelAllDeviceCallsOnShutdown();
   acpManager.stopReaper();
   await acpManager.closeAll();
   await closeAllSocketServers();

@@ -119,6 +119,9 @@ export interface SiteSettings {
   fileUploadsEnabled: boolean;
   chatSharingEnabled: boolean;
   allowPublicChatSharing: boolean;
+  deviceControlEnabled: boolean;
+  deviceToolTimeoutMs: number;
+  deviceAllowedTools: string[] | null;
 }
 
 export type ChatShareMode = 'public' | 'registered';

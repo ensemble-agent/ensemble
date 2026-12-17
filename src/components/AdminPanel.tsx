@@ -16,6 +16,7 @@ import {
   Loader2,
   LogIn,
   LogOut,
+  MonitorSmartphone,
   Network,
   Package,
   Plug,
@@ -102,6 +103,7 @@ import { AgentsTab } from './admin/AgentsTab';
 import { McpServersTab } from './admin/McpServersTab';
 import { ModelsTab } from './admin/ModelsTab';
 import { PromptsTab } from './admin/PromptsTab';
+import { RemoteDevicesTab } from './admin/RemoteDevicesTab';
 import { SkillsTab } from './admin/SkillsTab';
 import { UsersTab } from './admin/UsersTab';
 import {
@@ -127,6 +129,7 @@ type AdminTab =
   | 'users'
   | 'containers'
   | 'forwards'
+  | 'devices'
   | 'settings';
 
 interface AdminPanelProps {
@@ -715,6 +718,12 @@ export function AdminPanel({
       subtitle: 'Configure container preview proxying limits and revoke active tunnels',
       icon: Network,
       badge: forwards.length,
+    },
+    {
+      id: 'devices',
+      label: 'Remote Devices',
+      subtitle: 'Configure remote device bridge policies, tool allowlist & view online user devices',
+      icon: MonitorSmartphone,
     },
     {
       id: 'settings',
@@ -2392,6 +2401,17 @@ export function AdminPanel({
                           </div>
                         </div>
                       </div>
+                    )}
+
+                    {/* TAB: REMOTE DEVICES */}
+                    {tab === 'devices' && (
+                      <RemoteDevicesTab
+                        settings={settings}
+                        onReloadSettings={async () => {
+                          await loadAll();
+                          await onSettingsUpdated();
+                        }}
+                      />
                     )}
 
                     {/* TAB: SITE SETTINGS */}
