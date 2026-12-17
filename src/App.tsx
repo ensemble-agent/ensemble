@@ -3099,7 +3099,7 @@ export function App() {
         className="touch-pan-y relative flex min-w-0 flex-1 flex-col bg-[var(--cgpt-bg)]"
       >
         {/* Minimal ChatGPT Top Bar */}
-        <header className="relative z-20 flex min-h-14 shrink-0 items-center justify-between gap-1 border-b border-[var(--cgpt-border)]/60 bg-[var(--cgpt-bg)]/90 px-2 pt-[env(safe-area-inset-top)] backdrop-blur-md sm:border-b-0 sm:bg-transparent sm:px-3 sm:backdrop-blur-none">
+        <header className="relative z-20 flex min-h-14 shrink-0 items-center justify-between gap-1 border-b border-[var(--cgpt-border)]/60 bg-[var(--cgpt-bg)] px-2 pt-[env(safe-area-inset-top)] sm:border-b-0 sm:bg-transparent sm:px-3">
           <div className="flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial sm:gap-1">
             <AnimatePresence initial={false}>
               {!sidebarOpen && (
