@@ -561,6 +561,7 @@ export function getDeviceToolsForConversation(
 
   for (const device of attached) {
     for (const desc of device.tools) {
+      if (desc.name === 'list') continue;
       if (allowedSet && !allowedSet.has(desc.name)) continue;
 
       const baseSchema = isPlainObject(desc.inputSchema) ? desc.inputSchema : {};

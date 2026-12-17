@@ -1252,10 +1252,12 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     Math.min(99, Math.round(Number(next.autoCompactThresholdPercent || 80)))
   );
   const cleanDeviceTimeoutMs = clampDeviceToolTimeoutMs(next.deviceToolTimeoutMs ?? 120_000);
-  const cleanDeviceAllowedTools =
+  const parsedDeviceAllowedTools =
     next.deviceAllowedTools === null || next.deviceAllowedTools === undefined
       ? null
-      : JSON.stringify(parseDeviceAllowedTools(next.deviceAllowedTools) ?? []);
+      : parseDeviceAllowedTools(next.deviceAllowedTools);
+  const cleanDeviceAllowedTools =
+    parsedDeviceAllowedTools === null ? null : JSON.stringify(parsedDeviceAllowedTools);
   const cleanBlockedPorts =
     typeof next.blockedPortForwards === 'string'
       ? Array.from(

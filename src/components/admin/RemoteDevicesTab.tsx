@@ -119,6 +119,8 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
       await onReloadSettings();
       notifySaved('Remote device settings saved');
     } catch (err) {
+      setEnabled(settings?.deviceControlEnabled ?? true);
+      setAllowAllTools((settings?.deviceAllowedTools ?? null) === null);
       setError(err instanceof Error ? err.message : 'Failed to save remote device settings');
     } finally {
       setSaving(false);
@@ -184,10 +186,11 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
             type="button"
             disabled={saving}
             onClick={() => {
-              const parsed = Number(timeoutInput);
+              const trimmed = timeoutInput.trim();
+              const parsed = trimmed.length > 0 ? Number(trimmed) : Number.NaN;
               const clamped = Number.isFinite(parsed)
                 ? Math.max(1000, Math.min(900_000, Math.round(parsed)))
-                : 120_000;
+                : (settings?.deviceToolTimeoutMs ?? 120_000);
               void saveDeviceSettings({ toolTimeoutMs: clamped });
             }}
             className={ADMIN_BTN.primary}
@@ -256,12 +259,16 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
                   return (
                     <div
                       key={toolName}
-                      onClick={() => toggleTool(toolName)}
+                      onClick={() => {
+                        if (!saving) toggleTool(toolName);
+                      }}
                       className="flex h-8 cursor-pointer items-center gap-2 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-left text-xs transition hover:bg-[var(--cgpt-surface)]/70"
                     >
                       <AdminCheckbox
                         checked={checked}
-                        onChange={() => toggleTool(toolName)}
+                        onChange={() => {
+                          if (!saving) toggleTool(toolName);
+                        }}
                         ariaLabel={`Allow ${toolName}`}
                       />
                       <span className="truncate font-mono text-[11px] text-[var(--cgpt-text)]">
