@@ -359,6 +359,9 @@ ensureColumn('site_settings', 'file_uploads_enabled', 'INTEGER NOT NULL DEFAULT 
 ensureColumn('site_settings', 'chat_sharing_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'allow_public_chat_sharing', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'container_idle_timeout_minutes', 'INTEGER NOT NULL DEFAULT 30');
+ensureColumn('site_settings', 'device_control_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'device_tool_timeout_ms', 'INTEGER NOT NULL DEFAULT 120000');
+ensureColumn('site_settings', 'device_allowed_tools', 'TEXT');
 ensureColumn('messages', 'attachments_json', 'TEXT');
 ensureColumn('conversations', 'project_id', 'TEXT');
 ensureColumn('conversations', 'mcp_server_ids_json', 'TEXT');
@@ -1017,6 +1020,33 @@ export function deleteSessionToken(token: string): void {
 }
 
 // ---- Site Settings ----
+function clampDeviceToolTimeoutMs(val: unknown): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 120_000;
+  return Math.max(1000, Math.min(900_000, Math.round(n)));
+}
+
+function parseDeviceAllowedTools(raw: unknown): string[] | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  let arr: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      arr = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(arr)) return null;
+  return Array.from(
+    new Set(
+      arr
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0)
+    )
+  );
+}
+
 export function getSiteSettings(): SiteSettings {
   const row = db.prepare('SELECT * FROM site_settings WHERE id = 1').get() as Record<string, unknown>;
   return {
@@ -1143,6 +1173,13 @@ export function getSiteSettings(): SiteSettings {
       row.allow_public_chat_sharing === undefined
         ? true
         : Boolean(row.allow_public_chat_sharing),
+    deviceControlEnabled:
+      row.device_control_enabled === undefined ? true : Boolean(row.device_control_enabled),
+    deviceToolTimeoutMs:
+      row.device_tool_timeout_ms === undefined || row.device_tool_timeout_ms === null
+        ? 120_000
+        : clampDeviceToolTimeoutMs(row.device_tool_timeout_ms),
+    deviceAllowedTools: parseDeviceAllowedTools(row.device_allowed_tools),
   };
 }
 
@@ -1214,6 +1251,11 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     10,
     Math.min(99, Math.round(Number(next.autoCompactThresholdPercent || 80)))
   );
+  const cleanDeviceTimeoutMs = clampDeviceToolTimeoutMs(next.deviceToolTimeoutMs ?? 120_000);
+  const cleanDeviceAllowedTools =
+    next.deviceAllowedTools === null || next.deviceAllowedTools === undefined
+      ? null
+      : JSON.stringify(parseDeviceAllowedTools(next.deviceAllowedTools) ?? []);
   const cleanBlockedPorts =
     typeof next.blockedPortForwards === 'string'
       ? Array.from(
@@ -1288,7 +1330,10 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       blocked_port_forwards = ?,
       file_uploads_enabled = ?,
       chat_sharing_enabled = ?,
-      allow_public_chat_sharing = ?
+      allow_public_chat_sharing = ?,
+      device_control_enabled = ?,
+      device_tool_timeout_ms = ?,
+      device_allowed_tools = ?
     WHERE id = 1`
   ).run(
     next.allowRegistration ? 1 : 0,
@@ -1349,7 +1394,10 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     cleanBlockedPorts,
     next.fileUploadsEnabled === false ? 0 : 1,
     next.chatSharingEnabled === false ? 0 : 1,
-    next.allowPublicChatSharing === false ? 0 : 1
+    next.allowPublicChatSharing === false ? 0 : 1,
+    next.deviceControlEnabled === false ? 0 : 1,
+    cleanDeviceTimeoutMs,
+    cleanDeviceAllowedTools
   );
   return getSiteSettings();
 }
