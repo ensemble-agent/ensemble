@@ -20,6 +20,7 @@ import type {
   ModelAccessScope,
   ModelEntry,
   ModelIconKey,
+  PermissionPolicy,
   ProviderAccount,
   ProviderConfig,
   ThinkingLevel,
@@ -103,6 +104,8 @@ export function ModelsTab({
   ]);
   const [modelDefaultThinking, setModelDefaultThinking] = useState<ThinkingLevel>('medium');
   const [modelAccountId, setModelAccountId] = useState('');
+  const [modelDefaultPerm, setModelDefaultPerm] = useState<PermissionPolicy | ''>('');
+  const [modelMaxPerm, setModelMaxPerm] = useState<PermissionPolicy | ''>('');
 
   // Inline single-model full edit
   const [editingModel, setEditingModel] = useState<{
@@ -115,6 +118,8 @@ export function ModelsTab({
     contextWindowTokens: string;
     thinkingLevels: ThinkingLevel[];
     defaultThinkingLevel: ThinkingLevel | '';
+    defaultPermissionPolicy: PermissionPolicy | '';
+    maxPermissionPolicy: PermissionPolicy | '';
   } | null>(null);
 
   // Bulk edit controls
@@ -128,6 +133,8 @@ export function ModelsTab({
   const [bulkContextWindow, setBulkContextWindow] = useState('');
   const [bulkThinkingLevels, setBulkThinkingLevels] = useState<ThinkingLevel[]>([]);
   const [bulkDefaultThinking, setBulkDefaultThinking] = useState<ThinkingLevel | ''>('');
+  const [bulkDefaultPerm, setBulkDefaultPerm] = useState<PermissionPolicy | '' | '__keep__'>('__keep__');
+  const [bulkMaxPerm, setBulkMaxPerm] = useState<PermissionPolicy | '' | '__keep__'>('__keep__');
   const [bulkBusy, setBulkBusy] = useState(false);
 
   useEffect(() => {
@@ -264,6 +271,8 @@ export function ModelsTab({
         modelDefaultThinking && modelThinkingLevels.includes(modelDefaultThinking)
           ? modelDefaultThinking
           : modelThinkingLevels[0] ?? null,
+      defaultPermissionPolicy: modelDefaultPerm || null,
+      maxPermissionPolicy: modelMaxPerm || null,
       source: 'manual',
     });
     setRawModelId('');
@@ -276,6 +285,8 @@ export function ModelsTab({
     setModelTemperature('');
     setModelContextWindow('');
     setModelAccountId('');
+    setModelDefaultPerm('');
+    setModelMaxPerm('');
     setShowAddDrawer(false);
     await onReload();
     await onModelsUpdated();
@@ -527,6 +538,30 @@ export function ModelsTab({
                   onChange={(e) => setModelContextWindow(e.target.value)}
                   placeholder="Context window tokens (optional)"
                   className={ADMIN_INPUT}
+                />
+                <ThemedSelect<PermissionPolicy | ''>
+                  size="sm"
+                  ariaLabel="Default tool permission policy"
+                  value={modelDefaultPerm}
+                  onChange={(v) => setModelDefaultPerm(v as PermissionPolicy | '')}
+                  options={[
+                    { value: '', label: 'Perm Default: Inherit Provider' },
+                    { value: 'ask', label: 'Perm Default: Ask' },
+                    { value: 'auto-read', label: 'Perm Default: Auto reads' },
+                    { value: 'auto-all', label: 'Perm Default: Auto all' },
+                  ]}
+                />
+                <ThemedSelect<PermissionPolicy | ''>
+                  size="sm"
+                  ariaLabel="Max tool permission policy"
+                  value={modelMaxPerm}
+                  onChange={(v) => setModelMaxPerm(v as PermissionPolicy | '')}
+                  options={[
+                    { value: '', label: 'Perm Cap: Inherit Provider' },
+                    { value: 'auto-all', label: 'Perm Cap: Up to Auto all' },
+                    { value: 'auto-read', label: 'Perm Cap: Auto reads' },
+                    { value: 'ask', label: 'Perm Cap: Ask only' },
+                  ]}
                 />
               </div>
 
@@ -932,6 +967,58 @@ export function ModelsTab({
                         </button>
                       </div>
                     </div>
+
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                        Default Tool Permission
+                      </label>
+                      <ThemedSelect<PermissionPolicy | '' | '__keep__'>
+                        size="sm"
+                        ariaLabel="Bulk set default permission"
+                        value={bulkDefaultPerm}
+                        onChange={async (val) => {
+                          setBulkDefaultPerm('__keep__');
+                          if (val === '__keep__') return;
+                          await applyBulkPatch(
+                            { defaultPermissionPolicy: val || null },
+                            'Applied default tool permission to selected models'
+                          );
+                        }}
+                        options={[
+                          { value: '__keep__', label: 'Set Default Permission...' },
+                          { value: '', label: 'Inherit Provider Default' },
+                          { value: 'ask', label: 'Ask' },
+                          { value: 'auto-read', label: 'Auto reads' },
+                          { value: 'auto-all', label: 'Auto all' },
+                        ]}
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                        Max Allowed Tool Permission
+                      </label>
+                      <ThemedSelect<PermissionPolicy | '' | '__keep__'>
+                        size="sm"
+                        ariaLabel="Bulk set max permission"
+                        value={bulkMaxPerm}
+                        onChange={async (val) => {
+                          setBulkMaxPerm('__keep__');
+                          if (val === '__keep__') return;
+                          await applyBulkPatch(
+                            { maxPermissionPolicy: val || null },
+                            'Applied permission cap to selected models'
+                          );
+                        }}
+                        options={[
+                          { value: '__keep__', label: 'Set Permission Cap...' },
+                          { value: '', label: 'Inherit Provider Cap' },
+                          { value: 'auto-all', label: 'Up to Auto all' },
+                          { value: 'auto-read', label: 'Cap at Auto reads' },
+                          { value: 'ask', label: 'Force Ask only' },
+                        ]}
+                      />
+                    </div>
                   </div>
                 </motion.div>
               )}
@@ -1043,6 +1130,16 @@ export function ModelsTab({
                                       thinking: {m.thinkingLevels.join('/')}
                                     </span>
                                   )}
+                                  {m.defaultPermissionPolicy && (
+                                    <span className={ADMIN_BADGE.info}>
+                                      perm: {m.defaultPermissionPolicy}
+                                    </span>
+                                  )}
+                                  {m.maxPermissionPolicy && m.maxPermissionPolicy !== 'auto-all' && (
+                                    <span className={ADMIN_BADGE.warning}>
+                                      cap: {m.maxPermissionPolicy}
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
                                   {m.rawModelId} · {provName} · {m.source}
@@ -1112,6 +1209,8 @@ export function ModelsTab({
                                             : '',
                                           thinkingLevels: m.thinkingLevels ?? [],
                                           defaultThinkingLevel: m.defaultThinkingLevel ?? '',
+                                          defaultPermissionPolicy: m.defaultPermissionPolicy ?? '',
+                                          maxPermissionPolicy: m.maxPermissionPolicy ?? '',
                                         }
                                   )
                                 }
@@ -1223,6 +1322,48 @@ export function ModelsTab({
                                         }
                                         placeholder="Inherit provider/default"
                                         className={ADMIN_INPUT}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                                        Default Tool Permission
+                                      </label>
+                                      <ThemedSelect<PermissionPolicy | ''>
+                                        size="sm"
+                                        value={editingModel.defaultPermissionPolicy}
+                                        onChange={(v) =>
+                                          setEditingModel({
+                                            ...editingModel,
+                                            defaultPermissionPolicy: v as PermissionPolicy | '',
+                                          })
+                                        }
+                                        options={[
+                                          { value: '', label: 'Inherit Provider' },
+                                          { value: 'ask', label: 'Ask' },
+                                          { value: 'auto-read', label: 'Auto reads' },
+                                          { value: 'auto-all', label: 'Auto all' },
+                                        ]}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                                        Max Tool Permission Cap
+                                      </label>
+                                      <ThemedSelect<PermissionPolicy | ''>
+                                        size="sm"
+                                        value={editingModel.maxPermissionPolicy}
+                                        onChange={(v) =>
+                                          setEditingModel({
+                                            ...editingModel,
+                                            maxPermissionPolicy: v as PermissionPolicy | '',
+                                          })
+                                        }
+                                        options={[
+                                          { value: '', label: 'Inherit Provider' },
+                                          { value: 'auto-all', label: 'Up to Auto all' },
+                                          { value: 'auto-read', label: 'Cap at Auto reads' },
+                                          { value: 'ask', label: 'Force Ask only' },
+                                        ]}
                                       />
                                     </div>
                                   </div>
@@ -1346,6 +1487,10 @@ export function ModelsTab({
                                               )
                                                 ? editingModel.defaultThinkingLevel
                                                 : editingModel.thinkingLevels[0] ?? null,
+                                            defaultPermissionPolicy:
+                                              editingModel.defaultPermissionPolicy || null,
+                                            maxPermissionPolicy:
+                                              editingModel.maxPermissionPolicy || null,
                                             source: 'manual',
                                           });
                                           setEditingModel(null);

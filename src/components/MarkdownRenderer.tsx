@@ -1,10 +1,14 @@
-import { useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
 import rehypeHighlight from 'rehype-highlight';
+import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
 import { Check, Copy, FileCode2 } from 'lucide-react';
 import { copyToClipboard } from '../lib/clipboard';
 import { workspaceDownloadUrl } from '../lib/api';
+import { normalizeLatexDelimiters } from '../../shared/markdown-math';
 import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
 
 interface CodeBlockProps {
@@ -36,7 +40,7 @@ function CodeBlock({ className, children }: CodeBlockProps) {
   };
 
   return (
-    <div className="my-4 overflow-hidden rounded-xl border border-black/8 bg-[var(--cgpt-code-bg)] dark:border-white/10">
+    <div className="my-4 max-w-full overflow-hidden rounded-xl border border-black/8 bg-[var(--cgpt-code-bg)] dark:border-white/10">
       <div className="flex items-center justify-between bg-[var(--cgpt-code-header)] px-4 py-2 text-xs text-[var(--cgpt-text-secondary)]">
         <span className="font-mono text-[12px] lowercase">{language}</span>
         <button
@@ -73,11 +77,16 @@ export function MarkdownRenderer({
   conversationId?: string;
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
 }) {
+  const normalizedContent = useMemo(() => normalizeLatexDelimiters(content), [content]);
+
   return (
-    <div className="text-[15.5px] leading-[1.72] text-[var(--cgpt-text)]">
+    <div className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-[15.5px] leading-[1.72] text-[var(--cgpt-text)]">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeHighlight]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[
+          [rehypeKatex, { strict: false, throwOnError: false }],
+          rehypeHighlight,
+        ]}
         components={{
           pre({ children }) {
             return <>{children}</>;
@@ -87,7 +96,7 @@ export function MarkdownRenderer({
             if (!isBlock) {
               return (
                 <code
-                  className="rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[13.5px] font-medium text-[var(--cgpt-text)]"
+                  className="break-words rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[13.5px] font-medium text-[var(--cgpt-text)]"
                   {...props}
                 >
                   {children}
@@ -186,7 +195,7 @@ export function MarkdownRenderer({
           },
         }}
       >
-        {content}
+        {normalizedContent}
       </ReactMarkdown>
     </div>
   );

@@ -235,10 +235,10 @@ export function ModelPicker({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex max-w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left transition hover:bg-[var(--cgpt-surface)] sm:px-3"
+        className="flex max-w-full min-w-0 items-center gap-1.5 rounded-xl px-2 py-1.5 text-left transition hover:bg-[var(--cgpt-surface)] sm:gap-2 sm:px-3"
       >
         {selected && <ModelIcon iconKey={selected.iconKey} className="h-4 w-4 shrink-0" />}
-        <span className="max-w-[165px] truncate text-[15.5px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:max-w-none sm:text-[17px]">
+        <span className="min-w-0 truncate text-[15px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[17px]">
           {selected?.displayName ?? 'Select Model'}
         </span>
         <AnimatePresence initial={false}>
@@ -265,29 +265,50 @@ export function ModelPicker({
 
       <AnimatePresence>
         {open && (
-          <motion.div
-            initial={{
-              opacity: 0,
-              y: -6,
-              scale: 0.97,
-              ...(isDesktopSm ? { width: isSplitMode && !trimmedSearch ? 500 : 320 } : {}),
-            }}
-            animate={{
-              opacity: 1,
-              y: 0,
-              scale: 1,
-              ...(isDesktopSm ? { width: isSplitMode && !trimmedSearch ? 500 : 320 } : {}),
-            }}
-            exit={{ opacity: 0, y: -4, scale: 0.97 }}
-            transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-            className="fixed inset-x-3 top-14 z-50 origin-top overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] shadow-2xl shadow-black/25 sm:absolute sm:inset-x-auto sm:left-0 sm:top-auto sm:mt-1.5 sm:max-w-[calc(100vw-24px)] sm:origin-top-left"
-          >
+          <>
             <motion.div
-              animate={popupContentHeight > 0 ? { height: popupContentHeight } : undefined}
-              transition={{ type: 'spring', stiffness: 420, damping: 35 }}
-              className="overflow-hidden"
+              key="model-picker-backdrop"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setOpen(false)}
+              className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[1px] sm:hidden"
+            />
+            <motion.div
+              key="model-picker-sheet"
+              initial={
+                isDesktopSm
+                  ? {
+                      opacity: 0,
+                      y: -6,
+                      scale: 0.97,
+                      width: isSplitMode && !trimmedSearch ? 500 : 320,
+                    }
+                  : { opacity: 0, y: 24 }
+              }
+              animate={
+                isDesktopSm
+                  ? {
+                      opacity: 1,
+                      y: 0,
+                      scale: 1,
+                      width: isSplitMode && !trimmedSearch ? 500 : 320,
+                    }
+                  : { opacity: 1, y: 0 }
+              }
+              exit={isDesktopSm ? { opacity: 0, y: -4, scale: 0.97 } : { opacity: 0, y: 24 }}
+              transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+              className="fixed inset-x-0 bottom-0 z-50 origin-bottom overflow-hidden rounded-t-3xl border border-b-0 border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] pb-[env(safe-area-inset-bottom)] shadow-2xl shadow-black/35 sm:absolute sm:inset-x-auto sm:bottom-auto sm:left-0 sm:top-auto sm:mt-1.5 sm:max-w-[calc(100vw-24px)] sm:origin-top-left sm:rounded-2xl sm:border-b sm:pb-0"
             >
-              <div ref={popupContentRef} className="flex max-h-[calc(100dvh-5.5rem)] flex-col">
+              <div className="flex justify-center pt-2 pb-1 sm:hidden">
+                <div className="h-1 w-9 rounded-full bg-[var(--cgpt-border)]" />
+              </div>
+              <motion.div
+                animate={isDesktopSm && popupContentHeight > 0 ? { height: popupContentHeight } : undefined}
+                transition={{ type: 'spring', stiffness: 420, damping: 35 }}
+                className="overflow-hidden"
+              >
+                <div ref={popupContentRef} className="flex max-h-[80dvh] flex-col sm:max-h-[calc(100dvh-5.5rem)]">
             {models.length > 4 && (
               <div className="shrink-0 border-b border-[var(--cgpt-border)] px-2.5 py-2">
                 <div className="relative flex items-center">
@@ -337,12 +358,9 @@ export function ModelPicker({
               </div>
             ) : isSplitMode && activeGroup ? (
               <>
-                {/* Mobile: compact wrapped provider pills */}
-                <div className="shrink-0 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/30 px-2 py-2 sm:hidden">
-                  <div className="mb-1.5 px-1 text-[10.5px] font-medium uppercase tracking-wider text-[var(--cgpt-text-muted)]">
-                    Providers
-                  </div>
-                  <div className="flex flex-wrap gap-1">
+                {/* Mobile: sleek single-row scrollable provider pills */}
+                <div className="shrink-0 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/30 px-2.5 py-2 sm:hidden">
+                  <div className="flex gap-1.5 overflow-x-auto pb-0.5">
                     {groups.map((group) => {
                       const isActiveGroup = group.key === activeGroup.key;
                       const containsSelected = group.key === selectedGroupKey;
@@ -351,22 +369,26 @@ export function ModelPicker({
                           key={group.key}
                           type="button"
                           onClick={() => setActiveGroupKey(group.key)}
-                          className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+                          className={`relative inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-medium transition-colors ${
                             isActiveGroup
-                              ? 'text-[var(--cgpt-text)]'
-                              : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)]/45 hover:text-[var(--cgpt-text)]'
+                              ? 'text-[var(--cgpt-bg)]'
+                              : 'border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/60 text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
                           }`}
                         >
                           {isActiveGroup && (
                             <motion.span
                               layoutId="modelPickerMobileProviderPill"
                               transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                              className="absolute inset-0 rounded-lg bg-[var(--cgpt-surface-hover)]"
+                              className="absolute inset-0 rounded-full bg-[var(--cgpt-text)]"
                             />
                           )}
                           <ModelIcon iconKey={group.iconKey} className="relative z-10 h-3.5 w-3.5 shrink-0" />
-                          <span className="relative z-10">{group.label}</span>
-                          <span className="relative z-10 text-[10.5px] text-[var(--cgpt-text-muted)]">
+                          <span className="relative z-10 whitespace-nowrap">{group.label}</span>
+                          <span
+                            className={`relative z-10 text-[10.5px] ${
+                              isActiveGroup ? 'text-[var(--cgpt-bg)]/75' : 'text-[var(--cgpt-text-muted)]'
+                            }`}
+                          >
                             {group.models.length}
                           </span>
                           {containsSelected && !isActiveGroup && (
@@ -496,6 +518,7 @@ export function ModelPicker({
               </div>
             </motion.div>
           </motion.div>
+          </>
         )}
       </AnimatePresence>
     </div>

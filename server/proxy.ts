@@ -10,6 +10,81 @@ import { getBlockedInternalPorts } from './port-scanner.js';
 
 const SANDBOX_UID = 10002;
 const SANDBOX_GID = 10002;
+const ACP_UID = 10001;
+
+function buildInlineDialScript(port: number): string {
+  return `
+const fs = require('node:fs');
+const net = require('node:net');
+const PORT = ${port};
+const SANDBOX_UID = ${SANDBOX_UID};
+const ACP_UID = ${ACP_UID};
+function isLo(hex, v6) {
+  if (!v6) {
+    const n = parseInt(hex, 16);
+    return (n & 255) === 127 && ((n >>> 8) & 255) === 0 && ((n >>> 16) & 255) === 0 && ((n >>> 24) & 255) === 1;
+  }
+  const u = hex.toUpperCase();
+  return u === '00000000000000000000000001000000' || u === '0000000000000000FFFF00000100007F';
+}
+let sawListener = false;
+let sawAllowed = false;
+let sawV4 = false;
+let sawV6 = false;
+for (const [p, v6] of [['/proc/net/tcp', false], ['/proc/net/tcp6', true]]) {
+  try {
+    const lines = fs.readFileSync(p, 'utf8').split('\\n').slice(1);
+    for (const line of lines) {
+      const cols = line.trim().split(/\\s+/);
+      if (cols.length < 10 || cols[3] !== '0A') continue;
+      const idx = cols[1].indexOf(':');
+      if (idx <= 0) continue;
+      if (parseInt(cols[1].slice(idx + 1), 16) !== PORT) continue;
+      sawListener = true;
+      if (v6) sawV6 = true; else sawV4 = true;
+      const uid = Number(cols[7]);
+      if (uid === SANDBOX_UID) {
+        sawAllowed = true;
+      } else if (uid === ACP_UID) {
+        const lo = isLo(cols[1].slice(0, idx), v6);
+        if (!lo || PORT < 32768) sawAllowed = true;
+      }
+    }
+  } catch {}
+}
+if (sawListener && !sawAllowed) {
+  process.stderr.write('Refused: port ' + PORT + ' belongs to an internal service\\n');
+  process.exit(1);
+}
+const hosts = sawV6 && !sawV4 ? ['::1', '127.0.0.1'] : ['127.0.0.1', '::1'];
+function dial(list) {
+  const [host, ...rest] = list;
+  const sock = net.connect({ host, port: PORT });
+  const onInitErr = (err) => {
+    if ((err.code === 'ECONNREFUSED' || err.code === 'EADDRNOTAVAIL') && rest.length > 0) {
+      sock.destroy();
+      dial(rest);
+      return;
+    }
+    process.stderr.write(err.message + '\\n');
+    process.exit(1);
+  };
+  sock.once('error', onInitErr);
+  sock.once('connect', () => {
+    sock.off('error', onInitErr);
+    sock.on('error', (err) => {
+      process.stderr.write(err.message + '\\n');
+      process.exit(1);
+    });
+    process.stdin.pipe(sock, { end: false });
+    process.stdin.on('end', () => sock.end());
+    sock.pipe(process.stdout);
+    sock.on('end', () => process.stdout.end(() => process.exit(0)));
+  });
+}
+dial(hosts);
+`;
+}
 
 class ExecSocketDuplex extends Duplex {
   private child: ChildProcessWithoutNullStreams;
@@ -30,8 +105,8 @@ class ExecSocketDuplex extends Duplex {
         `${SANDBOX_UID}:${SANDBOX_GID}`,
         containerName,
         'node',
-        '/opt/acp-sandbox/port-dial.js',
-        String(port),
+        '-e',
+        buildInlineDialScript(port),
       ],
       { stdio: ['pipe', 'pipe', 'pipe'] }
     );
@@ -218,6 +293,7 @@ export function handleHttpPortProxy(req: Request, res: Response): void {
   const headers: http.OutgoingHttpHeaders = { ...req.headers };
   delete headers.cookie;
   headers.host = `127.0.0.1:${forward.containerPort}`;
+  headers.connection = 'close';
   headers['x-forwarded-prefix'] = prefix;
 
   const reqOptions: http.RequestOptions = {
@@ -234,7 +310,8 @@ export function handleHttpPortProxy(req: Request, res: Response): void {
   const proxyReq = http.request(reqOptions, (proxyRes) => {
     res.status(proxyRes.statusCode ?? 502);
     for (const [k, v] of Object.entries(proxyRes.headers)) {
-      if (v !== undefined && k.toLowerCase() !== 'set-cookie') {
+      const lower = k.toLowerCase();
+      if (v !== undefined && lower !== 'set-cookie' && lower !== 'connection') {
         res.setHeader(k, v);
       }
     }
@@ -244,6 +321,14 @@ export function handleHttpPortProxy(req: Request, res: Response): void {
   proxyReq.on('error', (err) => {
     if (!res.headersSent) {
       res.status(502).send(`Upstream container port ${forward.containerPort} unavailable: ${err.message}`);
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      proxyReq.destroy();
     }
   });
 
@@ -291,6 +376,8 @@ export function handleWsPortProxy(req: http.IncomingMessage, socket: Duplex, hea
     socket.write(`HTTP/1.1 101 Switching Protocols\r\n${rawHeaders}\r\n\r\n`);
     if (upstreamHead.length > 0) socket.write(upstreamHead);
     if (head.length > 0) upstreamSocket.write(head);
+    upstreamSocket.on('error', () => socket.destroy());
+    socket.on('error', () => upstreamSocket.destroy());
     upstreamSocket.pipe(socket);
     socket.pipe(upstreamSocket);
   });

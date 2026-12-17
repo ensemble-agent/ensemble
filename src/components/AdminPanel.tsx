@@ -45,6 +45,7 @@ import type {
   ManagedContainerInfo,
   McpServerConfig,
   ModelEntry,
+  PermissionPolicy,
   PortForward,
   ProviderAccount,
   ProviderConfig,
@@ -218,6 +219,8 @@ export function AdminPanel({
   const [pDelaySec, setPDelaySec] = useState(20);
   const [pEnabled, setPEnabled] = useState(true);
   const [pContextWindow, setPContextWindow] = useState('');
+  const [pDefaultPermission, setPDefaultPermission] = useState<PermissionPolicy | ''>('');
+  const [pMaxPermission, setPMaxPermission] = useState<PermissionPolicy | ''>('');
 
   // Add account / API endpoint form
   const [accLabel, setAccLabel] = useState('');
@@ -320,6 +323,8 @@ export function AdminPanel({
       setPContextWindow(
         currentProvider.contextWindowTokens ? String(currentProvider.contextWindowTokens) : ''
       );
+      setPDefaultPermission(currentProvider.defaultPermissionPolicy ?? '');
+      setPMaxPermission(currentProvider.maxPermissionPolicy ?? '');
     }
   }, [creatingProvider, currentProvider?.id, currentProvider?.updatedAt]);
 
@@ -335,6 +340,8 @@ export function AdminPanel({
     setPDelaySec(20);
     setPEnabled(true);
     setPContextWindow('');
+    setPDefaultPermission('');
+    setPMaxPermission('');
   };
 
   const handleSaveProvider = async () => {
@@ -353,6 +360,8 @@ export function AdminPanel({
         parsedCtx !== null && Number.isFinite(parsedCtx) && parsedCtx > 0
           ? Math.round(parsedCtx)
           : null,
+      defaultPermissionPolicy: pDefaultPermission || null,
+      maxPermissionPolicy: pMaxPermission || null,
       enabled: pEnabled,
     });
     setCreatingProvider(false);
@@ -1012,7 +1021,7 @@ export function AdminPanel({
                 </aside>
               </LayoutGroup>
 
-              <div className="min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">
+              <div className="min-w-0 flex-1 overflow-y-auto p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:p-6">
                 <AnimatePresence mode="wait" initial={false}>
                   <motion.div
                     key={tab}
@@ -1214,6 +1223,70 @@ export function AdminPanel({
                                 onChange={(e) => setPContextWindow(e.target.value)}
                                 placeholder="Use default harness setting"
                                 className={ADMIN_INPUT}
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                                Default Tool Permissions
+                              </label>
+                              <ThemedSelect<PermissionPolicy | ''>
+                                size="sm"
+                                value={pDefaultPermission}
+                                onChange={(v) => setPDefaultPermission(v as PermissionPolicy | '')}
+                                options={[
+                                  {
+                                    value: '',
+                                    label: 'Default (Ask)',
+                                    description: 'Prompt before running tools or edits',
+                                  },
+                                  {
+                                    value: 'ask',
+                                    label: 'Ask',
+                                    description: 'Prompt before running tools or edits',
+                                  },
+                                  {
+                                    value: 'auto-read',
+                                    label: 'Auto reads',
+                                    description: 'Allow reads; ask for writes',
+                                  },
+                                  {
+                                    value: 'auto-all',
+                                    label: 'Auto all',
+                                    description: 'Auto-approve tool requests',
+                                  },
+                                ]}
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                                Max Allowed Permission Policy
+                              </label>
+                              <ThemedSelect<PermissionPolicy | ''>
+                                size="sm"
+                                value={pMaxPermission}
+                                onChange={(v) => setPMaxPermission(v as PermissionPolicy | '')}
+                                options={[
+                                  {
+                                    value: '',
+                                    label: 'Unrestricted (Auto all)',
+                                    description: 'Users may choose up to Auto all',
+                                  },
+                                  {
+                                    value: 'auto-all',
+                                    label: 'Up to Auto all',
+                                    description: 'Allow full tool auto-approval',
+                                  },
+                                  {
+                                    value: 'auto-read',
+                                    label: 'Cap at Auto reads',
+                                    description: 'Block Auto all; writes always ask',
+                                  },
+                                  {
+                                    value: 'ask',
+                                    label: 'Force Ask only',
+                                    description: 'Require approval for every tool call',
+                                  },
+                                ]}
                               />
                             </div>
                           </div>

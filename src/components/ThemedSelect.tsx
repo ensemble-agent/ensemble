@@ -204,15 +204,18 @@ export function ThemedSelect<T extends string = string>({
 
   const triggerClass =
     variant === 'pill'
-      ? 'inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-3 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)] disabled:cursor-not-allowed disabled:opacity-50'
+      ? 'inline-flex h-8 max-w-full min-w-0 items-center justify-between gap-1.5 rounded-full border border-[var(--cgpt-border)] px-3 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)] disabled:cursor-not-allowed disabled:opacity-50'
       : size === 'sm'
-        ? 'flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-left text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface)] disabled:cursor-not-allowed disabled:opacity-60'
-        : 'flex h-9 w-full items-center justify-between gap-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/70 px-3 text-left text-[13px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface)] disabled:cursor-not-allowed disabled:opacity-60';
+        ? 'flex h-8 w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-left text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface)] disabled:cursor-not-allowed disabled:opacity-60'
+        : 'flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/70 px-3 text-left text-[13px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface)] disabled:cursor-not-allowed disabled:opacity-60';
 
   const triggerIcon = icon ?? selected?.icon;
 
   return (
-    <div ref={rootRef} className={`relative ${variant === 'field' ? 'w-full' : 'inline-block'}`}>
+    <div
+      ref={rootRef}
+      className={`relative max-w-full min-w-0 ${variant === 'field' ? 'w-full' : 'inline-block'}`}
+    >
       <button
         ref={buttonRef}
         type="button"
@@ -222,9 +225,9 @@ export function ThemedSelect<T extends string = string>({
         onClick={() => !disabled && setOpen((v) => !v)}
         className={triggerClass}
       >
-        <span className="flex min-w-0 items-center gap-1.5">
+        <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
           {triggerIcon && <span className="shrink-0">{triggerIcon}</span>}
-          <span className="truncate">{selected?.label}</span>
+          <span className="min-w-0 truncate">{selected?.label}</span>
         </span>
         <ChevronDown
           className={`h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-muted)] transition-transform duration-200 ${

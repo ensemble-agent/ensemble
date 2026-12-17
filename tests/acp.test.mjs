@@ -20,6 +20,10 @@ const {
   isAgentPermissionModeList,
   resolveModeIdForPermissionPolicy,
 } = await import('../dist/shared/acp-modes.js');
+const { normalizeLatexDelimiters } = await import('../dist/shared/markdown-math.js');
+const { handleHttpPortProxy } = await import('../dist/server/proxy.js');
+const { default: express } = await import('express');
+const { default: http } = await import('node:http');
 const { recordMcpToolExecution } = await import('../dist/server/mcp-tool-history.js');
 const {
   bulkDeleteModels,
@@ -35,6 +39,7 @@ const {
   deleteCustomPrompt,
   deleteMcpServer,
   deleteModelEntry,
+  deletePortForward,
   deleteProvider,
   deleteProviderAccount,
   deleteSkill,
@@ -4166,5 +4171,97 @@ rl.on('line', (line) => {
     deleteUserConversation(convId, user.id);
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
     rmSync(scriptDir, { recursive: true, force: true });
+  }
+});
+
+test('normalizeLatexDelimiters converts LaTeX delimiters outside code blocks and inline code', () => {
+  const input = [
+    'Inline math \\( x^2 + y^2 = z^2 \\) and escaped \\\\(not math\\\\).',
+    'Block math:',
+    '\\[',
+    '\\int_0^1 x^2 \\, dx = \\frac{1}{3}',
+    '\\]',
+    'Inline code `\\(a + b\\)` stays raw.',
+    '```latex',
+    '\\[ E = mc^2 \\]',
+    '```',
+  ].join('\n');
+
+  const out = normalizeLatexDelimiters(input);
+  assert.ok(out.includes('$x^2 + y^2 = z^2$'));
+  assert.ok(out.includes('$$\n\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n$$'));
+  assert.ok(out.includes('`\\(a + b\\)`'));
+  assert.ok(out.includes('```latex\n\\[ E = mc^2 \\]\n```'));
+  assert.ok(out.includes('\\\\(not math\\\\)'));
+});
+
+test('port forwarding HTTP proxy streams POST JSON bodies intact when mounted before express.json', async () => {
+  const prevDisable = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  const user = createUser({
+    username: `proxytest_${Date.now()}`,
+    email: `proxytest_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const conv = createConversation({
+    id: `conv_proxy_${Date.now()}`,
+    userId: user.id,
+    modelEntryId: 'model-ensemble-sandbox-pro',
+    title: 'Proxy test',
+  });
+
+  // Upstream target server echoing POST JSON body
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ method: req.method, path: req.url, body: JSON.parse(body) }));
+    });
+  });
+
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const upstreamPort = upstream.address().port;
+
+  const pf = createPortForward({
+    userId: user.id,
+    conversationId: conv.id,
+    containerName: '',
+    containerPort: upstreamPort,
+    label: 'JSON Echo',
+    publicAccess: true,
+  });
+
+  const proxyApp = express();
+  proxyApp.all('/p/:forwardId', handleHttpPortProxy);
+  proxyApp.all('/p/:forwardId/*splat', handleHttpPortProxy);
+  proxyApp.use(express.json({ limit: '4mb' }));
+
+  const proxyServer = http.createServer(proxyApp);
+  await new Promise((r) => proxyServer.listen(0, '127.0.0.1', r));
+  const proxyPort = proxyServer.address().port;
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/p/${pf.id}/api/echo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hello: 'world', n: 42 }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.method, 'POST');
+    assert.equal(data.path, '/api/echo');
+    assert.deepEqual(data.body, { hello: 'world', n: 42 });
+  } finally {
+    await new Promise((r) => proxyServer.close(r));
+    await new Promise((r) => upstream.close(r));
+    deletePortForward(pf.id);
+    deleteUserConversation(conv.id, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    if (prevDisable === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisable;
   }
 });

@@ -6,6 +6,7 @@ import { getSiteSettings, getUserConversation, listUserPortForwards } from './db
 import { isDockerAvailable } from './acp-manager.js';
 
 const SANDBOX_UID = 10002;
+const ACP_UID = 10001;
 
 interface RawSocketEntry {
   port: number;
@@ -214,6 +215,7 @@ const SYS_COMMS = new Set(${JSON.stringify(Array.from(SYSTEM_DAEMON_COMMS))});
 const BLOCKED_PORTS = new Set(${JSON.stringify(blockedList)});
 const HARNESS_RE = ${HARNESS_BINARY_RE.toString()};
 const SANDBOX_UID = ${SANDBOX_UID};
+const ACP_UID = ${ACP_UID};
 function isFiltered(port, comm, cmd) {
   if (BLOCKED_PORTS.has(port)) return true;
   const lcComm = (comm || '').trim().toLowerCase();
@@ -275,39 +277,56 @@ for (const [p, v6] of [['/proc/net/tcp', false], ['/proc/net/tcp6', true]]) {
       const port = parseInt(cols[1].slice(idx + 1), 16);
       if (!port) continue;
       const socketUid = Number(cols[7]);
-      // Internal ACP harness (10001) and root/system daemons (0) run under non-sandbox UIDs
-      // with PR_SET_DUMPABLE=0 and must never be shown or exposed.
-      if (socketUid !== SANDBOX_UID) continue;
-      const info = inodes.get(cols[9]);
-      if (!info) continue;
-      const procName = info.comm;
-      const procCmd = info.cmd;
-      if (isFiltered(port, procName, procCmd)) continue;
+      if (socketUid !== SANDBOX_UID && socketUid !== ACP_UID) continue;
       const { ip, lo } = parseIp(cols[1].slice(0, idx), v6);
+      const info = inodes.get(cols[9]);
+      if (info) {
+        if (isFiltered(port, info.comm, info.cmdline)) continue;
+      } else {
+        // Processes with PR_SET_DUMPABLE=0 (such as ACP child shells before image rebuild)
+        // hide /proc/<pid>/fd from UID 10002. Never auto-expose ephemeral loopback RPC ports.
+        if (socketUid !== ACP_UID || BLOCKED_PORTS.has(port) || (lo && port >= 32768)) continue;
+      }
+      const procName = info ? info.comm : 'server';
       const prev = found.get(port);
       found.set(port, {
         port,
         address: prev && !prev.loopbackOnly ? prev.address : ip,
         processName: procName,
         loopbackOnly: prev ? (prev.loopbackOnly && lo) : lo,
+        isUnresolvedAcp: prev ? Boolean(prev.isUnresolvedAcp && !info) : !info,
+        v6: prev ? (prev.v6 || v6) : v6,
       });
     }
   } catch {}
 }
-Promise.all(Array.from(found.values()).map((item) => new Promise((res) => {
-  const req = http.get({ hostname: '127.0.0.1', port: item.port, path: '/', timeout: 350 }, (r) => {
-    let body = '';
-    r.on('data', (c) => { if (body.length < 4096) body += c.toString('utf8'); });
-    r.on('end', () => {
-      const m = body.match(/<title[^>]*>([^<]{1,80})<\\/title>/i);
-      res({ ...item, isHttp: true, title: m ? m[1].trim() : null });
+function probePort(item, host) {
+  return new Promise((res) => {
+    const req = http.get({ hostname: host, port: item.port, path: '/', timeout: 350 }, (r) => {
+      let body = '';
+      r.on('data', (c) => { if (body.length < 4096) body += c.toString('utf8'); });
+      r.on('end', () => {
+        const m = body.match(/<title[^>]*>([^<]{1,80})<\\/title>/i);
+        res({ ...item, isHttp: true, title: m ? m[1].trim() : null });
+      });
     });
+    req.on('timeout', () => { req.destroy(); res(null); });
+    req.on('error', () => res(null));
   });
-  req.on('timeout', () => { req.destroy(); res({ ...item, isHttp: false, title: null }); });
-  req.on('error', () => res({ ...item, isHttp: false, title: null }));
-}))).then((list) => {
-  list.sort((a, b) => Number(b.isHttp) - Number(a.isHttp) || a.port - b.port);
-  process.stdout.write(JSON.stringify(list));
+}
+Promise.all(Array.from(found.values()).map(async (item) => {
+  const hosts = item.v6 ? ['127.0.0.1', '::1'] : ['127.0.0.1'];
+  for (const h of hosts) {
+    const hit = await probePort(item, h);
+    if (hit) return hit;
+  }
+  return { ...item, isHttp: false, title: null };
+})).then((list) => {
+  const visible = list
+    .filter((item) => !item.isUnresolvedAcp || !item.loopbackOnly || item.isHttp)
+    .map(({ isUnresolvedAcp, v6, ...rest }) => rest);
+  visible.sort((a, b) => Number(b.isHttp) - Number(a.isHttp) || a.port - b.port);
+  process.stdout.write(JSON.stringify(visible));
 });
 `;
 
@@ -416,6 +435,7 @@ const SYS_COMMS = new Set(${JSON.stringify(Array.from(SYSTEM_DAEMON_COMMS))});
 const BLOCKED_PORTS = new Set(${JSON.stringify(blockedList)});
 const HARNESS_RE = ${HARNESS_BINARY_RE.toString()};
 const SANDBOX_UID = ${SANDBOX_UID};
+const ACP_UID = ${ACP_UID};
 const TARGET = ${targetPort};
 if (BLOCKED_PORTS.has(TARGET)) {
   process.stdout.write(JSON.stringify({ allowed: false, reason: 'Port ' + TARGET + ' is a reserved internal port and cannot be exposed.' }));
@@ -440,9 +460,17 @@ try {
     } catch {}
   }
 } catch {}
+function isLoopbackHex(hex, v6) {
+  if (!v6) {
+    const n = parseInt(hex, 16);
+    return (n & 255) === 127 && ((n >>> 8) & 255) === 0 && ((n >>> 16) & 255) === 0 && ((n >>> 24) & 255) === 1;
+  }
+  const u = hex.toUpperCase();
+  return u === '00000000000000000000000001000000' || u === '0000000000000000FFFF00000100007F';
+}
 let sawListener = false;
 let sawSandboxUserListener = false;
-for (const p of ['/proc/net/tcp', '/proc/net/tcp6']) {
+for (const [p, v6] of [['/proc/net/tcp', false], ['/proc/net/tcp6', true]]) {
   try {
     const lines = fs.readFileSync(p, 'utf8').split('\\n').slice(1);
     for (const line of lines) {
@@ -454,9 +482,15 @@ for (const p of ['/proc/net/tcp', '/proc/net/tcp6']) {
       if (port !== TARGET) continue;
       sawListener = true;
       const uid = Number(cols[7]);
-      if (uid !== SANDBOX_UID) continue;
+      if (uid !== SANDBOX_UID && uid !== ACP_UID) continue;
       const info = inodes.get(cols[9]);
-      if (!info) continue;
+      if (!info) {
+        const lo = isLoopbackHex(cols[1].slice(0, idx), v6);
+        if (uid === ACP_UID && (!lo || TARGET < 32768)) {
+          sawSandboxUserListener = true;
+        }
+        continue;
+      }
       const lcComm = (info.comm || '').trim().toLowerCase();
       const lcCmd = (info.cmd || '').trim().toLowerCase();
       if (SYS_COMMS.has(lcComm)) continue;

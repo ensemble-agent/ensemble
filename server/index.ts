@@ -86,6 +86,7 @@ import {
   saveMessage,
   setUserHiddenModelIds,
   setUserModelHidden,
+  setUserModelPermission,
   setUserSkillEnabled,
   uninstallMarketplaceMcpServer,
   updateConversation,
@@ -126,6 +127,13 @@ import {
   runDirectApiTurn,
 } from './api-runner.js';
 import { refreshExpiredRateLimits } from './account-rotator.js';
+import {
+  clampPermissionPolicy,
+  isPermissionPolicyAllowed,
+  normalizePermissionPolicy,
+  resolveEffectivePermissionSettings,
+} from '../shared/permissions.js';
+import { derivePermissionPolicyForMode } from '../shared/acp-modes.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
 import { handleEnsembleMcpHttp, inferArtifactTypeAndLanguage } from './ensemble-mcp.js';
 import {
@@ -212,6 +220,9 @@ app.all('/api/gateway/:token/:upstream', (req, res) => {
 app.all('/api/gateway/:token/:upstream/*splat', (req, res) => {
   void handleGatewayExpress(req, res);
 });
+// Reverse Proxy for Container Port Forwarding (before express.json so raw request bodies stream untouched)
+app.all('/p/:forwardId', handleHttpPortProxy);
+app.all('/p/:forwardId/*splat', handleHttpPortProxy);
 app.use(express.json({ limit: '4mb' }));
 
 // Dedicated minimal Express handler for per-container Unix socket IPC (ONLY MCP + Secret Gateway)
@@ -245,9 +256,28 @@ interface WsClientState {
   userId: string;
   role: 'admin' | 'user';
   conversations: Set<string>;
+  isAlive: boolean;
 }
 
 const wsClients = new Map<WebSocket, WsClientState>();
+
+const wsHeartbeatTimer = setInterval(() => {
+  for (const [ws, state] of wsClients.entries()) {
+    if (!state.isAlive) {
+      wsClients.delete(ws);
+      ws.terminate();
+      continue;
+    }
+    state.isAlive = false;
+    try {
+      ws.ping();
+    } catch {
+      wsClients.delete(ws);
+      ws.terminate();
+    }
+  }
+}, 25_000);
+wsHeartbeatTimer.unref();
 
 function broadcast(conversationId: string, msg: WsServerMessage): void {
   const conv = getConversationInternal(conversationId);
@@ -535,6 +565,39 @@ app.post('/api/user/hidden-models/toggle', requireAuth, (req: AuthedRequest, res
   res.json({ hiddenIds });
 });
 
+app.put('/api/user/model-permissions', requireAuth, (req: AuthedRequest, res) => {
+  const entryId = typeof req.body?.entryId === 'string' ? req.body.entryId.trim() : '';
+  if (!entryId) {
+    res.status(400).json({ error: 'entryId is required' });
+    return;
+  }
+  const resolved = resolveModelOrAgentForUser(entryId, req.user!.id, req.user!.role);
+  if (!resolved) {
+    res.status(404).json({ error: 'Model or agent not found' });
+    return;
+  }
+  const rawPolicy = req.body?.permissionPolicy;
+  if (rawPolicy === null || rawPolicy === '' || rawPolicy === undefined) {
+    setUserModelPermission(req.user!.id, entryId, null);
+  } else {
+    const norm = normalizePermissionPolicy(rawPolicy);
+    if (!norm) {
+      res.status(400).json({ error: 'Invalid permissionPolicy' });
+      return;
+    }
+    if (!isPermissionPolicyAllowed(norm, resolved.maxPermissionPolicy)) {
+      res.status(403).json({
+        error: `This agent/model caps permissions at "${resolved.maxPermissionPolicy}".`,
+      });
+      return;
+    }
+    setUserModelPermission(req.user!.id, entryId, norm);
+  }
+  const updatedList = listUserModelsAndAgents(req.user!.id, req.user!.role, true);
+  const entry = updatedList.find((m) => m.id === entryId) ?? null;
+  res.json({ entry });
+});
+
 app.get('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
   const conversations = listUserConversations(req.user!.id).map((c) => ({
     ...c,
@@ -547,6 +610,11 @@ app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
   const models = listUserModelsAndAgents(req.user!.id, req.user!.role, false);
   const defaultModelId = models[0]?.id || 'model-ensemble-sandbox-pro';
   let requestedModel = defaultModelId;
+  let resolvedTarget = resolveModelOrAgentForUser(
+    defaultModelId,
+    req.user!.id,
+    req.user!.role
+  );
   if (typeof req.body?.modelEntryId === 'string' && req.body.modelEntryId.trim()) {
     const resolved = resolveModelOrAgentForUser(
       req.body.modelEntryId,
@@ -558,8 +626,13 @@ app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
       return;
     }
     requestedModel = req.body.modelEntryId.trim();
+    resolvedTarget = resolved;
   }
-  const requestedPolicy = req.body?.permissionPolicy || 'ask';
+  const explicitPolicy = normalizePermissionPolicy(req.body?.permissionPolicy);
+  const requestedPolicy = clampPermissionPolicy(
+    explicitPolicy ?? resolvedTarget?.defaultPermissionPolicy ?? 'ask',
+    resolvedTarget?.maxPermissionPolicy
+  );
   let requestedProjectId: string | null = null;
   if (typeof req.body?.projectId === 'string' && req.body.projectId.trim()) {
     const project = getUserProject(req.body.projectId.trim(), req.user!.id);
@@ -764,17 +837,39 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
       );
     }
   }
-  const existingConv = nextMcpServerIds !== undefined ? getUserConversation(convId, req.user!.id) : null;
+  const existingConv = getUserConversation(convId, req.user!.id);
+  if (!existingConv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
   const mcpChanged =
-    Boolean(existingConv) &&
     nextMcpServerIds !== undefined &&
-    JSON.stringify(existingConv?.mcpServerIds ?? null) !== JSON.stringify(nextMcpServerIds ?? null);
+    JSON.stringify(existingConv.mcpServerIds ?? null) !== JSON.stringify(nextMcpServerIds ?? null);
+
+  const effectiveModelId = nextModelId ?? existingConv.modelEntryId;
+  const resolvedEffective = resolveModelOrAgentForUser(
+    effectiveModelId,
+    req.user!.id,
+    req.user!.role
+  );
+  let nextPermissionPolicy = normalizePermissionPolicy(req.body?.permissionPolicy) ?? undefined;
+  if (nextPermissionPolicy !== undefined) {
+    nextPermissionPolicy = clampPermissionPolicy(
+      nextPermissionPolicy,
+      resolvedEffective?.maxPermissionPolicy
+    );
+  } else if (nextModelId && resolvedEffective) {
+    nextPermissionPolicy = clampPermissionPolicy(
+      existingConv.permissionPolicy,
+      resolvedEffective.maxPermissionPolicy
+    );
+  }
 
   const updated = updateConversation(convId, req.user!.id, {
     projectId: nextProjectId,
     title: typeof req.body?.title === 'string' ? req.body.title : undefined,
     modelEntryId: nextModelId,
-    permissionPolicy: req.body?.permissionPolicy,
+    permissionPolicy: nextPermissionPolicy,
     thinkingLevel:
       req.body?.thinkingLevel !== undefined ? req.body.thinkingLevel : undefined,
     mcpServerIds: nextMcpServerIds,
@@ -1296,6 +1391,13 @@ app.post('/api/agents', requireAuth, (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'Selected base model is not accessible to your account.' });
     return;
   }
+  const basePerms = resolveEffectivePermissionSettings({
+    providerDefault: provider?.defaultPermissionPolicy ?? null,
+    providerMax: provider?.maxPermissionPolicy ?? null,
+    modelDefault: baseModel?.defaultPermissionPolicy ?? null,
+    modelMax: baseModel?.maxPermissionPolicy ?? null,
+  });
+  const requestedDefPerm = normalizePermissionPolicy(body.defaultPermissionPolicy);
   const agent = upsertAgent({
     ownerUserId: req.user!.id,
     isGlobal: false,
@@ -1310,6 +1412,9 @@ app.post('/api/agents', requireAuth, (req: AuthedRequest, res) => {
         ? body.temperature
         : null,
     defaultThinkingLevel: body.defaultThinkingLevel || null,
+    defaultPermissionPolicy: requestedDefPerm
+      ? clampPermissionPolicy(requestedDefPerm, basePerms.maxPermissionPolicy)
+      : null,
     enabledTools: body.enabledTools,
     enabled: body.enabled !== false,
   });
@@ -1331,6 +1436,17 @@ app.put('/api/agents/:id', requireAuth, (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'Selected base model is not accessible to your account.' });
     return;
   }
+  const basePerms = resolveEffectivePermissionSettings({
+    providerDefault: provider?.defaultPermissionPolicy ?? null,
+    providerMax: provider?.maxPermissionPolicy ?? null,
+    modelDefault: baseModel?.defaultPermissionPolicy ?? null,
+    modelMax: baseModel?.maxPermissionPolicy ?? null,
+  });
+  let nextDefPerm = existing.defaultPermissionPolicy ?? null;
+  if (body.defaultPermissionPolicy !== undefined) {
+    const norm = normalizePermissionPolicy(body.defaultPermissionPolicy);
+    nextDefPerm = norm ? clampPermissionPolicy(norm, basePerms.maxPermissionPolicy) : null;
+  }
   const agent = upsertAgent({
     id: existing.id,
     ownerUserId: req.user!.id,
@@ -1351,6 +1467,7 @@ app.put('/api/agents/:id', requireAuth, (req: AuthedRequest, res) => {
       body.defaultThinkingLevel !== undefined
         ? body.defaultThinkingLevel
         : existing.defaultThinkingLevel,
+    defaultPermissionPolicy: nextDefPerm,
     enabledTools: body.enabledTools ?? existing.enabledTools,
     enabled: body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled,
   });
@@ -2355,6 +2472,8 @@ app.patch('/api/admin/models/bulk', requireAuth, requireAdmin, (req, res) => {
     thinkingLevels: patch.thinkingLevels,
     defaultThinkingLevel: patch.defaultThinkingLevel,
     contextWindowTokens: patch.contextWindowTokens,
+    defaultPermissionPolicy: patch.defaultPermissionPolicy,
+    maxPermissionPolicy: patch.maxPermissionPolicy,
   });
   res.json({ models: updated });
 });
@@ -2675,6 +2794,10 @@ app.post('/api/admin/agents', requireAuth, requireAdmin, (req: AuthedRequest, re
         ? body.temperature
         : null,
     defaultThinkingLevel: body.defaultThinkingLevel || null,
+    defaultPermissionPolicy:
+      body.defaultPermissionPolicy !== undefined ? body.defaultPermissionPolicy : null,
+    maxPermissionPolicy:
+      body.maxPermissionPolicy !== undefined ? body.maxPermissionPolicy : null,
     enabledTools: body.enabledTools,
     enabled: body.enabled !== false,
   });
@@ -2715,6 +2838,14 @@ app.put('/api/admin/agents/:id', requireAuth, requireAdmin, (req: AuthedRequest,
       body.defaultThinkingLevel !== undefined
         ? body.defaultThinkingLevel
         : existing.defaultThinkingLevel,
+    defaultPermissionPolicy:
+      body.defaultPermissionPolicy !== undefined
+        ? body.defaultPermissionPolicy
+        : existing.defaultPermissionPolicy ?? null,
+    maxPermissionPolicy:
+      body.maxPermissionPolicy !== undefined
+        ? body.maxPermissionPolicy
+        : existing.maxPermissionPolicy ?? null,
     enabledTools: body.enabledTools ?? existing.enabledTools,
     enabled: body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled,
   });
@@ -3157,10 +3288,6 @@ app.all('/api/mcp/custom/:serverId', (req, res) => {
   void handleCustomMcpHttp(req, res);
 });
 
-// ---- Reverse Proxy for Container Port Forwarding ----
-app.all('/p/:forwardId', handleHttpPortProxy);
-app.all('/p/:forwardId/*splat', handleHttpPortProxy);
-
 app.get('/favicon.ico', (_req, res) => {
   const candidates = [
     resolve(__dirname, '../../public/icon.svg'),
@@ -3491,8 +3618,12 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
     userId: user.id,
     role: user.role,
     conversations: new Set(),
+    isAlive: true,
   };
   wsClients.set(ws, clientState);
+  ws.on('pong', () => {
+    clientState.isAlive = true;
+  });
 
   const runningIds = new Set([
     ...acpManager.listRunningConversationIdsForUser(user.id),
@@ -3509,10 +3640,18 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
   }
 
   ws.on('message', async (raw) => {
+    clientState.isAlive = true;
     let msg: WsClientMessage;
     try {
       msg = JSON.parse(raw.toString('utf8')) as WsClientMessage;
     } catch {
+      return;
+    }
+
+    if (msg.type === 'ping') {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: 'pong' } satisfies WsServerMessage));
+      }
       return;
     }
 
@@ -3521,6 +3660,13 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       if (!conv) return;
       clientState.conversations.add(conv.id);
       if (wsOrigin) setConversationOrigin(conv.id, wsOrigin);
+      ws.send(
+        JSON.stringify({
+          type: 'conversation_running',
+          conversationId: conv.id,
+          running: isConversationRunning(conv.id),
+        } satisfies WsServerMessage)
+      );
       const state = getEffectiveRuntimeState(conv.id, conv.containerStatus, conv.containerName);
       if (state) {
         ws.send(JSON.stringify({ type: 'session_state', state } satisfies WsServerMessage));
@@ -3528,7 +3674,19 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
       const liveMsg =
         acpManager.getActiveTurnMessage(conv.id) || getActiveApiTurnMessage(conv.id);
       if (liveMsg) {
-        ws.send(JSON.stringify({ type: 'message_snapshot', message: liveMsg } satisfies WsServerMessage));
+        ws.send(JSON.stringify({ type: 'message_snapshot', message: liveMsg, replace: true } satisfies WsServerMessage));
+      } else {
+        const persisted = listUserMessages(conv.id, clientState.userId);
+        const latest = persisted[persisted.length - 1];
+        if (latest) {
+          ws.send(
+            JSON.stringify({
+              type: 'message_snapshot',
+              message: latest,
+              replace: true,
+            } satisfies WsServerMessage)
+          );
+        }
       }
       ws.send(
         JSON.stringify({
@@ -3582,6 +3740,19 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
     if (msg.type === 'set_mode') {
       const conv = getUserConversation(msg.conversationId, clientState.userId);
       if (!conv) return;
+      const resolvedForMode = resolveModelOrAgentForUser(
+        conv.modelEntryId,
+        clientState.userId,
+        clientState.role
+      );
+      const impliedPolicy = derivePermissionPolicyForMode(msg.modeId, 'ask');
+      if (
+        impliedPolicy &&
+        resolvedForMode &&
+        !isPermissionPolicyAllowed(impliedPolicy, resolvedForMode.maxPermissionPolicy)
+      ) {
+        return;
+      }
       await acpManager.setMode(conv.id, msg.modeId).catch(() => {});
       return;
     }
@@ -3609,18 +3780,6 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
     }
 
     if (msg.type === 'send_prompt') {
-      let conv = getUserConversation(msg.conversationId, clientState.userId);
-      if (!conv) {
-        conv = createConversation({
-          id: msg.conversationId,
-          userId: clientState.userId,
-          modelEntryId: msg.modelEntryId,
-          permissionPolicy: msg.permissionPolicy || 'ask',
-        });
-      }
-      clientState.conversations.add(conv.id);
-      if (wsOrigin) setConversationOrigin(conv.id, wsOrigin);
-
       const resolved = resolveModelOrAgentForUser(
         msg.modelEntryId,
         clientState.userId,
@@ -3630,7 +3789,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
         ws.send(
           JSON.stringify({
             type: 'turn_complete',
-            conversationId: conv.id,
+            conversationId: msg.conversationId,
             messageId: '',
             error: 'Selected model is currently unavailable or restricted for your account.',
           } satisfies WsServerMessage)
@@ -3638,10 +3797,31 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
         return;
       }
 
+      const explicitPolicy = normalizePermissionPolicy(msg.permissionPolicy);
+      let conv = getUserConversation(msg.conversationId, clientState.userId);
+      if (!conv) {
+        conv = createConversation({
+          id: msg.conversationId,
+          userId: clientState.userId,
+          modelEntryId: msg.modelEntryId,
+          permissionPolicy: clampPermissionPolicy(
+            explicitPolicy ?? resolved.defaultPermissionPolicy,
+            resolved.maxPermissionPolicy
+          ),
+        });
+      }
+      clientState.conversations.add(conv.id);
+      if (wsOrigin) setConversationOrigin(conv.id, wsOrigin);
+
       const attachments = sanitizeSubmittedAttachments(clientState.userId, conv.id, msg.attachments);
       if (!msg.content?.trim() && (!attachments || attachments.length === 0)) {
         return;
       }
+
+      const effectivePolicy = clampPermissionPolicy(
+        explicitPolicy ?? conv.permissionPolicy ?? resolved.defaultPermissionPolicy,
+        resolved.maxPermissionPolicy
+      );
 
       await promptQueue.submit(
         {
@@ -3650,7 +3830,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
           content: msg.content || '',
           attachments,
           modelEntryId: resolved.agent ? resolved.agent.id : resolved.modelEntry.id,
-          permissionPolicy: msg.permissionPolicy || conv.permissionPolicy || 'ask',
+          permissionPolicy: effectivePolicy,
           thinkingLevel:
             msg.thinkingLevel ?? conv.thinkingLevel ?? resolved.modelEntry.defaultThinkingLevel ?? null,
         },
