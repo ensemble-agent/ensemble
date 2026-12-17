@@ -5,10 +5,19 @@ import type {
   ModelEntry,
   ProviderConfig,
   ThinkingLevel,
+  ToolCallContentPart,
   ToolCallItem,
   UserRole,
   WsServerMessage,
 } from '../shared/types.js';
+import type { DeviceToolResult } from '../shared/device-protocol.js';
+import {
+  callDeviceTool,
+  cancelDeviceCallsForConversation,
+  getDeviceControlSettings,
+  getDeviceToolsForConversation,
+  type ModelDeviceTool,
+} from './device-bridge.js';
 import { getConversationInternal, listUserMessages, saveMessage } from './db.js';
 import {
   buildAgentContextAddon,
@@ -91,8 +100,367 @@ function buildApiSystemPrompt(
 type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
 type UserBroadcastFn = (userId: string, msg: WsServerMessage) => void;
 
+export interface DeviceApiDeps {
+  getDeviceToolsForConversation: typeof getDeviceToolsForConversation;
+  callDeviceTool: typeof callDeviceTool;
+  getDeviceControlSettings: typeof getDeviceControlSettings;
+  cancelDeviceCallsForConversation: typeof cancelDeviceCallsForConversation;
+}
+
+export interface NormalizedDirectToolOutcome {
+  isError: boolean;
+  text: string;
+  images: Array<{ mimeType: string; data: string }>;
+}
+
+interface DirectMcpToolEntry {
+  serverId: string;
+  toolName: string;
+  fullName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+interface ParsedToolCallInput {
+  id: string;
+  name: string;
+  argumentsJson: string;
+}
+
+const STREAM_OUTPUT_THROTTLE_MS = 250;
+
+function createAbortError(): Error {
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+export function normalizeDeviceToolOutcome(
+  result: DeviceToolResult,
+  streamedFallback = ''
+): NormalizedDirectToolOutcome {
+  const textParts: string[] = [];
+  const images: Array<{ mimeType: string; data: string }> = [];
+
+  for (const part of result.content ?? []) {
+    if (part.type === 'text' && typeof part.text === 'string' && part.text.length > 0) {
+      textParts.push(part.text);
+    } else if (
+      part.type === 'image' &&
+      typeof part.data === 'string' &&
+      typeof part.mimeType === 'string'
+    ) {
+      images.push({ mimeType: part.mimeType, data: part.data });
+    }
+  }
+
+  if (result.meta && Object.keys(result.meta).length > 0) {
+    textParts.push(JSON.stringify({ meta: result.meta }));
+  }
+
+  if (!result.ok) {
+    const code = result.error?.code;
+    const message = result.error?.message || 'Device tool execution failed';
+    const errText = code ? `${code}: ${message}` : message;
+    if (!textParts.some((t) => t.includes(errText))) {
+      textParts.unshift(errText);
+    }
+    return {
+      isError: true,
+      text: textParts.join('\n'),
+      images,
+    };
+  }
+
+  if (textParts.length === 0 && streamedFallback) {
+    textParts.push(streamedFallback);
+  }
+  if (textParts.length === 0 && images.length === 0) {
+    textParts.push('ok');
+  }
+
+  return {
+    isError: false,
+    text: textParts.join('\n'),
+    images,
+  };
+}
+
+export function formatAnthropicToolResultBlock(
+  toolUseId: string,
+  outcome: NormalizedDirectToolOutcome
+): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    type: 'tool_result',
+    tool_use_id: toolUseId,
+    ...(outcome.isError ? { is_error: true } : {}),
+  };
+  if (outcome.images.length > 0) {
+    const blocks: Array<Record<string, unknown>> = [];
+    if (outcome.text) {
+      blocks.push({ type: 'text', text: outcome.text });
+    }
+    for (const img of outcome.images) {
+      blocks.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: img.mimeType || 'image/jpeg',
+          data: img.data,
+        },
+      });
+    }
+    return { ...base, content: blocks };
+  }
+  return { ...base, content: outcome.text };
+}
+
+export function formatOpenAiToolResultMessage(
+  toolCallId: string,
+  outcome: NormalizedDirectToolOutcome
+): Record<string, unknown> {
+  const parts: string[] = [];
+  if (outcome.text) {
+    parts.push(outcome.text);
+  }
+  for (const img of outcome.images) {
+    parts.push(
+      `[Image returned (${img.mimeType || 'image/jpeg'}) — omitted because this provider does not support image tool-result content]`
+    );
+  }
+  return {
+    role: 'tool',
+    tool_call_id: toolCallId,
+    content: parts.join('\n') || 'ok',
+  };
+}
+
+async function executeDirectToolCall(params: {
+  tc: ParsedToolCallInput;
+  conversationId: string;
+  userId: string;
+  assistantMessage: ChatMessage;
+  broadcast: BroadcastFn;
+  mcpTools: DirectMcpToolEntry[];
+  deviceTools: ModelDeviceTool[];
+  deviceDeps: DeviceApiDeps;
+  signal: AbortSignal;
+}): Promise<NormalizedDirectToolOutcome> {
+  const {
+    tc,
+    conversationId,
+    userId,
+    assistantMessage,
+    broadcast,
+    mcpTools,
+    deviceTools,
+    deviceDeps,
+    signal,
+  } = params;
+
+  if (signal.aborted) {
+    throw createAbortError();
+  }
+
+  let parsedArgs: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(tc.argumentsJson || '{}');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      parsedArgs = parsed as Record<string, unknown>;
+    }
+  } catch {
+    parsedArgs = {};
+  }
+
+  const matchedMcpTool = mcpTools.find((t) => t.fullName === tc.name);
+  const isDeviceTool =
+    !matchedMcpTool && (deviceTools.some((t) => t.name === tc.name) || tc.name.startsWith('device_'));
+
+  const item: ToolCallItem = {
+    toolCallId: tc.id,
+    title: matchedMcpTool
+      ? `MCP: ${matchedMcpTool.toolName}`
+      : isDeviceTool
+        ? `Device: ${tc.name}`
+        : tc.name,
+    name: tc.name,
+    kind: 'execute',
+    status: 'in_progress',
+    rawInput: parsedArgs,
+  };
+  appendToolCallBlock(assistantMessage, item);
+  broadcast(conversationId, {
+    type: 'tool_call_update',
+    conversationId,
+    messageId: assistantMessage.id,
+    toolCall: item,
+  });
+
+  let outcome: NormalizedDirectToolOutcome;
+
+  if (matchedMcpTool) {
+    const mcpOut = await callCustomMcpToolDirect({
+      serverId: matchedMcpTool.serverId,
+      conversationId,
+      userId,
+      toolName: matchedMcpTool.toolName,
+      args: parsedArgs,
+    });
+    outcome = {
+      isError: Boolean(mcpOut.isError),
+      text: mcpOut.text,
+      images: [],
+    };
+  } else if (isDeviceTool) {
+    const deviceSettings = deviceDeps.getDeviceControlSettings();
+    if (!deviceSettings.enabled) {
+      outcome = {
+        isError: true,
+        text: 'disabled_by_admin: Device control is disabled by an administrator.',
+        images: [],
+      };
+    } else {
+      let streamedOutput = '';
+      let lastEmitAt = 0;
+      let flushTimer: NodeJS.Timeout | null = null;
+      let finished = false;
+
+      const emitProgress = () => {
+        if (finished) return;
+        lastEmitAt = Date.now();
+        const tail = streamedOutput.slice(-8000);
+        const progressItem: ToolCallItem = {
+          ...item,
+          status: 'in_progress',
+          rawOutput: streamedOutput.slice(-1200),
+          content: tail ? [{ type: 'text', text: tail }] : undefined,
+        };
+        appendToolCallBlock(assistantMessage, progressItem);
+        scheduleApiTurnSave(conversationId, false);
+        broadcast(conversationId, {
+          type: 'tool_call_update',
+          conversationId,
+          messageId: assistantMessage.id,
+          toolCall: progressItem,
+        });
+      };
+
+      try {
+        const devRes = await deviceDeps.callDeviceTool({
+          userId,
+          conversationId,
+          tool: tc.name,
+          args: parsedArgs,
+          timeoutMs: deviceSettings.toolTimeoutMs,
+          signal,
+          onOutput: (_stream, chunk) => {
+            if (finished || !chunk) return;
+            streamedOutput += chunk;
+            if (streamedOutput.length > 32_000) {
+              streamedOutput = streamedOutput.slice(-32_000);
+            }
+            const now = Date.now();
+            const elapsed = now - lastEmitAt;
+            if (elapsed >= STREAM_OUTPUT_THROTTLE_MS) {
+              if (flushTimer) {
+                clearTimeout(flushTimer);
+                flushTimer = null;
+              }
+              emitProgress();
+            } else if (!flushTimer) {
+              flushTimer = setTimeout(() => {
+                flushTimer = null;
+                emitProgress();
+              }, STREAM_OUTPUT_THROTTLE_MS - elapsed);
+              flushTimer.unref?.();
+            }
+          },
+        });
+        outcome = normalizeDeviceToolOutcome(devRes, streamedOutput);
+      } catch (err) {
+        const isAbort = signal.aborted || (err instanceof Error && err.name === 'AbortError');
+        if (isAbort) {
+          const cancelledItem: ToolCallItem = {
+            ...item,
+            status: 'failed',
+            rawOutput: (streamedOutput || 'Cancelled').slice(-1200),
+            content: [{ type: 'text', text: (streamedOutput || 'Cancelled').slice(-8000) }],
+          };
+          appendToolCallBlock(assistantMessage, cancelledItem);
+          scheduleApiTurnSave(conversationId, true);
+          broadcast(conversationId, {
+            type: 'tool_call_update',
+            conversationId,
+            messageId: assistantMessage.id,
+            toolCall: cancelledItem,
+          });
+          throw err instanceof Error && err.name === 'AbortError' ? err : createAbortError();
+        }
+        outcome = {
+          isError: true,
+          text: err instanceof Error ? err.message : String(err),
+          images: [],
+        };
+      } finally {
+        finished = true;
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+      }
+    }
+  } else {
+    outcome = {
+      isError: true,
+      text: `Unknown tool: ${tc.name}`,
+      images: [],
+    };
+  }
+
+  const doneContent: ToolCallContentPart[] = [];
+  if (outcome.text) {
+    doneContent.push({ type: 'text', text: outcome.text.slice(0, 8000) });
+  }
+  for (const img of outcome.images) {
+    doneContent.push({
+      type: 'image',
+      mimeType: img.mimeType,
+      text: img.data.length <= 2_100_000 ? `data:${img.mimeType};base64,${img.data}` : undefined,
+    });
+  }
+
+  const doneItem: ToolCallItem = {
+    ...item,
+    status: outcome.isError ? 'failed' : 'completed',
+    rawOutput: (outcome.text || (outcome.images.length > 0 ? '[image]' : 'ok')).slice(0, 1200),
+    content: doneContent,
+  };
+  appendToolCallBlock(assistantMessage, doneItem);
+  scheduleApiTurnSave(conversationId, true);
+  broadcast(conversationId, {
+    type: 'tool_call_update',
+    conversationId,
+    messageId: assistantMessage.id,
+    toolCall: doneItem,
+  });
+
+  if (signal.aborted) {
+    throw createAbortError();
+  }
+
+  return outcome;
+}
+
 const activeApiControllers = new Map<string, AbortController>();
-const activeApiTurns = new Map<string, { userId: string; message: ChatMessage; saveTimer: NodeJS.Timeout | null }>();
+const activeApiTurns = new Map<
+  string,
+  {
+    userId: string;
+    message: ChatMessage;
+    saveTimer: NodeJS.Timeout | null;
+    cancelDeviceCalls?: typeof cancelDeviceCallsForConversation;
+  }
+>();
 
 export function isApiTurnRunning(conversationId: string): boolean {
   return activeApiTurns.has(conversationId);
@@ -137,6 +505,14 @@ function scheduleApiTurnSave(conversationId: string, immediate = false): void {
 }
 
 export function cancelApiTurn(conversationId: string): boolean {
+  const active = activeApiTurns.get(conversationId);
+  if (active) {
+    (active.cancelDeviceCalls ?? cancelDeviceCallsForConversation)(
+      active.userId,
+      conversationId,
+      'turn_cancelled'
+    );
+  }
   const ctrl = activeApiControllers.get(conversationId);
   if (ctrl) {
     ctrl.abort();
@@ -157,8 +533,18 @@ export async function runDirectApiTurn(params: {
   assistantMessage: ChatMessage;
   broadcast: BroadcastFn;
   userBroadcast?: UserBroadcastFn;
+  deviceDeps?: Partial<DeviceApiDeps>;
 }): Promise<void> {
   const { conversationId, userId, provider, modelEntry, agent, assistantMessage, broadcast, userBroadcast } = params;
+  const deviceDeps: DeviceApiDeps = {
+    getDeviceToolsForConversation:
+      params.deviceDeps?.getDeviceToolsForConversation ?? getDeviceToolsForConversation,
+    callDeviceTool: params.deviceDeps?.callDeviceTool ?? callDeviceTool,
+    getDeviceControlSettings:
+      params.deviceDeps?.getDeviceControlSettings ?? getDeviceControlSettings,
+    cancelDeviceCallsForConversation:
+      params.deviceDeps?.cancelDeviceCallsForConversation ?? cancelDeviceCallsForConversation,
+  };
   const userRole: UserRole = params.userRole ?? 'user';
   const conv = getConversationInternal(conversationId);
   const effectiveThinking =
@@ -240,7 +626,12 @@ export async function runDirectApiTurn(params: {
     : preparedHistory;
   let account = selectActiveAccount(provider.id);
 
-  activeApiTurns.set(conversationId, { userId, message: assistantMessage, saveTimer: null });
+  activeApiTurns.set(conversationId, {
+    userId,
+    message: assistantMessage,
+    saveTimer: null,
+    cancelDeviceCalls: deviceDeps.cancelDeviceCallsForConversation,
+  });
   userBroadcast?.(userId, { type: 'conversation_running', conversationId, running: true });
 
   try {
@@ -300,16 +691,25 @@ export async function runDirectApiTurn(params: {
           }
           return { role: m.role, content: m.content };
         });
-        const anthropicTools =
-          mcpTools.length > 0
-            ? mcpTools.map((t) => ({
-                name: t.fullName,
-                description: t.description,
-                input_schema: t.inputSchema,
-              }))
-            : undefined;
-
         for (let round = 0; round < 8; round++) {
+          const deviceTools = deviceDeps.getDeviceControlSettings().enabled
+            ? deviceDeps.getDeviceToolsForConversation(userId, conversationId)
+            : [];
+          const combinedAnthropicTools = [
+            ...mcpTools.map((t) => ({
+              name: t.fullName,
+              description: t.description,
+              input_schema: t.inputSchema,
+            })),
+            ...deviceTools.map((t) => ({
+              name: t.name,
+              description: t.description,
+              input_schema: t.inputSchema,
+            })),
+          ];
+          const anthropicTools =
+            combinedAnthropicTools.length > 0 ? combinedAnthropicTools : undefined;
+
           const res = await fetch(`${baseUrl}/v1/messages`, {
             method: 'POST',
             headers,
@@ -399,44 +799,18 @@ export async function runDirectApiTurn(params: {
 
           const resultBlocks: Array<Record<string, unknown>> = [];
           for (const tc of calls) {
-            const matchedTool = mcpTools.find((t) => t.fullName === tc.name);
-            let parsedArgs: Record<string, unknown> = {};
-            try {
-              parsedArgs = JSON.parse(tc.argumentsJson || '{}') as Record<string, unknown>;
-            } catch {
-              parsedArgs = {};
-            }
-            const item: ToolCallItem = {
-              toolCallId: tc.id,
-              title: matchedTool ? `MCP: ${matchedTool.toolName}` : tc.name,
-              name: tc.name,
-              kind: 'execute',
-              status: 'in_progress',
-              rawInput: parsedArgs,
-            };
-            appendToolCallBlock(assistantMessage, item);
-            broadcast(conversationId, { type: 'tool_call_update', conversationId, messageId: assistantMessage.id, toolCall: item });
-
-            const out = matchedTool
-              ? await callCustomMcpToolDirect({
-                  serverId: matchedTool.serverId,
-                  conversationId,
-                  userId,
-                  toolName: matchedTool.toolName,
-                  args: parsedArgs,
-                })
-              : { isError: true, text: `Unknown tool: ${tc.name}` };
-
-            const doneItem: ToolCallItem = {
-              ...item,
-              status: out.isError ? 'failed' : 'completed',
-              rawOutput: out.text.slice(0, 1200),
-              content: [{ type: 'text', text: out.text.slice(0, 8000) }],
-            };
-            appendToolCallBlock(assistantMessage, doneItem);
-            scheduleApiTurnSave(conversationId, true);
-            broadcast(conversationId, { type: 'tool_call_update', conversationId, messageId: assistantMessage.id, toolCall: doneItem });
-            resultBlocks.push({ type: 'tool_result', tool_use_id: tc.id, content: out.text });
+            const outcome = await executeDirectToolCall({
+              tc,
+              conversationId,
+              userId,
+              assistantMessage,
+              broadcast,
+              mcpTools,
+              deviceTools,
+              deviceDeps,
+              signal: controller.signal,
+            });
+            resultBlocks.push(formatAnthropicToolResultBlock(tc.id, outcome));
           }
           anthropicMessages.push({ role: 'user', content: resultBlocks });
         }
@@ -484,15 +858,22 @@ export async function runDirectApiTurn(params: {
               : effectiveThinking
             : undefined;
 
-        const openaiTools =
-          mcpTools.length > 0
-            ? mcpTools.map((t) => ({
-                type: 'function',
-                function: { name: t.fullName, description: t.description, parameters: t.inputSchema },
-              }))
-            : undefined;
-
         for (let round = 0; round < 8; round++) {
+          const deviceTools = deviceDeps.getDeviceControlSettings().enabled
+            ? deviceDeps.getDeviceToolsForConversation(userId, conversationId)
+            : [];
+          const combinedOpenAiTools = [
+            ...mcpTools.map((t) => ({
+              type: 'function',
+              function: { name: t.fullName, description: t.description, parameters: t.inputSchema },
+            })),
+            ...deviceTools.map((t) => ({
+              type: 'function',
+              function: { name: t.name, description: t.description, parameters: t.inputSchema },
+            })),
+          ];
+          const openaiTools = combinedOpenAiTools.length > 0 ? combinedOpenAiTools : undefined;
+
           const res = await fetch(url, {
             method: 'POST',
             headers,
@@ -577,45 +958,18 @@ export async function runDirectApiTurn(params: {
           });
 
           for (const tc of calls) {
-            const matchedTool = mcpTools.find((t) => t.fullName === tc.name);
-            let parsedArgs: Record<string, unknown> = {};
-            try {
-              parsedArgs = JSON.parse(tc.argumentsJson || '{}') as Record<string, unknown>;
-            } catch {
-              parsedArgs = {};
-            }
-            const item: ToolCallItem = {
-              toolCallId: tc.id,
-              title: matchedTool ? `MCP: ${matchedTool.toolName}` : tc.name,
-              name: tc.name,
-              kind: 'execute',
-              status: 'in_progress',
-              rawInput: parsedArgs,
-            };
-            appendToolCallBlock(assistantMessage, item);
-            broadcast(conversationId, { type: 'tool_call_update', conversationId, messageId: assistantMessage.id, toolCall: item });
-
-            const out = matchedTool
-              ? await callCustomMcpToolDirect({
-                  serverId: matchedTool.serverId,
-                  conversationId,
-                  userId,
-                  toolName: matchedTool.toolName,
-                  args: parsedArgs,
-                })
-              : { isError: true, text: `Unknown tool: ${tc.name}` };
-
-            const doneItem: ToolCallItem = {
-              ...item,
-              status: out.isError ? 'failed' : 'completed',
-              rawOutput: out.text.slice(0, 1200),
-              content: [{ type: 'text', text: out.text.slice(0, 8000) }],
-            };
-            appendToolCallBlock(assistantMessage, doneItem);
-            scheduleApiTurnSave(conversationId, true);
-            broadcast(conversationId, { type: 'tool_call_update', conversationId, messageId: assistantMessage.id, toolCall: doneItem });
-
-            apiMessages.push({ role: 'tool', tool_call_id: tc.id, content: out.text });
+            const outcome = await executeDirectToolCall({
+              tc,
+              conversationId,
+              userId,
+              assistantMessage,
+              broadcast,
+              mcpTools,
+              deviceTools,
+              deviceDeps,
+              signal: controller.signal,
+            });
+            apiMessages.push(formatOpenAiToolResultMessage(tc.id, outcome));
           }
         }
       }
@@ -643,7 +997,8 @@ export async function runDirectApiTurn(params: {
       return;
     } catch (err) {
       activeApiControllers.delete(conversationId);
-      const isAbort = err instanceof Error && err.name === 'AbortError';
+      const isAbort =
+        controller.signal.aborted || (err instanceof Error && err.name === 'AbortError');
       const errMsg = err instanceof Error ? err.message : String(err);
 
       if (!isAbort && account && isRateLimitError(errMsg)) {

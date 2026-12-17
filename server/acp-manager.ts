@@ -54,6 +54,7 @@ import {
   resolveModeIdForPermissionPolicy,
 } from '../shared/acp-modes.js';
 import { createMcpSessionToken } from './auth.js';
+import { cancelDeviceCallsForConversation, getDeviceControlSettings } from './device-bridge.js';
 import { MCP_BRIDGE_CONTAINER_DIR, MCP_BRIDGE_HOST_DIR, ensureMcpBridgeScript } from './ensemble-mcp.js';
 import { clearConversationMcpToolHistory, consumeMcpToolExecution } from './mcp-tool-history.js';
 import {
@@ -1891,6 +1892,9 @@ export class AcpManager {
       if (settings.ensembleMcpEnabled && allowBuiltInEnsembleMcp) {
         pushMcpEntry('ensemble', '/api/mcp/ensemble');
       }
+      if (getDeviceControlSettings().enabled) {
+        pushMcpEntry('device', '/api/mcp/device');
+      }
 
       const prevConv = getConversationInternal(params.conversationId);
 
@@ -3158,6 +3162,7 @@ export class AcpManager {
     const session = this.sessions.get(conversationId);
     if (!session) return;
     if (session.activeTurn) session.activeTurn.cancelled = true;
+    cancelDeviceCallsForConversation(session.userId, conversationId, 'turn_cancelled');
     for (const perm of session.pendingPermissions.values()) {
       perm.resolve({ outcome: { outcome: 'cancelled' } });
     }
@@ -3221,6 +3226,7 @@ export class AcpManager {
     clearConversationMcpToolHistory(conversationId);
     const session = this.sessions.get(conversationId);
     if (!session) return;
+    cancelDeviceCallsForConversation(session.userId, conversationId, 'turn_cancelled');
     if (session.activeTurn?.saveTimer) {
       clearTimeout(session.activeTurn.saveTimer);
       session.activeTurn.saveTimer = null;
