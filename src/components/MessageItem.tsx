@@ -551,6 +551,10 @@ function WorkSection({
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
   const wasExpandedRef = useRef(false);
+  const collapsedHeight = Math.min(
+    151,
+    entries.length * 42 + Math.max(0, entries.length - 1) * 6 + 13
+  );
 
   useLayoutEffect(() => {
     if (expanded) {
@@ -610,33 +614,40 @@ function WorkSection({
         </div>
       </button>
 
-      <div
-        ref={scrollRef}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-          stickToBottomRef.current = distance <= 8;
-        }}
-        className={`space-y-1.5 border-t border-[var(--cgpt-border)] p-1.5 ${
-          expanded ? '' : 'max-h-[151px] overflow-y-auto overscroll-contain'
-        }`}
+      <motion.div
+        initial={false}
+        animate={{ height: expanded ? 'auto' : collapsedHeight }}
+        transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+        className="overflow-hidden border-t border-[var(--cgpt-border)]"
       >
-        {entries.map((entry) =>
-          entry.type === 'thought' ? (
-            <ThoughtWorkRow
-              key={entry.id}
-              text={entry.text}
-              isStreaming={entry.isStreaming}
-            />
-          ) : (
-            <ToolCallRow
-              key={entry.id}
-              tool={entry.tool}
-              onOpenWorkspaceFile={onOpenWorkspaceFile}
-            />
-          )
-        )}
-      </div>
+        <div
+          ref={scrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+            stickToBottomRef.current = distance <= 8;
+          }}
+          className={`space-y-1.5 p-1.5 ${
+            expanded ? '' : 'max-h-[150px] overflow-y-auto overscroll-contain'
+          }`}
+        >
+          {entries.map((entry) =>
+            entry.type === 'thought' ? (
+              <ThoughtWorkRow
+                key={entry.id}
+                text={entry.text}
+                isStreaming={entry.isStreaming}
+              />
+            ) : (
+              <ToolCallRow
+                key={entry.id}
+                tool={entry.tool}
+                onOpenWorkspaceFile={onOpenWorkspaceFile}
+              />
+            )
+          )}
+        </div>
+      </motion.div>
     </div>
   );
 }
