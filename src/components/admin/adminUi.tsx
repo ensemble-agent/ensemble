@@ -107,17 +107,17 @@ export function AdminSwitch({
         )}
       </div>
       <span
-        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border px-0.5 transition-colors ${
           checked
-            ? 'border-emerald-500/40 bg-emerald-500'
-            : 'border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]'
+            ? 'justify-end border-emerald-500/40 bg-emerald-500'
+            : 'justify-start border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]'
         }`}
       >
         <motion.span
           layout
           transition={{ type: 'spring', stiffness: 520, damping: 32 }}
           className={`inline-block h-3.5 w-3.5 rounded-full shadow-sm ${
-            checked ? 'translate-x-4 bg-white' : 'translate-x-0.5 bg-[var(--cgpt-text-secondary)]'
+            checked ? 'bg-white' : 'bg-[var(--cgpt-text-secondary)]'
           }`}
         />
       </span>
