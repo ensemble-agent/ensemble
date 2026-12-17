@@ -365,6 +365,8 @@ ensureColumn('conversations', 'mcp_server_ids_json', 'TEXT');
 ensureColumn('conversations', 'share_token', 'TEXT');
 ensureColumn('conversations', 'share_mode', 'TEXT');
 ensureColumn('conversations', 'shared_at', 'INTEGER');
+ensureColumn('conversations', 'share_expires_at', 'INTEGER');
+ensureColumn('conversations', 'share_one_time', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('port_forwards', 'expires_at', 'INTEGER');
 ensureColumn('provider_accounts', 'api_format', 'TEXT');
 ensureColumn('provider_accounts', 'base_url', 'TEXT');
@@ -1996,6 +1998,8 @@ function mapConversation(r: Record<string, unknown>): Conversation {
         : null,
     shareToken: r.share_token ? String(r.share_token) : null,
     sharedAt: r.shared_at ? Number(r.shared_at) : null,
+    shareExpiresAt: r.share_expires_at ? Number(r.share_expires_at) : null,
+    shareOneTime: Boolean(r.share_one_time),
     messageCount:
       r.message_count === undefined || r.message_count === null ? undefined : Number(r.message_count),
     createdAt: Number(r.created_at),
@@ -2235,22 +2239,38 @@ export function deleteUserConversation(id: string, userId: string): boolean {
 export function setConversationShare(
   id: string,
   userId: string,
-  mode: ChatShareMode | 'off'
+  mode: ChatShareMode | 'off',
+  options?: { expiresAt?: number | null; oneTime?: boolean }
 ): Conversation | null {
   const existing = getUserConversation(id, userId);
   if (!existing) return null;
   if (mode === 'off') {
     db.prepare(
-      'UPDATE conversations SET share_mode = NULL, share_token = NULL, shared_at = NULL WHERE id = ? AND user_id = ?'
+      'UPDATE conversations SET share_mode = NULL, share_token = NULL, shared_at = NULL, share_expires_at = NULL, share_one_time = 0 WHERE id = ? AND user_id = ?'
     ).run(id, userId);
     return getUserConversation(id, userId);
   }
   const token = existing.shareToken || randomBytes(24).toString('hex');
   const sharedAt = existing.sharedAt || Date.now();
+  const expiresAt =
+    options?.expiresAt !== undefined ? options.expiresAt : existing.shareExpiresAt ?? null;
+  const oneTime =
+    options?.oneTime !== undefined ? Boolean(options.oneTime) : Boolean(existing.shareOneTime);
   db.prepare(
-    'UPDATE conversations SET share_mode = ?, share_token = ?, shared_at = ? WHERE id = ? AND user_id = ?'
-  ).run(mode, token, sharedAt, id, userId);
+    'UPDATE conversations SET share_mode = ?, share_token = ?, shared_at = ?, share_expires_at = ?, share_one_time = ? WHERE id = ? AND user_id = ?'
+  ).run(mode, token, sharedAt, expiresAt, oneTime ? 1 : 0, id, userId);
   return getUserConversation(id, userId);
+}
+
+export function consumeOneTimeShare(id: string, token: string): boolean {
+  const res = db
+    .prepare(
+      `UPDATE conversations
+       SET share_mode = NULL, share_token = NULL, shared_at = NULL, share_expires_at = NULL, share_one_time = 0
+       WHERE id = ? AND share_token = ? AND share_mode IS NOT NULL AND share_one_time = 1`
+    )
+    .run(id, token);
+  return res.changes > 0;
 }
 
 export function getConversationByShareToken(token: string): Conversation | null {

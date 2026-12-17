@@ -9,6 +9,7 @@ process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 
 const {
   bulkUpdateModels,
+  consumeOneTimeShare,
   createConversation,
   createPortForward,
   createUser,
@@ -345,6 +346,37 @@ test('Chat sharing generates opaque tokens, switches modes, and revokes cleanly'
   assert.ok(reshared?.shareToken && reshared.shareToken !== pub.shareToken);
   assert.equal(getConversationByShareToken(pub.shareToken), null);
   assert.equal(getConversationByShareToken(reshared.shareToken)?.id, conv.id);
+
+  // Expiration and one-time options persist and can be cleared
+  const expiresAt = Date.now() + 60 * 60 * 1000;
+  const timed = setConversationShare(conv.id, owner.id, 'public', {
+    expiresAt,
+    oneTime: true,
+  });
+  assert.equal(timed?.shareExpiresAt, expiresAt);
+  assert.equal(timed?.shareOneTime, true);
+  assert.equal(getConversationByShareToken(timed.shareToken)?.shareOneTime, true);
+
+  const multi = setConversationShare(conv.id, owner.id, 'public', {
+    expiresAt: null,
+    oneTime: false,
+  });
+  assert.equal(multi?.shareExpiresAt, null);
+  assert.equal(multi?.shareOneTime, false);
+
+  const oneTime = setConversationShare(conv.id, owner.id, 'public', {
+    expiresAt: null,
+    oneTime: true,
+  });
+  assert.ok(oneTime?.shareToken);
+  // First consumption clears the link; a second consumption is rejected
+  assert.equal(consumeOneTimeShare(conv.id, oneTime.shareToken), true);
+  assert.equal(getConversationByShareToken(oneTime.shareToken), null);
+  assert.equal(consumeOneTimeShare(conv.id, oneTime.shareToken), false);
+  const afterConsume = getUserConversation(conv.id, owner.id);
+  assert.equal(afterConsume?.shareMode ?? null, null);
+  assert.equal(afterConsume?.shareToken ?? null, null);
+  assert.equal(afterConsume?.shareOneTime, false);
 
   assert.equal(getSiteSettings().chatSharingEnabled, true);
   assert.equal(getSiteSettings().allowPublicChatSharing, true);
