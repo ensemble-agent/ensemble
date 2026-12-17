@@ -436,6 +436,8 @@ export function App() {
   const smoothScrollUntilRef = useRef<number>(0);
   // Messages loaded from history on conversation open render without an enter animation.
   const historicalMessageIdsRef = useRef<Set<string>>(new Set());
+  const composerWrapperRef = useRef<HTMLDivElement>(null);
+  const [composerHeight, setComposerHeight] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   activeIdRef.current = activeId;
@@ -1300,6 +1302,18 @@ export function App() {
     smoothScrollUntilRef.current = performance.now() + 700;
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   }, [activeId, messages, lastMessage]);
+
+  // Keeps the empty-state overlay (heading above, starter chips below) anchored to the
+  // composer's centred position whatever height the composer currently has.
+  useLayoutEffect(() => {
+    const el = composerWrapperRef.current;
+    if (!el) return;
+    const update = () => setComposerHeight((prev) => (prev === el.offsetHeight ? prev : el.offsetHeight));
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeId) ?? null,
@@ -3690,6 +3704,50 @@ export function App() {
         >
           {/* Single persistent flex column so the composer smoothly slides UP from bottom to center on New Chat */}
           <div className="relative flex min-w-0 flex-1 flex-col">
+            {/* Empty-state heading and starter chips live in a non-scrolling overlay anchored to the
+                composer's centred position, so their exit never shifts the message list or scroll. */}
+            <AnimatePresence initial={false}>
+              {isEmpty && (
+                <motion.div
+                  key="empty-state"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0, transition: { duration: 0.16, ease: 'easeOut' } }}
+                  transition={{ duration: 0.18, ease: 'easeOut' }}
+                  className="pointer-events-none absolute inset-0 z-10 flex flex-col"
+                >
+                  <div className="flex flex-1 flex-col items-center justify-end px-3 pb-5 sm:px-4 sm:pb-7">
+                    <h1 className="w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]">
+                      What can I help with?
+                    </h1>
+                  </div>
+                  <div aria-hidden style={{ height: composerHeight }} className="shrink-0" />
+                  {/* Same bottom padding as the empty footer so flex distribution matches the composer's box. */}
+                  <div className="flex flex-1 items-start justify-center px-3 pb-[max(2.5rem,env(safe-area-inset-bottom))] pt-4 sm:px-4 sm:pb-16">
+                    <div
+                      className={`flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2 ${
+                        isEmpty ? 'pointer-events-auto' : 'pointer-events-none'
+                      }`}
+                    >
+                      {STARTER_CHIPS.map((chip) => {
+                        const Icon = chip.icon;
+                        return (
+                          <button
+                            key={chip.label}
+                            type="button"
+                            onClick={() => sendPrompt(chip.prompt)}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
+                          >
+                            <Icon className="h-3.5 w-3.5 shrink-0" />
+                            <span>{chip.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
             <div
               ref={messagesScrollRef}
               onScroll={handleMessagesScroll}
@@ -3708,23 +3766,10 @@ export function App() {
                   smoothScrollUntilRef.current = 0;
                 }
               }}
-              className={`relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 sm:px-4 ${
-                isEmpty ? 'flex flex-col justify-end pb-5 sm:pb-7' : 'pb-4 pt-3 sm:pb-6 sm:pt-4'
-              }`}
+              className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4 pt-3 sm:px-4 sm:pb-6 sm:pt-4"
             >
-              <AnimatePresence initial={false} mode="popLayout">
-                {isEmpty ? (
-                  <motion.h1
-                    key="empty-heading"
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -6 }}
-                    transition={{ type: 'spring', stiffness: 380, damping: 34 }}
-                    className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]"
-                  >
-                    What can I help with?
-                  </motion.h1>
-                ) : !messagesReady ? null : (
+              <AnimatePresence initial={false}>
+                {!isEmpty && messagesReady ? (
                   <motion.div
                     key="messages-list"
                     initial={{ opacity: 0 }}
@@ -3777,11 +3822,12 @@ export function App() {
                     ))}
                     <div ref={scrollEndRef} />
                   </motion.div>
-                )}
+                ) : null}
               </AnimatePresence>
             </div>
 
             <motion.div
+              ref={composerWrapperRef}
               layout="position"
               transition={{ type: 'spring', stiffness: 380, damping: 36, mass: 0.9 }}
               style={{ willChange: 'transform' }}
@@ -3835,37 +3881,12 @@ export function App() {
             <div
               className={
                 isEmpty
-                  ? 'relative flex-1 px-3 pt-4 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16'
+                  ? 'relative flex-1 px-3 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16'
                   : 'relative shrink-0 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:px-4 sm:pb-3 sm:pt-2'
               }
             >
               <AnimatePresence initial={false}>
-                {isEmpty ? (
-                  <motion.div
-                    key="starter-chips"
-                    initial={{ opacity: 0, y: 8 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, transition: { duration: 0.1 } }}
-                    transition={{ duration: 0.18, ease: 'easeOut' }}
-                    className="mx-auto flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2"
-                    style={isEmpty ? undefined : { position: 'absolute', left: 0, right: 0, top: 0, pointerEvents: 'none' }}
-                  >
-                    {STARTER_CHIPS.map((chip) => {
-                      const Icon = chip.icon;
-                      return (
-                        <button
-                          key={chip.label}
-                          type="button"
-                          onClick={() => sendPrompt(chip.prompt)}
-                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
-                        >
-                          <Icon className="h-3.5 w-3.5 shrink-0" />
-                          <span>{chip.label}</span>
-                        </button>
-                      );
-                    })}
-                  </motion.div>
-                ) : (
+                {!isEmpty && (
                   <motion.p
                     key="chat-disclaimer"
                     initial={{ opacity: 0 }}
