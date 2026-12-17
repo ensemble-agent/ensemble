@@ -405,6 +405,7 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     sttMode: settings.sttMode,
     ttsMode: settings.ttsMode,
     liveVoiceEnabled: settings.liveVoiceEnabled,
+    liveVoiceCameraEnabled: settings.liveVoiceCameraEnabled,
     draftsEnabled: settings.draftsEnabled,
     fileUploadsEnabled: settings.fileUploadsEnabled,
   });
@@ -1839,6 +1840,7 @@ app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
     sttMode: settings.sttMode,
     ttsMode: settings.ttsMode,
     liveVoiceEnabled: settings.liveVoiceEnabled,
+    liveVoiceCameraEnabled: settings.liveVoiceCameraEnabled,
     draftsEnabled: settings.draftsEnabled,
     fileUploadsEnabled: settings.fileUploadsEnabled,
   });

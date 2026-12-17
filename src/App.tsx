@@ -3696,9 +3696,20 @@ export function App() {
                 {liveCallState && (
                   <LiveCallBanner
                     state={liveCallState}
+                    videoStream={liveClientRef.current?.getVideoStream() ?? null}
                     onToggleMute={() => {
                       if (liveClientRef.current) {
                         liveClientRef.current.setMuted(!liveCallState.muted);
+                      }
+                    }}
+                    onToggleCamera={() => {
+                      if (liveClientRef.current) {
+                        void liveClientRef.current.setCameraEnabled(!liveCallState.cameraEnabled);
+                      }
+                    }}
+                    onSwitchCamera={() => {
+                      if (liveClientRef.current) {
+                        void liveClientRef.current.switchCamera();
                       }
                     }}
                     onInterrupt={() => liveClientRef.current?.interrupt()}

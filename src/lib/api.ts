@@ -90,6 +90,7 @@ export function fetchAuthStatus(): Promise<{
   sttMode?: SpeechEngineMode;
   ttsMode?: SpeechEngineMode;
   liveVoiceEnabled?: boolean;
+  liveVoiceCameraEnabled?: boolean;
   draftsEnabled?: boolean;
   fileUploadsEnabled?: boolean;
 }> {

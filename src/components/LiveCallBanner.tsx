@@ -1,20 +1,53 @@
-import { motion } from 'framer-motion';
-import { Bot, Loader2, Mic, MicOff, PhoneOff, VolumeX } from 'lucide-react';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  Bot,
+  Loader2,
+  Mic,
+  MicOff,
+  PhoneOff,
+  SwitchCamera,
+  Video,
+  VideoOff,
+  VolumeX,
+} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import type { LiveVoiceClientState } from '../lib/live-voice-client';
 
 interface LiveCallBannerProps {
   state: LiveVoiceClientState;
+  videoStream: MediaStream | null;
   onToggleMute: () => void;
+  onToggleCamera: () => void;
+  onSwitchCamera: () => void;
   onInterrupt: () => void;
   onHangUp: () => void;
 }
 
 export function LiveCallBanner({
   state,
+  videoStream,
   onToggleMute,
+  onToggleCamera,
+  onSwitchCamera,
   onInterrupt,
   onHangUp,
 }: LiveCallBannerProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [expandedPreview, setExpandedPreview] = useState(false);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (state.cameraEnabled && videoStream) {
+      if (el.srcObject !== videoStream) {
+        el.srcObject = videoStream;
+      }
+      void el.play().catch(() => {});
+    } else {
+      el.srcObject = null;
+    }
+  }, [state.cameraEnabled, state.videoStreamVersion, videoStream]);
+
   const statusLabel =
     state.status === 'connecting'
       ? 'Connecting live voice…'
@@ -31,8 +64,21 @@ export function LiveCallBanner({
       ? state.assistantTranscript
       : state.userTranscript || state.assistantTranscript;
 
+  const subText =
+    state.error ||
+    state.cameraError ||
+    (state.delegating && state.delegatingPrompt
+      ? `Task: ${state.delegatingPrompt}`
+      : activeTranscript ||
+        (state.cameraEnabled
+          ? `Camera active (${state.cameraFacing === 'user' ? 'Front' : 'Back'})`
+          : state.model
+            ? `Connected with ${state.model}`
+            : 'Speak naturally anytime'));
+
   return (
     <motion.div
+      data-no-swipe
       initial={{ opacity: 0, y: 8, scale: 0.98 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, y: 8, scale: 0.98 }}
@@ -81,13 +127,12 @@ export function LiveCallBanner({
                 </span>
               )}
             </div>
-            <p className="truncate text-[11px] text-[var(--cgpt-text-muted)]">
-              {state.error
-                ? state.error
-                : state.delegating && state.delegatingPrompt
-                  ? `Task: ${state.delegatingPrompt}`
-                  : activeTranscript ||
-                    (state.model ? `Connected with ${state.model}` : 'Speak naturally anytime')}
+            <p
+              className={`truncate text-[11px] ${
+                state.cameraError ? 'text-amber-400' : 'text-[var(--cgpt-text-muted)]'
+              }`}
+            >
+              {subText}
             </p>
           </div>
         </div>
@@ -103,6 +148,46 @@ export function LiveCallBanner({
             >
               <VolumeX className="h-3.5 w-3.5" />
             </button>
+          )}
+          {state.cameraAllowed && (
+            <>
+              <button
+                type="button"
+                onClick={onToggleCamera}
+                disabled={state.status === 'connecting'}
+                title={state.cameraEnabled ? 'Turn off camera' : 'Share camera with live agent'}
+                aria-label={state.cameraEnabled ? 'Turn off camera' : 'Share camera'}
+                className={`flex h-8 w-8 items-center justify-center rounded-full border transition disabled:opacity-40 ${
+                  state.cameraEnabled
+                    ? 'border-sky-500/40 bg-sky-500/15 text-sky-400'
+                    : 'border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
+                }`}
+              >
+                {state.cameraEnabled ? (
+                  <Video className="h-3.5 w-3.5" />
+                ) : (
+                  <VideoOff className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <AnimatePresence initial={false}>
+                {state.cameraEnabled && (
+                  <motion.button
+                    key="switch-camera-btn"
+                    type="button"
+                    initial={{ width: 0, opacity: 0, scale: 0.85 }}
+                    animate={{ width: 32, opacity: 1, scale: 1 }}
+                    exit={{ width: 0, opacity: 0, scale: 0.85 }}
+                    transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                    onClick={onSwitchCamera}
+                    title={`Switch to ${state.cameraFacing === 'user' ? 'back' : 'front'} camera`}
+                    aria-label={`Switch to ${state.cameraFacing === 'user' ? 'back' : 'front'} camera`}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                  >
+                    <SwitchCamera className="h-3.5 w-3.5" />
+                  </motion.button>
+                )}
+              </AnimatePresence>
+            </>
           )}
           <button
             type="button"
@@ -129,6 +214,55 @@ export function LiveCallBanner({
           </button>
         </div>
       </div>
+
+      <AnimatePresence initial={false}>
+        {state.cameraEnabled && (
+          <motion.div
+            key="live-camera-preview"
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+            className="overflow-hidden"
+          >
+            <div className="mt-2.5 flex items-center gap-2.5 border-t border-[var(--cgpt-border)] pt-2.5">
+              <button
+                type="button"
+                onClick={() => setExpandedPreview((v) => !v)}
+                title={expandedPreview ? 'Shrink camera preview' : 'Expand camera preview'}
+                className={`relative overflow-hidden rounded-xl border border-[var(--cgpt-border)] bg-black/80 transition-all ${
+                  expandedPreview ? 'h-44 w-full max-w-xs' : 'h-16 w-24 shrink-0 sm:h-20 sm:w-28'
+                }`}
+              >
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className={`h-full w-full object-cover ${
+                    state.cameraFacing === 'user' ? '-scale-x-100' : ''
+                  }`}
+                />
+                <span className="absolute bottom-1 left-1 rounded-md bg-black/65 px-1.5 py-0.5 text-[9.5px] font-medium text-white backdrop-blur-sm">
+                  {state.cameraFacing === 'user' ? 'Front' : 'Back'}
+                </span>
+              </button>
+              {!expandedPreview && (
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--cgpt-text)]">
+                    <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                    <span>Live vision enabled</span>
+                  </div>
+                  <p className="text-[11px] leading-snug text-[var(--cgpt-text-muted)]">
+                    Streaming {state.cameraFacing === 'user' ? 'front' : 'back'} camera snapshots
+                    when the scene changes. Tap preview to resize.
+                  </p>
+                </div>
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </motion.div>
   );
 }

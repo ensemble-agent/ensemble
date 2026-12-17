@@ -4503,6 +4503,7 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
 
   let receivedSessionUpdate = null;
   let receivedFunctionOutputs = [];
+  let receivedImages = [];
   let agentUpdateForwarded = false;
   upstreamWss.on('connection', (ws, req) => {
     assert.ok(req.url?.includes('model=google%2Fgemini-live-1'));
@@ -4521,6 +4522,7 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
         }));
         ws.send(JSON.stringify({
           type: 'response.output_audio_transcript.delta',
+          item_id: 'item_asst_1',
           delta: 'Checking files now.',
         }));
         ws.send(JSON.stringify({
@@ -4530,9 +4532,25 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
           arguments: JSON.stringify({ prompt: 'Inspect src/App.tsx' }),
         }));
         ws.send(JSON.stringify({ type: 'response.output_audio.done' }));
-        ws.send(JSON.stringify({ type: 'response.done' }));
+        ws.send(JSON.stringify({ type: 'response.done', response: { id: 'resp_1' } }));
+        // Simulate a second response interrupted mid-sentence by speech_started
+        ws.send(JSON.stringify({ type: 'response.created', response: { id: 'resp_2' } }));
+        ws.send(JSON.stringify({
+          type: 'response.output_audio_transcript.delta',
+          item_id: 'item_asst_2',
+          delta: 'Partial interrupted sentence.',
+        }));
+        ws.send(JSON.stringify({ type: 'input_audio_buffer.speech_started' }));
+        ws.send(JSON.stringify({ type: 'response.done', response: { id: 'resp_2' } }));
       } else if (ev.type === 'conversation.item.create' && ev.item?.type === 'function_call_output') {
         receivedFunctionOutputs.push(ev.item);
+      } else if (
+        ev.type === 'conversation.item.create' &&
+        ev.item?.type === 'message' &&
+        Array.isArray(ev.item.content) &&
+        ev.item.content.some((c) => c.type === 'input_image')
+      ) {
+        receivedImages.push(ev.item);
       } else if (
         ev.type === 'conversation.item.create' &&
         ev.item?.type === 'message' &&
@@ -4570,6 +4588,7 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
   try {
     updateSiteSettings({
       liveVoiceEnabled: true,
+      liveVoiceCameraEnabled: true,
       liveVoicePreset: 'custom',
       liveVoiceBaseUrl: `ws://127.0.0.1:${upstreamPort}/realtime`,
       liveVoiceModel: 'google/gemini-live-1',
@@ -4579,6 +4598,7 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
 
     const updated = getSiteSettings();
     assert.equal(updated.liveVoiceEnabled, true);
+    assert.equal(updated.liveVoiceCameraEnabled, true);
     assert.equal(updated.liveVoiceHasApiKey, true);
     assert.equal('liveVoiceApiKey' in updated, false);
     assert.equal(getSpeechSecretsInternal().liveVoiceApiKey, 'live-secret-123');
@@ -4617,14 +4637,26 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
       await new Promise((r) => setTimeout(r, 80));
 
       assert.ok(receivedSessionUpdate);
+      assert.ok(receivedSessionUpdate.turn_detection.prefix_padding_ms >= 400);
+      assert.ok(receivedSessionUpdate.turn_detection.silence_duration_ms >= 700);
       assert.ok(Array.isArray(receivedSessionUpdate.tools));
       assert.equal(receivedSessionUpdate.tools[0].name, 'delegate_to_agent');
       assert.equal(submittedPrompts.length, 1);
       assert.equal(submittedPrompts[0].conversationId, conv.id);
       assert.equal(submittedPrompts[0].content, 'Inspect src/App.tsx');
-      assert.ok(clientEvents.some((e) => e.type === 'ready'));
+      assert.ok(clientEvents.some((e) => e.type === 'ready' && e.cameraAllowed === true));
       assert.ok(clientEvents.some((e) => e.type === 'audio' && typeof e.data === 'string'));
       assert.ok(receivedFunctionOutputs.some((f) => f.call_id === 'call_del_1'));
+
+      // Send a camera frame from client and verify upstream input_image forwarding
+      clientWs.send(
+        JSON.stringify({
+          type: 'image',
+          dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBD',
+        })
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(receivedImages.length, 1);
 
       // Simulate underlying agent turn completion broadcast and ensure bridge forwards [Agent update]
       const assistantMsg = {
@@ -4644,7 +4676,12 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
       });
       await new Promise((r) => setTimeout(r, 60));
       assert.equal(agentUpdateForwarded, true);
-      assert.ok(listUserMessages(conv.id, user.id).some((m) => m.content.includes('Checking files now.')));
+      const savedMsgs = listUserMessages(conv.id, user.id);
+      assert.ok(savedMsgs.some((m) => m.role === 'assistant' && m.content.includes('Checking files now.')));
+      const interruptedMatches = savedMsgs.filter(
+        (m) => m.role === 'assistant' && m.content.includes('Partial interrupted sentence.')
+      );
+      assert.equal(interruptedMatches.length, 1);
     } finally {
       try {
         clientWs.terminate();
@@ -4659,6 +4696,7 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
     await new Promise((r) => upstreamWss.close(r));
     updateSiteSettings({
       liveVoiceEnabled: prevSettings.liveVoiceEnabled,
+      liveVoiceCameraEnabled: prevSettings.liveVoiceCameraEnabled,
       liveVoicePreset: prevSettings.liveVoicePreset,
       liveVoiceBaseUrl: prevSettings.liveVoiceBaseUrl,
       liveVoiceModel: prevSettings.liveVoiceModel,
