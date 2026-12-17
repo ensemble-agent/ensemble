@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, animate, motion, useMotionValue } from 'framer-motion';
 import {
   Activity,
   AlertCircle,
@@ -548,13 +548,20 @@ function WorkSection({
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [collapseSettled, setCollapseSettled] = useState(true);
+  const [contentHeight, setContentHeight] = useState(
+    () => entries.length * 42 + Math.max(0, entries.length - 1) * 6 + 12
+  );
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
   const wasExpandedRef = useRef(false);
-  const collapsedHeight = Math.min(
-    151,
-    entries.length * 42 + Math.max(0, entries.length - 1) * 6 + 13
-  );
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const prevExpandedRef = useRef(expanded);
+  const prevContentHeightRef = useRef(contentHeight);
+  const animationIdRef = useRef(0);
+  const height = useMotionValue(Math.min(151, contentHeight + 1));
 
   useLayoutEffect(() => {
     if (expanded) {
@@ -572,11 +579,72 @@ function WorkSection({
     }
   });
 
+  useLayoutEffect(() => {
+    const el = contentRef.current;
+    if (!el) return;
+    const syncHeight = () => {
+      const next = el.offsetHeight;
+      setContentHeight((prev) => (Math.abs(prev - next) > 0.5 ? next : prev));
+    };
+    syncHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    const target = expanded ? contentHeight + 1 : Math.min(151, contentHeight + 1);
+    const expandedChanged = prevExpandedRef.current !== expanded;
+    const contentChanged = prevContentHeightRef.current !== contentHeight;
+    prevExpandedRef.current = expanded;
+    prevContentHeightRef.current = contentHeight;
+
+    const runAnimation = (nextTarget: number) => {
+      const animationId = ++animationIdRef.current;
+      const controls = animate(height, nextTarget, {
+        type: 'spring',
+        stiffness: 420,
+        damping: 36,
+      });
+      void controls.finished
+        .then(() => {
+          if (animationId !== animationIdRef.current) return;
+          if (!expandedRef.current) setCollapseSettled(true);
+        })
+        .catch(() => {});
+    };
+
+    if (expandedChanged) {
+      if (Math.abs(height.get() - target) < 0.5) {
+        animationIdRef.current += 1;
+        height.set(target);
+        if (!expanded) setCollapseSettled(true);
+        return;
+      }
+      runAnimation(target);
+      return;
+    }
+
+    if (!contentChanged) return;
+    if (expanded) {
+      animationIdRef.current += 1;
+      height.set(target);
+    } else if (Math.abs(height.get() - target) > 0.5) {
+      runAnimation(target);
+    }
+  }, [expanded, contentHeight, height]);
+
+  const toggleExpanded = () => {
+    setCollapseSettled(false);
+    setExpanded((prev) => !prev);
+  };
+
   return (
     <div className="overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/25">
       <button
         type="button"
-        onClick={() => setExpanded((v) => !v)}
+        onClick={toggleExpanded}
         aria-expanded={expanded}
         title={expanded ? 'Collapse work' : 'Expand all work'}
         className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-[var(--cgpt-surface-hover)]/40"
@@ -615,10 +683,8 @@ function WorkSection({
       </button>
 
       <motion.div
-        initial={false}
-        animate={{ height: expanded ? 'auto' : collapsedHeight }}
-        transition={{ type: 'spring', stiffness: 420, damping: 36 }}
-        className="overflow-hidden border-t border-[var(--cgpt-border)]"
+        style={{ height }}
+        className="flex flex-col justify-end overflow-hidden border-t border-[var(--cgpt-border)]"
       >
         <div
           ref={scrollRef}
@@ -627,25 +693,29 @@ function WorkSection({
             const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
             stickToBottomRef.current = distance <= 8;
           }}
-          className={`space-y-1.5 p-1.5 ${
-            expanded ? '' : 'max-h-[150px] overflow-y-auto overscroll-contain'
-          }`}
+          className={
+            !expanded && collapseSettled
+              ? 'max-h-[150px] overflow-y-auto overscroll-contain'
+              : ''
+          }
         >
-          {entries.map((entry) =>
-            entry.type === 'thought' ? (
-              <ThoughtWorkRow
-                key={entry.id}
-                text={entry.text}
-                isStreaming={entry.isStreaming}
-              />
-            ) : (
-              <ToolCallRow
-                key={entry.id}
-                tool={entry.tool}
-                onOpenWorkspaceFile={onOpenWorkspaceFile}
-              />
-            )
-          )}
+          <div ref={contentRef} className="space-y-1.5 p-1.5">
+            {entries.map((entry) =>
+              entry.type === 'thought' ? (
+                <ThoughtWorkRow
+                  key={entry.id}
+                  text={entry.text}
+                  isStreaming={entry.isStreaming}
+                />
+              ) : (
+                <ToolCallRow
+                  key={entry.id}
+                  tool={entry.tool}
+                  onOpenWorkspaceFile={onOpenWorkspaceFile}
+                />
+              )
+            )}
+          </div>
         </div>
       </motion.div>
     </div>
