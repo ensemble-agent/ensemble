@@ -4517,6 +4517,7 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
   await new Promise((r) => upstreamWss.once('listening', r));
   const upstreamPort = upstreamWss.address().port;
 
+  let sessionUpdateCount = 0;
   let receivedSessionUpdate = null;
   let receivedFunctionOutputs = [];
   let receivedImages = [];
@@ -4528,6 +4529,16 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
     ws.on('message', (raw) => {
       const ev = JSON.parse(raw.toString());
       if (ev.type === 'session.update') {
+        sessionUpdateCount += 1;
+        if (ev.session?.input_audio_transcription) {
+          ws.send(JSON.stringify({
+            type: 'error',
+            error: {
+              message: 'session.input_audio_transcription is not supported on this realtime endpoint; the event was not applied and the session is still open.',
+            },
+          }));
+          return;
+        }
         receivedSessionUpdate = ev.session;
         ws.send(JSON.stringify({ type: 'session.updated', session: ev.session }));
         // Trigger a response containing audio delta + delegate_to_agent tool call
@@ -4666,7 +4677,9 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
       // Wait briefly so output_audio_transcript persistence & function_call_output roundtrip settle
       await new Promise((r) => setTimeout(r, 80));
 
+      assert.equal(sessionUpdateCount, 2);
       assert.ok(receivedSessionUpdate);
+      assert.equal(receivedSessionUpdate.input_audio_transcription, undefined);
       assert.ok(receivedSessionUpdate.turn_detection.prefix_padding_ms >= 400);
       assert.ok(receivedSessionUpdate.turn_detection.silence_duration_ms >= 700);
       assert.ok(Array.isArray(receivedSessionUpdate.tools));

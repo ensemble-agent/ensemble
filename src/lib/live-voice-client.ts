@@ -467,6 +467,7 @@ export class LiveVoiceClient {
           delegatingPrompt: typeof msg.prompt === 'string' ? msg.prompt : '',
         });
       } else if (type === 'error') {
+        if (msg.fatal === false) return;
         this.emit({
           status: 'error',
           error: typeof msg.error === 'string' ? msg.error : 'Live Voice error',

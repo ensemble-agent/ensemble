@@ -701,73 +701,76 @@ export async function handleLiveVoiceWs(
     }
   };
 
-  const configureUpstreamSession = () => {
+  let retriedWithoutInputTranscription = false;
+
+  const configureUpstreamSession = (includeInputTranscription = true) => {
     const instructions = buildLiveSessionInstructions({
       conversationId: conv.id,
       userId: user.id,
       underlyingModelName: modelEntry.displayName,
       cameraAllowed: settings.liveVoiceCameraEnabled,
     });
+    const sessionConfig: Record<string, unknown> = {
+      modalities: ['text', 'audio'],
+      instructions,
+      voice,
+      input_audio_format: 'pcm16',
+      output_audio_format: 'pcm16',
+      ...(includeInputTranscription ? { input_audio_transcription: { model: 'whisper-1' } } : {}),
+      turn_detection: {
+        type: 'server_vad',
+        threshold: 0.6,
+        prefix_padding_ms: 450,
+        silence_duration_ms: 800,
+        create_response: true,
+        interrupt_response: true,
+      },
+      tools: [
+        {
+          type: 'function',
+          name: 'delegate_to_agent',
+          description: `Send a request to the chat's underlying model (${modelEntry.displayName}) to inspect files, edit code, run terminal commands, use MCP tools, search the web, or do complex reasoning.`,
+          parameters: {
+            type: 'object',
+            properties: {
+              prompt: {
+                type: 'string',
+                description: 'Clear, complete instruction describing what the agent should do.',
+              },
+            },
+            required: ['prompt'],
+          },
+        },
+        {
+          type: 'function',
+          name: 'get_agent_status',
+          description: `Check whether the chat's underlying model (${modelEntry.displayName}) is still running a task, or retrieve its latest completed response and any exposed website URLs.`,
+          parameters: { type: 'object', properties: {} },
+        },
+        {
+          type: 'function',
+          name: 'stop_agent_task',
+          description: 'ONLY call this if the user explicitly asks to cancel or stop the currently running background agent task.',
+          parameters: { type: 'object', properties: {} },
+        },
+        {
+          type: 'function',
+          name: 'resolve_permission',
+          description: 'Approve or deny a pending tool permission request after asking the user.',
+          parameters: {
+            type: 'object',
+            properties: {
+              requestId: { type: 'string' },
+              decision: { type: 'string', enum: ['allow', 'deny'] },
+            },
+            required: ['decision'],
+          },
+        },
+      ],
+    };
     sendUpstreamEvent(session, {
       type: 'session.update',
-      session: {
-        modalities: ['text', 'audio'],
-        instructions,
-        voice,
-        input_audio_format: 'pcm16',
-        output_audio_format: 'pcm16',
-        input_audio_transcription: { model: 'whisper-1' },
-        turn_detection: {
-          type: 'server_vad',
-          threshold: 0.6,
-          prefix_padding_ms: 450,
-          silence_duration_ms: 800,
-          create_response: true,
-          interrupt_response: true,
-        },
-        tools: [
-          {
-            type: 'function',
-            name: 'delegate_to_agent',
-            description: `Send a request to the chat's underlying model (${modelEntry.displayName}) to inspect files, edit code, run terminal commands, use MCP tools, search the web, or do complex reasoning.`,
-            parameters: {
-              type: 'object',
-              properties: {
-                prompt: {
-                  type: 'string',
-                  description: 'Clear, complete instruction describing what the agent should do.',
-                },
-              },
-              required: ['prompt'],
-            },
-          },
-          {
-            type: 'function',
-            name: 'get_agent_status',
-            description: `Check whether the chat's underlying model (${modelEntry.displayName}) is still running a task, or retrieve its latest completed response and any exposed website URLs.`,
-            parameters: { type: 'object', properties: {} },
-          },
-          {
-            type: 'function',
-            name: 'stop_agent_task',
-            description: 'ONLY call this if the user explicitly asks to cancel or stop the currently running background agent task.',
-            parameters: { type: 'object', properties: {} },
-          },
-          {
-            type: 'function',
-            name: 'resolve_permission',
-            description: 'Approve or deny a pending tool permission request after asking the user.',
-            parameters: {
-              type: 'object',
-              properties: {
-                requestId: { type: 'string' },
-                decision: { type: 'string', enum: ['allow', 'deny'] },
-              },
-              required: ['decision'],
-            },
-          },
-        ],
-      },
+      session: sessionConfig,
     });
   };
 
@@ -837,6 +840,10 @@ export async function handleLiveVoiceWs(
     }
 
     if (type === 'conversation.item.input_audio_transcription.delta') {
+      if (typeof msg.stash === 'string' && msg.stash.trim()) {
+        sendClientEvent(clientWs, { type: 'user_transcript', text: msg.stash.trim() });
+        return;
+      }
       const delta = extractRealtimeTranscriptText(msg);
       if (delta) sendClientEvent(clientWs, { type: 'user_transcript', delta });
       return;
@@ -1039,10 +1046,20 @@ export async function handleLiveVoiceWs(
 
     if (type === 'error') {
       session.upstreamResponseInProgress = false;
-      const errObj = msg.error as { message?: string } | undefined;
+      const errObj = msg.error as { message?: string; code?: string } | undefined;
+      const errMsg = errObj?.message || 'Realtime provider error';
+      if (/input_audio_transcription/i.test(errMsg) && !retriedWithoutInputTranscription) {
+        retriedWithoutInputTranscription = true;
+        configureUpstreamSession(false);
+        return;
+      }
+      const isNonFatalWarning =
+        /session is still open|not active|no active response/i.test(errMsg) ||
+        errObj?.code === 'response_cancel_not_active';
       sendClientEvent(clientWs, {
         type: 'error',
-        error: errObj?.message || 'Realtime provider error',
+        fatal: !isNonFatalWarning,
+        error: errMsg,
       });
       flushNextQueuedAgentUpdate(session);
     }

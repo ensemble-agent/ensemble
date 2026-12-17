@@ -83,7 +83,7 @@ export function LiveCallBanner({
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, y: 8, scale: 0.98 }}
       transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-      className="mb-2.5 overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)]/95 px-3.5 py-2.5 shadow-lg shadow-black/20 backdrop-blur-md"
+      className="mx-auto mb-2.5 w-full max-w-[48rem] overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)]/95 px-3.5 py-2.5 shadow-lg shadow-black/20 backdrop-blur-md"
     >
       <div className="flex items-center justify-between gap-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
