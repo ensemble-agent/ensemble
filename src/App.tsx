@@ -3792,7 +3792,7 @@ export function App() {
             </div>
           </div>
 
-          <AnimatePresence>
+          <AnimatePresence initial={false}>
             {artifactsEnabled && activeArtifact && (
               <ArtifactViewer
                 artifact={activeArtifact}
