@@ -139,6 +139,7 @@ import {
 import { derivePermissionPolicyForMode } from '../shared/acp-modes.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
 import { handleEnsembleMcpHttp, inferArtifactTypeAndLanguage } from './ensemble-mcp.js';
+import { handleDeviceMcpHttp } from './device-mcp.js';
 import {
   completeMcpOAuthFlow,
   getMcpOAuthFlowForUser,
@@ -247,6 +248,9 @@ internalIpcApp.all('/api/mcp/ensemble', (req, res) => {
   void handleEnsembleMcpHttp(req, res, broadcast, (convId, artifactId) =>
     acpManager.attachArtifactToActiveTurn(convId, artifactId)
   );
+});
+internalIpcApp.all('/api/mcp/device', (req, res) => {
+  void handleDeviceMcpHttp(req, res);
 });
 internalIpcApp.all('/api/mcp/custom/:serverId', (req, res) => {
   void handleCustomMcpHttp(req, res);
@@ -3413,6 +3417,10 @@ app.all('/api/mcp/ensemble', (req, res) => {
   void handleEnsembleMcpHttp(req, res, broadcast, (convId, artifactId) =>
     acpManager.attachArtifactToActiveTurn(convId, artifactId)
   );
+});
+
+app.all('/api/mcp/device', (req, res) => {
+  void handleDeviceMcpHttp(req, res);
 });
 
 app.all('/api/mcp/custom/:serverId', (req, res) => {
