@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { WebSocket } from 'ws';
 import {
   DEVICE_PROTOCOL_VERSION,
+  DEVICE_TOOL_NAMES,
   type DeviceApprovalMode,
   type DeviceCapability,
   type DeviceControlSiteSettings,
@@ -553,15 +554,53 @@ export function getDeviceToolsForConversation(
   const settings = getDeviceControlSettings();
   if (!settings.enabled) return [];
 
+  const tools: ModelDeviceTool[] = [
+    {
+      name: 'device_list',
+      description:
+        'List remote user devices currently attached and online for this conversation, including their supported tools and input schemas.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'device_call',
+      description:
+        'Call a tool on a remote user device attached to this conversation. If no device is attached yet, the user must attach one using "Share this device". Call device_list first to see attached devices and their supported tools and input schemas.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          tool: {
+            type: 'string',
+            enum: [...DEVICE_TOOL_NAMES],
+            description: 'Canonical tool name from device_list (e.g. shell_exec, fs_list, screen_capture).',
+          },
+          args: {
+            type: 'object',
+            description: 'Tool arguments matching the input schema reported by device_list.',
+          },
+          device: {
+            type: 'string',
+            description:
+              'Target device ID or name. Optional when one device is attached; required when multiple devices are attached.',
+          },
+        },
+        required: ['tool'],
+      },
+    },
+  ];
+
   const attached = getAttachedOnlineDeviceEntries(userId, conversationId);
-  if (attached.length === 0) return [];
+  if (attached.length === 0) return tools;
 
   const allowedSet = settings.allowedTools === null ? null : new Set(settings.allowedTools);
   const byToolName = new Map<string, ModelDeviceTool>();
 
   for (const device of attached) {
     for (const desc of device.tools) {
-      if (desc.name === 'list') continue;
+      if (desc.name === 'list' || desc.name === 'call') continue;
       if (allowedSet && !allowedSet.has(desc.name)) continue;
 
       const baseSchema = isPlainObject(desc.inputSchema) ? desc.inputSchema : {};
@@ -602,17 +641,7 @@ export function getDeviceToolsForConversation(
     }
   }
 
-  const tools = Array.from(byToolName.values());
-  tools.push({
-    name: 'device_list',
-    description: 'List remote user devices currently attached and online for this conversation.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    },
-  });
-
+  tools.push(...byToolName.values());
   return tools;
 }
 
@@ -677,12 +706,6 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
   const attached = getAttachedOnlineDeviceEntries(opts.userId, opts.conversationId);
 
   if (opts.tool === 'device_list') {
-    if (attached.length === 0) {
-      return Promise.resolve({
-        ok: false,
-        error: { code: 'device_offline', message: 'No online device is attached to this conversation.' },
-      });
-    }
     const payload = attached.map((d) => ({
       deviceId: d.deviceId,
       name: d.name,
@@ -691,8 +714,19 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
       capabilities: d.capabilities,
       approvalMode: d.approvalMode,
       tools: d.tools
-        .filter((t) => settings.allowedTools === null || settings.allowedTools.includes(t.name))
-        .map((t) => t.name),
+        .filter(
+          (t) =>
+            t.name !== 'list' &&
+            t.name !== 'call' &&
+            (settings.allowedTools === null || settings.allowedTools.includes(t.name))
+        )
+        .map((t) => ({
+          name: t.name,
+          description: t.description,
+          inputSchema: t.inputSchema,
+          capability: t.capability,
+          risk: t.risk,
+        })),
     }));
     return Promise.resolve({
       ok: true,
@@ -700,14 +734,53 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
     });
   }
 
-  if (!opts.tool.startsWith('device_')) {
-    return Promise.resolve({
-      ok: false,
-      error: { code: 'not_supported', message: `Unknown device tool "${opts.tool}".` },
-    });
+  let toolName: string;
+  let forwardArgsSource: Record<string, unknown>;
+  let deviceArg: string;
+
+  if (opts.tool === 'device_call') {
+    const rawTool = typeof opts.args?.tool === 'string' ? opts.args.tool.trim() : '';
+    if (!rawTool) {
+      return Promise.resolve({
+        ok: false,
+        error: { code: 'invalid_args', message: 'Missing required "tool" argument for device_call.' },
+      });
+    }
+    if (opts.args?.args !== undefined && !isPlainObject(opts.args.args)) {
+      return Promise.resolve({
+        ok: false,
+        error: { code: 'invalid_args', message: 'The "args" field for device_call must be an object.' },
+      });
+    }
+
+    const canonicalSet = new Set<string>(DEVICE_TOOL_NAMES as readonly string[]);
+    if (canonicalSet.has(rawTool)) {
+      toolName = rawTool;
+    } else if (rawTool.startsWith('device_') && canonicalSet.has(rawTool.slice('device_'.length))) {
+      toolName = rawTool.slice('device_'.length);
+    } else {
+      toolName = rawTool;
+    }
+
+    forwardArgsSource = isPlainObject(opts.args?.args) ? opts.args.args : {};
+    deviceArg =
+      typeof opts.args?.device === 'string' && opts.args.device.trim()
+        ? opts.args.device.trim()
+        : typeof forwardArgsSource.device === 'string'
+          ? forwardArgsSource.device.trim()
+          : '';
+  } else {
+    if (!opts.tool.startsWith('device_')) {
+      return Promise.resolve({
+        ok: false,
+        error: { code: 'not_supported', message: `Unknown device tool "${opts.tool}".` },
+      });
+    }
+    toolName = opts.tool.slice('device_'.length);
+    forwardArgsSource = opts.args ?? {};
+    deviceArg = typeof opts.args?.device === 'string' ? opts.args.device.trim() : '';
   }
 
-  const toolName = opts.tool.slice('device_'.length);
   if (settings.allowedTools !== null && !settings.allowedTools.includes(toolName)) {
     return Promise.resolve({
       ok: false,
@@ -721,11 +794,14 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
   if (attached.length === 0) {
     return Promise.resolve({
       ok: false,
-      error: { code: 'device_offline', message: 'No online device is attached to this conversation.' },
+      error: {
+        code: 'device_offline',
+        message:
+          'No remote device is attached to this conversation. Ask the user to attach one using "Share this device".',
+      },
     });
   }
 
-  const deviceArg = typeof opts.args?.device === 'string' ? opts.args.device.trim() : '';
   const resolved = resolveTargetDevice(attached, deviceArg);
   if (!resolved.device) {
     return Promise.resolve({ ok: false, error: resolved.error });
@@ -750,7 +826,7 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
   }
 
   const cleanArgs: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(opts.args ?? {})) {
+  for (const [key, val] of Object.entries(forwardArgsSource)) {
     if (key !== 'device') {
       cleanArgs[key] = val;
     }

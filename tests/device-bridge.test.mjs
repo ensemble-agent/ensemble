@@ -16,6 +16,9 @@ const {
 } = await import('../dist/server/db.js');
 const { hashPassword } = await import('../dist/server/auth.js');
 const {
+  DEVICE_TOOL_NAMES,
+} = await import('../dist/shared/device-protocol.js');
+const {
   _resetDeviceBridgeForTests,
   callDeviceTool,
   cancelDeviceCallsForConversation,
@@ -183,9 +186,9 @@ test('call -> output streaming -> result flow strips device arg and resolves', a
   const tools = getDeviceToolsForConversation(user1.id, conv1.id);
   assert.deepEqual(
     tools.map((t) => t.name),
-    ['device_shell_exec', 'device_device_info', 'device_list']
+    ['device_list', 'device_call', 'device_shell_exec', 'device_device_info']
   );
-  assert.ok(tools[0].inputSchema.properties.device);
+  assert.ok(tools[2].inputSchema.properties.device);
 
   const chunks = [];
   const callPromise = callDeviceTool({
@@ -238,6 +241,11 @@ test('call -> output streaming -> result flow strips device arg and resolves', a
   const parsed = JSON.parse(listResult.content[0].text);
   assert.equal(parsed.length, 1);
   assert.equal(parsed[0].deviceId, 'dev-1');
+  assert.deepEqual(
+    parsed[0].tools.map((t) => t.name),
+    ['shell_exec', 'device_info']
+  );
+  assert.deepEqual(parsed[0].tools[0].inputSchema, sampleTools[0].inputSchema);
 });
 
 test('timeout sends device_tool_cancel and resolves with timeout error', async () => {
@@ -538,14 +546,14 @@ test('admin settings: disabled setting rejects registration and hides tools; all
   assert.equal(lowClamp.deviceToolTimeoutMs, 1000);
   assert.equal(getDeviceControlSettings().toolTimeoutMs, 1000);
 
-  // Only allowed tool + device_list are exposed
+  // Only allowed tool + stable device_list/device_call are exposed
   const filteredTools = getDeviceToolsForConversation(user1.id, conv1.id);
   assert.deepEqual(
     filteredTools.map((t) => t.name),
-    ['device_device_info', 'device_list']
+    ['device_list', 'device_call', 'device_device_info']
   );
 
-  // Disallowed tool rejected with not_supported
+  // Disallowed tool rejected with not_supported (both typed and device_call)
   const disallowedRes = await callDeviceTool({
     userId: user1.id,
     conversationId: conv1.id,
@@ -554,6 +562,15 @@ test('admin settings: disabled setting rejects registration and hides tools; all
   });
   assert.equal(disallowedRes.ok, false);
   assert.equal(disallowedRes.error?.code, 'not_supported');
+
+  const disallowedCallRes = await callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_call',
+    args: { tool: 'shell_exec', args: { command: 'ls' } },
+  });
+  assert.equal(disallowedCallRes.ok, false);
+  assert.equal(disallowedCallRes.error?.code, 'not_supported');
 
   // Disabled setting returns empty tools and rejects new registrations
   updateSiteSettings({ deviceControlEnabled: false });
@@ -576,4 +593,95 @@ test('admin settings: disabled setting rejects registration and hides tools; all
     deviceId: 'dev-disabled',
     reason: 'disabled_by_admin',
   });
+});
+
+test('always exposes device_list and device_call when enabled even with nothing attached, and device_call routes like typed tools', async () => {
+  const baselineTools = getDeviceToolsForConversation(user1.id, conv1.id);
+  assert.deepEqual(
+    baselineTools.map((t) => t.name),
+    ['device_list', 'device_call']
+  );
+
+  const deviceCallSchema = baselineTools[1];
+  assert.match(deviceCallSchema.description, /Share this device/);
+  assert.match(deviceCallSchema.description, /device_list/);
+  assert.deepEqual(deviceCallSchema.inputSchema.properties.tool.enum, [...DEVICE_TOOL_NAMES]);
+  assert.equal(deviceCallSchema.inputSchema.properties.args.type, 'object');
+  assert.equal(deviceCallSchema.inputSchema.properties.device.type, 'string');
+
+  const emptyList = await callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_list',
+    args: {},
+  });
+  assert.equal(emptyList.ok, true);
+  assert.deepEqual(JSON.parse(emptyList.content[0].text), []);
+
+  const unattachedCall = await callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_call',
+    args: { tool: 'shell_exec', args: { command: 'pwd' } },
+  });
+  assert.equal(unattachedCall.ok, false);
+  assert.equal(unattachedCall.error?.code, 'device_offline');
+  assert.match(unattachedCall.error?.message || '', /Share this device/);
+
+  // Attach device mid-conversation -> device_call works without needing re-fetch of tools/list
+  const ws = createFakeWs();
+  registerDevice(ws, user1.id);
+  handleDeviceWsMessage(
+    ws,
+    { userId: user1.id },
+    { type: 'device_attach', deviceId: 'dev-1', conversationId: conv1.id }
+  );
+
+  // Unadvertised tool via device_call is rejected with not_supported
+  const unadvertised = await callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_call',
+    args: { tool: 'screen_capture', args: {} },
+  });
+  assert.equal(unadvertised.ok, false);
+  assert.equal(unadvertised.error?.code, 'not_supported');
+
+  // Advertised tool via device_call unwraps args, strips device, streams output, and resolves
+  const chunks = [];
+  const callPromise = callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_call',
+    args: {
+      tool: 'shell_exec',
+      args: { command: 'pwd', device: 'ignored-inner' },
+      device: 'kitchen laptop',
+    },
+    onOutput: (stream, chunk) => chunks.push({ stream, chunk }),
+  });
+
+  const callMsg = ws.sent.find((m) => m.type === 'device_tool_call');
+  assert.ok(callMsg);
+  assert.equal(callMsg.tool, 'shell_exec');
+  assert.deepEqual(callMsg.args, { command: 'pwd' });
+
+  handleDeviceWsMessage(
+    ws,
+    { userId: user1.id },
+    { type: 'device_tool_output', requestId: callMsg.requestId, stream: 'stdout', chunk: '/home\n' }
+  );
+  handleDeviceWsMessage(
+    ws,
+    { userId: user1.id },
+    {
+      type: 'device_tool_result',
+      requestId: callMsg.requestId,
+      ok: true,
+      content: [{ type: 'text', text: '/home\n' }],
+    }
+  );
+  const res = await callPromise;
+  assert.equal(res.ok, true);
+  assert.deepEqual(chunks, [{ stream: 'stdout', chunk: '/home\n' }]);
 });
