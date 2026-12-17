@@ -8,12 +8,12 @@ import 'katex/dist/katex.min.css';
 import { Check, Copy, FileCode2 } from 'lucide-react';
 import { copyToClipboard } from '../lib/clipboard';
 import { workspaceDownloadUrl } from '../lib/api';
-import { normalizeLatexDelimiters } from '../../shared/markdown-math';
+import { KATEX_OPTIONS, normalizeLatexDelimiters } from '../../shared/markdown-math';
 import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
 const REHYPE_PLUGINS = [
-  [rehypeKatex, { strict: false, throwOnError: false }],
+  [rehypeKatex, KATEX_OPTIONS],
   rehypeHighlight,
 ] as unknown as NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']>;
 
@@ -197,7 +197,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   );
 
   return (
-    <div className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-[15.5px] leading-[1.72] text-[var(--cgpt-text)]">
+    <div className="ensemble-markdown min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-[15.5px] leading-[1.72] text-[var(--cgpt-text)]">
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
         rehypePlugins={REHYPE_PLUGINS}
