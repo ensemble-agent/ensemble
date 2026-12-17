@@ -4533,14 +4533,19 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
         }));
         ws.send(JSON.stringify({ type: 'response.output_audio.done' }));
         ws.send(JSON.stringify({ type: 'response.done', response: { id: 'resp_1' } }));
-        // Simulate a second response interrupted mid-sentence by speech_started
+        // Simulate a second response where speech_started arrives mid-sentence, then deltas continue
         ws.send(JSON.stringify({ type: 'response.created', response: { id: 'resp_2' } }));
         ws.send(JSON.stringify({
           type: 'response.output_audio_transcript.delta',
           item_id: 'item_asst_2',
-          delta: 'Partial interrupted sentence.',
+          delta: 'Jasne, zajmę się tym. Przygotuję',
         }));
         ws.send(JSON.stringify({ type: 'input_audio_buffer.speech_started' }));
+        ws.send(JSON.stringify({
+          type: 'response.output_audio_transcript.delta',
+          item_id: 'item_asst_2',
+          delta: ' wszystko i sprawdzę testy.',
+        }));
         ws.send(JSON.stringify({ type: 'response.done', response: { id: 'resp_2' } }));
       } else if (ev.type === 'conversation.item.create' && ev.item?.type === 'function_call_output') {
         receivedFunctionOutputs.push(ev.item);
@@ -4575,8 +4580,8 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
       null,
       {
         broadcast: () => {},
-        submitPrompt: async ({ conversationId, userId, content }) => {
-          submittedPrompts.push({ conversationId, userId, content });
+        submitPrompt: async ({ conversationId, userId, content, permissionPolicy }) => {
+          submittedPrompts.push({ conversationId, userId, content, permissionPolicy });
           return { action: 'started', item: null };
         },
         stopPrompt: async () => true,
@@ -4589,6 +4594,7 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
     updateSiteSettings({
       liveVoiceEnabled: true,
       liveVoiceCameraEnabled: true,
+      liveVoiceAutoApprovePermissions: true,
       liveVoicePreset: 'custom',
       liveVoiceBaseUrl: `ws://127.0.0.1:${upstreamPort}/realtime`,
       liveVoiceModel: 'google/gemini-live-1',
@@ -4644,7 +4650,8 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
       assert.equal(submittedPrompts.length, 1);
       assert.equal(submittedPrompts[0].conversationId, conv.id);
       assert.equal(submittedPrompts[0].content, 'Inspect src/App.tsx');
-      assert.ok(clientEvents.some((e) => e.type === 'ready' && e.cameraAllowed === true));
+      assert.equal(submittedPrompts[0].permissionPolicy, 'auto-all');
+      assert.ok(clientEvents.some((e) => e.type === 'ready' && e.cameraAllowed === true && e.permissionPolicy === 'auto-all'));
       assert.ok(clientEvents.some((e) => e.type === 'audio' && typeof e.data === 'string'));
       assert.ok(receivedFunctionOutputs.some((f) => f.call_id === 'call_del_1'));
 
@@ -4678,10 +4685,12 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
       assert.equal(agentUpdateForwarded, true);
       const savedMsgs = listUserMessages(conv.id, user.id);
       assert.ok(savedMsgs.some((m) => m.role === 'assistant' && m.content.includes('Checking files now.')));
-      const interruptedMatches = savedMsgs.filter(
-        (m) => m.role === 'assistant' && m.content.includes('Partial interrupted sentence.')
+      const continuedMatches = savedMsgs.filter(
+        (m) =>
+          m.role === 'assistant' &&
+          m.content === 'Jasne, zajmę się tym. Przygotuję wszystko i sprawdzę testy.'
       );
-      assert.equal(interruptedMatches.length, 1);
+      assert.equal(continuedMatches.length, 1);
     } finally {
       try {
         clientWs.terminate();
@@ -4697,6 +4706,7 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
     updateSiteSettings({
       liveVoiceEnabled: prevSettings.liveVoiceEnabled,
       liveVoiceCameraEnabled: prevSettings.liveVoiceCameraEnabled,
+      liveVoiceAutoApprovePermissions: prevSettings.liveVoiceAutoApprovePermissions,
       liveVoicePreset: prevSettings.liveVoicePreset,
       liveVoiceBaseUrl: prevSettings.liveVoiceBaseUrl,
       liveVoiceModel: prevSettings.liveVoiceModel,

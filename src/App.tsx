@@ -229,6 +229,65 @@ function mergeMessagesWithLive(
   return merged;
 }
 
+function SteerQueueButton({
+  onTrigger,
+}: {
+  onTrigger: (mode: 'steer' | 'queue') => void;
+}) {
+  const [ctrlHeld, setCtrlHeld] = useState(false);
+
+  useEffect(() => {
+    const sync = (e: KeyboardEvent) => {
+      const next = Boolean(e.ctrlKey);
+      setCtrlHeld((prev) => (prev === next ? prev : next));
+    };
+    const clear = () => setCtrlHeld(false);
+    window.addEventListener('keydown', sync);
+    window.addEventListener('keyup', sync);
+    window.addEventListener('blur', clear);
+    return () => {
+      window.removeEventListener('keydown', sync);
+      window.removeEventListener('keyup', sync);
+      window.removeEventListener('blur', clear);
+    };
+  }, []);
+
+  return (
+    <motion.button
+      key={ctrlHeld ? 'queue-btn' : 'steer-btn'}
+      type="button"
+      initial={{ opacity: 0, scale: 0.9, width: 0 }}
+      animate={{ opacity: 1, scale: 1, width: 'auto' }}
+      exit={{ opacity: 0, scale: 0.9, width: 0 }}
+      whileTap={{ scale: 0.94 }}
+      transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+      onClick={(e) => onTrigger(e.ctrlKey || ctrlHeld ? 'queue' : 'steer')}
+      title={
+        ctrlHeld
+          ? 'Queue to run after current response (Ctrl+Enter)'
+          : 'Steer active response immediately (Enter) — Hold Ctrl to Queue'
+      }
+      className={`inline-flex h-8 shrink-0 items-center gap-1.5 overflow-hidden rounded-full px-3 text-xs font-semibold transition ${
+        ctrlHeld
+          ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+          : 'border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
+      }`}
+    >
+      {ctrlHeld ? (
+        <>
+          <ListPlus className="h-3.5 w-3.5 shrink-0" />
+          <span>Queue</span>
+        </>
+      ) : (
+        <>
+          <CornerDownRight className="h-3.5 w-3.5 shrink-0" />
+          <span>Steer</span>
+        </>
+      )}
+    </motion.button>
+  );
+}
+
 const STARTER_CHIPS = [
   {
     label: 'Inspect workspace',
@@ -333,7 +392,6 @@ export function App() {
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [loadingSpeakMessageId, setLoadingSpeakMessageId] = useState<string | null>(null);
   const [queuedPrompts, setQueuedPrompts] = useState<QueuedPromptItem[]>([]);
-  const [ctrlPressed, setCtrlPressed] = useState(false);
   const [loadingConvId, setLoadingConvId] = useState<string | null>(null);
   const lastInputPointerTypeRef = useRef<'mouse' | 'touch' | 'pen' | 'keyboard'>('keyboard');
   const swipeStartRef = useRef<{ x: number; y: number; ignored: boolean } | null>(null);
@@ -377,21 +435,6 @@ export function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
-
-  useEffect(() => {
-    const syncModifier = (e: KeyboardEvent) => {
-      setCtrlPressed(Boolean(e.ctrlKey));
-    };
-    const clearModifier = () => setCtrlPressed(false);
-    window.addEventListener('keydown', syncModifier);
-    window.addEventListener('keyup', syncModifier);
-    window.addEventListener('blur', clearModifier);
-    return () => {
-      window.removeEventListener('keydown', syncModifier);
-      window.removeEventListener('keyup', syncModifier);
-      window.removeEventListener('blur', clearModifier);
-    };
-  }, []);
 
   useEffect(() => {
     if (!mobileHeaderMenuOpen) return;
@@ -849,6 +892,9 @@ export function App() {
         }
 
         if (msg.type === 'conversation_updated') {
+          if (msg.conversation.id === activeIdRef.current && msg.conversation.permissionPolicy) {
+            setPermissionPolicy(msg.conversation.permissionPolicy);
+          }
           setConversations((prev) => {
             const exists = prev.some((c) => c.id === msg.conversation.id);
             const next = exists
@@ -1544,6 +1590,14 @@ export function App() {
         return;
       }
       setLiveCallState(next);
+      if (
+        next.permissionPolicy &&
+        (next.permissionPolicy === 'ask' ||
+          next.permissionPolicy === 'auto-read' ||
+          next.permissionPolicy === 'auto-all')
+      ) {
+        setPermissionPolicy(next.permissionPolicy);
+      }
       if (next.conversationId && next.conversationId !== activeIdRef.current) {
         const createdId = next.conversationId;
         activeIdRef.current = createdId;
@@ -2766,9 +2820,7 @@ export function App() {
           }}
           placeholder={
             isStreaming
-              ? ctrlPressed
-                ? 'Type to queue next message (Ctrl+Enter)...'
-                : 'Steer active response (Enter) · Hold Ctrl to queue'
+              ? 'Steer active response (Enter) · Hold Ctrl to queue'
               : 'Ask anything'
           }
           className="max-h-[192px] w-full resize-none bg-transparent px-1.5 py-2 text-[15.5px] leading-relaxed text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
@@ -2993,38 +3045,9 @@ export function App() {
               {isStreaming &&
                 (input.trim().length > 0 ||
                   pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged')) && (
-                <motion.button
-                  key={ctrlPressed ? 'queue-btn' : 'steer-btn'}
-                  type="button"
-                  initial={{ opacity: 0, scale: 0.9, width: 0 }}
-                  animate={{ opacity: 1, scale: 1, width: 'auto' }}
-                  exit={{ opacity: 0, scale: 0.9, width: 0 }}
-                  whileTap={{ scale: 0.94 }}
-                  transition={{ type: 'spring', stiffness: 450, damping: 32 }}
-                  onClick={(e) => sendPrompt(input, e.ctrlKey || ctrlPressed ? 'queue' : 'steer')}
-                  title={
-                    ctrlPressed
-                      ? 'Queue to run after current response (Ctrl+Enter)'
-                      : 'Steer active response immediately (Enter) — Hold Ctrl to Queue'
-                  }
-                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 overflow-hidden rounded-full px-3 text-xs font-semibold transition ${
-                    ctrlPressed
-                      ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                      : 'border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
-                  }`}
-                >
-                  {ctrlPressed ? (
-                    <>
-                      <ListPlus className="h-3.5 w-3.5 shrink-0" />
-                      <span>Queue</span>
-                    </>
-                  ) : (
-                    <>
-                      <CornerDownRight className="h-3.5 w-3.5 shrink-0" />
-                      <span>Steer</span>
-                    </>
-                  )}
-                </motion.button>
+                <SteerQueueButton
+                  onTrigger={(mode) => sendPrompt(input, mode)}
+                />
               )}
             </AnimatePresence>
 
@@ -3075,7 +3098,7 @@ export function App() {
                   (!input.trim() &&
                     !pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged'))
                 }
-                onClick={(e) => sendPrompt(input, e.ctrlKey || ctrlPressed ? 'queue' : 'steer')}
+                onClick={(e) => sendPrompt(input, e.ctrlKey ? 'queue' : 'steer')}
                 aria-label="Send message"
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
               >

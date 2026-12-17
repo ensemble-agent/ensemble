@@ -621,6 +621,7 @@ export function AdminPanel({
       ...(ttsApiKeyInput.trim() ? { ttsApiKey: ttsApiKeyInput.trim() } : {}),
       liveVoiceEnabled: settings.liveVoiceEnabled,
       liveVoiceCameraEnabled: settings.liveVoiceCameraEnabled,
+      liveVoiceAutoApprovePermissions: settings.liveVoiceAutoApprovePermissions,
       liveVoicePreset: settings.liveVoicePreset,
       liveVoiceBaseUrl: settings.liveVoiceBaseUrl,
       liveVoiceModel: settings.liveVoiceModel,
@@ -3046,6 +3047,16 @@ export function AdminPanel({
                                       setSettings({ ...settings, liveVoiceCameraEnabled: checked })
                                     }
                                     label="Allow Front & Back Camera Sharing During Live Calls"
+                                  />
+                                  <AdminSwitch
+                                    checked={settings.liveVoiceAutoApprovePermissions}
+                                    onChange={(checked) =>
+                                      setSettings({
+                                        ...settings,
+                                        liveVoiceAutoApprovePermissions: checked,
+                                      })
+                                    }
+                                    label="Switch Main LLM to All Permissions During Live Calls"
                                   />
                                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                                     <div>

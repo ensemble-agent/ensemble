@@ -23,6 +23,7 @@ import {
   listUserModels,
   resolveModelOrAgentForUser,
   saveMessage,
+  updateConversation,
 } from './db.js';
 import { setConversationOrigin } from './public-url.js';
 
@@ -66,6 +67,13 @@ export interface LiveVoiceDeps {
   ) => void;
 }
 
+interface AssistantTurnEntry {
+  messageId: string;
+  text: string;
+  createdAt: number;
+  saved: boolean;
+}
+
 interface ActiveLiveVoiceSession {
   conversationId: string;
   userId: string;
@@ -85,7 +93,7 @@ interface ActiveLiveVoiceSession {
   currentAssistantItemId: string;
   assistantAudioActive: boolean;
   lastAssistantAudioAt: number;
-  savedAssistantItemIds: Set<string>;
+  assistantTurnStates: Map<string, AssistantTurnEntry>;
   savedUserItemIds: Set<string>;
   deps: LiveVoiceDeps;
 }
@@ -210,12 +218,17 @@ function saveVoiceTurnMessage(params: {
   session: ActiveLiveVoiceSession;
   role: 'user' | 'assistant';
   content: string;
-}): void {
+  messageId?: string;
+  createdAt?: number;
+  isUpdate?: boolean;
+}): ChatMessage | null {
   const trimmed = params.content.trim();
-  if (!trimmed) return;
-  const now = Date.now();
+  if (!trimmed) return null;
+  const now = params.createdAt ?? Date.now();
   const msg: ChatMessage = {
-    id: `msg_lv_${params.role === 'user' ? 'u' : 'a'}_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    id:
+      params.messageId ||
+      `msg_lv_${params.role === 'user' ? 'u' : 'a'}_${now}_${Math.random().toString(36).slice(2, 6)}`,
     conversationId: params.session.conversationId,
     userId: params.session.userId,
     role: params.role,
@@ -225,10 +238,19 @@ function saveVoiceTurnMessage(params: {
     createdAt: now,
   };
   saveMessage(msg);
-  params.session.deps.broadcast(params.session.conversationId, {
-    type: 'message_created',
-    message: msg,
-  });
+  if (params.isUpdate) {
+    params.session.deps.broadcast(params.session.conversationId, {
+      type: 'message_snapshot',
+      message: msg,
+      replace: true,
+    });
+  } else {
+    params.session.deps.broadcast(params.session.conversationId, {
+      type: 'message_created',
+      message: msg,
+    });
+  }
+  return msg;
 }
 
 function closeSession(conversationId: string): void {
@@ -485,18 +507,27 @@ export async function handleLiveVoiceWs(
   const { modelEntry, agent } = resolved;
   const effectiveModelId = agent ? agent.id : modelEntry.id;
 
+  const autoApprovePolicy = settings.liveVoiceAutoApprovePermissions
+    ? clampPermissionPolicy('auto-all', resolved.maxPermissionPolicy)
+    : clampPermissionPolicy(resolved.defaultPermissionPolicy, resolved.maxPermissionPolicy);
+
   let conv = reqConversationId ? getUserConversation(reqConversationId, user.id) : null;
   if (!conv) {
     conv = createConversation({
       id: reqConversationId || randomUUID(),
       userId: user.id,
       modelEntryId: effectiveModelId,
-      permissionPolicy: clampPermissionPolicy(
-        resolved.defaultPermissionPolicy,
-        resolved.maxPermissionPolicy
-      ),
+      permissionPolicy: autoApprovePolicy,
     });
     deps.broadcast(conv.id, { type: 'conversation_updated', conversation: conv });
+  } else if (settings.liveVoiceAutoApprovePermissions && conv.permissionPolicy !== autoApprovePolicy) {
+    const updatedConv = updateConversation(conv.id, user.id, {
+      permissionPolicy: autoApprovePolicy,
+    });
+    if (updatedConv) {
+      conv = updatedConv;
+      deps.broadcast(conv.id, { type: 'conversation_updated', conversation: conv });
+    }
   }
   if (origin) {
     setConversationOrigin(conv.id, origin);
@@ -537,7 +568,7 @@ export async function handleLiveVoiceWs(
     currentAssistantItemId: '',
     assistantAudioActive: false,
     lastAssistantAudioAt: 0,
-    savedAssistantItemIds: new Set(),
+    assistantTurnStates: new Map(),
     savedUserItemIds: new Set(),
     deps,
   };
@@ -553,21 +584,79 @@ export async function handleLiveVoiceWs(
   const upstreamWs = new WebSocket(targetUrl, { headers });
   session.upstreamWs = upstreamWs;
 
-  const flushPendingAssistantTranscript = (explicitItemId?: string, explicitText?: string) => {
-    const rawText = explicitText !== undefined ? explicitText : session.assistantTranscriptBuf;
-    const trimmed = rawText.trim();
-    const dedupeKey =
-      explicitItemId || session.currentAssistantItemId || session.currentResponseId || '';
-    session.assistantTranscriptBuf = '';
-    if (!trimmed) return;
-    if (dedupeKey && session.savedAssistantItemIds.has(dedupeKey)) return;
-    if (dedupeKey) session.savedAssistantItemIds.add(dedupeKey);
-    sendClientEvent(clientWs, {
-      type: 'assistant_transcript',
-      text: trimmed,
-      itemId: dedupeKey,
-    });
-    saveVoiceTurnMessage({ session, role: 'assistant', content: trimmed });
+  const getAssistantTurnKey = (explicitItemId?: string): string =>
+    explicitItemId || session.currentAssistantItemId || session.currentResponseId || 'active_turn';
+
+  const ensureAssistantTurnEntry = (explicitItemId?: string): AssistantTurnEntry => {
+    if (explicitItemId && session.currentResponseId && explicitItemId !== session.currentResponseId) {
+      const respEntry = session.assistantTurnStates.get(session.currentResponseId);
+      if (respEntry && !session.assistantTurnStates.has(explicitItemId)) {
+        session.assistantTurnStates.delete(session.currentResponseId);
+        session.assistantTurnStates.set(explicitItemId, respEntry);
+      }
+    }
+    const key = getAssistantTurnKey(explicitItemId);
+    let entry = session.assistantTurnStates.get(key);
+    if (!entry) {
+      const now = Date.now();
+      entry = {
+        messageId: `msg_lv_a_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        text: '',
+        createdAt: now,
+        saved: false,
+      };
+      session.assistantTurnStates.set(key, entry);
+    }
+    return entry;
+  };
+
+  const persistAssistantTurn = (
+    explicitItemId?: string,
+    explicitFullText?: string,
+    finalize = false
+  ) => {
+    const key = getAssistantTurnKey(explicitItemId);
+    let entry = session.assistantTurnStates.get(key);
+    if (explicitFullText !== undefined && explicitFullText.trim()) {
+      const nextTrimmed = explicitFullText.trim();
+      if (!entry) {
+        entry = ensureAssistantTurnEntry(explicitItemId);
+      }
+      if (nextTrimmed.length >= entry.text.trim().length) {
+        entry.text = nextTrimmed;
+      }
+    } else if (!entry && session.assistantTranscriptBuf.trim()) {
+      entry = ensureAssistantTurnEntry(explicitItemId);
+      entry.text = session.assistantTranscriptBuf;
+    }
+
+    if (!entry) {
+      if (finalize) session.assistantTranscriptBuf = '';
+      return;
+    }
+
+    const trimmed = entry.text.trim();
+    if (trimmed) {
+      sendClientEvent(clientWs, {
+        type: 'assistant_transcript',
+        text: trimmed,
+        itemId: key,
+      });
+      saveVoiceTurnMessage({
+        session,
+        role: 'assistant',
+        content: trimmed,
+        messageId: entry.messageId,
+        createdAt: entry.createdAt,
+        isUpdate: entry.saved,
+      });
+      entry.saved = true;
+    }
+
+    if (finalize) {
+      session.assistantTurnStates.delete(key);
+      session.assistantTranscriptBuf = '';
+    }
   };
 
   const configureUpstreamSession = () => {
@@ -644,6 +733,7 @@ export async function handleLiveVoiceWs(
       model: modelEntry.displayName,
       liveModel,
       cameraAllowed: session.cameraAllowed,
+      permissionPolicy: conv.permissionPolicy,
     });
   });
 
@@ -685,8 +775,8 @@ export async function handleLiveVoiceWs(
     }
 
     if (type === 'input_audio_buffer.speech_started') {
-      // Save any already-spoken portion of an interrupted assistant response before clearing buffer
-      flushPendingAssistantTranscript();
+      // Snapshot any spoken portion so far without blocking remaining deltas for the same response
+      persistAssistantTurn(undefined, undefined, false);
       session.assistantAudioActive = false;
       sendClientEvent(clientWs, { type: 'speech_started' });
       return;
@@ -722,12 +812,15 @@ export async function handleLiveVoiceWs(
       type === 'response.output_text.delta' ||
       type === 'response.text.delta'
     ) {
-      if (typeof msg.item_id === 'string' && msg.item_id) {
-        session.currentAssistantItemId = msg.item_id;
+      const itemId = typeof msg.item_id === 'string' && msg.item_id ? msg.item_id : '';
+      if (itemId) {
+        session.currentAssistantItemId = itemId;
       }
       const delta = extractRealtimeTranscriptText(msg);
       if (delta) {
-        session.assistantTranscriptBuf += delta;
+        const entry = ensureAssistantTurnEntry(itemId || undefined);
+        entry.text += delta;
+        session.assistantTranscriptBuf = entry.text;
         sendClientEvent(clientWs, { type: 'assistant_transcript', delta });
       }
       return;
@@ -739,9 +832,9 @@ export async function handleLiveVoiceWs(
       type === 'response.output_text.done' ||
       type === 'response.text.done'
     ) {
-      const full = extractRealtimeTranscriptText(msg) || session.assistantTranscriptBuf;
+      const full = extractRealtimeTranscriptText(msg) ?? undefined;
       const itemId = typeof msg.item_id === 'string' ? msg.item_id : '';
-      flushPendingAssistantTranscript(itemId, full);
+      persistAssistantTurn(itemId || undefined, full, false);
       return;
     }
 
@@ -757,7 +850,7 @@ export async function handleLiveVoiceWs(
           : typeof resp?.id === 'string'
             ? resp.id
             : '';
-      flushPendingAssistantTranscript(itemId);
+      persistAssistantTurn(itemId || undefined, undefined, true);
       session.currentResponseId = '';
       session.currentAssistantItemId = '';
       sendClientEvent(clientWs, { type: 'response_done' });
@@ -788,8 +881,11 @@ export async function handleLiveVoiceWs(
           if (!freshConv || !freshResolved) {
             toolOutput = { ok: false, error: 'Conversation or underlying model unavailable' };
           } else {
+            const liveSettings = getSiteSettings();
             const effectivePolicy = clampPermissionPolicy(
-              freshConv.permissionPolicy ?? freshResolved.defaultPermissionPolicy,
+              liveSettings.liveVoiceAutoApprovePermissions
+                ? 'auto-all'
+                : (freshConv.permissionPolicy ?? freshResolved.defaultPermissionPolicy),
               freshResolved.maxPermissionPolicy
             );
             session.hasDelegationInFlight = true;

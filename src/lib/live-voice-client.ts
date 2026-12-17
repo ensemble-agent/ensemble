@@ -14,6 +14,7 @@ export interface LiveVoiceClientState {
   conversationId: string | null;
   model: string;
   liveModel: string;
+  permissionPolicy: string | null;
   muted: boolean;
   cameraAllowed: boolean;
   cameraEnabled: boolean;
@@ -269,6 +270,7 @@ export class LiveVoiceClient {
       conversationId: initialConversationId,
       model: '',
       liveModel: '',
+      permissionPolicy: null,
       muted: false,
       cameraAllowed: true,
       cameraEnabled: false,
@@ -433,6 +435,7 @@ export class LiveVoiceClient {
             typeof msg.conversationId === 'string' ? msg.conversationId : this.state.conversationId,
           model: typeof msg.model === 'string' ? msg.model : '',
           liveModel: typeof msg.liveModel === 'string' ? msg.liveModel : '',
+          permissionPolicy: typeof msg.permissionPolicy === 'string' ? msg.permissionPolicy : null,
           cameraAllowed: msg.cameraAllowed !== false,
         });
         void this.startAudioPipelines();

@@ -346,6 +346,7 @@ ensureColumn('site_settings', 'tts_voice', "TEXT NOT NULL DEFAULT 'alloy'");
 ensureColumn('site_settings', 'tts_api_key_enc', 'TEXT');
 ensureColumn('site_settings', 'live_voice_enabled', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('site_settings', 'live_voice_camera_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'live_voice_auto_approve_permissions', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'live_voice_preset', "TEXT NOT NULL DEFAULT 'openrouter'");
 ensureColumn('site_settings', 'live_voice_base_url', "TEXT NOT NULL DEFAULT 'https://openrouter.ai/api/alpha/realtime'");
 ensureColumn('site_settings', 'live_voice_model', "TEXT NOT NULL DEFAULT 'google/gemini-live-1'");
@@ -1101,6 +1102,10 @@ export function getSiteSettings(): SiteSettings {
       row.live_voice_enabled === undefined ? false : Boolean(row.live_voice_enabled),
     liveVoiceCameraEnabled:
       row.live_voice_camera_enabled === undefined ? true : Boolean(row.live_voice_camera_enabled),
+    liveVoiceAutoApprovePermissions:
+      row.live_voice_auto_approve_permissions === undefined
+        ? true
+        : Boolean(row.live_voice_auto_approve_permissions),
     liveVoicePreset: (row.live_voice_preset === 'openai' || row.live_voice_preset === 'custom'
       ? row.live_voice_preset
       : 'openrouter') as SiteSettings['liveVoicePreset'],
@@ -1258,6 +1263,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       tts_api_key_enc = ?,
       live_voice_enabled = ?,
       live_voice_camera_enabled = ?,
+      live_voice_auto_approve_permissions = ?,
       live_voice_preset = ?,
       live_voice_base_url = ?,
       live_voice_model = ?,
@@ -1316,6 +1322,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     nextTtsKeyEnc,
     next.liveVoiceEnabled ? 1 : 0,
     next.liveVoiceCameraEnabled === false ? 0 : 1,
+    next.liveVoiceAutoApprovePermissions === false ? 0 : 1,
     nextLiveVoicePreset,
     (next.liveVoiceBaseUrl || '').trim().replace(/\/+$/, ''),
     (next.liveVoiceModel || '').trim(),
