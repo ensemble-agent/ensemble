@@ -199,19 +199,55 @@ pre {
   color: #1d4ed8;
 }
 
-/* KaTeX math rendering & responsive horizontal scroll on narrow screens */
-.katex-display {
+/*
+ * KaTeX math rendering. katex.min.css is bundled after this file, so overrides are
+ * scoped under .ensemble-markdown to win on specificity rather than source order.
+ */
+.ensemble-markdown .katex {
+  font-size: 1.1em;
+  /* The markdown container breaks long words anywhere; that must never split glyph boxes. */
+  overflow-wrap: normal;
+  word-break: normal;
+  color: inherit;
+}
+
+/* Keep the accessibility MathML copy visually hidden in every engine (classic sr-only),
+   so the formula is never drawn twice on top of itself. */
+.ensemble-markdown .katex .katex-mathml {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Display math: centred block that scrolls horizontally instead of overflowing the column. */
+.ensemble-markdown .katex-display {
   max-width: 100%;
+  margin: 0.85rem 0;
+  padding: 0.35rem 0.125rem;
   overflow-x: auto;
   overflow-y: hidden;
-  padding: 0.35rem 0;
-  margin: 0.85rem 0;
+  text-align: center;
+  -webkit-overflow-scrolling: touch;
 }
 
-.katex {
-  font-size: 1.04em;
-}
-
-.katex-display > .katex {
+.ensemble-markdown .katex-display > .katex {
+  display: inline-block;
+  max-width: none;
+  text-align: initial;
   white-space: nowrap;
+}
+
+.ensemble-markdown .katex-error {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  white-space: pre-wrap;
 }
