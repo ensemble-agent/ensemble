@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-label="Ensemble — multi-user ACP &amp; Direct API AI workspace">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070b12"/>
+      <stop offset="55%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="50%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="rule" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="50%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <radialGradient id="glowA" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowB" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#94a3b8" stroke-opacity="0.055" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="320" rx="28" fill="url(#bg)"/>
+  <rect width="1280" height="320" rx="28" fill="url(#grid)"/>
+  <ellipse cx="140" cy="70" rx="300" ry="240" fill="url(#glowA)"/>
+  <ellipse cx="1120" cy="290" rx="360" ry="260" fill="url(#glowB)"/>
+  <rect x="1" y="1" width="1278" height="318" rx="27" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2"/>
+
+  <g transform="translate(76 88)">
+    <rect width="144" height="144" rx="36" fill="#090d16" stroke="#ffffff" stroke-opacity="0.12" stroke-width="2"/>
+    <g transform="scale(2.25)">
+      <path fill="url(#mark)" d="M32 9 53 20.9v6.3L32 15.3 11 27.2v-6.3L32 9Zm0 12.8 21 11.9V40L32 28.1 11 40v-6.3l21-11.9Zm0 12.9 21 11.9v6.3L32 41 11 52.9v-6.3l21-11.9Z"/>
+    </g>
+  </g>
+
+  <g font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif">
+    <text x="272" y="160" fill="#f8fafc" font-size="76" font-weight="700" letter-spacing="-2">Ensemble</text>
+    <text x="274" y="207" fill="#cbd5e1" font-size="25" font-weight="500" letter-spacing="0.2">Multi-user ACP &amp; Direct API AI workspace</text>
+    <text x="274" y="247" fill="#7c8ba1" font-size="18" font-weight="500" letter-spacing="0.4">Official ACP harnesses  ·  Isolated per-chat Docker containers  ·  Self-hosted</text>
+  </g>
+
+  <rect x="76" y="272" width="1128" height="2" rx="1" fill="url(#rule)" fill-opacity="0.7"/>
+</svg>
