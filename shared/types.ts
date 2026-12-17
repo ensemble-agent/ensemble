@@ -717,6 +717,7 @@ export interface SessionRuntimeState {
   progress?: ContainerProgress | null;
   acpSessionId?: string | null;
   modes?: AcpModeState | null;
+  permissionPolicy?: PermissionPolicy;
   thinkingLevel?: ThinkingLevel | null;
   availableCommands?: AcpCommandInfo[];
   contextUsage?: ConversationContextUsage | null;

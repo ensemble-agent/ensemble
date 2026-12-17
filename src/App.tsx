@@ -33,6 +33,7 @@ import {
   SquareTerminal,
   X,
 } from 'lucide-react';
+import { isAgentPermissionModeList } from '../shared/acp-modes';
 import type {
   AcpCommandInfo,
   ArtifactItem,
@@ -810,6 +811,9 @@ export function App() {
         if (msg.type === 'session_state') {
           if (msg.state.conversationId === activeIdRef.current) {
             setRuntimeState(msg.state);
+            if (msg.state.permissionPolicy) {
+              setPermissionPolicy(msg.state.permissionPolicy);
+            }
             if (
               msg.state.progress &&
               msg.state.progress.step !== 'ready' &&
@@ -2353,20 +2357,22 @@ export function App() {
                 <Paperclip className="h-4 w-4" />
               </motion.button>
             )}
-            <ThemedSelect<PermissionPolicy>
-              variant="pill"
-              placement="top"
-              ariaLabel="Permission Policy"
-              icon={<Shield className="h-3.5 w-3.5" />}
-              value={permissionPolicy}
-              onChange={handleChangePermissionPolicy}
-              menuWidthClass="min-w-[230px]"
-              options={[
-                { value: 'ask', label: 'Ask', description: 'Prompt before running tools or edits' },
-                { value: 'auto-read', label: 'Auto reads', description: 'Allow reads; ask for writes' },
-                { value: 'auto-all', label: 'Auto all', description: 'Auto-approve tool requests' },
-              ]}
-            />
+            {!isAgentPermissionModeList(runtimeState?.modes?.availableModes) && (
+              <ThemedSelect<PermissionPolicy>
+                variant="pill"
+                placement="top"
+                ariaLabel="Permission Policy"
+                icon={<Shield className="h-3.5 w-3.5" />}
+                value={permissionPolicy}
+                onChange={handleChangePermissionPolicy}
+                menuWidthClass="min-w-[230px]"
+                options={[
+                  { value: 'ask', label: 'Ask', description: 'Prompt before running tools or edits' },
+                  { value: 'auto-read', label: 'Auto reads', description: 'Allow reads; ask for writes' },
+                  { value: 'auto-all', label: 'Auto all', description: 'Auto-approve tool requests' },
+                ]}
+              />
+            )}
 
             {(customPromptsEnabled || customPrompts.length > 0) && (
               <button
@@ -2411,24 +2417,35 @@ export function App() {
               </button>
             )}
 
-            {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (
-              <ThemedSelect
-                variant="pill"
-                placement="top"
-                ariaLabel="Session Mode"
-                icon={<SlidersHorizontal className="h-3.5 w-3.5" />}
-                value={runtimeState.modes.currentModeId}
-                onChange={(modeId) =>
-                  activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
-                }
-                menuWidthClass="min-w-[210px]"
-                options={runtimeState.modes.availableModes.map((m) => ({
-                  value: m.id,
-                  label: m.name,
-                  description: m.description ?? undefined,
-                }))}
-              />
-            )}
+            {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (() => {
+              const usesAgentPermissionModes = isAgentPermissionModeList(
+                runtimeState.modes.availableModes
+              );
+              return (
+                <ThemedSelect
+                  variant="pill"
+                  placement="top"
+                  ariaLabel={usesAgentPermissionModes ? 'Agent Mode & Permissions' : 'Session Mode'}
+                  icon={
+                    usesAgentPermissionModes ? (
+                      <Shield className="h-3.5 w-3.5" />
+                    ) : (
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                    )
+                  }
+                  value={runtimeState.modes.currentModeId}
+                  onChange={(modeId) =>
+                    activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
+                  }
+                  menuWidthClass="min-w-[210px]"
+                  options={runtimeState.modes.availableModes.map((m) => ({
+                    value: m.id,
+                    label: m.name,
+                    description: m.description ?? undefined,
+                  }))}
+                />
+              );
+            })()}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
