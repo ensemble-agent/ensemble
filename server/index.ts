@@ -3333,6 +3333,7 @@ server.on('upgrade', (req, socket, head) => {
         stopPrompt: (cid) => promptQueue.stop(cid),
         resolvePermission: (cid, reqId, optId, cancelled) =>
           acpManager.resolvePermission(cid, reqId, optId, cancelled),
+        isRunning: (cid) => isConversationRunning(cid),
       });
     });
     return;

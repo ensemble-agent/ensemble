@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import WebSocket from 'ws';
 import { clampPermissionPolicy } from '../shared/permissions.js';
-import { sanitizeSpeechText } from '../shared/speech-text.js';
+import { extractSpeakableMessageText, sanitizeSpeechText } from '../shared/speech-text.js';
 import type {
   ChatMessage,
   LiveVoicePreset,
@@ -21,11 +21,12 @@ import {
   getUserConversation,
   listUserMessages,
   listUserModels,
+  listUserPortForwards,
   resolveModelOrAgentForUser,
   saveMessage,
   updateConversation,
 } from './db.js';
-import { setConversationOrigin } from './public-url.js';
+import { resolvePublicBaseUrl, setConversationOrigin } from './public-url.js';
 
 export const LIVE_VOICE_PRESET_DEFAULTS: Record<
   LiveVoicePreset,
@@ -65,6 +66,7 @@ export interface LiveVoiceDeps {
     optionId?: string,
     cancelled?: boolean
   ) => void;
+  isRunning?: (conversationId: string) => boolean;
 }
 
 interface AssistantTurnEntry {
@@ -84,6 +86,8 @@ interface ActiveLiveVoiceSession {
   clientWs: WebSocket;
   upstreamWs: WebSocket | null;
   upstreamReady: boolean;
+  upstreamResponseInProgress: boolean;
+  pendingAgentUpdates: string[];
   closed: boolean;
   hasDelegationInFlight: boolean;
   pendingPermissions: Map<string, PermissionRequestItem>;
@@ -175,6 +179,7 @@ function buildLiveSessionInstructions(params: {
     `You are the real-time voice interface inside Ensemble for a chat backed by "${params.underlyingModelName}".`,
     'Speak concisely, naturally, and conversationally. Never read raw code blocks or long URLs out loud.',
     `When the user asks you to inspect files, edit code, run commands, browse the web, check workspace artifacts, or perform deep multi-step analysis, call the delegate_to_agent tool immediately with a clear task prompt and briefly let the user know you started "${params.underlyingModelName}" on it.`,
+    `If the user asks whether "${params.underlyingModelName}" has finished or asks for progress, call get_agent_status to check the latest result and active exposed URLs.`,
     'When you receive an [Agent update] message after delegating, summarize the outcome concisely by voice. If a [Permission required] message arrives, read what tool needs approval and call resolve_permission once the user answers.',
   ];
 
@@ -275,6 +280,31 @@ function closeSession(conversationId: string): void {
   }
 }
 
+function dispatchOrQueueAgentUpdate(session: ActiveLiveVoiceSession, text: string): void {
+  if (!text.trim() || session.closed || !session.upstreamReady) return;
+  if (session.upstreamResponseInProgress) {
+    session.pendingAgentUpdates.push(text);
+    return;
+  }
+  session.upstreamResponseInProgress = true;
+  sendUpstreamEvent(session, {
+    type: 'conversation.item.create',
+    item: {
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text }],
+    },
+  });
+  sendUpstreamEvent(session, { type: 'response.create' });
+}
+
+function flushNextQueuedAgentUpdate(session: ActiveLiveVoiceSession): void {
+  if (session.closed || !session.upstreamReady || session.upstreamResponseInProgress) return;
+  const next = session.pendingAgentUpdates.shift();
+  if (!next) return;
+  dispatchOrQueueAgentUpdate(session, next);
+}
+
 /**
  * Notify an active Live Voice session about background agent progress or permission prompts
  * occurring on the same conversation.
@@ -289,20 +319,10 @@ export function notifyLiveVoiceBroadcast(conversationId: string, msg: WsServerMe
       if (!session.announcedPermissionIds.has(p.requestId)) {
         session.announcedPermissionIds.add(p.requestId);
         const title = p.toolCall.title || p.toolCall.name || 'Tool action';
-        sendUpstreamEvent(session, {
-          type: 'conversation.item.create',
-          item: {
-            type: 'message',
-            role: 'user',
-            content: [
-              {
-                type: 'input_text',
-                text: `[Permission required] "${session.modelDisplayName}" needs approval to run: "${title}" (requestId: "${p.requestId}"). Ask the user out loud whether to allow or deny, then call resolve_permission.`,
-              },
-            ],
-          },
-        });
-        sendUpstreamEvent(session, { type: 'response.create' });
+        dispatchOrQueueAgentUpdate(
+          session,
+          `[Permission required] "${session.modelDisplayName}" needs approval to run: "${title}" (requestId: "${p.requestId}"). Ask the user out loud whether to allow or deny, then call resolve_permission.`
+        );
       }
     } else {
       session.pendingPermissions.delete(p.requestId);
@@ -326,18 +346,35 @@ export function notifyLiveVoiceBroadcast(conversationId: string, msg: WsServerMe
     return;
   }
 
-  if (msg.type === 'turn_complete' && session.hasDelegationInFlight) {
+  if (msg.type === 'turn_complete') {
+    const isNonLiveAssistantTurn = Boolean(msg.messageId && !msg.messageId.startsWith('msg_lv_'));
+    if (!session.hasDelegationInFlight && (!isNonLiveAssistantTurn || msg.stopReason === 'cancelled')) {
+      return;
+    }
+
+    // If a steered prompt cancelled an earlier turn and the coordinator still has the next turn running,
+    // wait for that steered turn's turn_complete instead of clearing delegation early.
+    if (
+      session.hasDelegationInFlight &&
+      msg.stopReason === 'cancelled' &&
+      session.deps.isRunning?.(conversationId)
+    ) {
+      return;
+    }
+
     session.hasDelegationInFlight = false;
     sendClientEvent(session.clientWs, { type: 'agent_status', status: 'idle' });
 
     let summaryText = '';
     if (msg.error) {
       summaryText = `The task hit an error: ${msg.error}`;
+    } else if (msg.stopReason === 'cancelled') {
+      summaryText = 'The task was cancelled.';
     } else if (msg.messageId) {
       const msgs = listUserMessages(conversationId, session.userId);
       const target = msgs.find((m) => m.id === msg.messageId);
       if (target) {
-        const clean = sanitizeSpeechText(target.content).slice(0, 1200);
+        const clean = extractSpeakableMessageText(target).slice(0, 1400);
         const toolCount = target.toolCalls?.length ?? 0;
         summaryText =
           clean ||
@@ -347,21 +384,24 @@ export function notifyLiveVoiceBroadcast(conversationId: string, msg: WsServerMe
       }
     }
 
+    const activeForwards = listUserPortForwards(session.userId, conversationId).filter(
+      (f) => f.status === 'active'
+    );
+    if (activeForwards.length > 0) {
+      const baseUrl = resolvePublicBaseUrl(conversationId);
+      const links = activeForwards
+        .map((f) => `${f.label}: ${baseUrl}${f.publicAccess ? `/p/${f.id}/` : `/p/${f.id}/?token=${f.shareToken}`}`)
+        .join(', ');
+      summaryText = summaryText
+        ? `${summaryText}\nActive exposed websites: ${links}`
+        : `Active exposed websites: ${links}`;
+    }
+
     if (summaryText) {
-      sendUpstreamEvent(session, {
-        type: 'conversation.item.create',
-        item: {
-          type: 'message',
-          role: 'user',
-          content: [
-            {
-              type: 'input_text',
-              text: `[Agent update from ${session.modelDisplayName}]: ${summaryText}\nSummarize this concisely by voice for the user.`,
-            },
-          ],
-        },
-      });
-      sendUpstreamEvent(session, { type: 'response.create' });
+      dispatchOrQueueAgentUpdate(
+        session,
+        `[Agent update from ${session.modelDisplayName}]: ${summaryText}\nSummarize this concisely by voice for the user.`
+      );
     }
   }
 }
@@ -559,6 +599,8 @@ export async function handleLiveVoiceWs(
     clientWs,
     upstreamWs: null,
     upstreamReady: false,
+    upstreamResponseInProgress: false,
+    pendingAgentUpdates: [],
     closed: false,
     hasDelegationInFlight: false,
     pendingPermissions: new Map(),
@@ -701,8 +743,14 @@ export async function handleLiveVoiceWs(
           },
           {
             type: 'function',
+            name: 'get_agent_status',
+            description: `Check whether the chat's underlying model (${modelEntry.displayName}) is still running a task, or retrieve its latest completed response and any exposed website URLs.`,
+            parameters: { type: 'object', properties: {} },
+          },
+          {
+            type: 'function',
             name: 'stop_agent_task',
-            description: 'Cancel the currently running background agent task if the user asks to stop it.',
+            description: 'ONLY call this if the user explicitly asks to cancel or stop the currently running background agent task.',
             parameters: { type: 'object', properties: {} },
           },
           {
@@ -750,6 +798,7 @@ export async function handleLiveVoiceWs(
 
     if (type === 'response.created') {
       const resp = msg.response as { id?: unknown } | undefined;
+      session.upstreamResponseInProgress = true;
       session.currentResponseId = typeof resp?.id === 'string' ? resp.id : '';
       session.currentAssistantItemId = '';
       session.assistantTranscriptBuf = '';
@@ -840,6 +889,7 @@ export async function handleLiveVoiceWs(
 
     if (type === 'response.done') {
       session.assistantAudioActive = false;
+      session.upstreamResponseInProgress = false;
       const resp = msg.response as { id?: unknown; output?: Array<Record<string, unknown>> } | undefined;
       const audioItem = Array.isArray(resp?.output)
         ? resp.output.find((o) => o.type === 'message')
@@ -854,6 +904,7 @@ export async function handleLiveVoiceWs(
       session.currentResponseId = '';
       session.currentAssistantItemId = '';
       sendClientEvent(clientWs, { type: 'response_done' });
+      flushNextQueuedAgentUpdate(session);
       return;
     }
 
@@ -913,6 +964,33 @@ export async function handleLiveVoiceWs(
             };
           }
         }
+      } else if (fnName === 'get_agent_status') {
+        const running = session.deps.isRunning?.(conv.id) ?? session.hasDelegationInFlight;
+        const msgs = listUserMessages(conv.id, user.id);
+        const latestAssistant = [...msgs]
+          .reverse()
+          .find((m) => m.role === 'assistant' && !m.id.startsWith('msg_lv_'));
+        const activeForwards = listUserPortForwards(user.id, conv.id)
+          .filter((f) => f.status === 'active')
+          .map((f) => ({
+            label: f.label,
+            port: f.containerPort,
+            url: `${resolvePublicBaseUrl(conv.id)}${f.publicAccess ? `/p/${f.id}/` : `/p/${f.id}/?token=${f.shareToken}`}`,
+          }));
+        const summary = latestAssistant
+          ? extractSpeakableMessageText(latestAssistant).slice(0, 1200) ||
+            (latestAssistant.error ? `Error: ${latestAssistant.error}` : '')
+          : '';
+        toolOutput = {
+          ok: true,
+          running,
+          status: running ? 'running' : latestAssistant?.isStreaming ? 'streaming' : 'completed',
+          stopReason: latestAssistant?.stopReason ?? null,
+          error: latestAssistant?.error ?? null,
+          toolCallCount: latestAssistant?.toolCalls?.length ?? 0,
+          summary,
+          exposedWebsites: activeForwards,
+        };
       } else if (fnName === 'stop_agent_task') {
         await deps.stopPrompt(conv.id);
         session.hasDelegationInFlight = false;
@@ -960,11 +1038,13 @@ export async function handleLiveVoiceWs(
     }
 
     if (type === 'error') {
+      session.upstreamResponseInProgress = false;
       const errObj = msg.error as { message?: string } | undefined;
       sendClientEvent(clientWs, {
         type: 'error',
         error: errObj?.message || 'Realtime provider error',
       });
+      flushNextQueuedAgentUpdate(session);
     }
   });
 

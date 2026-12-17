@@ -4397,8 +4397,14 @@ test('port forwarding HTTP proxy streams POST JSON bodies intact when mounted be
     title: 'Proxy test',
   });
 
-  // Upstream target server echoing POST JSON body
+  // Upstream target server echoing POST JSON body and serving chunked GET responses
   const upstream = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/chunked') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', Connection: 'keep-alive' });
+      res.write('chunk-one-');
+      res.end('chunk-two');
+      return;
+    }
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
@@ -4440,6 +4446,16 @@ test('port forwarding HTTP proxy streams POST JSON bodies intact when mounted be
     assert.equal(data.method, 'POST');
     assert.equal(data.path, '/api/echo');
     assert.deepEqual(data.body, { hello: 'world', n: 42 });
+
+    // Base /p/:id without trailing slash redirects cleanly to /p/:id/
+    const redir = await fetch(`http://127.0.0.1:${proxyPort}/p/${pf.id}`, { redirect: 'manual' });
+    assert.equal(redir.status, 302);
+    assert.equal(redir.headers.get('location'), `/p/${pf.id}/`);
+
+    // Chunked upstream response streams intact without double-chunking errors
+    const chunkedRes = await fetch(`http://127.0.0.1:${proxyPort}/p/${pf.id}/chunked`);
+    assert.equal(chunkedRes.status, 200);
+    assert.equal(await chunkedRes.text(), 'chunk-one-chunk-two');
   } finally {
     await new Promise((r) => proxyServer.close(r));
     await new Promise((r) => upstream.close(r));
@@ -4547,6 +4563,13 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
           delta: ' wszystko i sprawdzę testy.',
         }));
         ws.send(JSON.stringify({ type: 'response.done', response: { id: 'resp_2' } }));
+        // Query get_agent_status while running
+        ws.send(JSON.stringify({
+          type: 'response.function_call_arguments.done',
+          call_id: 'call_status_1',
+          name: 'get_agent_status',
+          arguments: '{}',
+        }));
       } else if (ev.type === 'conversation.item.create' && ev.item?.type === 'function_call_output') {
         receivedFunctionOutputs.push(ev.item);
       } else if (
@@ -4586,6 +4609,7 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
         },
         stopPrompt: async () => true,
         resolvePermission: () => {},
+        isRunning: () => true,
       }
     );
   });
@@ -4654,6 +4678,20 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
       assert.ok(clientEvents.some((e) => e.type === 'ready' && e.cameraAllowed === true && e.permissionPolicy === 'auto-all'));
       assert.ok(clientEvents.some((e) => e.type === 'audio' && typeof e.data === 'string'));
       assert.ok(receivedFunctionOutputs.some((f) => f.call_id === 'call_del_1'));
+      const statusOut = receivedFunctionOutputs.find((f) => f.call_id === 'call_status_1');
+      assert.ok(statusOut);
+      assert.equal(JSON.parse(statusOut.output).running, true);
+
+      // Simulate steered earlier turn cancellation while coordinator still has task running:
+      // must NOT drop delegation or send premature [Agent update]
+      notifyLiveVoiceBroadcast(conv.id, {
+        type: 'turn_complete',
+        conversationId: conv.id,
+        messageId: 'msg-steered-old',
+        stopReason: 'cancelled',
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(agentUpdateForwarded, false);
 
       // Send a camera frame from client and verify upstream input_image forwarding
       clientWs.send(
