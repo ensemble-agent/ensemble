@@ -66,6 +66,8 @@ interface MessageItemProps {
   onRegenerate?: () => void;
   onEditUserMessage?: (newText: string) => void;
   onResolvePermission?: (requestId: string, optionId?: string, cancelled?: boolean) => void;
+  /** Animate the message in. False for history loaded on conversation open. */
+  animateIn?: boolean;
 }
 
 function ArtifactCard({
@@ -877,6 +879,7 @@ export function MessageItem({
   onRegenerate,
   onEditUserMessage,
   onResolvePermission,
+  animateIn = true,
 }: MessageItemProps) {
   const [copied, setCopied] = useState(false);
   const [traceOpen, setTraceOpen] = useState(false);
@@ -901,7 +904,7 @@ export function MessageItem({
   if (message.role === 'user') {
     return (
       <motion.div
-        initial={{ opacity: 0, y: 8 }}
+        initial={animateIn ? { opacity: 0, y: 8 } : false}
         animate={{ opacity: 1, y: 0 }}
         transition={{ type: 'spring', stiffness: 420, damping: 36 }}
         className="group flex justify-end"
@@ -1115,7 +1118,7 @@ export function MessageItem({
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 10 }}
+      initial={animateIn ? { opacity: 0, y: 10 } : false}
       animate={{ opacity: 1, y: 0 }}
       transition={{ type: 'spring', stiffness: 400, damping: 36 }}
       className="group flex flex-col gap-2 sm:flex-row sm:items-start sm:gap-4"

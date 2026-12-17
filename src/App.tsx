@@ -428,6 +428,14 @@ export function App() {
   const messagesScrollRef = useRef<HTMLDivElement>(null);
   const shouldAutoScrollRef = useRef<boolean>(true);
   const scrollEndRef = useRef<HTMLDivElement>(null);
+  const scrollStateRef = useRef<{
+    conversationId: string | null;
+    count: number;
+    lastId: string | null;
+  }>({ conversationId: null, count: 0, lastId: null });
+  const smoothScrollUntilRef = useRef<number>(0);
+  // Messages loaded from history on conversation open render without an enter animation.
+  const historicalMessageIdsRef = useRef<Set<string>>(new Set());
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   activeIdRef.current = activeId;
@@ -702,6 +710,7 @@ export function App() {
         }
       }
       if (openSeqRef.current !== seq) return;
+      for (const m of detail.messages) historicalMessageIdsRef.current.add(m.id);
       setMessages((prev) => mergeMessagesWithLive(prev, detail.messages, convId));
       setArtifacts(detail.artifacts ?? []);
       syncForwardsWithNotification(detail.forwards, false);
@@ -796,6 +805,7 @@ export function App() {
       try {
         const detail = await fetchConversationDetail(convId);
         if (activeIdRef.current !== convId) return;
+        for (const m of detail.messages) historicalMessageIdsRef.current.add(m.id);
         setMessages((prev) => mergeMessagesWithLive(prev, detail.messages, convId));
         setArtifacts(detail.artifacts ?? []);
         syncForwardsWithNotification(detail.forwards, false);
@@ -1242,6 +1252,7 @@ export function App() {
     shouldAutoScrollRef.current = true;
     setShowScrollToBottom(false);
     if (smooth) {
+      smoothScrollUntilRef.current = performance.now() + 700;
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     } else {
       el.scrollTop = el.scrollHeight;
@@ -1253,24 +1264,42 @@ export function App() {
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom <= 80;
-    shouldAutoScrollRef.current = nearBottom;
-    setShowScrollToBottom(!nearBottom && el.scrollHeight > el.clientHeight + 120);
+    // While our own smooth follow-scroll is catching up with new content, a
+    // transient far-from-bottom measurement must not un-pin the view.
+    const smoothInFlight = performance.now() < smoothScrollUntilRef.current;
+    if (nearBottom) {
+      shouldAutoScrollRef.current = true;
+    } else if (!smoothInFlight || !shouldAutoScrollRef.current) {
+      shouldAutoScrollRef.current = false;
+    }
+    setShowScrollToBottom(!nearBottom && !smoothInFlight && el.scrollHeight > el.clientHeight + 120);
   }, []);
 
   const lastMessage = messages[messages.length - 1];
-  useEffect(() => {
-    if (!shouldAutoScrollRef.current) return;
+  // Before paint: a conversation switch (or its first message load) jumps straight to
+  // the bottom so the first painted frame of long history is the bottom, never the top.
+  // Same-conversation updates follow the bottom smoothly only while the user is pinned.
+  useLayoutEffect(() => {
     const el = messagesScrollRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [
-    activeId,
-    messages.length,
-    lastMessage?.content,
-    lastMessage?.thought,
-    lastMessage?.toolCalls?.length,
-    lastMessage?.permissions?.length,
-  ]);
+    const prev = scrollStateRef.current;
+    const lastId = lastMessage?.id ?? null;
+    const conversationSwitched = prev.conversationId !== activeId;
+    const firstLoad = !conversationSwitched && prev.count === 0 && messages.length > 0;
+    scrollStateRef.current = { conversationId: activeId, count: messages.length, lastId };
+
+    if (conversationSwitched || firstLoad) {
+      shouldAutoScrollRef.current = true;
+      setShowScrollToBottom(false);
+      smoothScrollUntilRef.current = 0;
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    if (messages.length === 0 || !shouldAutoScrollRef.current) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight <= 1) return;
+    smoothScrollUntilRef.current = performance.now() + 700;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }, [activeId, messages, lastMessage]);
 
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeId) ?? null,
@@ -2184,6 +2213,9 @@ export function App() {
     messages.length === 0 &&
     loadingConvId !== activeId &&
     !(activeConversation && (activeConversation.messageCount ?? 0) > 0);
+  // Hold the messages list's enter animation until the switched-to conversation's
+  // detail has arrived, so the fade-in always runs with content already in place.
+  const messagesReady = loadingConvId !== activeId;
   const containerIsActive =
     activeConversation?.containerStatus === 'ready' ||
     runtimeState?.containerStatus === 'ready';
@@ -3664,6 +3696,7 @@ export function App() {
               onWheel={(e) => {
                 if (e.deltaY < 0) {
                   shouldAutoScrollRef.current = false;
+                  smoothScrollUntilRef.current = 0;
                 }
               }}
               onTouchMove={() => {
@@ -3672,13 +3705,14 @@ export function App() {
                 const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
                 if (distanceFromBottom > 80) {
                   shouldAutoScrollRef.current = false;
+                  smoothScrollUntilRef.current = 0;
                 }
               }}
               className={`relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 sm:px-4 ${
                 isEmpty ? 'flex flex-col justify-end pb-5 sm:pb-7' : 'pb-4 pt-3 sm:pb-6 sm:pt-4'
               }`}
             >
-              <AnimatePresence initial={false}>
+              <AnimatePresence initial={false} mode="popLayout">
                 {isEmpty ? (
                   <motion.h1
                     key="empty-heading"
@@ -3690,11 +3724,12 @@ export function App() {
                   >
                     What can I help with?
                   </motion.h1>
-                ) : (
+                ) : !messagesReady ? null : (
                   <motion.div
                     key="messages-list"
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
                     transition={{ duration: 0.16 }}
                     className="mx-auto max-w-[48rem] space-y-5 pb-2 sm:space-y-6 sm:pb-4"
                   >
@@ -3702,6 +3737,7 @@ export function App() {
                       <MessageItem
                         key={msg.id}
                         message={msg}
+                        animateIn={!historicalMessageIdsRef.current.has(msg.id)}
                         modelIcon={modelMap.get(msg.modelEntryId ?? selectedModelId)?.iconKey}
                         artifacts={artifacts}
                         activeArtifactId={activeArtifactId}
