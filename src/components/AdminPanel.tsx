@@ -91,7 +91,7 @@ import {
 import { encodeWavPcm16 } from '../lib/audio';
 import { copyToClipboard } from '../lib/clipboard';
 import { notifySaved } from '../lib/toast';
-import { speakTextWithMode, unlockSpeechAudio } from '../lib/tts';
+import { speakTextWithMode, clearSpeechAudioCache, unlockSpeechAudio } from '../lib/tts';
 import { AuthShellTerminal } from './AuthShellTerminal';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ModelIcon } from './ModelIcon';
@@ -596,6 +596,7 @@ export function AdminPanel({
     const updated = await adminUpdateSettings(patch);
     setSettings(updated);
     setSavedSettingsSnapshot(updated);
+    clearSpeechAudioCache();
     await onSettingsUpdated();
     notifySaved('Settings saved');
   };
@@ -3053,6 +3054,7 @@ export function AdminPanel({
                                     'Ensemble text to speech is working.',
                                     settings.ttsMode,
                                     {
+                                      bypassCache: true,
                                       onError: (msg) => notifySaved(msg, 'info'),
                                     }
                                   );

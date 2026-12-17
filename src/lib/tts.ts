@@ -14,11 +14,56 @@ export function isSpeechSynthesisSupported(): boolean {
 
 const SILENT_WAV_DATA_URI =
   'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+const TTS_CACHE_LIMIT = 24;
 
 let sharedAudioEl: HTMLAudioElement | null = null;
 let activeAudio: HTMLAudioElement | null = null;
 let activeAudioUrl: string | null = null;
 let playbackToken = 0;
+
+const ttsBlobCache = new Map<string, Blob>();
+const ttsInFlight = new Map<string, Promise<Blob>>();
+
+/** Clear cached synthesized TTS audio (e.g., when admin updates TTS settings). */
+export function clearSpeechAudioCache(): void {
+  ttsBlobCache.clear();
+  ttsInFlight.clear();
+}
+
+function getOrSynthesizeSpeechBlob(cleanText: string, bypassCache = false): Promise<Blob> {
+  if (!bypassCache) {
+    const cached = ttsBlobCache.get(cleanText);
+    if (cached) {
+      ttsBlobCache.delete(cleanText);
+      ttsBlobCache.set(cleanText, cached);
+      return Promise.resolve(cached);
+    }
+    const existing = ttsInFlight.get(cleanText);
+    if (existing) {
+      return existing;
+    }
+  }
+
+  const req = synthesizeSpeechAudio(cleanText)
+    .then((blob) => {
+      if (ttsBlobCache.size >= TTS_CACHE_LIMIT) {
+        const oldestKey = ttsBlobCache.keys().next().value;
+        if (oldestKey !== undefined) ttsBlobCache.delete(oldestKey);
+      }
+      ttsBlobCache.set(cleanText, blob);
+      return blob;
+    })
+    .finally(() => {
+      if (ttsInFlight.get(cleanText) === req) {
+        ttsInFlight.delete(cleanText);
+      }
+    });
+
+  if (!bypassCache) {
+    ttsInFlight.set(cleanText, req);
+  }
+  return req;
+}
 
 /**
  * Call synchronously inside a click/tap handler before async TTS synthesis so mobile
@@ -74,6 +119,7 @@ export async function speakTextWithMode(
   text: string,
   mode: SpeechEngineMode,
   callbacks: {
+    bypassCache?: boolean;
     onLoading?: () => void;
     onStart?: () => void;
     onEnd?: () => void;
@@ -91,9 +137,12 @@ export async function speakTextWithMode(
 
   if (mode === 'openai') {
     const unlockedAudio = unlockSpeechAudio();
-    callbacks.onLoading?.();
+    const hasCached = !callbacks.bypassCache && ttsBlobCache.has(clean);
+    if (!hasCached) {
+      callbacks.onLoading?.();
+    }
     try {
-      const blob = await synthesizeSpeechAudio(clean);
+      const blob = await getOrSynthesizeSpeechBlob(clean, Boolean(callbacks.bypassCache));
       if (myToken !== playbackToken) return false;
       const url = URL.createObjectURL(blob);
       const audio = unlockedAudio ?? new Audio();
