@@ -2405,6 +2405,23 @@ export function AdminPanel({
                               label="Save Unsent Prompt Drafts"
                               description="Persist half-written prompts across refreshes and highlight drafts in sidebar"
                             />
+                            <AdminSwitch
+                              checked={settings.chatSharingEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ chatSharingEnabled: checked })
+                              }
+                              label="Enable Chat Sharing"
+                              description="Let signed-in users create read-only share links for their conversations"
+                            />
+                            <AdminSwitch
+                              checked={settings.allowPublicChatSharing}
+                              disabled={!settings.chatSharingEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ allowPublicChatSharing: checked })
+                              }
+                              label="Allow Public (No-Account) Share Links"
+                              description="When off, shared chats can only be opened by registered users who sign in to this site"
+                            />
                           </div>
                           <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-3">
                             <label className="text-[11px] text-[var(--cgpt-text-secondary)]">

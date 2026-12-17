@@ -17,6 +17,7 @@ import type {
   ArtifactType,
   ChatAttachment,
   ChatMessage,
+  ChatShareMode,
   Conversation,
   ConversationContextUsage,
   CustomPrompt,
@@ -36,6 +37,7 @@ import type {
   ProviderAccount,
   ProviderConfig,
   SessionRuntimeState,
+  SharedChatPayload,
   SiteSettings,
   SpeechEngineMode,
   ThinkingLevel,
@@ -91,6 +93,8 @@ export function fetchAuthStatus(): Promise<{
   ttsMode?: SpeechEngineMode;
   draftsEnabled?: boolean;
   fileUploadsEnabled?: boolean;
+  chatSharingEnabled?: boolean;
+  allowPublicChatSharing?: boolean;
 }> {
   return apiFetch('/api/auth/status');
 }
@@ -457,6 +461,49 @@ export async function endChatSession(id: string): Promise<Conversation> {
 
 export function removeConversation(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/conversations/${id}`, { method: 'DELETE' });
+}
+
+export async function updateConversationShare(
+  id: string,
+  mode: ChatShareMode | 'off'
+): Promise<Conversation> {
+  const data = await apiFetch<{ conversation: Conversation }>(
+    `/api/conversations/${encodeURIComponent(id)}/share`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ mode }),
+    }
+  );
+  return data.conversation;
+}
+
+export class SharedChatError extends Error {
+  status: number;
+  requiresAuth: boolean;
+  constructor(message: string, status: number, requiresAuth = false) {
+    super(message);
+    this.name = 'SharedChatError';
+    this.status = status;
+    this.requiresAuth = requiresAuth;
+  }
+}
+
+export async function fetchSharedChat(token: string): Promise<SharedChatPayload> {
+  const res = await fetch(`/api/shared/${encodeURIComponent(token)}`, {
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      requiresAuth?: boolean;
+    };
+    throw new SharedChatError(
+      err.error || `Request failed (${res.status})`,
+      res.status,
+      Boolean(err.requiresAuth)
+    );
+  }
+  return res.json() as Promise<SharedChatPayload>;
 }
 
 export async function truncateConversationMessages(

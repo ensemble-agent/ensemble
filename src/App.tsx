@@ -24,6 +24,7 @@ import {
   Paperclip,
   Plug,
   Power,
+  Share2,
   Shield,
   ShieldCheck,
   SlidersHorizontal,
@@ -86,6 +87,7 @@ import { ModelPicker } from './components/ModelPicker';
 import { MessageItem } from './components/MessageItem';
 import { ThemedSelect } from './components/ThemedSelect';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { ShareDialog } from './components/ShareDialog';
 import { AuthView } from './components/AuthView';
 import { ContainerProgress } from './components/ContainerProgress';
 import { PortForwardPopover } from './components/PortForwardPopover';
@@ -266,6 +268,8 @@ export function App() {
   const [ttsMode, setTtsMode] = useState<SpeechEngineMode>('web');
   const [draftsEnabled, setDraftsEnabled] = useState(true);
   const [fileUploadsEnabled, setFileUploadsEnabled] = useState(true);
+  const [chatSharingEnabled, setChatSharingEnabled] = useState(true);
+  const [allowPublicChatSharing, setAllowPublicChatSharing] = useState(true);
   const [pendingAttachments, setPendingAttachments] = useState<PendingComposerAttachment[]>([]);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -325,6 +329,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<UserSettingsTab>('general');
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
+  const [shareConvId, setShareConvId] = useState<string | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
   const [portNotification, setPortNotification] = useState<PortForward | null>(null);
   const [copiedToastId, setCopiedToastId] = useState<string | null>(null);
@@ -442,6 +447,8 @@ export function App() {
     setTtsMode(st.ttsMode ?? 'web');
     setDraftsEnabled(st.draftsEnabled ?? true);
     setFileUploadsEnabled(st.fileUploadsEnabled ?? true);
+    setChatSharingEnabled(st.chatSharingEnabled ?? true);
+    setAllowPublicChatSharing(st.allowPublicChatSharing ?? true);
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
     setAuthChecked(true);
@@ -1009,6 +1016,10 @@ export function App() {
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeId) ?? null,
     [conversations, activeId]
+  );
+  const shareConversation = useMemo(
+    () => (shareConvId ? conversations.find((c) => c.id === shareConvId) ?? null : null),
+    [conversations, shareConvId]
   );
 
   useEffect(() => {
@@ -1793,6 +1804,14 @@ export function App() {
         onAuthenticated={(authedUser) => {
           setUser(authedUser);
           setHasUsers(true);
+          try {
+            const next = new URLSearchParams(window.location.search).get('next');
+            if (next && next.startsWith('/') && !next.startsWith('//')) {
+              window.location.assign(next);
+            }
+          } catch {
+            // ignore invalid redirect targets
+          }
         }}
       />
     );
@@ -2601,6 +2620,8 @@ export function App() {
           setPendingDeleteConv(target);
         }}
         onTogglePin={handleTogglePin}
+        sharingEnabled={chatSharingEnabled}
+        onShareConversation={(conv) => setShareConvId(conv.id)}
         onOpenAdmin={() => setAdminOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onLogout={async () => {
@@ -2779,6 +2800,31 @@ export function App() {
                 </motion.div>
               )}
             </AnimatePresence>
+
+            {activeId && chatSharingEnabled && (
+              <motion.button
+                type="button"
+                initial={{ opacity: 0, scale: 0.94 }}
+                animate={{ opacity: 1, scale: 1 }}
+                transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                onClick={() => setShareConvId(activeId)}
+                title={
+                  activeConversation?.shareMode === 'public'
+                    ? 'Shared with anyone with link'
+                    : activeConversation?.shareMode === 'registered'
+                      ? 'Shared with registered users only'
+                      : 'Share chat'
+                }
+                className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                  activeConversation?.shareMode
+                    ? 'bg-sky-500/10 text-sky-500 hover:bg-sky-500/15 dark:text-sky-400'
+                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                }`}
+              >
+                <Share2 className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">Share</span>
+              </motion.button>
+            )}
 
             {activeId && (
               <PortForwardPopover
@@ -3119,6 +3165,18 @@ export function App() {
           const target = pendingDeleteConv;
           setPendingDeleteConv(null);
           if (target) await handleDeleteConversation(target.id);
+        }}
+      />
+
+      <ShareDialog
+        open={Boolean(shareConversation)}
+        conversation={shareConversation}
+        allowPublicSharing={allowPublicChatSharing}
+        onClose={() => setShareConvId(null)}
+        onUpdated={(updated) => {
+          setConversations((prev) =>
+            prev.map((c) => (c.id === updated.id ? updated : c))
+          );
         }}
       />
 

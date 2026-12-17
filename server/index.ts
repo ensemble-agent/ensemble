@@ -43,6 +43,7 @@ import {
   getAgentById,
   getConversationArtifact,
   getConversationByContainerName,
+  getConversationByShareToken,
   getConversationInternal,
   getCustomPromptById,
   getMcpServer,
@@ -83,6 +84,7 @@ import {
   resolveModelOrAgentForUser,
   saveAgentFile,
   saveMessage,
+  setConversationShare,
   setUserHiddenModelIds,
   setUserModelHidden,
   setUserSkillEnabled,
@@ -368,6 +370,8 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     ttsMode: settings.ttsMode,
     draftsEnabled: settings.draftsEnabled,
     fileUploadsEnabled: settings.fileUploadsEnabled,
+    chatSharingEnabled: settings.chatSharingEnabled,
+    allowPublicChatSharing: settings.allowPublicChatSharing,
   });
 });
 
@@ -797,6 +801,106 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
     broadcast(updated.id, { type: 'context_usage', conversationId: updated.id, usage });
   }
   res.json({ conversation: updated });
+});
+
+app.put('/api/conversations/:id/share', requireAuth, (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const rawMode = req.body?.mode;
+  if (rawMode !== 'public' && rawMode !== 'registered' && rawMode !== 'off') {
+    res.status(400).json({ error: 'mode must be "public", "registered", or "off"' });
+    return;
+  }
+  const mode = rawMode as 'public' | 'registered' | 'off';
+  const settings = getSiteSettings();
+  if (mode !== 'off') {
+    if (!settings.chatSharingEnabled) {
+      res.status(403).json({ error: 'Chat sharing is disabled by the administrator.' });
+      return;
+    }
+    if (mode === 'public' && !settings.allowPublicChatSharing) {
+      res
+        .status(403)
+        .json({ error: 'Public share links are disabled. Only registered users can be given access.' });
+      return;
+    }
+  }
+  const existing = getUserConversation(convId, req.user!.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const updated = setConversationShare(convId, req.user!.id, mode);
+  if (!updated) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  broadcast(updated.id, { type: 'conversation_updated', conversation: updated });
+  res.json({ conversation: updated });
+});
+
+function sanitizeSharedMessage(message: ChatMessage): ChatMessage {
+  return {
+    id: message.id,
+    conversationId: '',
+    userId: '',
+    role: message.role,
+    content: message.content,
+    thought: message.thought,
+    blocks: message.blocks,
+    toolCalls: message.toolCalls,
+    plan: message.plan,
+    modelEntryId: message.modelEntryId,
+    modelDisplayName: message.modelDisplayName,
+    createdAt: message.createdAt,
+  };
+}
+
+app.get('/api/shared/:token', (req: AuthedRequest, res) => {
+  const token = String(req.params.token || '').trim();
+  res.setHeader('Cache-Control', 'no-store');
+  if (!token || token.length > 128) {
+    res.status(404).json({ error: 'Shared chat not found' });
+    return;
+  }
+  const settings = getSiteSettings();
+  if (!settings.chatSharingEnabled) {
+    res.status(404).json({ error: 'Shared chat not found' });
+    return;
+  }
+  const conv = getConversationByShareToken(token);
+  if (!conv || !conv.shareMode) {
+    res.status(404).json({ error: 'Shared chat not found' });
+    return;
+  }
+  if (conv.shareMode === 'public' && !settings.allowPublicChatSharing) {
+    res.status(404).json({ error: 'Shared chat not found' });
+    return;
+  }
+  if (conv.shareMode === 'registered') {
+    const viewer = authenticateCookieHeader(req.headers.cookie);
+    if (!viewer) {
+      res.status(401).json({
+        error: 'Sign in to view this shared chat.',
+        requiresAuth: true,
+      });
+      return;
+    }
+  }
+  const owner = getUserById(conv.userId);
+  if (!owner) {
+    res.status(404).json({ error: 'Shared chat not found' });
+    return;
+  }
+  const messages = listUserMessages(conv.id, conv.userId).map(sanitizeSharedMessage);
+  res.json({
+    token,
+    mode: conv.shareMode,
+    title: conv.title,
+    owner: { username: owner.username },
+    createdAt: conv.createdAt,
+    updatedAt: conv.updatedAt,
+    messages,
+  });
 });
 
 app.post('/api/conversations/:id/end', requireAuth, async (req: AuthedRequest, res) => {
@@ -1714,6 +1818,8 @@ app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
     ttsMode: settings.ttsMode,
     draftsEnabled: settings.draftsEnabled,
     fileUploadsEnabled: settings.fileUploadsEnabled,
+    chatSharingEnabled: settings.chatSharingEnabled,
+    allowPublicChatSharing: settings.allowPublicChatSharing,
   });
 });
 
@@ -3176,8 +3282,11 @@ if (process.env.NODE_ENV === 'production') {
   const staticRoot = candidates.find((dir) => existsSync(resolve(dir, 'index.html')));
   if (staticRoot) {
     app.use(express.static(staticRoot));
+    app.get('/share/:token', (_req, res) => {
+      res.sendFile('index.html', { root: staticRoot });
+    });
     app.get(/^(?!\/api|\/ws|\/p\/).*/, (_req, res) => {
-      res.sendFile(resolve(staticRoot, 'index.html'));
+      res.sendFile('index.html', { root: staticRoot });
     });
   }
 }

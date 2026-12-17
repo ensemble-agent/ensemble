@@ -17,6 +17,7 @@ const {
   deleteProviderAccount,
   deleteUserConversation,
   deleteUserMessagesFrom,
+  getConversationByShareToken,
   getModelEntry,
   getProviderAccount,
   getSiteSettings,
@@ -25,6 +26,7 @@ const {
   listUserMessages,
   listUserModels,
   saveMessage,
+  setConversationShare,
   updateConversation,
   updateSiteSettings,
   upsertModelEntry,
@@ -268,4 +270,65 @@ test('Encrypted credentials and model specs persist safely in SQLite', () => {
 
   deleteProviderAccount(acc.id);
   deleteProvider(pid);
+});
+
+test('Chat sharing generates opaque tokens, switches modes, and revokes cleanly', () => {
+  const pwHash = hashPassword('sharepass');
+  const owner = createUser({
+    username: `share_owner_${Date.now()}`,
+    email: `share_owner_${Date.now()}@example.com`,
+    passwordHash: pwHash,
+    role: 'user',
+  });
+  const other = createUser({
+    username: `share_other_${Date.now()}`,
+    email: `share_other_${Date.now()}@example.com`,
+    passwordHash: pwHash,
+    role: 'user',
+  });
+  const conv = createConversation({
+    id: `conv_share_${Date.now()}`,
+    userId: owner.id,
+    title: 'Shared chat',
+  });
+
+  assert.equal(conv.shareMode, null);
+  assert.equal(conv.shareToken, null);
+  assert.equal(getConversationByShareToken('nonexistent'), null);
+
+  // Only the owner can configure sharing
+  assert.equal(setConversationShare(conv.id, other.id, 'public'), null);
+  assert.equal(getUserConversation(conv.id, owner.id)?.shareMode ?? null, null);
+
+  const pub = setConversationShare(conv.id, owner.id, 'public');
+  assert.equal(pub?.shareMode, 'public');
+  assert.ok(pub?.shareToken && pub.shareToken.length >= 32);
+  assert.equal(getConversationByShareToken(pub.shareToken)?.id, conv.id);
+
+  // Switching access mode keeps the existing link token
+  const reg = setConversationShare(conv.id, owner.id, 'registered');
+  assert.equal(reg?.shareMode, 'registered');
+  assert.equal(reg?.shareToken, pub.shareToken);
+  assert.equal(getConversationByShareToken(pub.shareToken)?.shareMode, 'registered');
+
+  // Revoking clears the token so old links stop resolving; re-sharing mints a new token
+  const off = setConversationShare(conv.id, owner.id, 'off');
+  assert.equal(off?.shareMode, null);
+  assert.equal(off?.shareToken, null);
+  assert.equal(getConversationByShareToken(pub.shareToken), null);
+
+  const reshared = setConversationShare(conv.id, owner.id, 'public');
+  assert.ok(reshared?.shareToken && reshared.shareToken !== pub.shareToken);
+  assert.equal(getConversationByShareToken(pub.shareToken), null);
+  assert.equal(getConversationByShareToken(reshared.shareToken)?.id, conv.id);
+
+  assert.equal(getSiteSettings().chatSharingEnabled, true);
+  assert.equal(getSiteSettings().allowPublicChatSharing, true);
+  const toggled = updateSiteSettings({
+    chatSharingEnabled: false,
+    allowPublicChatSharing: false,
+  });
+  assert.equal(toggled.chatSharingEnabled, false);
+  assert.equal(toggled.allowPublicChatSharing, false);
+  updateSiteSettings({ chatSharingEnabled: true, allowPublicChatSharing: true });
 });
