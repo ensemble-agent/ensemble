@@ -8,10 +8,12 @@ const tempDataDir = mkdtempSync(join(tmpdir(), 'ensemble-db-test-'));
 process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 
 const {
+  bulkUpdateModels,
   createConversation,
   createPortForward,
   createUser,
   db,
+  deleteAgent,
   deletePortForward,
   deleteProvider,
   deleteProviderAccount,
@@ -25,14 +27,23 @@ const {
   listUserConversations,
   listUserMessages,
   listUserModels,
+  listUserModelsAndAgents,
+  resolveModelOrAgentForUser,
   saveMessage,
   setConversationShare,
+  setUserModelPermission,
   updateConversation,
   updateSiteSettings,
+  upsertAgent,
   upsertModelEntry,
   upsertProvider,
   upsertProviderAccount,
 } = await import('../dist/server/db.js');
+const {
+  clampPermissionPolicy,
+  isPermissionPolicyAllowed,
+  resolveEffectivePermissionSettings,
+} = await import('../dist/shared/permissions.js');
 const { decryptSecret, encryptSecret, hashPassword, verifyPassword } = await import('../dist/server/auth.js');
 const { formatModelDisplayName, inferModelIcon } = await import('../dist/server/model-utils.js');
 const { groupModelsByProvider, resolveModelProviderGroup } = await import('../dist/shared/model-providers.js');
@@ -45,6 +56,8 @@ after(() => {
 
 test('Model formatting and icon inference transform raw IDs cleanly', () => {
   assert.equal(formatModelDisplayName('gemini-4-hydrogen'), 'Gemini 4 Hydrogen');
+  assert.equal(formatModelDisplayName('gemini-2.5-pro'), 'Gemini 2.5 Pro');
+  assert.equal(formatModelDisplayName('GEMINI-2.5-PRO'), 'Gemini 2.5 Pro');
   assert.equal(formatModelDisplayName('claude-sonnet-4-5'), 'Claude Sonnet 4.5');
   assert.equal(formatModelDisplayName('gpt-4o-mini'), 'GPT-4o Mini');
   assert.equal(inferModelIcon('gemini-4-hydrogen'), 'gemini');
@@ -255,11 +268,22 @@ test('Encrypted credentials and model specs persist safely in SQLite', () => {
     providerId: 'opencode-acp',
     enabled: true,
   });
+  assert.equal(ocGoModel.displayName, 'DeepSeek V4 Pro');
   assert.equal(ocGoModel.iconKey, 'deepseek');
-  assert.equal(ocGoModel.providerGroup, 'OpenCode Go');
+  assert.equal(ocGoModel.providerGroup, 'OpenCode');
   const ocGoGroup = resolveModelProviderGroup(ocGoModel);
-  assert.equal(ocGoGroup.label, 'OpenCode Go');
+  assert.equal(ocGoGroup.key, 'opencode');
+  assert.equal(ocGoGroup.label, 'OpenCode');
   assert.equal(ocGoGroup.iconKey, 'opencode');
+
+  const mergedOpenCodeGroups = groupModelsByProvider([
+    ocGoModel,
+    { displayName: 'Big Pickle', iconKey: 'opencode', rawModelId: 'opencode/big-pickle' },
+    { displayName: 'Legacy Go Model', iconKey: 'spark', providerGroup: 'OpenCode Go' },
+  ]);
+  assert.equal(mergedOpenCodeGroups.length, 1);
+  assert.equal(mergedOpenCodeGroups[0].label, 'OpenCode');
+  assert.equal(mergedOpenCodeGroups[0].models.length, 3);
   db.prepare('DELETE FROM models WHERE id = ?').run(ocGoModel.id);
 
   assert.equal(getSiteSettings().ensembleMcpEnabled, true);
@@ -331,4 +355,82 @@ test('Chat sharing generates opaque tokens, switches modes, and revokes cleanly'
   assert.equal(toggled.chatSharingEnabled, false);
   assert.equal(toggled.allowPublicChatSharing, false);
   updateSiteSettings({ chatSharingEnabled: true, allowPublicChatSharing: true });
+});
+
+test('Per-provider, per-model, per-agent, and per-user permission defaults and caps resolve and enforce cleanly', () => {
+  assert.equal(clampPermissionPolicy('auto-all', 'auto-read'), 'auto-read');
+  assert.equal(clampPermissionPolicy('auto-read', 'ask'), 'ask');
+  assert.equal(isPermissionPolicyAllowed('auto-all', 'auto-read'), false);
+  assert.equal(isPermissionPolicyAllowed('auto-read', 'auto-read'), true);
+
+  const combined = resolveEffectivePermissionSettings({
+    providerDefault: 'auto-all',
+    providerMax: 'auto-all',
+    modelDefault: 'auto-all',
+    modelMax: 'auto-read',
+    agentDefault: 'auto-all',
+    userOverride: 'auto-all',
+  });
+  assert.equal(combined.maxPermissionPolicy, 'auto-read');
+  assert.equal(combined.defaultPermissionPolicy, 'auto-read');
+
+  const user = createUser({
+    username: `perm_${Date.now()}`,
+    email: `perm_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const pid = `prov_perm_${Date.now()}`;
+  upsertProvider({
+    id: pid,
+    name: 'Perm Provider',
+    kind: 'acp',
+    defaultPermissionPolicy: 'auto-read',
+    maxPermissionPolicy: 'auto-read',
+    enabled: true,
+  });
+  const m1 = upsertModelEntry({
+    rawModelId: 'perm-model-1',
+    providerId: pid,
+    enabled: true,
+  });
+  const m2 = upsertModelEntry({
+    rawModelId: 'perm-model-2',
+    providerId: pid,
+    enabled: true,
+  });
+
+  // Bulk update model defaults and caps
+  bulkUpdateModels([m1.id, m2.id], {
+    defaultPermissionPolicy: 'ask',
+    maxPermissionPolicy: 'auto-read',
+  });
+  assert.equal(getModelEntry(m1.id)?.defaultPermissionPolicy, 'ask');
+  assert.equal(getModelEntry(m2.id)?.maxPermissionPolicy, 'auto-read');
+
+  // Create global agent inheriting base model cap but setting auto-all default (must clamp to auto-read!)
+  const ag = upsertAgent({
+    ownerUserId: user.id,
+    isGlobal: true,
+    name: 'Perm Agent',
+    baseModelId: m1.id,
+    defaultPermissionPolicy: 'auto-all',
+    enabled: true,
+  });
+
+  const resolvedAg = resolveModelOrAgentForUser(ag.id, user.id, 'user');
+  assert.equal(resolvedAg?.maxPermissionPolicy, 'auto-read');
+  assert.equal(resolvedAg?.defaultPermissionPolicy, 'auto-read');
+
+  // User overrides m2 to auto-read -> reflected in listUserModelsAndAgents
+  setUserModelPermission(user.id, m2.id, 'auto-read');
+  const userEntries = listUserModelsAndAgents(user.id, 'user', true);
+  const entry2 = userEntries.find((e) => e.id === m2.id);
+  assert.equal(entry2?.defaultPermissionPolicy, 'auto-read');
+  assert.equal(entry2?.userPermissionPolicy, 'auto-read');
+  assert.equal(entry2?.maxPermissionPolicy, 'auto-read');
+
+  deleteAgent(ag.id);
+  deleteProvider(pid);
+  db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
 });

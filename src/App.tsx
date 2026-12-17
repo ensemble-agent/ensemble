@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  ArrowDown,
   ArrowUp,
   BookOpen,
   Check,
@@ -19,10 +20,14 @@ import {
   Loader2,
   Mic,
   MicOff,
+  MoreHorizontal,
   Network,
   PanelLeft,
   Paperclip,
+  Phone,
+  PhoneOff,
   Plug,
+  Plus,
   Power,
   Share2,
   Shield,
@@ -34,6 +39,8 @@ import {
   SquareTerminal,
   X,
 } from 'lucide-react';
+import { derivePermissionPolicyForMode, isAgentPermissionModeList } from '../shared/acp-modes';
+import { clampPermissionPolicy, isPermissionPolicyAllowed } from '../shared/permissions';
 import type {
   AcpCommandInfo,
   ArtifactItem,
@@ -100,7 +107,10 @@ import { ModelIcon } from './components/ModelIcon';
 import { TaskProgressCard } from './components/TaskProgressCard';
 import { ContextRingPopover } from './components/ContextRingPopover';
 import { TopToast } from './components/TopToast';
+import { LiveCallBanner } from './components/LiveCallBanner';
 import { copyToClipboard } from './lib/clipboard';
+import { convertAudioBlobToWav } from './lib/audio';
+import { LiveVoiceClient, type LiveVoiceClientState } from './lib/live-voice-client';
 import { notifySaved } from './lib/toast';
 import { speakTextWithMode, stopSpeaking } from './lib/tts';
 
@@ -221,6 +231,65 @@ function mergeMessagesWithLive(
   return merged;
 }
 
+function SteerQueueButton({
+  onTrigger,
+}: {
+  onTrigger: (mode: 'steer' | 'queue') => void;
+}) {
+  const [ctrlHeld, setCtrlHeld] = useState(false);
+
+  useEffect(() => {
+    const sync = (e: KeyboardEvent) => {
+      const next = Boolean(e.ctrlKey);
+      setCtrlHeld((prev) => (prev === next ? prev : next));
+    };
+    const clear = () => setCtrlHeld(false);
+    window.addEventListener('keydown', sync);
+    window.addEventListener('keyup', sync);
+    window.addEventListener('blur', clear);
+    return () => {
+      window.removeEventListener('keydown', sync);
+      window.removeEventListener('keyup', sync);
+      window.removeEventListener('blur', clear);
+    };
+  }, []);
+
+  return (
+    <motion.button
+      key={ctrlHeld ? 'queue-btn' : 'steer-btn'}
+      type="button"
+      initial={{ opacity: 0, scale: 0.9, width: 0 }}
+      animate={{ opacity: 1, scale: 1, width: 'auto' }}
+      exit={{ opacity: 0, scale: 0.9, width: 0 }}
+      whileTap={{ scale: 0.94 }}
+      transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+      onClick={(e) => onTrigger(e.ctrlKey || ctrlHeld ? 'queue' : 'steer')}
+      title={
+        ctrlHeld
+          ? 'Queue to run after current response (Ctrl+Enter)'
+          : 'Steer active response immediately (Enter) — Hold Ctrl to Queue'
+      }
+      className={`inline-flex h-8 shrink-0 items-center gap-1.5 overflow-hidden rounded-full px-3 text-xs font-semibold transition ${
+        ctrlHeld
+          ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+          : 'border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
+      }`}
+    >
+      {ctrlHeld ? (
+        <>
+          <ListPlus className="h-3.5 w-3.5 shrink-0" />
+          <span>Queue</span>
+        </>
+      ) : (
+        <>
+          <CornerDownRight className="h-3.5 w-3.5 shrink-0" />
+          <span>Steer</span>
+        </>
+      )}
+    </motion.button>
+  );
+}
+
 const STARTER_CHIPS = [
   {
     label: 'Inspect workspace',
@@ -266,6 +335,9 @@ export function App() {
   const [ttsEnabled, setTtsEnabled] = useState(true);
   const [sttMode, setSttMode] = useState<SpeechEngineMode>('web');
   const [ttsMode, setTtsMode] = useState<SpeechEngineMode>('web');
+  const [liveVoiceEnabled, setLiveVoiceEnabled] = useState(false);
+  const [liveCallState, setLiveCallState] = useState<LiveVoiceClientState | null>(null);
+  const liveClientRef = useRef<LiveVoiceClient | null>(null);
   const [draftsEnabled, setDraftsEnabled] = useState(true);
   const [fileUploadsEnabled, setFileUploadsEnabled] = useState(true);
   const [chatSharingEnabled, setChatSharingEnabled] = useState(true);
@@ -279,6 +351,9 @@ export function App() {
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [promptPickerOpen, setPromptPickerOpen] = useState(false);
   const [mcpPickerOpen, setMcpPickerOpen] = useState(false);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+  const [mobileHeaderMenuOpen, setMobileHeaderMenuOpen] = useState(false);
+  const mobileHeaderMenuRef = useRef<HTMLDivElement>(null);
 
   const [mainTab, setMainTab] = useState<'chat' | 'workspace' | 'project'>('chat');
   const [requestedWorkspaceFile, setRequestedWorkspaceFile] = useState<{
@@ -321,7 +396,6 @@ export function App() {
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [loadingSpeakMessageId, setLoadingSpeakMessageId] = useState<string | null>(null);
   const [queuedPrompts, setQueuedPrompts] = useState<QueuedPromptItem[]>([]);
-  const [ctrlPressed, setCtrlPressed] = useState(false);
   const [loadingConvId, setLoadingConvId] = useState<string | null>(null);
   const lastInputPointerTypeRef = useRef<'mouse' | 'touch' | 'pen' | 'keyboard'>('keyboard');
   const swipeStartRef = useRef<{ x: number; y: number; ignored: boolean } | null>(null);
@@ -333,6 +407,7 @@ export function App() {
   const [pendingEndChat, setPendingEndChat] = useState(false);
   const [portNotification, setPortNotification] = useState<PortForward | null>(null);
   const [copiedToastId, setCopiedToastId] = useState<string | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const knownForwardIdsRef = useRef<Set<string>>(new Set());
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -350,6 +425,8 @@ export function App() {
   const openSeqRef = useRef<number>(0);
   const creatingNewChatRef = useRef<boolean>(false);
   const progressClearTimerRef = useRef<number | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement>(null);
+  const shouldAutoScrollRef = useRef<boolean>(true);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -365,19 +442,22 @@ export function App() {
   }, [darkMode]);
 
   useEffect(() => {
-    const syncModifier = (e: KeyboardEvent) => {
-      setCtrlPressed(Boolean(e.ctrlKey));
+    if (!mobileHeaderMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (mobileHeaderMenuRef.current && !mobileHeaderMenuRef.current.contains(e.target as Node)) {
+        setMobileHeaderMenuOpen(false);
+      }
     };
-    const clearModifier = () => setCtrlPressed(false);
-    window.addEventListener('keydown', syncModifier);
-    window.addEventListener('keyup', syncModifier);
-    window.addEventListener('blur', clearModifier);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileHeaderMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('keydown', syncModifier);
-      window.removeEventListener('keyup', syncModifier);
-      window.removeEventListener('blur', clearModifier);
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
     };
-  }, []);
+  }, [mobileHeaderMenuOpen]);
 
   const sendWs = useCallback((payload: WsClientMessage) => {
     const ws = wsRef.current;
@@ -445,6 +525,7 @@ export function App() {
     setTtsEnabled(st.ttsEnabled ?? true);
     setSttMode(st.sttMode ?? 'web');
     setTtsMode(st.ttsMode ?? 'web');
+    setLiveVoiceEnabled(Boolean(st.liveVoiceEnabled));
     setDraftsEnabled(st.draftsEnabled ?? true);
     setFileUploadsEnabled(st.fileUploadsEnabled ?? true);
     setChatSharingEnabled(st.chatSharingEnabled ?? true);
@@ -584,6 +665,8 @@ export function App() {
         progressClearTimerRef.current = null;
       }
       if (switching) {
+        shouldAutoScrollRef.current = true;
+        setShowScrollToBottom(false);
         setDraftProjectId(null);
         setDraftMcpServerIds(null);
         setPromptPickerOpen(false);
@@ -595,6 +678,11 @@ export function App() {
         setInput(restoredDraft);
         const knownTarget = conversationsRef.current.find((c) => c.id === convId);
         const expectMessages = !knownTarget || (knownTarget.messageCount ?? 0) > 0;
+        if (knownTarget) {
+          setSelectedModelId(knownTarget.modelEntryId);
+          setPermissionPolicy(knownTarget.permissionPolicy);
+          setThinkingLevel(knownTarget.thinkingLevel ?? null);
+        }
         setLoadingConvId(expectMessages ? convId : null);
         setMessages([]);
         setRuntimeState(null);
@@ -691,6 +779,7 @@ export function App() {
         setInput(restoredNew?.text ?? '');
         setDraftMcpServerIds(null);
         setSelectedModelId(fallbackModel);
+        setPermissionPolicy(modelList[0]?.defaultPermissionPolicy ?? 'ask');
         setThinkingLevel(
           modelList[0]?.defaultThinkingLevel ?? modelList[0]?.thinkingLevels?.[0] ?? null
         );
@@ -701,21 +790,101 @@ export function App() {
     };
   }, [user, openConversation]);
 
+  const syncConversationQuietly = useCallback(
+    async (convId: string) => {
+      if (!convId || activeIdRef.current !== convId) return;
+      try {
+        const detail = await fetchConversationDetail(convId);
+        if (activeIdRef.current !== convId) return;
+        setMessages((prev) => mergeMessagesWithLive(prev, detail.messages, convId));
+        setArtifacts(detail.artifacts ?? []);
+        syncForwardsWithNotification(detail.forwards, false);
+        setRuntimeState(detail.runtimeState);
+        if (detail.contextUsage !== undefined) {
+          setContextUsage(detail.contextUsage);
+        }
+        setConversations((prev) =>
+          prev.map((c) => (c.id === detail.conversation.id ? detail.conversation : c))
+        );
+      } catch {
+        // ignore transient background sync error
+      }
+    },
+    [syncForwardsWithNotification]
+  );
+
+  const syncConversationQuietlyRef = useRef(syncConversationQuietly);
+  syncConversationQuietlyRef.current = syncConversationQuietly;
+
   // WebSocket lifecycle (only when logged in)
   useEffect(() => {
     if (!user) return;
     let closedByCleanup = false;
     let reconnectTimer: number | undefined;
+    let pingTimer: number | undefined;
+    let pongTimeoutTimer: number | undefined;
+    let hasConnectedOnce = false;
+
+    const clearTimers = () => {
+      if (reconnectTimer) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+      if (pingTimer) {
+        window.clearInterval(pingTimer);
+        pingTimer = undefined;
+      }
+      if (pongTimeoutTimer) {
+        window.clearTimeout(pongTimeoutTimer);
+        pongTimeoutTimer = undefined;
+      }
+    };
 
     const connect = () => {
+      if (closedByCleanup) return;
+      const current = wsRef.current;
+      if (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      if (reconnectTimer) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
       wsRef.current = ws;
 
+      const sendHeartbeat = () => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        try {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          return;
+        }
+        if (pongTimeoutTimer) window.clearTimeout(pongTimeoutTimer);
+        pongTimeoutTimer = window.setTimeout(() => {
+          if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+          }
+        }, 10_000);
+      };
+
       ws.onopen = () => {
+        const isReconnect = hasConnectedOnce;
+        hasConnectedOnce = true;
         if (activeIdRef.current) {
           ws.send(JSON.stringify({ type: 'subscribe', conversationId: activeIdRef.current }));
+          if (isReconnect) {
+            void syncConversationQuietlyRef.current(activeIdRef.current);
+          }
         }
+        if (pingTimer) window.clearInterval(pingTimer);
+        pingTimer = window.setInterval(sendHeartbeat, 20_000);
       };
 
       ws.onmessage = (evt) => {
@@ -726,7 +895,18 @@ export function App() {
           return;
         }
 
+        if (msg.type === 'pong') {
+          if (pongTimeoutTimer) {
+            window.clearTimeout(pongTimeoutTimer);
+            pongTimeoutTimer = undefined;
+          }
+          return;
+        }
+
         if (msg.type === 'conversation_updated') {
+          if (msg.conversation.id === activeIdRef.current && msg.conversation.permissionPolicy) {
+            setPermissionPolicy(msg.conversation.permissionPolicy);
+          }
           setConversations((prev) => {
             const exists = prev.some((c) => c.id === msg.conversation.id);
             const next = exists
@@ -817,6 +997,9 @@ export function App() {
         if (msg.type === 'session_state') {
           if (msg.state.conversationId === activeIdRef.current) {
             setRuntimeState(msg.state);
+            if (msg.state.permissionPolicy) {
+              setPermissionPolicy(msg.state.permissionPolicy);
+            }
             if (
               msg.state.progress &&
               msg.state.progress.step !== 'ready' &&
@@ -991,26 +1174,102 @@ export function App() {
       };
 
       ws.onclose = () => {
-        if (!closedByCleanup) {
-          reconnectTimer = window.setTimeout(connect, 1200);
+        if (pingTimer) {
+          window.clearInterval(pingTimer);
+          pingTimer = undefined;
+        }
+        if (pongTimeoutTimer) {
+          window.clearTimeout(pongTimeoutTimer);
+          pongTimeoutTimer = undefined;
+        }
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
+        if (!closedByCleanup && !reconnectTimer) {
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = undefined;
+            connect();
+          }, 1000);
         }
       };
     };
 
+    const handleResumeSync = () => {
+      if (closedByCleanup) return;
+      if (document.visibilityState === 'hidden') return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        connect();
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          // ignore
+        }
+        if (activeIdRef.current) {
+          try {
+            ws.send(JSON.stringify({ type: 'subscribe', conversationId: activeIdRef.current }));
+          } catch {
+            // ignore
+          }
+          void syncConversationQuietlyRef.current(activeIdRef.current);
+        }
+      }
+    };
+
     connect();
+    document.addEventListener('visibilitychange', handleResumeSync);
+    window.addEventListener('focus', handleResumeSync);
+    window.addEventListener('pageshow', handleResumeSync);
+    window.addEventListener('online', handleResumeSync);
     return () => {
       closedByCleanup = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      window.removeEventListener('focus', handleResumeSync);
+      window.removeEventListener('pageshow', handleResumeSync);
+      window.removeEventListener('online', handleResumeSync);
+      clearTimers();
       wsRef.current?.close();
+      wsRef.current = null;
     };
   }, [user]);
 
+  const scrollMessagesToBottom = useCallback((smooth = false) => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    shouldAutoScrollRef.current = true;
+    setShowScrollToBottom(false);
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const handleMessagesScroll = useCallback(() => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom <= 80;
+    shouldAutoScrollRef.current = nearBottom;
+    setShowScrollToBottom(!nearBottom && el.scrollHeight > el.clientHeight + 120);
+  }, []);
+
+  const lastMessage = messages[messages.length - 1];
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (!shouldAutoScrollRef.current) return;
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
   }, [
+    activeId,
     messages.length,
-    messages[messages.length - 1]?.content,
-    messages[messages.length - 1]?.permissions?.length,
+    lastMessage?.content,
+    lastMessage?.thought,
+    lastMessage?.toolCalls?.length,
+    lastMessage?.permissions?.length,
   ]);
 
   const activeConversation = useMemo(
@@ -1044,6 +1303,32 @@ export function App() {
   }, [conversations, activeId, isStreaming, runtimeState?.status]);
 
   const modelMap = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
+  const selectedModel = modelMap.get(selectedModelId) ?? models[0] ?? null;
+  const maxAllowedPermissionPolicy: PermissionPolicy =
+    selectedModel?.maxPermissionPolicy ?? 'auto-all';
+  const permissionOptions = useMemo(
+    () =>
+      (
+        [
+          {
+            value: 'ask' as const,
+            label: 'Ask',
+            description: 'Prompt before running tools or edits',
+          },
+          {
+            value: 'auto-read' as const,
+            label: 'Auto reads',
+            description: 'Allow reads; ask for writes',
+          },
+          {
+            value: 'auto-all' as const,
+            label: 'Auto all',
+            description: 'Auto-approve tool requests',
+          },
+        ] as const
+      ).filter((opt) => isPermissionPolicyAllowed(opt.value, maxAllowedPermissionPolicy)),
+    [maxAllowedPermissionPolicy]
+  );
 
   const activeArtifact = useMemo(
     () => (activeArtifactId ? artifacts.find((a) => a.id === activeArtifactId) ?? null : null),
@@ -1179,7 +1464,8 @@ export function App() {
           if (blob.size < 128) return;
           setTranscribingVoice(true);
           try {
-            const transcript = await transcribeAudioBlob(blob);
+            const uploadBlob = await convertAudioBlobToWav(blob);
+            const transcript = await transcribeAudioBlob(uploadBlob);
             const clean = transcript.trim();
             if (clean) {
               const base = voiceBaseInputRef.current.trimEnd();
@@ -1283,6 +1569,66 @@ export function App() {
     [loadingSpeakMessageId, speakingMessageId, ttsMode]
   );
 
+  const stopLiveCall = useCallback(() => {
+    liveClientRef.current?.stop();
+    liveClientRef.current = null;
+    setLiveCallState(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      liveClientRef.current?.stop();
+      liveClientRef.current = null;
+    };
+  }, []);
+
+  const handleToggleLiveCall = useCallback(() => {
+    if (liveClientRef.current) {
+      stopLiveCall();
+      return;
+    }
+    stopSpeaking();
+    setSpeakingMessageId(null);
+    setLoadingSpeakMessageId(null);
+
+    const initialConvId = activeIdRef.current || null;
+    const client = new LiveVoiceClient(initialConvId, (next) => {
+      if (next.status === 'closed') {
+        liveClientRef.current = null;
+        setLiveCallState(null);
+        return;
+      }
+      if (next.status === 'error' && next.error) {
+        notifySaved(next.error, 'info');
+        liveClientRef.current?.stop();
+        liveClientRef.current = null;
+        setLiveCallState(null);
+        return;
+      }
+      setLiveCallState(next);
+      if (
+        next.permissionPolicy &&
+        (next.permissionPolicy === 'ask' ||
+          next.permissionPolicy === 'auto-read' ||
+          next.permissionPolicy === 'auto-all')
+      ) {
+        setPermissionPolicy(next.permissionPolicy);
+      }
+      if (next.conversationId && next.conversationId !== activeIdRef.current) {
+        const createdId = next.conversationId;
+        activeIdRef.current = createdId;
+        setActiveId(createdId);
+        sendWs({ type: 'subscribe', conversationId: createdId });
+        void fetchConversations().then((list) => setConversations(list)).catch(() => {});
+      }
+    });
+    liveClientRef.current = client;
+    void client.start({
+      conversationId: initialConvId,
+      modelEntryId: selectedModelId || undefined,
+    });
+  }, [selectedModelId, sendWs, stopLiveCall]);
+
   const handleCompactContext = useCallback(async () => {
     if (!activeIdRef.current) return;
     const res = await compactConversation(activeIdRef.current);
@@ -1297,7 +1643,7 @@ export function App() {
     }
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
@@ -1373,6 +1719,9 @@ export function App() {
       setLoadingConvId(null);
       setPromptPickerOpen(false);
       setMcpPickerOpen(false);
+      setMobileToolsOpen(false);
+      setMobileHeaderMenuOpen(false);
+      setPermissionPolicy(modelMap.get(selectedModelId)?.defaultPermissionPolicy ?? 'ask');
       if (userIdRef.current) {
         try {
           window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, '__new__');
@@ -1449,10 +1798,15 @@ export function App() {
         ? thinkingLevel
         : model.defaultThinkingLevel ?? supported[0] ?? null;
     setThinkingLevel(nextThinking);
+    const nextPolicy =
+      model.defaultPermissionPolicy ??
+      clampPermissionPolicy(permissionPolicy, model.maxPermissionPolicy);
+    setPermissionPolicy(nextPolicy);
     if (activeId) {
       const updated = await patchConversation(activeId, {
         modelEntryId: model.id,
         thinkingLevel: nextThinking,
+        permissionPolicy: nextPolicy,
       });
       setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
     }
@@ -1467,9 +1821,10 @@ export function App() {
   };
 
   const handleChangePermissionPolicy = async (policy: PermissionPolicy) => {
-    setPermissionPolicy(policy);
+    const clamped = clampPermissionPolicy(policy, maxAllowedPermissionPolicy);
+    setPermissionPolicy(clamped);
     if (activeId) {
-      await patchConversation(activeId, { permissionPolicy: policy });
+      await patchConversation(activeId, { permissionPolicy: clamped });
     }
   };
 
@@ -1513,6 +1868,9 @@ export function App() {
       setInput('');
       setPromptPickerOpen(false);
       setMcpPickerOpen(false);
+      setMobileToolsOpen(false);
+      setMobileHeaderMenuOpen(false);
+      setPermissionPolicy(modelMap.get(selectedModelId)?.defaultPermissionPolicy ?? 'ask');
       if (textareaRef.current) textareaRef.current.style.height = 'auto';
       try {
         const created = await createConversation({
@@ -1556,6 +1914,9 @@ export function App() {
       persistDraftForTarget(targetConvId, '', null);
       setPromptPickerOpen(false);
       setMcpPickerOpen(false);
+      setMobileToolsOpen(false);
+      setMobileHeaderMenuOpen(false);
+      setPermissionPolicy(modelMap.get(selectedModelId)?.defaultPermissionPolicy ?? 'ask');
       if (textareaRef.current) textareaRef.current.style.height = 'auto';
     }
 
@@ -1587,6 +1948,8 @@ export function App() {
     ];
     clearPendingAttachments();
 
+    shouldAutoScrollRef.current = true;
+    setShowScrollToBottom(false);
     sendWs({
       type: 'send_prompt',
       conversationId: targetConvId,
@@ -2164,6 +2527,137 @@ export function App() {
         )}
       </AnimatePresence>
 
+      <AnimatePresence>
+        {mobileToolsOpen && !mcpPickerOpen && !promptPickerOpen && slashSuggestions.length === 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 6, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 4, scale: 0.98 }}
+            transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+            className="absolute inset-x-0 bottom-full z-30 mb-2 rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-2.5 shadow-xl sm:hidden"
+          >
+            <div className="mb-2 flex items-center justify-between px-1 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+              <span>Tools &amp; Session Options</span>
+              <button
+                type="button"
+                onClick={() => setMobileToolsOpen(false)}
+                className="rounded-md p-1 text-[var(--cgpt-text-muted)] hover:text-[var(--cgpt-text)]"
+                aria-label="Close tools menu"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              <div className="flex flex-wrap gap-1.5">
+                {fileUploadsEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileToolsOpen(false);
+                      fileInputRef.current?.click();
+                    }}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-3 text-xs font-medium text-[var(--cgpt-text)]"
+                  >
+                    <Paperclip className="h-3.5 w-3.5" />
+                    <span>Attach file</span>
+                  </button>
+                )}
+                {(customPromptsEnabled || customPrompts.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileToolsOpen(false);
+                      setMcpPickerOpen(false);
+                      setPromptPickerOpen(true);
+                    }}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-3 text-xs font-medium text-[var(--cgpt-text)]"
+                  >
+                    <BookOpen className="h-3.5 w-3.5" />
+                    <span>Prompts</span>
+                  </button>
+                )}
+                {customMcpEnabled && userMcpServers.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileToolsOpen(false);
+                      setPromptPickerOpen(false);
+                      setMcpPickerOpen(true);
+                    }}
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium ${
+                      chatMcpOverride !== null
+                        ? 'border-sky-500/45 bg-sky-500/10 text-sky-400'
+                        : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)]'
+                    }`}
+                  >
+                    <Plug className="h-3.5 w-3.5" />
+                    <span>MCP ({effectiveChatMcpSet.size}/{userMcpServers.length})</span>
+                  </button>
+                )}
+              </div>
+
+              {!isAgentPermissionModeList(runtimeState?.modes?.availableModes) && (
+                <div>
+                  <div className="mb-1 px-1 text-[10.5px] font-medium text-[var(--cgpt-text-muted)]">
+                    Tool Permissions
+                  </div>
+                  <ThemedSelect<PermissionPolicy>
+                    variant="field"
+                    size="sm"
+                    placement="top"
+                    ariaLabel="Permission Policy"
+                    icon={<Shield className="h-3.5 w-3.5" />}
+                    value={clampPermissionPolicy(permissionPolicy, maxAllowedPermissionPolicy)}
+                    onChange={handleChangePermissionPolicy}
+                    options={permissionOptions}
+                  />
+                </div>
+              )}
+
+              {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (() => {
+                const usesAgentPermissionModes = isAgentPermissionModeList(
+                  runtimeState.modes.availableModes
+                );
+                const allowedModes = runtimeState.modes.availableModes.filter((m) => {
+                  const implied = derivePermissionPolicyForMode(m.id, 'ask');
+                  return !implied || isPermissionPolicyAllowed(implied, maxAllowedPermissionPolicy);
+                });
+                if (allowedModes.length === 0) return null;
+                return (
+                  <div>
+                    <div className="mb-1 px-1 text-[10.5px] font-medium text-[var(--cgpt-text-muted)]">
+                      {usesAgentPermissionModes ? 'Agent Mode & Permissions' : 'Session Mode'}
+                    </div>
+                    <ThemedSelect
+                      variant="field"
+                      size="sm"
+                      placement="top"
+                      ariaLabel={usesAgentPermissionModes ? 'Agent Mode & Permissions' : 'Session Mode'}
+                      icon={
+                        usesAgentPermissionModes ? (
+                          <Shield className="h-3.5 w-3.5" />
+                        ) : (
+                          <SlidersHorizontal className="h-3.5 w-3.5" />
+                        )
+                      }
+                      value={runtimeState.modes.currentModeId}
+                      onChange={(modeId) =>
+                        activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
+                      }
+                      options={allowedModes.map((m) => ({
+                        value: m.id,
+                        label: m.name,
+                        description: m.description ?? undefined,
+                      }))}
+                    />
+                  </div>
+                );
+              })()}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <div
         onDragEnter={(e) => {
           if (!fileUploadsEnabled) return;
@@ -2350,16 +2844,73 @@ export function App() {
           }}
           placeholder={
             isStreaming
-              ? ctrlPressed
-                ? 'Type to queue next message (Ctrl+Enter)...'
-                : 'Steer active response (Enter) · Hold Ctrl to queue'
+              ? 'Steer active response (Enter) · Hold Ctrl to queue'
               : 'Ask anything'
           }
           className="max-h-[192px] w-full resize-none bg-transparent px-1.5 py-2 text-[15.5px] leading-relaxed text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
         />
 
         <div className="mt-1 flex items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
+          {/* Mobile compact trigger + active status pill */}
+          <div className="flex min-w-0 items-center gap-1.5 sm:hidden">
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.92 }}
+              onClick={() => {
+                setPromptPickerOpen(false);
+                setMcpPickerOpen(false);
+                setMobileToolsOpen((v) => !v);
+              }}
+              aria-label="Tools and options"
+              className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition ${
+                mobileToolsOpen
+                  ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
+                  : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/70 text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
+              }`}
+            >
+              <Plus
+                className={`h-4 w-4 transition-transform duration-200 ${
+                  mobileToolsOpen ? 'rotate-45' : ''
+                }`}
+              />
+            </motion.button>
+            {fileUploadsEnabled && (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.92 }}
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="Attach files"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+              >
+                <Paperclip className="h-4 w-4" />
+              </motion.button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setPromptPickerOpen(false);
+                setMcpPickerOpen(false);
+                setMobileToolsOpen((v) => !v);
+              }}
+              className="inline-flex h-8 min-w-0 items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 text-[11.5px] font-medium text-[var(--cgpt-text-secondary)]"
+            >
+              <Shield className="h-3 w-3 shrink-0" />
+              <span className="truncate">
+                {runtimeState?.modes && runtimeState.modes.availableModes.length > 0
+                  ? runtimeState.modes.availableModes.find(
+                      (m) => m.id === runtimeState.modes?.currentModeId
+                    )?.name ?? permissionPolicy
+                  : permissionOptions.find(
+                      (o) =>
+                        o.value ===
+                        clampPermissionPolicy(permissionPolicy, maxAllowedPermissionPolicy)
+                    )?.label ?? 'Ask'}
+              </span>
+            </button>
+          </div>
+
+          {/* Desktop inline composer controls */}
+          <div className="hidden flex-wrap items-center gap-1.5 sm:flex">
             {fileUploadsEnabled && (
               <motion.button
                 type="button"
@@ -2372,20 +2923,18 @@ export function App() {
                 <Paperclip className="h-4 w-4" />
               </motion.button>
             )}
-            <ThemedSelect<PermissionPolicy>
-              variant="pill"
-              placement="top"
-              ariaLabel="Permission Policy"
-              icon={<Shield className="h-3.5 w-3.5" />}
-              value={permissionPolicy}
-              onChange={handleChangePermissionPolicy}
-              menuWidthClass="min-w-[230px]"
-              options={[
-                { value: 'ask', label: 'Ask', description: 'Prompt before running tools or edits' },
-                { value: 'auto-read', label: 'Auto reads', description: 'Allow reads; ask for writes' },
-                { value: 'auto-all', label: 'Auto all', description: 'Auto-approve tool requests' },
-              ]}
-            />
+            {!isAgentPermissionModeList(runtimeState?.modes?.availableModes) && (
+              <ThemedSelect<PermissionPolicy>
+                variant="pill"
+                placement="top"
+                ariaLabel="Permission Policy"
+                icon={<Shield className="h-3.5 w-3.5" />}
+                value={clampPermissionPolicy(permissionPolicy, maxAllowedPermissionPolicy)}
+                onChange={handleChangePermissionPolicy}
+                menuWidthClass="min-w-[230px]"
+                options={permissionOptions}
+              />
+            )}
 
             {(customPromptsEnabled || customPrompts.length > 0) && (
               <button
@@ -2402,7 +2951,7 @@ export function App() {
                 title="Insert a custom prompt (or type /slug)"
               >
                 <BookOpen className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Prompts</span>
+                <span>Prompts</span>
               </button>
             )}
 
@@ -2423,31 +2972,47 @@ export function App() {
                 title="Select MCP servers enabled for this chat"
               >
                 <Plug className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">MCP</span>
+                <span>MCP</span>
                 <span className="rounded-full bg-[var(--cgpt-bg)]/50 px-1.5 py-0.2 text-[10.5px] tabular-nums">
                   {effectiveChatMcpSet.size}/{userMcpServers.length}
                 </span>
               </button>
             )}
 
-            {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (
-              <ThemedSelect
-                variant="pill"
-                placement="top"
-                ariaLabel="Session Mode"
-                icon={<SlidersHorizontal className="h-3.5 w-3.5" />}
-                value={runtimeState.modes.currentModeId}
-                onChange={(modeId) =>
-                  activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
-                }
-                menuWidthClass="min-w-[210px]"
-                options={runtimeState.modes.availableModes.map((m) => ({
-                  value: m.id,
-                  label: m.name,
-                  description: m.description ?? undefined,
-                }))}
-              />
-            )}
+            {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (() => {
+              const usesAgentPermissionModes = isAgentPermissionModeList(
+                runtimeState.modes.availableModes
+              );
+              const allowedModes = runtimeState.modes.availableModes.filter((m) => {
+                const implied = derivePermissionPolicyForMode(m.id, 'ask');
+                return !implied || isPermissionPolicyAllowed(implied, maxAllowedPermissionPolicy);
+              });
+              if (allowedModes.length === 0) return null;
+              return (
+                <ThemedSelect
+                  variant="pill"
+                  placement="top"
+                  ariaLabel={usesAgentPermissionModes ? 'Agent Mode & Permissions' : 'Session Mode'}
+                  icon={
+                    usesAgentPermissionModes ? (
+                      <Shield className="h-3.5 w-3.5" />
+                    ) : (
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                    )
+                  }
+                  value={runtimeState.modes.currentModeId}
+                  onChange={(modeId) =>
+                    activeId && sendWs({ type: 'set_mode', conversationId: activeId, modeId })
+                  }
+                  menuWidthClass="min-w-[210px]"
+                  options={allowedModes.map((m) => ({
+                    value: m.id,
+                    label: m.name,
+                    description: m.description ?? undefined,
+                  }))}
+                />
+              );
+            })()}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
@@ -2504,38 +3069,9 @@ export function App() {
               {isStreaming &&
                 (input.trim().length > 0 ||
                   pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged')) && (
-                <motion.button
-                  key={ctrlPressed ? 'queue-btn' : 'steer-btn'}
-                  type="button"
-                  initial={{ opacity: 0, scale: 0.9, width: 0 }}
-                  animate={{ opacity: 1, scale: 1, width: 'auto' }}
-                  exit={{ opacity: 0, scale: 0.9, width: 0 }}
-                  whileTap={{ scale: 0.94 }}
-                  transition={{ type: 'spring', stiffness: 450, damping: 32 }}
-                  onClick={(e) => sendPrompt(input, e.ctrlKey || ctrlPressed ? 'queue' : 'steer')}
-                  title={
-                    ctrlPressed
-                      ? 'Queue to run after current response (Ctrl+Enter)'
-                      : 'Steer active response immediately (Enter) — Hold Ctrl to Queue'
-                  }
-                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 overflow-hidden rounded-full px-3 text-xs font-semibold transition ${
-                    ctrlPressed
-                      ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                      : 'border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
-                  }`}
-                >
-                  {ctrlPressed ? (
-                    <>
-                      <ListPlus className="h-3.5 w-3.5 shrink-0" />
-                      <span>Queue</span>
-                    </>
-                  ) : (
-                    <>
-                      <CornerDownRight className="h-3.5 w-3.5 shrink-0" />
-                      <span>Steer</span>
-                    </>
-                  )}
-                </motion.button>
+                <SteerQueueButton
+                  onTrigger={(mode) => sendPrompt(input, mode)}
+                />
               )}
             </AnimatePresence>
 
@@ -2549,6 +3085,34 @@ export function App() {
               >
                 <Square className="h-3.5 w-3.5 fill-current" />
               </motion.button>
+            ) : !input.trim() &&
+              !pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged') &&
+              !pendingAttachments.some((p) => p.status === 'uploading') &&
+              liveVoiceEnabled &&
+              !isRecordingVoice &&
+              !transcribingVoice ? (
+              <motion.button
+                key={liveCallState ? 'live-hangup-btn' : 'live-call-btn'}
+                type="button"
+                initial={{ scale: 0.9, opacity: 0.7 }}
+                animate={{ scale: 1, opacity: 1 }}
+                whileTap={{ scale: 0.92 }}
+                transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                onClick={handleToggleLiveCall}
+                aria-label={liveCallState ? 'End live call' : 'Call live voice model'}
+                title={liveCallState ? 'End live call' : 'Call live voice model'}
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition ${
+                  liveCallState
+                    ? 'bg-rose-600 text-white hover:bg-rose-500'
+                    : 'bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] hover:opacity-85'
+                }`}
+              >
+                {liveCallState ? (
+                  <PhoneOff className="h-4 w-4" />
+                ) : (
+                  <Phone className="h-4 w-4" />
+                )}
+              </motion.button>
             ) : (
               <motion.button
                 type="button"
@@ -2558,7 +3122,7 @@ export function App() {
                   (!input.trim() &&
                     !pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged'))
                 }
-                onClick={(e) => sendPrompt(input, e.ctrlKey || ctrlPressed ? 'queue' : 'steer')}
+                onClick={(e) => sendPrompt(input, e.ctrlKey ? 'queue' : 'steer')}
                 aria-label="Send message"
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
               >
@@ -2625,6 +3189,7 @@ export function App() {
         onOpenAdmin={() => setAdminOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onLogout={async () => {
+          stopLiveCall();
           stopSpeaking();
           setSpeakingMessageId(null);
           try {
@@ -2674,8 +3239,8 @@ export function App() {
         className="touch-pan-y relative flex min-w-0 flex-1 flex-col bg-[var(--cgpt-bg)]"
       >
         {/* Minimal ChatGPT Top Bar */}
-        <header className="relative z-20 flex min-h-14 shrink-0 items-center justify-between gap-1 px-2 pt-[env(safe-area-inset-top)] sm:px-3">
-          <div className="flex min-w-0 items-center gap-0.5 sm:gap-1">
+        <header className="relative z-20 flex min-h-14 shrink-0 items-center justify-between gap-1 border-b border-[var(--cgpt-border)]/60 bg-[var(--cgpt-bg)] px-2 pt-[env(safe-area-inset-top)] sm:border-b-0 sm:bg-transparent sm:px-3">
+          <div className="flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial sm:gap-1">
             <AnimatePresence initial={false}>
               {!sidebarOpen && (
                 <motion.div
@@ -2691,7 +3256,7 @@ export function App() {
                       type="button"
                       onClick={() => setSidebarOpen(true)}
                       aria-label="Open sidebar"
-                      className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
+                      className="flex h-10 w-10 items-center justify-center rounded-xl text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9 sm:rounded-lg"
                     >
                       <PanelLeft className="h-5 w-5" />
                     </button>
@@ -2699,7 +3264,7 @@ export function App() {
                       type="button"
                       onClick={() => handleNewChat()}
                       aria-label="New chat"
-                      className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:h-9 sm:w-9"
+                      className="hidden h-9 w-9 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:flex"
                     >
                       <SquarePen className="h-[18px] w-[18px]" />
                     </button>
@@ -2708,22 +3273,24 @@ export function App() {
               )}
             </AnimatePresence>
 
-            <ModelPicker
-              models={models}
-              selectedModelId={selectedModelId}
-              thinkingLevel={thinkingLevel}
-              splitByProvider={modelPickerSplitByProvider}
-              onSelectModel={handleSelectModel}
-              onSelectThinkingLevel={handleSelectThinkingLevel}
-              onManageAgents={() => {
-                setSettingsTab('agents');
-                setSettingsOpen(true);
-              }}
-              onManageVisibility={() => {
-                setSettingsTab('models');
-                setSettingsOpen(true);
-              }}
-            />
+            <div className="min-w-0 flex-1 sm:flex-initial">
+              <ModelPicker
+                models={models}
+                selectedModelId={selectedModelId}
+                thinkingLevel={thinkingLevel}
+                splitByProvider={modelPickerSplitByProvider}
+                onSelectModel={handleSelectModel}
+                onSelectThinkingLevel={handleSelectThinkingLevel}
+                onManageAgents={() => {
+                  setSettingsTab('agents');
+                  setSettingsOpen(true);
+                }}
+                onManageVisibility={() => {
+                  setSettingsTab('models');
+                  setSettingsOpen(true);
+                }}
+              />
+            </div>
 
             {(() => {
               const headerProjId = activeConversation?.projectId ?? draftProjectId;
@@ -2747,59 +3314,16 @@ export function App() {
             })()}
           </div>
 
-          <div className="flex items-center gap-1 pr-1">
-            <AnimatePresence initial={false}>
-              {artifactsEnabled && artifacts.length > 0 && mainTab === 'chat' && (
-                <motion.div
-                  key="header-artifacts-btn"
-                  initial={{ width: 0, opacity: 0, scale: 0.92 }}
-                  animate={{ width: 'auto', opacity: 1, scale: 1 }}
-                  exit={{ width: 0, opacity: 0, scale: 0.92 }}
-                  transition={{ type: 'spring', stiffness: 400, damping: 34 }}
-                  className="overflow-hidden"
-                >
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null))
-                    }
-                    className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
-                      activeArtifact
-                        ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
-                        : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
-                    }`}
-                  >
-                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                    <span className="hidden sm:inline">Artifacts ({artifacts.length})</span>
-                  </button>
-                </motion.div>
-              )}
-
-              {workspaceExplorerEnabled && activeId && (
-                <motion.div
-                  key="header-workspace-btn"
-                  initial={{ width: 0, opacity: 0, scale: 0.92 }}
-                  animate={{ width: 'auto', opacity: 1, scale: 1 }}
-                  exit={{ width: 0, opacity: 0, scale: 0.92 }}
-                  transition={{ type: 'spring', stiffness: 400, damping: 34 }}
-                  className="overflow-hidden"
-                >
-                  <button
-                    type="button"
-                    onClick={() => setMainTab((t) => (t === 'workspace' ? 'chat' : 'workspace'))}
-                    className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
-                      mainTab === 'workspace'
-                        ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
-                        : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
-                    }`}
-                    title="Files & Terminal"
-                  >
-                    <SquareTerminal className="h-3.5 w-3.5 shrink-0" />
-                    <span className="hidden sm:inline">Workspace</span>
-                  </button>
-                </motion.div>
-              )}
-            </AnimatePresence>
+          <div className="flex shrink-0 items-center gap-0.5 pr-0.5 sm:gap-1 sm:pr-1">
+            {/* Mobile right actions: New Chat + Ports (when active) + compact More actions sheet */}
+            <button
+              type="button"
+              onClick={() => handleNewChat()}
+              aria-label="New chat"
+              className="flex h-10 w-10 items-center justify-center rounded-xl text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:hidden"
+            >
+              <SquarePen className="h-[18px] w-[18px]" />
+            </button>
 
             {activeId && chatSharingEnabled && (
               <motion.button
@@ -2827,35 +3351,201 @@ export function App() {
             )}
 
             {activeId && (
-              <PortForwardPopover
-                conversationId={activeId}
-                enabled={portForwardingEnabled}
-                forwards={forwards}
-                onForwardsChange={(next) => syncForwardsWithNotification(next, true)}
-              />
+              <div className="sm:hidden">
+                <PortForwardPopover
+                  conversationId={activeId}
+                  enabled={portForwardingEnabled}
+                  forwards={forwards}
+                  onForwardsChange={(next) => syncForwardsWithNotification(next, true)}
+                />
+              </div>
             )}
 
-            <AnimatePresence initial={false}>
-              {containerIsActive && (
-                <motion.div
-                  key="header-end-chat-btn"
-                  initial={{ width: 0, opacity: 0, scale: 0.92 }}
-                  animate={{ width: 'auto', opacity: 1, scale: 1 }}
-                  exit={{ width: 0, opacity: 0, scale: 0.92 }}
-                  transition={{ type: 'spring', stiffness: 400, damping: 34 }}
-                  className="overflow-hidden"
+            {(activeId || (artifactsEnabled && artifacts.length > 0)) && (
+              <div ref={mobileHeaderMenuRef} className="relative sm:hidden">
+                <button
+                  type="button"
+                  onClick={() => setMobileHeaderMenuOpen((v) => !v)}
+                  aria-label="More chat actions"
+                  aria-expanded={mobileHeaderMenuOpen}
+                  className={`relative flex h-10 w-10 items-center justify-center rounded-xl transition ${
+                    mobileHeaderMenuOpen || mainTab === 'workspace' || Boolean(activeArtifact)
+                      ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                      : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                  }`}
                 >
-                  <button
-                    type="button"
-                    onClick={() => setPendingEndChat(true)}
-                    className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                  <MoreHorizontal className="h-5 w-5" />
+                  {(artifacts.length > 0 || containerIsActive) && (
+                    <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  )}
+                </button>
+
+                <AnimatePresence>
+                  {mobileHeaderMenuOpen && (
+                    <motion.div
+                      initial={{ opacity: 0, y: -6, scale: 0.96 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: -4, scale: 0.96 }}
+                      transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+                      className="absolute right-0 top-full z-50 mt-1.5 w-52 overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-2xl shadow-black/30"
+                    >
+                      {workspaceExplorerEnabled && activeId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileHeaderMenuOpen(false);
+                            setMainTab((t) => (t === 'workspace' ? 'chat' : 'workspace'));
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                        >
+                          <span className="flex items-center gap-2">
+                            <SquareTerminal className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+                            <span>{mainTab === 'workspace' ? 'Back to Chat' : 'Files & Terminal'}</span>
+                          </span>
+                        </button>
+                      )}
+                      {artifactsEnabled && artifacts.length > 0 && mainTab === 'chat' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileHeaderMenuOpen(false);
+                            setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null));
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                        >
+                          <span className="flex items-center gap-2">
+                            <Sparkles className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+                            <span>Artifacts</span>
+                          </span>
+                          <span className="rounded-full bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--cgpt-text-secondary)]">
+                            {artifacts.length}
+                          </span>
+                        </button>
+                      )}
+                      {(() => {
+                        const headerProjId = activeConversation?.projectId ?? draftProjectId;
+                        const proj = headerProjId ? projects.find((p) => p.id === headerProjId) : null;
+                        if (!proj) return null;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMobileHeaderMenuOpen(false);
+                              setActiveProjectId(proj.id);
+                              setMainTab('project');
+                            }}
+                            className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                          >
+                            <Folder className="h-4 w-4 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                            <span className="truncate">{proj.name}</span>
+                          </button>
+                        );
+                      })()}
+                      {containerIsActive && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileHeaderMenuOpen(false);
+                            setPendingEndChat(true);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-rose-400 transition hover:bg-rose-500/10"
+                        >
+                          <Power className="h-4 w-4 shrink-0" />
+                          <span>End chat container</span>
+                        </button>
+                      )}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            )}
+
+            {/* Desktop inline header actions */}
+            <div className="hidden items-center gap-1 sm:flex">
+              <AnimatePresence initial={false}>
+                {artifactsEnabled && artifacts.length > 0 && mainTab === 'chat' && (
+                  <motion.div
+                    key="header-artifacts-btn"
+                    initial={{ width: 0, opacity: 0, scale: 0.92 }}
+                    animate={{ width: 'auto', opacity: 1, scale: 1 }}
+                    exit={{ width: 0, opacity: 0, scale: 0.92 }}
+                    transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                    className="overflow-hidden"
                   >
-                    <Power className="h-3.5 w-3.5 shrink-0" />
-                    <span className="hidden sm:inline">End chat</span>
-                  </button>
-                </motion.div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null))
+                      }
+                      className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                        activeArtifact
+                          ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                          : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                      }`}
+                    >
+                      <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                      <span>Artifacts ({artifacts.length})</span>
+                    </button>
+                  </motion.div>
+                )}
+
+                {workspaceExplorerEnabled && activeId && (
+                  <motion.div
+                    key="header-workspace-btn"
+                    initial={{ width: 0, opacity: 0, scale: 0.92 }}
+                    animate={{ width: 'auto', opacity: 1, scale: 1 }}
+                    exit={{ width: 0, opacity: 0, scale: 0.92 }}
+                    transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                    className="overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setMainTab((t) => (t === 'workspace' ? 'chat' : 'workspace'))}
+                      className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                        mainTab === 'workspace'
+                          ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                          : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                      }`}
+                      title="Files & Terminal"
+                    >
+                      <SquareTerminal className="h-3.5 w-3.5 shrink-0" />
+                      <span>Workspace</span>
+                    </button>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              {activeId && (
+                <PortForwardPopover
+                  conversationId={activeId}
+                  enabled={portForwardingEnabled}
+                  forwards={forwards}
+                  onForwardsChange={(next) => syncForwardsWithNotification(next, true)}
+                />
               )}
-            </AnimatePresence>
+
+              <AnimatePresence initial={false}>
+                {containerIsActive && (
+                  <motion.div
+                    key="header-end-chat-btn"
+                    initial={{ width: 0, opacity: 0, scale: 0.92 }}
+                    animate={{ width: 'auto', opacity: 1, scale: 1 }}
+                    exit={{ width: 0, opacity: 0, scale: 0.92 }}
+                    transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                    className="overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setPendingEndChat(true)}
+                      className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                    >
+                      <Power className="h-3.5 w-3.5 shrink-0" />
+                      <span>End chat</span>
+                    </button>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
           </div>
         </header>
 
@@ -2964,20 +3654,35 @@ export function App() {
           className="flex min-h-0 flex-1 overflow-hidden"
         >
           {/* Single persistent flex column so the composer smoothly slides UP from bottom to center on New Chat */}
-          <div className="flex min-w-0 flex-1 flex-col">
+          <div className="relative flex min-w-0 flex-1 flex-col">
             <div
-              className={`relative min-h-0 flex-1 overflow-y-auto px-3 sm:px-4 ${
+              ref={messagesScrollRef}
+              onScroll={handleMessagesScroll}
+              onWheel={(e) => {
+                if (e.deltaY < 0) {
+                  shouldAutoScrollRef.current = false;
+                }
+              }}
+              onTouchMove={() => {
+                const el = messagesScrollRef.current;
+                if (!el) return;
+                const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                if (distanceFromBottom > 80) {
+                  shouldAutoScrollRef.current = false;
+                }
+              }}
+              className={`relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 sm:px-4 ${
                 isEmpty ? 'flex flex-col justify-end pb-5 sm:pb-7' : 'pb-4 pt-3 sm:pb-6 sm:pt-4'
               }`}
             >
-              <AnimatePresence mode="popLayout" initial={false}>
+              <AnimatePresence initial={false}>
                 {isEmpty ? (
                   <motion.h1
                     key="empty-heading"
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -8 }}
-                    transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+                    exit={{ opacity: 0, y: -6 }}
+                    transition={{ type: 'spring', stiffness: 380, damping: 34 }}
                     className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]"
                   >
                     What can I help with?
@@ -3039,42 +3744,72 @@ export function App() {
 
             <motion.div
               layout="position"
-              transition={{ type: 'spring', stiffness: 320, damping: 32, mass: 0.9 }}
-              className={`shrink-0 bg-[var(--cgpt-bg)] px-3 sm:px-4 ${
-                isEmpty ? 'pt-0' : 'pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:pb-3'
-              }`}
+              transition={{ type: 'spring', stiffness: 380, damping: 36, mass: 0.9 }}
+              style={{ willChange: 'transform' }}
+              className="relative shrink-0 bg-[var(--cgpt-bg)] px-3 pt-1 sm:px-4"
             >
-              {composerElement}
-              <AnimatePresence initial={false}>
-                {!isEmpty && (
-                  <motion.p
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: 'auto', opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-                    className="hidden overflow-hidden pt-2 text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block"
+              <AnimatePresence>
+                {!isEmpty && showScrollToBottom && (
+                  <motion.button
+                    type="button"
+                    initial={{ opacity: 0, y: 6, scale: 0.9 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 6, scale: 0.9 }}
+                    transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                    onClick={() => scrollMessagesToBottom(true)}
+                    aria-label="Scroll to bottom"
+                    title="Scroll to latest message"
+                    className="absolute -top-11 left-1/2 z-20 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] text-[var(--cgpt-text)] shadow-lg shadow-black/15 transition hover:bg-[var(--cgpt-surface-hover)]"
                   >
-                    Each chat runs in an isolated container with persistent workspace storage.
-                  </motion.p>
+                    <ArrowDown className="h-4 w-4" />
+                  </motion.button>
                 )}
               </AnimatePresence>
+              <AnimatePresence initial={false}>
+                {liveCallState && (
+                  <LiveCallBanner
+                    state={liveCallState}
+                    videoStream={liveClientRef.current?.getVideoStream() ?? null}
+                    onToggleMute={() => {
+                      if (liveClientRef.current) {
+                        liveClientRef.current.setMuted(!liveCallState.muted);
+                      }
+                    }}
+                    onToggleCamera={() => {
+                      if (liveClientRef.current) {
+                        void liveClientRef.current.setCameraEnabled(!liveCallState.cameraEnabled);
+                      }
+                    }}
+                    onSwitchCamera={() => {
+                      if (liveClientRef.current) {
+                        void liveClientRef.current.switchCamera();
+                      }
+                    }}
+                    onInterrupt={() => liveClientRef.current?.interrupt()}
+                    onHangUp={stopLiveCall}
+                  />
+                )}
+              </AnimatePresence>
+              {composerElement}
             </motion.div>
 
             <div
               className={
                 isEmpty
-                  ? 'flex-1 px-3 pt-4 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16'
-                  : 'h-0 shrink-0 overflow-hidden'
+                  ? 'relative flex-1 px-3 pt-4 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16'
+                  : 'relative shrink-0 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:px-4 sm:pb-3 sm:pt-2'
               }
             >
               <AnimatePresence initial={false}>
-                {isEmpty && (
+                {isEmpty ? (
                   <motion.div
+                    key="starter-chips"
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: 6 }}
-                    transition={{ delay: 0.04, duration: 0.18 }}
+                    exit={{ opacity: 0, transition: { duration: 0.1 } }}
+                    transition={{ duration: 0.18, ease: 'easeOut' }}
                     className="mx-auto flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2"
+                    style={isEmpty ? undefined : { position: 'absolute', left: 0, right: 0, top: 0, pointerEvents: 'none' }}
                   >
                     {STARTER_CHIPS.map((chip) => {
                       const Icon = chip.icon;
@@ -3091,12 +3826,23 @@ export function App() {
                       );
                     })}
                   </motion.div>
+                ) : (
+                  <motion.p
+                    key="chat-disclaimer"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0, transition: { duration: 0.08 } }}
+                    transition={{ duration: 0.16, ease: 'easeOut' }}
+                    className="hidden text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block"
+                  >
+                    Each chat runs in an isolated container with persistent workspace storage.
+                  </motion.p>
                 )}
               </AnimatePresence>
             </div>
           </div>
 
-          <AnimatePresence>
+          <AnimatePresence initial={false}>
             {artifactsEnabled && activeArtifact && (
               <ArtifactViewer
                 artifact={activeArtifact}

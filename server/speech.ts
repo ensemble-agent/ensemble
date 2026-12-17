@@ -1,7 +1,10 @@
 import { existsSync } from 'node:fs';
+import { sanitizeSpeechText } from '../shared/speech-text.js';
 import type { SpeechApiPreset } from '../shared/types.js';
 import { isSafeOutboundUrl } from './custom-mcp.js';
 import { getSiteSettings, getSpeechSecretsInternal } from './db.js';
+
+export { sanitizeSpeechText };
 
 export const SPEECH_PRESET_DEFAULTS: Record<
   SpeechApiPreset,
@@ -10,8 +13,8 @@ export const SPEECH_PRESET_DEFAULTS: Record<
   openrouter: {
     baseUrl: 'https://openrouter.ai/api/v1',
     sttModel: 'openai/whisper-large-v3',
-    ttsModel: 'openai/gpt-4o-mini-tts',
-    ttsVoice: 'alloy',
+    ttsModel: 'google/gemini-3.8-flash-lite-tts',
+    ttsVoice: 'zephyr',
   },
   groqcloud: {
     baseUrl: 'https://api.groq.com/openai/v1',
@@ -26,20 +29,6 @@ export const SPEECH_PRESET_DEFAULTS: Record<
     ttsVoice: 'alloy',
   },
 };
-
-export function sanitizeSpeechText(markdown: string): string {
-  if (!markdown) return '';
-  return markdown
-    .replace(/```[\s\S]*?```/g, ' Code block omitted. ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/https?:\/\/\S+/g, '')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/[*_~>-]{1,3}/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 function buildSpeechEndpoint(
   rawBaseUrl: string,
@@ -68,14 +57,100 @@ function resolveFetchCandidates(url: string): string[] {
   return out;
 }
 
-function extensionForMime(mimeType: string): { ext: string; mime: string } {
-  const clean = (mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
+function extensionForMime(mimeType: string, filename?: string): { ext: string; mime: string } {
+  const clean = (mimeType || '').split(';')[0].trim().toLowerCase();
   if (clean.includes('wav')) return { ext: 'wav', mime: 'audio/wav' };
   if (clean.includes('mpeg') || clean.includes('mp3')) return { ext: 'mp3', mime: 'audio/mpeg' };
   if (clean.includes('mp4') || clean.includes('m4a')) return { ext: 'm4a', mime: 'audio/mp4' };
-  if (clean.includes('ogg')) return { ext: 'ogg', mime: 'audio/ogg' };
+  if (clean.includes('ogg') || clean.includes('opus')) return { ext: 'ogg', mime: 'audio/ogg' };
   if (clean.includes('flac')) return { ext: 'flac', mime: 'audio/flac' };
+  if (clean.includes('aac')) return { ext: 'aac', mime: 'audio/aac' };
+  if (clean.includes('webm')) return { ext: 'webm', mime: 'audio/webm' };
+
+  const extFromName = filename?.trim().split('.').pop()?.toLowerCase() ?? '';
+  if (extFromName === 'wav') return { ext: 'wav', mime: 'audio/wav' };
+  if (extFromName === 'mp3') return { ext: 'mp3', mime: 'audio/mpeg' };
+  if (extFromName === 'm4a' || extFromName === 'mp4') return { ext: 'm4a', mime: 'audio/mp4' };
+  if (extFromName === 'ogg') return { ext: 'ogg', mime: 'audio/ogg' };
+  if (extFromName === 'flac') return { ext: 'flac', mime: 'audio/flac' };
+  if (extFromName === 'aac') return { ext: 'aac', mime: 'audio/aac' };
   return { ext: 'webm', mime: 'audio/webm' };
+}
+
+function extractUpstreamErrorMessage(errBody: string): string {
+  const trimmed = errBody.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: { message?: string } | string; message?: string };
+    if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
+    if (parsed.error && typeof parsed.error === 'object' && typeof parsed.error.message === 'string') {
+      return parsed.error.message.trim();
+    }
+    if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
+  } catch {
+    // ignore non-JSON body
+  }
+  return trimmed.slice(0, 240);
+}
+
+const PLAYABLE_TTS_FORMAT_PRIORITY = ['wav', 'mp3', 'opus', 'aac', 'flac', 'ogg', 'pcm'] as const;
+
+function chooseFallbackTtsFormat(triedFormats: Set<string>, errBody: string): string | null {
+  if (!/response_format|supported[:\s]|unsupported.*format/i.test(errBody)) {
+    return null;
+  }
+
+  const supportedMatch = errBody.match(/supported(?:\s+formats?)?\s*:\s*([a-z0-9,\s]+)/i);
+  if (supportedMatch) {
+    const mentioned = supportedMatch[1]
+      .split(/[,\s]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    for (const preferred of PLAYABLE_TTS_FORMAT_PRIORITY) {
+      if (mentioned.includes(preferred) && !triedFormats.has(preferred)) {
+        return preferred;
+      }
+    }
+  }
+
+  for (const fallback of ['wav', 'mp3']) {
+    if (!triedFormats.has(fallback)) return fallback;
+  }
+  return null;
+}
+
+function wrapPcmAsWav(pcmBuffer: Buffer, contentType: string): Buffer {
+  const rateMatch = contentType.match(/rate=(\d+)/i);
+  const chMatch = contentType.match(/channels=(\d+)/i);
+  const sampleRate = rateMatch ? Math.max(8000, Number(rateMatch[1]) || 24000) : 24000;
+  const channels = chMatch ? Math.max(1, Math.min(2, Number(chMatch[1]) || 1)) : 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * channels * bitsPerSample) / 8;
+  const blockAlign = (channels * bitsPerSample) / 8;
+
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + pcmBuffer.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(pcmBuffer.length, 40);
+  return Buffer.concat([header, pcmBuffer]);
+}
+
+function mimeForTtsFormat(format: string): string {
+  if (format === 'wav' || format === 'pcm') return 'audio/wav';
+  if (format === 'opus' || format === 'ogg') return 'audio/ogg';
+  if (format === 'aac') return 'audio/aac';
+  if (format === 'flac') return 'audio/flac';
+  return 'audio/mpeg';
 }
 
 export async function transcribeAudioWithSettings(params: {
@@ -99,53 +174,66 @@ export async function transcribeAudioWithSettings(params: {
 
   const model = settings.sttModel.trim() || SPEECH_PRESET_DEFAULTS[preset].sttModel;
   const { sttApiKey } = getSpeechSecretsInternal();
-  const { ext, mime } = extensionForMime(params.mimeType);
+  const { ext, mime } = extensionForMime(params.mimeType, params.filename);
   const fileName = params.filename?.trim() || `recording.${ext}`;
+  const isOpenRouterTarget = preset === 'openrouter' || /openrouter\.ai/i.test(endpoint);
 
   const headers: Record<string, string> = {};
   if (sttApiKey) headers.Authorization = `Bearer ${sttApiKey}`;
-  if (preset === 'openrouter' || endpoint.includes('openrouter.ai')) {
+  if (isOpenRouterTarget) {
     headers['X-Title'] = 'Ensemble';
   }
+
+  const sendMultipart = async (targetUrl: string) => {
+    const form = new FormData();
+    const blob = new Blob([new Uint8Array(params.audioBuffer)], { type: mime });
+    form.append('file', blob, fileName);
+    form.append('model', model);
+    return fetch(targetUrl, {
+      method: 'POST',
+      headers,
+      body: form,
+      signal: AbortSignal.timeout(45_000),
+    });
+  };
+
+  const sendJsonInputAudio = async (targetUrl: string) =>
+    fetch(targetUrl, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        input_audio: { data: params.audioBuffer.toString('base64'), format: ext },
+      }),
+      signal: AbortSignal.timeout(45_000),
+    });
 
   let lastErr = 'Transcription failed';
   for (const targetUrl of resolveFetchCandidates(endpoint)) {
     try {
-      const form = new FormData();
-      const blob = new Blob([new Uint8Array(params.audioBuffer)], { type: mime });
-      form.append('file', blob, fileName);
-      form.append('model', model);
-
-      const res = await fetch(targetUrl, {
-        method: 'POST',
-        headers,
-        body: form,
-        signal: AbortSignal.timeout(45_000),
-      });
+      const primary = isOpenRouterTarget ? sendJsonInputAudio : sendMultipart;
+      const res = await primary(targetUrl);
 
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
-        // OpenRouter fallback if JSON input_audio payload is preferred by a route
-        if (
-          (preset === 'openrouter' || endpoint.includes('openrouter.ai')) &&
-          (res.status === 400 || res.status === 415) &&
-          /input_audio|json|content-type/i.test(errBody)
-        ) {
-          const jsonRes = await fetch(targetUrl, {
-            method: 'POST',
-            headers: { ...headers, 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              model,
-              input_audio: { data: params.audioBuffer.toString('base64'), format: ext },
-            }),
-            signal: AbortSignal.timeout(45_000),
-          });
-          if (jsonRes.ok) {
-            const j = (await jsonRes.json()) as { text?: string };
+        const shouldTryAlt =
+          (res.status === 400 || res.status === 415 || res.status === 422) &&
+          (isOpenRouterTarget || /input_audio|json|content-type/i.test(errBody));
+
+        if (shouldTryAlt) {
+          const fallbackRes = isOpenRouterTarget
+            ? await sendMultipart(targetUrl)
+            : await sendJsonInputAudio(targetUrl);
+          if (fallbackRes.ok) {
+            const j = (await fallbackRes.json()) as { text?: string };
             return { text: String(j.text ?? '').trim() };
           }
+          const fallbackErr = await fallbackRes.text().catch(() => '');
+          lastErr = `STT HTTP ${fallbackRes.status}: ${extractUpstreamErrorMessage(fallbackErr) || extractUpstreamErrorMessage(errBody)}`;
+          continue;
         }
-        lastErr = `STT HTTP ${res.status}: ${errBody.slice(0, 240)}`;
+
+        lastErr = `STT HTTP ${res.status}: ${extractUpstreamErrorMessage(errBody)}`;
         continue;
       }
 
@@ -183,44 +271,65 @@ export async function synthesizeSpeechWithSettings(params: {
 
   const model = settings.ttsModel.trim() || SPEECH_PRESET_DEFAULTS[preset].ttsModel;
   const voice = settings.ttsVoice.trim() || SPEECH_PRESET_DEFAULTS[preset].ttsVoice;
-  const responseFormat = preset === 'groqcloud' || /orpheus/i.test(model) ? 'wav' : 'mp3';
+  const initialFormat =
+    preset === 'groqcloud' || /orpheus|gemini/i.test(model) ? 'wav' : 'mp3';
+  const isOpenRouterTarget = preset === 'openrouter' || /openrouter\.ai/i.test(endpoint);
 
   const { ttsApiKey } = getSpeechSecretsInternal();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
   if (ttsApiKey) headers.Authorization = `Bearer ${ttsApiKey}`;
-  if (preset === 'openrouter' || endpoint.includes('openrouter.ai')) {
+  if (isOpenRouterTarget) {
     headers['X-Title'] = 'Ensemble';
   }
 
   let lastErr = 'Speech synthesis failed';
   for (const targetUrl of resolveFetchCandidates(endpoint)) {
     try {
-      const res = await fetch(targetUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model,
-          input: cleanText,
-          voice,
-          response_format: responseFormat,
-        }),
-        signal: AbortSignal.timeout(45_000),
-      });
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        lastErr = `TTS HTTP ${res.status}: ${errBody.slice(0, 240)}`;
-        continue;
+      const triedFormats = new Set<string>();
+      let responseFormat: string | null = initialFormat;
+
+      while (responseFormat) {
+        triedFormats.add(responseFormat);
+        const res = await fetch(targetUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model,
+            input: cleanText,
+            voice,
+            response_format: responseFormat,
+          }),
+          signal: AbortSignal.timeout(45_000),
+        });
+
+        if (!res.ok) {
+          const errBody = await res.text().catch(() => '');
+          lastErr = `TTS HTTP ${res.status}: ${extractUpstreamErrorMessage(errBody)}`;
+          if (res.status === 400 || res.status === 422) {
+            const nextFormat = chooseFallbackTtsFormat(triedFormats, errBody);
+            if (nextFormat) {
+              responseFormat = nextFormat;
+              continue;
+            }
+          }
+          break;
+        }
+
+        const rawBuf = Buffer.from(await res.arrayBuffer());
+        const rawCt = res.headers.get('content-type') || mimeForTtsFormat(responseFormat);
+        if (/audio\/pcm/i.test(rawCt)) {
+          return {
+            audioBuffer: wrapPcmAsWav(rawBuf, rawCt),
+            contentType: 'audio/wav',
+          };
+        }
+        return {
+          audioBuffer: rawBuf,
+          contentType: rawCt,
+        };
       }
-      const arrayBuf = await res.arrayBuffer();
-      const contentType =
-        res.headers.get('content-type') ||
-        (responseFormat === 'wav' ? 'audio/wav' : 'audio/mpeg');
-      return {
-        audioBuffer: Buffer.from(arrayBuf),
-        contentType,
-      };
     } catch (err) {
       lastErr = err instanceof Error ? err.message : String(err);
     }

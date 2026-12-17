@@ -48,8 +48,14 @@ import type {
   UserRole,
   WsServerMessage,
 } from '../shared/types.js';
+import {
+  derivePermissionPolicyForMode,
+  isAgentPermissionModeList,
+  resolveModeIdForPermissionPolicy,
+} from '../shared/acp-modes.js';
 import { createMcpSessionToken } from './auth.js';
 import { MCP_BRIDGE_CONTAINER_DIR, MCP_BRIDGE_HOST_DIR, ensureMcpBridgeScript } from './ensemble-mcp.js';
+import { clearConversationMcpToolHistory, consumeMcpToolExecution } from './mcp-tool-history.js';
 import {
   buildAgentContextAddon,
   buildProjectContextAddon,
@@ -111,7 +117,9 @@ import {
   CONTAINER_ACP_HOME,
   buildIsolatedAccountEnv,
   buildSafeBaseProcessEnv,
+  ensureCopilotPlaintextConfig,
   getAccountCredentialEnvForContainer,
+  isCopilotProvider,
   resolveProviderCommandForHost,
 } from './acp-auth.js';
 
@@ -121,6 +129,19 @@ type InternalIpcHandler = (req: IncomingMessage, res: ServerResponse) => void;
 const ACP_UID = 10001;
 export const SANDBOX_UID = 10002;
 export const SANDBOX_GID = 10002;
+
+export function isHardenedEnsembleSessionImage(image: string): boolean {
+  const normalized = image.trim().toLowerCase();
+  const baseRef = normalized.split('@')[0];
+  const lastColon = baseRef.lastIndexOf(':');
+  const lastSlash = baseRef.lastIndexOf('/');
+  const repoOnly = lastColon > lastSlash ? baseRef.slice(0, lastColon) : baseRef;
+  return (
+    image === DEFAULT_SESSION_IMAGE ||
+    repoOnly === 'ensemble-acp-session' ||
+    repoOnly.endsWith('/ensemble-acp-session')
+  );
+}
 
 interface ManagedTerminal {
   id: string;
@@ -1040,8 +1061,7 @@ export class AcpManager {
     const cpus = params.provider.containerCpus || settings.defaultContainerCpus || '1';
     const sandboxNetwork = await ensureSandboxNetwork();
     const accountLabel = params.account?.authSubdir || 'none';
-    const useHardenedSessionImage =
-      image === DEFAULT_SESSION_IMAGE || image.startsWith('ensemble-acp-session');
+    const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
 
     // Ensure workspace is owned by sandbox user (10002:10002) with group write so acp (10001:10002) can collaborate
     chownRecursiveBestEffort(workspaceHostDir, SANDBOX_UID, SANDBOX_GID, 0o775);
@@ -1226,6 +1246,9 @@ export class AcpManager {
     if (params.account?.authSubdir) {
       const accountAppDir = resolve(ACCOUNTS_DIR, params.account.authSubdir);
       mkdirSync(accountAppDir, { recursive: true });
+      if (isCopilotProvider(params.provider)) {
+        ensureCopilotPlaintextConfig(accountAppDir);
+      }
       chownRecursiveBestEffort(accountAppDir, ACP_UID, ACP_UID, 0o700);
       const accountHostDir = toHostWorkspacePath(accountAppDir);
       dockerArgs.push('-v', `${accountHostDir}:${CONTAINER_ACP_HOME}`);
@@ -1452,8 +1475,7 @@ export class AcpManager {
 
     const image =
       params.provider.containerImage || getSiteSettings().defaultContainerImage || DEFAULT_SESSION_IMAGE;
-    const useHardenedSessionImage =
-      image === DEFAULT_SESSION_IMAGE || image.startsWith('ensemble-acp-session');
+    const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
 
     let spawnCommand: string;
     let spawnArgs: string[];
@@ -1948,6 +1970,26 @@ export class AcpManager {
             initialModes = { ...initialModes!, currentModeId: 'agent-full-access' };
           })
           .catch(() => {});
+      } else if (
+        initialModes &&
+        isAgentPermissionModeList(initialModes.availableModes) &&
+        (initialModes.currentModeId === 'default' || initialModes.currentModeId === 'ask')
+      ) {
+        const targetMode = resolveModeIdForPermissionPolicy(
+          initialModes.availableModes,
+          params.permissionPolicy
+        );
+        if (targetMode && targetMode !== initialModes.currentModeId) {
+          await connection.agent
+            .request(AGENT_METHODS.session_set_mode, {
+              sessionId: sessionRes.sessionId,
+              modeId: targetMode,
+            })
+            .then(() => {
+              initialModes = { ...initialModes!, currentModeId: targetMode };
+            })
+            .catch(() => {});
+        }
       }
 
       // Apply requested model config option if advertised
@@ -2008,6 +2050,7 @@ export class AcpManager {
         progress: { step: 'ready', progress: 100, label: 'Workspace ready' },
         acpSessionId: sessionRes.sessionId,
         modes: initialModes,
+        permissionPolicy: liveSession.permissionPolicy,
         thinkingLevel: liveSession.thinkingLevel,
         availableCommands: liveSession.state.availableCommands ?? [],
         error: null,
@@ -2188,37 +2231,59 @@ export class AcpManager {
     session: LiveAcpSession,
     rawContent: unknown
   ): ToolCallContentPart[] | undefined {
-    if (!Array.isArray(rawContent) || rawContent.length === 0) return undefined;
+    const items = Array.isArray(rawContent)
+      ? rawContent
+      : rawContent && typeof rawContent === 'object'
+        ? [rawContent]
+        : null;
+    if (!items || items.length === 0) return undefined;
+
     const parts: ToolCallContentPart[] = [];
-    for (const item of rawContent) {
+    const pushContentBlock = (block: Record<string, unknown>) => {
+      if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+        parts.push({ type: 'text', text: block.text.slice(0, 24_000) });
+      } else if (block.type === 'text' && typeof block.value === 'string' && block.value.length > 0) {
+        parts.push({ type: 'text', text: block.value.slice(0, 24_000) });
+      } else if (block.type === 'image' && typeof block.mimeType === 'string') {
+        parts.push({
+          type: 'image',
+          mimeType: block.mimeType,
+          text:
+            typeof block.data === 'string' && block.data.length <= 200_000
+              ? `data:${block.mimeType};base64,${block.data}`
+              : undefined,
+        });
+      } else if (block.type === 'resource' && block.resource && typeof block.resource === 'object') {
+        const res = block.resource as Record<string, unknown>;
+        const uri = typeof res.uri === 'string' ? res.uri : '';
+        const txt = typeof res.text === 'string' ? res.text : uri;
+        if (txt) parts.push({ type: 'text', text: txt.slice(0, 24_000) });
+      } else if (block.type === 'resource_link') {
+        const name = typeof block.name === 'string' ? block.name : '';
+        const desc = typeof block.description === 'string' ? block.description : '';
+        const uri = typeof block.uri === 'string' ? block.uri : '';
+        const base = name ? `${name}${uri ? ` (${uri})` : ''}` : uri;
+        const label = desc && !base.includes(desc) ? (base ? `${desc} — ${base}` : desc) : base;
+        if (label) parts.push({ type: 'text', text: label.slice(0, 24_000) });
+      } else if (typeof block.text === 'string' && block.text.length > 0) {
+        parts.push({ type: 'text', text: block.text.slice(0, 24_000) });
+      }
+    };
+
+    for (const item of items) {
       if (!item || typeof item !== 'object') continue;
       const entry = item as Record<string, unknown>;
-      if (entry.type === 'content' && entry.content && typeof entry.content === 'object') {
-        const block = entry.content as Record<string, unknown>;
-        if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
-          parts.push({ type: 'text', text: block.text.slice(0, 24_000) });
-        } else if (block.type === 'image' && typeof block.mimeType === 'string') {
-          parts.push({
-            type: 'image',
-            mimeType: block.mimeType,
-            text:
-              typeof block.data === 'string' && block.data.length <= 200_000
-                ? `data:${block.mimeType};base64,${block.data}`
-                : undefined,
-          });
-        } else if (block.type === 'resource' && block.resource && typeof block.resource === 'object') {
-          const res = block.resource as Record<string, unknown>;
-          const uri = typeof res.uri === 'string' ? res.uri : '';
-          const txt = typeof res.text === 'string' ? res.text : uri;
-          if (txt) parts.push({ type: 'text', text: txt.slice(0, 24_000) });
-        } else if (block.type === 'resource_link') {
-          const label =
-            typeof block.name === 'string'
-              ? `${block.name}${typeof block.uri === 'string' ? ` (${block.uri})` : ''}`
-              : typeof block.uri === 'string'
-                ? block.uri
-                : '';
-          if (label) parts.push({ type: 'text', text: label });
+      if (entry.type === 'content' && entry.content !== undefined) {
+        if (typeof entry.content === 'string' && entry.content.length > 0) {
+          parts.push({ type: 'text', text: entry.content.slice(0, 24_000) });
+        } else if (Array.isArray(entry.content)) {
+          for (const sub of entry.content) {
+            if (sub && typeof sub === 'object') {
+              pushContentBlock(sub as Record<string, unknown>);
+            }
+          }
+        } else if (entry.content && typeof entry.content === 'object') {
+          pushContentBlock(entry.content as Record<string, unknown>);
         }
       } else if (entry.type === 'diff' && typeof entry.path === 'string') {
         parts.push({
@@ -2237,11 +2302,64 @@ export class AcpManager {
           terminalId: entry.terminalId,
           text: output.slice(0, 24_000),
         });
+      } else if (
+        entry.type === 'text' ||
+        entry.type === 'image' ||
+        entry.type === 'resource' ||
+        entry.type === 'resource_link'
+      ) {
+        pushContentBlock(entry);
       } else if (typeof entry.text === 'string' && entry.text.length > 0) {
         parts.push({ type: 'text', text: entry.text.slice(0, 24_000) });
       }
     }
     return parts.length > 0 ? parts : undefined;
+  }
+
+  private extractRawOutputFromUpdate(rawUpdate: Record<string, unknown>): unknown {
+    if (rawUpdate.rawOutput !== undefined) return rawUpdate.rawOutput;
+    if (rawUpdate.rawOutputs !== undefined) {
+      if (Array.isArray(rawUpdate.rawOutputs)) {
+        if (rawUpdate.rawOutputs.length === 1) return rawUpdate.rawOutputs[0];
+        if (rawUpdate.rawOutputs.length > 1) return rawUpdate.rawOutputs;
+      } else {
+        return rawUpdate.rawOutputs;
+      }
+    }
+    if (rawUpdate.result !== undefined) return rawUpdate.result;
+    if (rawUpdate.output !== undefined) return rawUpdate.output;
+    if (rawUpdate.structuredContent !== undefined) return rawUpdate.structuredContent;
+    return undefined;
+  }
+
+  private enrichToolCallFromMcpHistory(conversationId: string, tool: ToolCallItem): void {
+    if (tool.status !== 'completed' && tool.status !== 'failed') return;
+    const hasNonLinkTextContent = Boolean(
+      tool.content?.some((p) => {
+        if (p.type !== 'text') return true;
+        return Boolean(p.text && !p.text.includes('mcp_tool_output (file://'));
+      })
+    );
+    const hasRawOutput =
+      tool.rawOutput !== undefined &&
+      tool.rawOutput !== null &&
+      !(typeof tool.rawOutput === 'string' && tool.rawOutput.length === 0);
+    if (hasNonLinkTextContent || hasRawOutput) return;
+
+    const matched = consumeMcpToolExecution({
+      conversationId,
+      toolName: tool.name,
+      toolTitle: tool.title,
+      rawInput: tool.rawInput,
+    });
+    if (!matched) return;
+
+    if (matched.contentParts.length > 0 && !hasNonLinkTextContent) {
+      tool.content = matched.contentParts;
+    }
+    if (!hasRawOutput && matched.rawOutput !== undefined) {
+      tool.rawOutput = matched.rawOutput;
+    }
   }
 
   private handleSessionUpdate(session: LiveAcpSession, update: SessionUpdate): void {
@@ -2263,8 +2381,22 @@ export class AcpManager {
 
     if (update.sessionUpdate === 'current_mode_update') {
       if (session.state.modes) {
+        let nextPolicy = session.permissionPolicy;
+        if (isAgentPermissionModeList(session.state.modes.availableModes)) {
+          nextPolicy = derivePermissionPolicyForMode(
+            update.currentModeId,
+            session.permissionPolicy
+          );
+          if (nextPolicy !== session.permissionPolicy) {
+            session.permissionPolicy = nextPolicy;
+            updateConversation(session.conversationId, session.userId, {
+              permissionPolicy: nextPolicy,
+            });
+          }
+        }
         session.state = {
           ...session.state,
+          permissionPolicy: nextPolicy,
           modes: { ...session.state.modes, currentModeId: update.currentModeId },
         };
         this.emitState(session);
@@ -2377,19 +2509,35 @@ export class AcpManager {
 
     if (update.sessionUpdate === 'tool_call') {
       const content = this.extractToolCallContent(session, update.content);
-      const tool: ToolCallItem = {
-        toolCallId: update.toolCallId,
-        title: update.title,
-        name: update.name,
-        kind: update.kind,
-        status: (update.status as ToolCallItem['status']) ?? 'in_progress',
-        rawInput: update.rawInput,
-        rawOutput: update.rawOutput,
-        ...(content ? { content } : {}),
-        locations: update.locations?.map((l) => ({ path: l.path, line: l.line })),
-      };
+      const rawOut = this.extractRawOutputFromUpdate(rawUpdate);
       const tools = turn.message.toolCalls ?? [];
-      tools.push(tool);
+      let tool = tools.find((t) => t.toolCallId === update.toolCallId);
+      if (tool) {
+        if (update.title) tool.title = update.title;
+        if (update.name !== undefined) tool.name = update.name;
+        if (update.kind) tool.kind = update.kind;
+        if (update.status) tool.status = update.status as ToolCallItem['status'];
+        if (update.rawInput !== undefined) tool.rawInput = update.rawInput;
+        if (rawOut !== undefined) tool.rawOutput = rawOut;
+        if (content) tool.content = content;
+        if (Array.isArray(update.locations) && update.locations.length > 0) {
+          tool.locations = update.locations.map((l) => ({ path: l.path, line: l.line }));
+        }
+      } else {
+        tool = {
+          toolCallId: update.toolCallId,
+          title: update.title,
+          name: update.name,
+          kind: update.kind,
+          status: (update.status as ToolCallItem['status']) ?? 'in_progress',
+          rawInput: update.rawInput,
+          rawOutput: rawOut,
+          ...(content ? { content } : {}),
+          locations: update.locations?.map((l) => ({ path: l.path, line: l.line })),
+        };
+        tools.push(tool);
+      }
+      this.enrichToolCallFromMcpHistory(session.conversationId, tool);
       turn.message.toolCalls = tools;
       this.appendToolBlock(turn.message, tool.toolCallId);
       this.scheduleTurnSave(turn, true);
@@ -2429,12 +2577,14 @@ export class AcpManager {
       if (update.kind) existing.kind = update.kind;
       if (update.status) existing.status = update.status as ToolCallItem['status'];
       if (update.rawInput !== undefined) existing.rawInput = update.rawInput;
-      if (update.rawOutput !== undefined) existing.rawOutput = update.rawOutput;
+      const rawOut = this.extractRawOutputFromUpdate(rawUpdate);
+      if (rawOut !== undefined) existing.rawOutput = rawOut;
       const content = this.extractToolCallContent(session, update.content);
       if (content) existing.content = content;
       if (Array.isArray(update.locations) && update.locations.length > 0) {
         existing.locations = update.locations.map((l) => ({ path: l.path, line: l.line }));
       }
+      this.enrichToolCallFromMcpHistory(session.conversationId, existing);
       turn.message.toolCalls = tools;
       this.appendToolBlock(turn.message, existing.toolCallId);
       this.scheduleTurnSave(turn, true);
@@ -3029,8 +3179,17 @@ export class AcpManager {
       modeId,
     });
     if (session.state.modes) {
+      let nextPolicy = session.permissionPolicy;
+      if (isAgentPermissionModeList(session.state.modes.availableModes)) {
+        nextPolicy = derivePermissionPolicyForMode(modeId, session.permissionPolicy);
+        if (nextPolicy !== session.permissionPolicy) {
+          session.permissionPolicy = nextPolicy;
+          updateConversation(conversationId, session.userId, { permissionPolicy: nextPolicy });
+        }
+      }
       session.state = {
         ...session.state,
+        permissionPolicy: nextPolicy,
         modes: { ...session.state.modes, currentModeId: modeId },
       };
       this.emitState(session);
@@ -3059,6 +3218,7 @@ export class AcpManager {
   async closeActiveAcpProcess(conversationId: string): Promise<void> {
     revokeConversationGateways(conversationId);
     closeConversationMcpTransports(conversationId);
+    clearConversationMcpToolHistory(conversationId);
     const session = this.sessions.get(conversationId);
     if (!session) return;
     if (session.activeTurn?.saveTimer) {
@@ -3168,7 +3328,7 @@ export class AcpManager {
     const base = rawBase || defaultBase;
 
     const openCodeGroup = /opencode\.ai\/(zen|inference)\/go\b/i.test(base)
-      ? 'OpenCode Go'
+      ? 'OpenCode'
       : /opencode\.ai\/zen\b/i.test(base)
         ? 'OpenCode Zen'
         : undefined;
@@ -3324,8 +3484,7 @@ export class AcpManager {
     let spawnEnv: NodeJS.ProcessEnv = account ? buildIsolatedAccountEnv(account) : buildSafeBaseProcessEnv();
     if (dockerOk) {
       const sandboxNetwork = await ensureSandboxNetwork();
-      const useHardenedSessionImage =
-        image === DEFAULT_SESSION_IMAGE || image.startsWith('ensemble-acp-session');
+      const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
       spawnCmd = 'docker';
       const dArgs = [
         'run',
@@ -3367,6 +3526,9 @@ export class AcpManager {
       }
       if (account?.authSubdir) {
         const creds = getAccountCredentialEnvForContainer(account);
+        if (isCopilotProvider(provider)) {
+          ensureCopilotPlaintextConfig(creds.hostDir);
+        }
         chownRecursiveBestEffort(creds.hostDir, ACP_UID, ACP_UID, 0o700);
         dArgs.push('-v', `${toHostWorkspacePath(creds.hostDir)}:${CONTAINER_ACP_HOME}`);
         for (const [k, v] of Object.entries(creds.env)) {

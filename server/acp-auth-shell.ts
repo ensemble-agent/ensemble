@@ -7,6 +7,7 @@ import type { WebSocket } from 'ws';
 import {
   completeManualAccountAuth,
   deriveDefaultShellCommand,
+  isCopilotProvider,
   resolveAccountHomeDir,
   resolveAuthShellEnv,
   resolveProviderCommandForHost,
@@ -77,6 +78,15 @@ export function handleAdminAuthShellWs(req: IncomingMessage, ws: WebSocket): voi
       initCmd = firstSpace >= 0 ? `${hostCmd}${initCmd.slice(firstSpace)}` : hostCmd;
     } catch {
       initCmd = deriveDefaultShellCommand(provider);
+    }
+  }
+  if (isCopilotProvider(provider)) {
+    const firstSpace = initCmd.indexOf(' ');
+    const binPart = firstSpace >= 0 ? initCmd.slice(0, firstSpace) : initCmd;
+    if (binPart.includes('/_npx/') && !existsSync(binPart)) {
+      initCmd = deriveDefaultShellCommand(provider);
+    } else if (/\bcopilot(?:@[^\s]+)?\s+login\b/.test(initCmd) && !/--(device-code|web-flow|with-token)/.test(initCmd)) {
+      initCmd = `${initCmd} --device-code`;
     }
   }
   const runnerScript = `#!/usr/bin/env bash

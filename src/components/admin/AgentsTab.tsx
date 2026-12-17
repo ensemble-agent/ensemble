@@ -144,6 +144,16 @@ export function AgentsTab({
                         {ag.defaultThinkingLevel === 'xhigh' ? 'XHigh' : ag.defaultThinkingLevel}
                       </span>
                     )}
+                    {ag.defaultPermissionPolicy && (
+                      <span className={ADMIN_BADGE.info}>
+                        perm: {ag.defaultPermissionPolicy}
+                      </span>
+                    )}
+                    {ag.maxPermissionPolicy && ag.maxPermissionPolicy !== 'auto-all' && (
+                      <span className={ADMIN_BADGE.warning}>
+                        max: {ag.maxPermissionPolicy}
+                      </span>
+                    )}
                     {(ag.files?.length ?? 0) > 0 && (
                       <span className={`${ADMIN_BADGE.neutral} inline-flex items-center gap-1`}>
                         <FileText className="h-3 w-3" />

@@ -220,8 +220,8 @@ export function PortForwardPopover({
                             )}
                           </div>
                           {item.loopbackOnly && (
-                            <div className="mt-0.5 text-[10px] text-amber-400">
-                              Bound to 127.0.0.1 (bind 0.0.0.0 to proxy)
+                            <div className="mt-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
+                              Listening on loopback (proxied via container tunnel)
                             </div>
                           )}
                         </div>

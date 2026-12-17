@@ -91,6 +91,8 @@ export function fetchAuthStatus(): Promise<{
   ttsEnabled?: boolean;
   sttMode?: SpeechEngineMode;
   ttsMode?: SpeechEngineMode;
+  liveVoiceEnabled?: boolean;
+  liveVoiceCameraEnabled?: boolean;
   draftsEnabled?: boolean;
   fileUploadsEnabled?: boolean;
   chatSharingEnabled?: boolean;
@@ -101,8 +103,20 @@ export function fetchAuthStatus(): Promise<{
 
 export async function transcribeAudioBlob(blob: Blob): Promise<string> {
   const mimeType = blob.type || 'audio/webm';
+  const cleanMime = mimeType.split(';')[0].trim().toLowerCase();
+  const ext = cleanMime.includes('wav')
+    ? 'wav'
+    : cleanMime.includes('mpeg') || cleanMime.includes('mp3')
+      ? 'mp3'
+      : cleanMime.includes('mp4') || cleanMime.includes('m4a')
+        ? 'm4a'
+        : cleanMime.includes('ogg')
+          ? 'ogg'
+          : cleanMime.includes('flac')
+            ? 'flac'
+            : 'webm';
   const res = await fetch(
-    `/api/audio/transcribe?mimeType=${encodeURIComponent(mimeType)}`,
+    `/api/audio/transcribe?mimeType=${encodeURIComponent(mimeType)}&filename=${encodeURIComponent(`recording.${ext}`)}`,
     {
       method: 'POST',
       credentials: 'include',
@@ -189,6 +203,17 @@ export async function saveUserHiddenModels(hiddenIds: string[]): Promise<string[
   return data.hiddenIds;
 }
 
+export async function saveUserModelPermission(
+  entryId: string,
+  permissionPolicy: PermissionPolicy | null
+): Promise<UserModelOption | null> {
+  const data = await apiFetch<{ entry: UserModelOption | null }>('/api/user/model-permissions', {
+    method: 'PUT',
+    body: JSON.stringify({ entryId, permissionPolicy }),
+  });
+  return data.entry;
+}
+
 export async function fetchUserAgents(): Promise<{
   agents: AgentConfig[];
   customAgentsEnabled: boolean;
@@ -205,6 +230,7 @@ export async function saveUserAgent(input: {
   systemPrompt?: string;
   temperature?: number | null;
   defaultThinkingLevel?: ThinkingLevel | null;
+  defaultPermissionPolicy?: PermissionPolicy | null;
   enabledTools?: AgentToolsConfig;
   enabled?: boolean;
 }): Promise<AgentConfig> {
@@ -713,6 +739,14 @@ export async function adminUpdateSettings(patch: Partial<SiteSettings>): Promise
   return data.settings;
 }
 
+export async function adminTestLiveVoice(): Promise<{
+  ok: boolean;
+  endpoint: string;
+  model: string;
+}> {
+  return apiFetch('/api/admin/live-voice/test', { method: 'POST' });
+}
+
 export async function adminFetchProviders(): Promise<ProviderConfig[]> {
   const data = await apiFetch<{ providers: ProviderConfig[] }>('/api/admin/providers');
   return data.providers;
@@ -789,7 +823,11 @@ export async function adminFetchModels(): Promise<ModelEntry[]> {
 }
 
 export async function adminSaveModel(
-  model: Partial<ModelEntry> & { rawModelId: string; providerId: string }
+  model: Partial<Omit<ModelEntry, 'description'>> & {
+    rawModelId: string;
+    providerId: string;
+    description?: string | null;
+  }
 ): Promise<ModelEntry> {
   const isUpdate = Boolean(model.id);
   const data = await apiFetch<{ model: ModelEntry }>(
@@ -811,6 +849,7 @@ export async function adminBulkUpdateModels(
   patch: {
     iconKey?: ModelIconKey;
     providerGroup?: string | null;
+    description?: string | null;
     accessScope?: ModelAccessScope;
     systemPrompt?: string | null;
     temperature?: number | null;
@@ -818,6 +857,8 @@ export async function adminBulkUpdateModels(
     thinkingLevels?: ThinkingLevel[] | null;
     defaultThinkingLevel?: ThinkingLevel | null;
     contextWindowTokens?: number | null;
+    defaultPermissionPolicy?: PermissionPolicy | null;
+    maxPermissionPolicy?: PermissionPolicy | null;
   }
 ): Promise<ModelEntry[]> {
   const data = await apiFetch<{ models: ModelEntry[] }>('/api/admin/models/bulk', {
@@ -1106,6 +1147,8 @@ export async function adminSaveAgent(input: {
   systemPrompt?: string;
   temperature?: number | null;
   defaultThinkingLevel?: ThinkingLevel | null;
+  defaultPermissionPolicy?: PermissionPolicy | null;
+  maxPermissionPolicy?: PermissionPolicy | null;
   enabledTools?: AgentToolsConfig;
   enabled?: boolean;
 }): Promise<AgentConfig> {

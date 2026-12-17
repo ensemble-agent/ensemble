@@ -50,6 +50,10 @@ import type {
 } from '../shared/types.js';
 import { formatModelDisplayName, inferModelIcon } from './model-utils.js';
 import { decryptSecret, encryptSecret } from './auth.js';
+import {
+  normalizePermissionPolicy,
+  resolveEffectivePermissionSettings,
+} from '../shared/permissions.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const oneUp = resolve(__dirname, '..');
@@ -61,7 +65,8 @@ export const ACCOUNTS_DIR = resolve(DATA_DIR, 'accounts');
 export const TOOLS_DIR = resolve(DATA_DIR, 'tools');
 export const AGENT_FILES_DIR = resolve(DATA_DIR, 'agent-files');
 export const PROJECTS_DIR = resolve(DATA_DIR, 'projects');
-export const DEFAULT_SESSION_IMAGE = process.env.ENSEMBLE_SESSION_IMAGE || 'ensemble-acp-session:latest';
+export const DEFAULT_SESSION_IMAGE =
+  process.env.ENSEMBLE_SESSION_IMAGE || 'ghcr.io/ensemble-agent/ensemble-acp-session:latest';
 
 mkdirSync(DATA_DIR, { recursive: true });
 mkdirSync(WORKSPACES_DIR, { recursive: true });
@@ -96,7 +101,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS site_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     allow_registration INTEGER NOT NULL DEFAULT 1,
-    default_container_image TEXT NOT NULL DEFAULT 'ensemble-acp-session:latest',
+    default_container_image TEXT NOT NULL DEFAULT 'ghcr.io/ensemble-agent/ensemble-acp-session:latest',
     default_container_memory TEXT NOT NULL DEFAULT '512m',
     default_container_cpus TEXT NOT NULL DEFAULT '1',
     container_retention_hours REAL NOT NULL DEFAULT 6,
@@ -204,7 +209,28 @@ db.exec(`
     expires_at INTEGER,
     created_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS app_flags (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
 `);
+
+export function getAppFlag(key: string): string | null {
+  const row = db.prepare('SELECT value FROM app_flags WHERE key = ?').get(key) as { value?: string } | undefined;
+  return typeof row?.value === 'string' ? row.value : null;
+}
+
+export function setAppFlag(key: string, value: string): void {
+  db.prepare(
+    `INSERT INTO app_flags (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+  ).run(key, value);
+}
+
+export function hasAppFlag(key: string): boolean {
+  return getAppFlag(key) !== null;
+}
 
 function ensureColumn(table: string, col: string, defSql: string): void {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
@@ -319,6 +345,14 @@ ensureColumn('site_settings', 'tts_base_url', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('site_settings', 'tts_model', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('site_settings', 'tts_voice', "TEXT NOT NULL DEFAULT 'alloy'");
 ensureColumn('site_settings', 'tts_api_key_enc', 'TEXT');
+ensureColumn('site_settings', 'live_voice_enabled', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('site_settings', 'live_voice_camera_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'live_voice_auto_approve_permissions', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'live_voice_preset', "TEXT NOT NULL DEFAULT 'openrouter'");
+ensureColumn('site_settings', 'live_voice_base_url', "TEXT NOT NULL DEFAULT 'https://openrouter.ai/api/alpha/realtime'");
+ensureColumn('site_settings', 'live_voice_model', "TEXT NOT NULL DEFAULT 'google/gemini-live-1'");
+ensureColumn('site_settings', 'live_voice_voice', "TEXT NOT NULL DEFAULT 'alloy'");
+ensureColumn('site_settings', 'live_voice_api_key_enc', 'TEXT');
 ensureColumn('site_settings', 'drafts_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'blocked_port_forwards', "TEXT NOT NULL DEFAULT '18080, 22'");
 ensureColumn('site_settings', 'file_uploads_enabled', 'INTEGER NOT NULL DEFAULT 1');
@@ -441,6 +475,13 @@ db.exec(`
     created_at INTEGER NOT NULL,
     PRIMARY KEY(user_id, entry_id)
   );
+  CREATE TABLE IF NOT EXISTS user_model_permissions (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    entry_id TEXT NOT NULL,
+    permission_policy TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, entry_id)
+  );
   CREATE TABLE IF NOT EXISTS custom_prompts (
     id TEXT PRIMARY KEY,
     owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -497,18 +538,87 @@ db.exec(`
 
 ensureColumn('mcp_servers', 'owner_user_id', 'TEXT');
 ensureColumn('mcp_servers', 'published_to_marketplace', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('providers', 'default_permission_policy', 'TEXT');
+ensureColumn('providers', 'max_permission_policy', 'TEXT');
+ensureColumn('models', 'default_permission_policy', 'TEXT');
+ensureColumn('models', 'max_permission_policy', 'TEXT');
+ensureColumn('agents', 'default_permission_policy', 'TEXT');
+ensureColumn('agents', 'max_permission_policy', 'TEXT');
 
-// Normalize any scanned models whose icon_key predates raw-model-first inference
+// Normalize any scanned models whose icon_key, Pro casing, or OpenCode group predates current formatting
 for (const row of db
-  .prepare("SELECT id, raw_model_id, icon_key, provider_group FROM models WHERE source = 'scanned'")
-  .all() as Array<{ id: string; raw_model_id: string; icon_key: string; provider_group: string | null }>) {
+  .prepare("SELECT id, raw_model_id, display_name, icon_key, provider_group FROM models WHERE source = 'scanned'")
+  .all() as Array<{
+    id: string;
+    raw_model_id: string;
+    display_name: string;
+    icon_key: string;
+    provider_group: string | null;
+  }>) {
   const inferred = inferModelIcon(row.raw_model_id);
   if (inferred !== 'spark' && inferred !== row.icon_key) {
     db.prepare('UPDATE models SET icon_key = ? WHERE id = ?').run(inferred, row.id);
   }
-  if (row.raw_model_id.startsWith('opencode-go/') && !row.provider_group) {
-    db.prepare('UPDATE models SET provider_group = ? WHERE id = ?').run('OpenCode Go', row.id);
+  const formatted = formatModelDisplayName(row.raw_model_id);
+  if (row.display_name !== formatted && row.display_name.replace(/\bPRO\b/g, 'Pro') === formatted) {
+    db.prepare('UPDATE models SET display_name = ? WHERE id = ?').run(formatted, row.id);
   }
+  if (
+    row.provider_group === 'OpenCode Go' ||
+    (row.raw_model_id.startsWith('opencode-go/') && !row.provider_group)
+  ) {
+    db.prepare('UPDATE models SET provider_group = ? WHERE id = ?').run('OpenCode', row.id);
+  }
+}
+
+export function seedDefaultProviderAccounts(): void {
+  const now = Date.now();
+  const accountCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM provider_accounts').get() as { cnt: number };
+  const userCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
+  const alreadySeeded =
+    hasAppFlag('seeded_default_accounts_v1') ||
+    accountCountRow.cnt > 0 ||
+    userCountRow.cnt > 0;
+  if (alreadySeeded) {
+    if (!hasAppFlag('seeded_default_accounts_v1')) {
+      setAppFlag('seeded_default_accounts_v1', '1');
+    }
+    return;
+  }
+
+  // Seed initial default accounts for a fresh DB only; deleted default accounts stay deleted across restarts
+  if (!hasAppFlag('provider_account_deleted:ensemble-sandbox') && !hasAppFlag('deleted_default_account:acc-sandbox-primary')) {
+    mkdirSync(resolve(ACCOUNTS_DIR, 'acc-sandbox-primary'), { recursive: true });
+    db.prepare(
+      `INSERT OR IGNORE INTO provider_accounts (
+        id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
+      ) VALUES ('acc-sandbox-primary', 'ensemble-sandbox', 'Sandbox Account 1', 1, 'acc-sandbox-primary', 'active', 'authenticated', ?, ?)`
+    ).run(now, now);
+  }
+
+  const acpDefaultAccounts: Array<[string, string, string]> = [
+    ['acc-antigravity-primary', 'antigravity-acp', 'Primary OAuth Account'],
+    ['acc-claude-primary', 'claude-code-acp', 'Primary OAuth Account'],
+    ['acc-opencode-primary', 'opencode-acp', 'Primary OAuth Account'],
+    ['acc-codex-primary', 'codex-acp', 'Primary OAuth Account'],
+    ['acc-gemini-primary', 'gemini-acp', 'Primary OAuth Account'],
+  ];
+  for (const [accId, provId, label] of acpDefaultAccounts) {
+    if (
+      hasAppFlag(`provider_account_deleted:${provId}`) ||
+      hasAppFlag(`deleted_default_account:${accId}`)
+    ) {
+      continue;
+    }
+    mkdirSync(resolve(ACCOUNTS_DIR, accId), { recursive: true });
+    db.prepare(
+      `INSERT OR IGNORE INTO provider_accounts (
+        id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, ?, 'active', 'unauthenticated', ?, ?)`
+    ).run(accId, provId, label, accId, now, now);
+  }
+
+  setAppFlag('seeded_default_accounts_v1', '1');
 }
 
 function seedDefaults(): void {
@@ -706,29 +816,7 @@ function seedDefaults(): void {
     }
   }
 
-  // Seed default accounts for built-in ACP harnesses so OAuth / ACP login is ready immediately
-  mkdirSync(resolve(ACCOUNTS_DIR, 'acc-sandbox-primary'), { recursive: true });
-  db.prepare(
-    `INSERT OR IGNORE INTO provider_accounts (
-      id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
-    ) VALUES ('acc-sandbox-primary', 'ensemble-sandbox', 'Sandbox Account 1', 1, 'acc-sandbox-primary', 'active', 'authenticated', ?, ?)`
-  ).run(now, now);
-
-  const acpDefaultAccounts: Array<[string, string, string]> = [
-    ['acc-antigravity-primary', 'antigravity-acp', 'Primary OAuth Account'],
-    ['acc-claude-primary', 'claude-code-acp', 'Primary OAuth Account'],
-    ['acc-opencode-primary', 'opencode-acp', 'Primary OAuth Account'],
-    ['acc-codex-primary', 'codex-acp', 'Primary OAuth Account'],
-    ['acc-gemini-primary', 'gemini-acp', 'Primary OAuth Account'],
-  ];
-  for (const [accId, provId, label] of acpDefaultAccounts) {
-    mkdirSync(resolve(ACCOUNTS_DIR, accId), { recursive: true });
-    db.prepare(
-      `INSERT OR IGNORE INTO provider_accounts (
-        id, provider_id, label, priority, auth_subdir, status, auth_state, created_at, updated_at
-      ) VALUES (?, ?, ?, 1, ?, 'active', 'unauthenticated', ?, ?)`
-    ).run(accId, provId, label, accId, now, now);
-  }
+  seedDefaultProviderAccounts();
 }
 
 seedDefaults();
@@ -1017,6 +1105,30 @@ export function getSiteSettings(): SiteSettings {
     ttsModel: typeof row.tts_model === 'string' ? row.tts_model : '',
     ttsVoice: typeof row.tts_voice === 'string' && row.tts_voice.trim() ? row.tts_voice : 'alloy',
     ttsHasApiKey: Boolean(row.tts_api_key_enc),
+    liveVoiceEnabled:
+      row.live_voice_enabled === undefined ? false : Boolean(row.live_voice_enabled),
+    liveVoiceCameraEnabled:
+      row.live_voice_camera_enabled === undefined ? true : Boolean(row.live_voice_camera_enabled),
+    liveVoiceAutoApprovePermissions:
+      row.live_voice_auto_approve_permissions === undefined
+        ? true
+        : Boolean(row.live_voice_auto_approve_permissions),
+    liveVoicePreset: (row.live_voice_preset === 'openai' || row.live_voice_preset === 'custom'
+      ? row.live_voice_preset
+      : 'openrouter') as SiteSettings['liveVoicePreset'],
+    liveVoiceBaseUrl:
+      typeof row.live_voice_base_url === 'string' && row.live_voice_base_url.trim()
+        ? row.live_voice_base_url
+        : 'https://openrouter.ai/api/alpha/realtime',
+    liveVoiceModel:
+      typeof row.live_voice_model === 'string' && row.live_voice_model.trim()
+        ? row.live_voice_model
+        : 'google/gemini-live-1',
+    liveVoiceVoice:
+      typeof row.live_voice_voice === 'string' && row.live_voice_voice.trim()
+        ? row.live_voice_voice
+        : 'alloy',
+    liveVoiceHasApiKey: Boolean(row.live_voice_api_key_enc),
     draftsEnabled: row.drafts_enabled === undefined ? true : Boolean(row.drafts_enabled),
     blockedPortForwards:
       typeof row.blocked_port_forwards === 'string' && row.blocked_port_forwards.trim().length > 0
@@ -1032,13 +1144,19 @@ export function getSiteSettings(): SiteSettings {
   };
 }
 
-export function getSpeechSecretsInternal(): { sttApiKey: string; ttsApiKey: string } {
+export function getSpeechSecretsInternal(): {
+  sttApiKey: string;
+  ttsApiKey: string;
+  liveVoiceApiKey: string;
+} {
   const row = db
-    .prepare('SELECT stt_api_key_enc, tts_api_key_enc FROM site_settings WHERE id = 1')
+    .prepare('SELECT stt_api_key_enc, tts_api_key_enc, live_voice_api_key_enc FROM site_settings WHERE id = 1')
     .get() as Record<string, unknown> | undefined;
   return {
     sttApiKey: decryptSecret(row?.stt_api_key_enc ? String(row.stt_api_key_enc) : null) || '',
     ttsApiKey: decryptSecret(row?.tts_api_key_enc ? String(row.tts_api_key_enc) : null) || '',
+    liveVoiceApiKey:
+      decryptSecret(row?.live_voice_api_key_enc ? String(row.live_voice_api_key_enc) : null) || '',
   };
 }
 
@@ -1052,6 +1170,10 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
   const nextTtsMode: SpeechEngineMode = next.ttsMode === 'openai' ? 'openai' : 'web';
   const nextTtsPreset: SpeechApiPreset =
     next.ttsPreset === 'openrouter' || next.ttsPreset === 'custom' ? next.ttsPreset : 'groqcloud';
+  const nextLiveVoicePreset: SiteSettings['liveVoicePreset'] =
+    next.liveVoicePreset === 'openai' || next.liveVoicePreset === 'custom'
+      ? next.liveVoicePreset
+      : 'openrouter';
 
   let nextSttKeyEnc: string | null = prevSecrets.sttApiKey ? encryptSecret(prevSecrets.sttApiKey) : null;
   if (typeof patch.sttApiKey === 'string') {
@@ -1064,6 +1186,14 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     const trimmed = patch.ttsApiKey.trim();
     if (trimmed === '__CLEAR__') nextTtsKeyEnc = null;
     else if (trimmed.length > 0) nextTtsKeyEnc = encryptSecret(trimmed);
+  }
+  let nextLiveVoiceKeyEnc: string | null = prevSecrets.liveVoiceApiKey
+    ? encryptSecret(prevSecrets.liveVoiceApiKey)
+    : null;
+  if (typeof patch.liveVoiceApiKey === 'string') {
+    const trimmed = patch.liveVoiceApiKey.trim();
+    if (trimmed === '__CLEAR__') nextLiveVoiceKeyEnc = null;
+    else if (trimmed.length > 0) nextLiveVoiceKeyEnc = encryptSecret(trimmed);
   }
   const cleanIdleTimeoutMinutes = Math.max(
     0,
@@ -1144,6 +1274,14 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       tts_model = ?,
       tts_voice = ?,
       tts_api_key_enc = ?,
+      live_voice_enabled = ?,
+      live_voice_camera_enabled = ?,
+      live_voice_auto_approve_permissions = ?,
+      live_voice_preset = ?,
+      live_voice_base_url = ?,
+      live_voice_model = ?,
+      live_voice_voice = ?,
+      live_voice_api_key_enc = ?,
       drafts_enabled = ?,
       blocked_port_forwards = ?,
       file_uploads_enabled = ?,
@@ -1197,6 +1335,14 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     (next.ttsModel || '').trim(),
     (next.ttsVoice || 'alloy').trim() || 'alloy',
     nextTtsKeyEnc,
+    next.liveVoiceEnabled ? 1 : 0,
+    next.liveVoiceCameraEnabled === false ? 0 : 1,
+    next.liveVoiceAutoApprovePermissions === false ? 0 : 1,
+    nextLiveVoicePreset,
+    (next.liveVoiceBaseUrl || '').trim().replace(/\/+$/, ''),
+    (next.liveVoiceModel || '').trim(),
+    (next.liveVoiceVoice || 'alloy').trim() || 'alloy',
+    nextLiveVoiceKeyEnc,
     next.draftsEnabled ? 1 : 0,
     cleanBlockedPorts,
     next.fileUploadsEnabled === false ? 0 : 1,
@@ -1231,6 +1377,8 @@ function mapProvider(r: Record<string, unknown>): ProviderConfig {
       r.context_window_tokens !== null && r.context_window_tokens !== undefined
         ? Number(r.context_window_tokens)
         : null,
+    defaultPermissionPolicy: normalizePermissionPolicy(r.default_permission_policy),
+    maxPermissionPolicy: normalizePermissionPolicy(r.max_permission_policy),
     cachedCommands: parseJsonSafe<AcpCommandInfo[]>(r.cached_commands_json, []),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
@@ -1284,6 +1432,14 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
           ? Math.round(Number(input.contextWindowTokens))
           : null
         : existing?.contextWindowTokens ?? null,
+    defaultPermissionPolicy:
+      input.defaultPermissionPolicy !== undefined
+        ? normalizePermissionPolicy(input.defaultPermissionPolicy)
+        : existing?.defaultPermissionPolicy ?? null,
+    maxPermissionPolicy:
+      input.maxPermissionPolicy !== undefined
+        ? normalizePermissionPolicy(input.maxPermissionPolicy)
+        : existing?.maxPermissionPolicy ?? null,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };
@@ -1294,8 +1450,8 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
       registry_agent_id, registry_version, installed_tool_dir,
       auto_scan_models, last_scanned_at, rate_limit_switch_delay_seconds,
       container_image, container_memory, container_cpus,
-      enabled, built_in, context_window_tokens, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      enabled, built_in, context_window_tokens, default_permission_policy, max_permission_policy, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       kind = excluded.kind,
@@ -1314,6 +1470,8 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
       container_cpus = excluded.container_cpus,
       enabled = excluded.enabled,
       context_window_tokens = excluded.context_window_tokens,
+      default_permission_policy = excluded.default_permission_policy,
+      max_permission_policy = excluded.max_permission_policy,
       updated_at = excluded.updated_at`
   ).run(
     merged.id,
@@ -1335,6 +1493,8 @@ export function upsertProvider(input: Partial<ProviderConfig> & { id: string; na
     merged.enabled ? 1 : 0,
     merged.builtIn ? 1 : 0,
     merged.contextWindowTokens ?? null,
+    merged.defaultPermissionPolicy ?? null,
+    merged.maxPermissionPolicy ?? null,
     merged.createdAt,
     merged.updatedAt
   );
@@ -1474,7 +1634,13 @@ export function upsertProviderAccount(
 }
 
 export function deleteProviderAccount(id: string): boolean {
+  const existing = getProviderAccount(id, false);
   const res = db.prepare('DELETE FROM provider_accounts WHERE id = ?').run(id);
+  if (res.changes > 0 && existing) {
+    setAppFlag(`deleted_default_account:${id}`, '1');
+    setAppFlag(`provider_account_deleted:${existing.providerId}`, '1');
+    setAppFlag('seeded_default_accounts_v1', '1');
+  }
   return res.changes > 0;
 }
 
@@ -1506,6 +1672,8 @@ function mapModel(r: Record<string, unknown>): ModelEntry {
       r.context_window_tokens !== null && r.context_window_tokens !== undefined
         ? Number(r.context_window_tokens)
         : null,
+    defaultPermissionPolicy: normalizePermissionPolicy(r.default_permission_policy),
+    maxPermissionPolicy: normalizePermissionPolicy(r.max_permission_policy),
     source: r.source as 'manual' | 'scanned',
     enabled: accessScope !== 'hidden' && enabled,
     accessScope,
@@ -1536,7 +1704,7 @@ export function listUserModels(userRole: UserRole = 'user'): UserModelOption[] {
   const defaultCtx = getSiteSettings().defaultContextWindowTokens;
   const rows = db
     .prepare(
-      `SELECT m.id, m.display_name, m.icon_key, m.provider_group, m.description, m.thinking_levels_json, m.default_thinking_level, m.access_scope, m.context_window_tokens AS model_ctx, p.context_window_tokens AS provider_ctx, p.cached_commands_json
+      `SELECT m.id, m.display_name, m.icon_key, m.provider_group, m.description, m.thinking_levels_json, m.default_thinking_level, m.access_scope, m.context_window_tokens AS model_ctx, m.default_permission_policy AS model_def_perm, m.max_permission_policy AS model_max_perm, p.context_window_tokens AS provider_ctx, p.default_permission_policy AS provider_def_perm, p.max_permission_policy AS provider_max_perm, p.cached_commands_json
        FROM models m
        JOIN providers p ON p.id = m.provider_id
        WHERE m.enabled = 1 AND m.access_scope != 'hidden' AND p.enabled = 1 ${roleClause}
@@ -1552,6 +1720,12 @@ export function listUserModels(userRole: UserRole = 'user'): UserModelOption[] {
       r.provider_ctx !== null && r.provider_ctx !== undefined && Number(r.provider_ctx) > 0
         ? Number(r.provider_ctx)
         : null;
+    const perms = resolveEffectivePermissionSettings({
+      providerDefault: normalizePermissionPolicy(r.provider_def_perm),
+      providerMax: normalizePermissionPolicy(r.provider_max_perm),
+      modelDefault: normalizePermissionPolicy(r.model_def_perm),
+      modelMax: normalizePermissionPolicy(r.model_max_perm),
+    });
     return {
       id: String(r.id),
       displayName: String(r.display_name),
@@ -1562,6 +1736,8 @@ export function listUserModels(userRole: UserRole = 'user'): UserModelOption[] {
       defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
       accessScope: normalizeAccessScope(r.access_scope, true),
       contextWindowTokens: mCtx ?? pCtx ?? defaultCtx,
+      defaultPermissionPolicy: perms.defaultPermissionPolicy,
+      maxPermissionPolicy: perms.maxPermissionPolicy,
       availableCommands: parseJsonSafe<AcpCommandInfo[]>(r.cached_commands_json, []),
     };
   });
@@ -1580,12 +1756,14 @@ export function upsertModelEntry(input: {
   displayName?: string;
   iconKey?: ModelIconKey;
   providerGroup?: string | null;
-  description?: string;
+  description?: string | null;
   systemPrompt?: string | null;
   temperature?: number | null;
   thinkingLevels?: ThinkingLevel[] | null;
   defaultThinkingLevel?: ThinkingLevel | null;
   contextWindowTokens?: number | null;
+  defaultPermissionPolicy?: PermissionPolicy | null;
+  maxPermissionPolicy?: PermissionPolicy | null;
   source?: 'manual' | 'scanned';
   enabled?: boolean;
   accessScope?: ModelAccessScope;
@@ -1622,10 +1800,21 @@ export function upsertModelEntry(input: {
         ? Math.round(Number(input.contextWindowTokens))
         : null
       : existing?.contextWindowTokens ?? null;
+  const normalizedExistingGroup =
+    existing?.providerGroup === 'OpenCode Go' ? 'OpenCode' : existing?.providerGroup ?? null;
   const providerGroup =
     input.providerGroup !== undefined
       ? input.providerGroup?.trim() || null
-      : existing?.providerGroup ?? (input.rawModelId.trim().startsWith('opencode-go/') ? 'OpenCode Go' : null);
+      : normalizedExistingGroup ?? (input.rawModelId.trim().startsWith('opencode-go/') ? 'OpenCode' : null);
+
+  const defaultPermissionPolicy =
+    input.defaultPermissionPolicy !== undefined
+      ? normalizePermissionPolicy(input.defaultPermissionPolicy)
+      : existing?.defaultPermissionPolicy ?? null;
+  const maxPermissionPolicy =
+    input.maxPermissionPolicy !== undefined
+      ? normalizePermissionPolicy(input.maxPermissionPolicy)
+      : existing?.maxPermissionPolicy ?? null;
 
   let accessScope: ModelAccessScope;
   if (input.accessScope) {
@@ -1641,8 +1830,8 @@ export function upsertModelEntry(input: {
 
   db.prepare(
     `INSERT INTO models (
-      id, raw_model_id, provider_id, account_id, display_name, icon_key, provider_group, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, context_window_tokens, source, enabled, access_scope, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, raw_model_id, provider_id, account_id, display_name, icon_key, provider_group, description, system_prompt, temperature, thinking_levels_json, default_thinking_level, context_window_tokens, default_permission_policy, max_permission_policy, source, enabled, access_scope, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       raw_model_id = excluded.raw_model_id,
       provider_id = excluded.provider_id,
@@ -1656,6 +1845,8 @@ export function upsertModelEntry(input: {
       thinking_levels_json = excluded.thinking_levels_json,
       default_thinking_level = excluded.default_thinking_level,
       context_window_tokens = excluded.context_window_tokens,
+      default_permission_policy = excluded.default_permission_policy,
+      max_permission_policy = excluded.max_permission_policy,
       enabled = excluded.enabled,
       access_scope = excluded.access_scope,
       updated_at = excluded.updated_at`
@@ -1667,12 +1858,14 @@ export function upsertModelEntry(input: {
     displayName,
     iconKey,
     providerGroup,
-    input.description ?? existing?.description ?? null,
+    input.description !== undefined ? input.description?.trim() || null : existing?.description ?? null,
     input.systemPrompt !== undefined ? input.systemPrompt : existing?.systemPrompt ?? null,
     input.temperature !== undefined ? input.temperature : existing?.temperature ?? null,
     thinkingLevels ? JSON.stringify(thinkingLevels) : null,
     defaultThinkingLevel,
     contextWindowTokens,
+    defaultPermissionPolicy,
+    maxPermissionPolicy,
     input.source ?? existing?.source ?? 'manual',
     enabledInt,
     accessScope,
@@ -1688,6 +1881,7 @@ export function bulkUpdateModels(
   patch: {
     iconKey?: ModelIconKey;
     providerGroup?: string | null;
+    description?: string | null;
     accessScope?: ModelAccessScope;
     systemPrompt?: string | null;
     temperature?: number | null;
@@ -1695,6 +1889,8 @@ export function bulkUpdateModels(
     thinkingLevels?: ThinkingLevel[] | null;
     defaultThinkingLevel?: ThinkingLevel | null;
     contextWindowTokens?: number | null;
+    defaultPermissionPolicy?: PermissionPolicy | null;
+    maxPermissionPolicy?: PermissionPolicy | null;
   }
 ): ModelEntry[] {
   const uniqueIds = Array.from(new Set(modelIds.filter((id) => typeof id === 'string' && id.trim())));
@@ -1710,6 +1906,7 @@ export function bulkUpdateModels(
           ...existing,
           ...(patch.iconKey !== undefined ? { iconKey: patch.iconKey } : {}),
           ...(patch.providerGroup !== undefined ? { providerGroup: patch.providerGroup } : {}),
+          ...(patch.description !== undefined ? { description: patch.description } : {}),
           ...(patch.accessScope !== undefined ? { accessScope: patch.accessScope } : {}),
           ...(patch.systemPrompt !== undefined ? { systemPrompt: patch.systemPrompt } : {}),
           ...(patch.temperature !== undefined ? { temperature: patch.temperature } : {}),
@@ -1720,6 +1917,12 @@ export function bulkUpdateModels(
             : {}),
           ...(patch.contextWindowTokens !== undefined
             ? { contextWindowTokens: patch.contextWindowTokens }
+            : {}),
+          ...(patch.defaultPermissionPolicy !== undefined
+            ? { defaultPermissionPolicy: patch.defaultPermissionPolicy }
+            : {}),
+          ...(patch.maxPermissionPolicy !== undefined
+            ? { maxPermissionPolicy: patch.maxPermissionPolicy }
             : {}),
         })
       );
@@ -2333,7 +2536,7 @@ export function upsertProject(input: {
   id?: string;
   userId: string;
   name: string;
-  description?: string;
+  description?: string | null;
   instructions?: string;
 }): Project {
   const now = Date.now();
@@ -3198,6 +3401,8 @@ function mapAgent(r: Record<string, unknown>): AgentConfig {
       ? (String(r.default_thinking_level) as ThinkingLevel)
       : null,
     thinkingLevels: baseModel?.thinkingLevels ?? null,
+    defaultPermissionPolicy: normalizePermissionPolicy(r.default_permission_policy),
+    maxPermissionPolicy: normalizePermissionPolicy(r.max_permission_policy),
     enabledTools: normalizeAgentTools(parseJsonSafe(r.enabled_tools_json, DEFAULT_AGENT_TOOLS)),
     enabled: Boolean(r.enabled) && accessScope !== 'hidden',
     files: listAgentFiles(id),
@@ -3233,13 +3438,15 @@ export function upsertAgent(input: {
   isGlobal: boolean;
   accessScope?: ModelAccessScope;
   name: string;
-  description?: string;
+  description?: string | null;
   iconKey?: ModelIconKey;
   providerGroup?: string | null;
   baseModelId: string;
   systemPrompt?: string;
   temperature?: number | null;
   defaultThinkingLevel?: ThinkingLevel | null;
+  defaultPermissionPolicy?: PermissionPolicy | null;
+  maxPermissionPolicy?: PermissionPolicy | null;
   enabledTools?: AgentToolsConfig;
   enabled?: boolean;
 }): AgentConfig {
@@ -3253,13 +3460,21 @@ export function upsertAgent(input: {
   const enabledInt =
     accessScope !== 'hidden' && (input.enabled ?? existing?.enabled ?? true) ? 1 : 0;
   const tools = normalizeAgentTools(input.enabledTools ?? existing?.enabledTools ?? DEFAULT_AGENT_TOOLS);
+  const defaultPermissionPolicy =
+    input.defaultPermissionPolicy !== undefined
+      ? normalizePermissionPolicy(input.defaultPermissionPolicy)
+      : existing?.defaultPermissionPolicy ?? null;
+  const maxPermissionPolicy =
+    input.maxPermissionPolicy !== undefined
+      ? normalizePermissionPolicy(input.maxPermissionPolicy)
+      : existing?.maxPermissionPolicy ?? null;
 
   db.prepare(
     `INSERT INTO agents (
       id, owner_user_id, is_global, access_scope, name, description, icon_key, provider_group,
-      base_model_id, system_prompt, temperature, default_thinking_level, enabled_tools_json,
+      base_model_id, system_prompt, temperature, default_thinking_level, default_permission_policy, max_permission_policy, enabled_tools_json,
       enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       is_global = excluded.is_global,
       access_scope = excluded.access_scope,
@@ -3271,6 +3486,8 @@ export function upsertAgent(input: {
       system_prompt = excluded.system_prompt,
       temperature = excluded.temperature,
       default_thinking_level = excluded.default_thinking_level,
+      default_permission_policy = excluded.default_permission_policy,
+      max_permission_policy = excluded.max_permission_policy,
       enabled_tools_json = excluded.enabled_tools_json,
       enabled = excluded.enabled,
       updated_at = excluded.updated_at`
@@ -3291,6 +3508,8 @@ export function upsertAgent(input: {
     input.defaultThinkingLevel !== undefined
       ? input.defaultThinkingLevel
       : existing?.defaultThinkingLevel ?? null,
+    defaultPermissionPolicy,
+    maxPermissionPolicy,
     JSON.stringify(tools),
     enabledInt,
     existing?.createdAt ?? now,
@@ -3313,7 +3532,41 @@ export function deleteAgent(id: string): boolean {
   return res.changes > 0;
 }
 
-// ---- Per-User Model & Agent Visibility ----
+// ---- Per-User Model & Agent Visibility + Permissions ----
+export function listUserModelPermissions(userId: string): Map<string, PermissionPolicy> {
+  const rows = db
+    .prepare('SELECT entry_id, permission_policy FROM user_model_permissions WHERE user_id = ?')
+    .all(userId) as Array<{ entry_id: string; permission_policy: string }>;
+  const map = new Map<string, PermissionPolicy>();
+  for (const r of rows) {
+    const norm = normalizePermissionPolicy(r.permission_policy);
+    if (norm) map.set(r.entry_id, norm);
+  }
+  return map;
+}
+
+export function setUserModelPermission(
+  userId: string,
+  entryId: string,
+  policy: PermissionPolicy | null
+): void {
+  const norm = normalizePermissionPolicy(policy);
+  if (!norm) {
+    db.prepare('DELETE FROM user_model_permissions WHERE user_id = ? AND entry_id = ?').run(
+      userId,
+      entryId
+    );
+    return;
+  }
+  db.prepare(
+    `INSERT INTO user_model_permissions (user_id, entry_id, permission_policy, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id, entry_id) DO UPDATE SET
+       permission_policy = excluded.permission_policy,
+       updated_at = excluded.updated_at`
+  ).run(userId, entryId, norm, Date.now());
+}
+
 export function listUserHiddenModelIds(userId: string): string[] {
   const rows = db
     .prepare('SELECT entry_id FROM user_hidden_models WHERE user_id = ? ORDER BY created_at ASC')
@@ -3398,15 +3651,28 @@ export function listUserModelsAndAgents(
   includeHidden = false
 ): UserModelOption[] {
   const hiddenSet = new Set(listUserHiddenModelIds(userId));
+  const userPermMap = listUserModelPermissions(userId);
   const allProviders = listProviders();
+  const providerMap = new Map(allProviders.map((p) => [p.id, p]));
   const providerCommandMap = new Map(allProviders.map((p) => [p.id, p.cachedCommands ?? []]));
   const providerContextMap = new Map(allProviders.map((p) => [p.id, p.contextWindowTokens ?? null]));
   const defaultCtx = getSiteSettings().defaultContextWindowTokens;
-  const baseModels: UserModelOption[] = listUserModels(userRole).map((m) => ({
-    ...m,
-    kind: 'model',
-    isHidden: hiddenSet.has(m.id),
-  }));
+  const baseModels: UserModelOption[] = listUserModels(userRole).map((m) => {
+    const userOverride = userPermMap.get(m.id) ?? null;
+    const effective = resolveEffectivePermissionSettings({
+      providerDefault: m.defaultPermissionPolicy,
+      providerMax: m.maxPermissionPolicy,
+      userOverride,
+    });
+    return {
+      ...m,
+      kind: 'model',
+      isHidden: hiddenSet.has(m.id),
+      defaultPermissionPolicy: effective.defaultPermissionPolicy,
+      maxPermissionPolicy: effective.maxPermissionPolicy,
+      userPermissionPolicy: userOverride,
+    };
+  });
 
   const agentRows = db
     .prepare(
@@ -3421,6 +3687,17 @@ export function listUserModelsAndAgents(
     const ag = mapAgent(row);
     const check = canUserAccessAgent(userId, userRole, ag);
     if (!check.allowed || !check.baseModel) continue;
+    const baseProv = providerMap.get(check.baseModel.providerId);
+    const userOverride = userPermMap.get(ag.id) ?? null;
+    const perms = resolveEffectivePermissionSettings({
+      providerDefault: baseProv?.defaultPermissionPolicy ?? null,
+      providerMax: baseProv?.maxPermissionPolicy ?? null,
+      modelDefault: check.baseModel.defaultPermissionPolicy ?? null,
+      modelMax: check.baseModel.maxPermissionPolicy ?? null,
+      agentDefault: ag.defaultPermissionPolicy ?? null,
+      agentMax: ag.maxPermissionPolicy ?? null,
+      userOverride,
+    });
     agentOptions.push({
       id: ag.id,
       displayName: ag.name,
@@ -3439,6 +3716,9 @@ export function listUserModelsAndAgents(
         check.baseModel.contextWindowTokens ??
         providerContextMap.get(check.baseModel.providerId) ??
         defaultCtx,
+      defaultPermissionPolicy: perms.defaultPermissionPolicy,
+      maxPermissionPolicy: perms.maxPermissionPolicy,
+      userPermissionPolicy: userOverride,
       availableCommands: providerCommandMap.get(check.baseModel.providerId) ?? [],
     });
   }
@@ -3455,18 +3735,43 @@ export function resolveModelOrAgentForUser(
   modelEntry: ModelEntry;
   provider: ProviderConfig;
   agent: AgentConfig | null;
+  defaultPermissionPolicy: PermissionPolicy;
+  maxPermissionPolicy: PermissionPolicy;
 } | null {
+  const userOverride = listUserModelPermissions(userId).get(entryId) ?? null;
   const direct = getModelEntry(entryId);
   if (direct) {
     const provider = getProvider(direct.providerId);
     if (!canUserAccessModel(userRole, direct, provider)) return null;
-    return { modelEntry: direct, provider: provider!, agent: null };
+    const perms = resolveEffectivePermissionSettings({
+      providerDefault: provider?.defaultPermissionPolicy ?? null,
+      providerMax: provider?.maxPermissionPolicy ?? null,
+      modelDefault: direct.defaultPermissionPolicy ?? null,
+      modelMax: direct.maxPermissionPolicy ?? null,
+      userOverride,
+    });
+    return {
+      modelEntry: direct,
+      provider: provider!,
+      agent: null,
+      ...perms,
+    };
   }
 
   const ag = getAgentById(entryId);
   if (!ag) return null;
   const check = canUserAccessAgent(userId, userRole, ag);
   if (!check.allowed || !check.baseModel || !check.provider) return null;
+
+  const perms = resolveEffectivePermissionSettings({
+    providerDefault: check.provider.defaultPermissionPolicy ?? null,
+    providerMax: check.provider.maxPermissionPolicy ?? null,
+    modelDefault: check.baseModel.defaultPermissionPolicy ?? null,
+    modelMax: check.baseModel.maxPermissionPolicy ?? null,
+    agentDefault: ag.defaultPermissionPolicy ?? null,
+    agentMax: ag.maxPermissionPolicy ?? null,
+    userOverride,
+  });
 
   const mergedSystem = [check.baseModel.systemPrompt?.trim() || '', ag.systemPrompt.trim()]
     .filter(Boolean)
@@ -3480,7 +3785,12 @@ export function resolveModelOrAgentForUser(
     defaultThinkingLevel: ag.defaultThinkingLevel ?? check.baseModel.defaultThinkingLevel ?? null,
   };
 
-  return { modelEntry: effectiveModel, provider: check.provider, agent: ag };
+  return {
+    modelEntry: effectiveModel,
+    provider: check.provider,
+    agent: ag,
+    ...perms,
+  };
 }
 
 // ---- Custom Prompts ----
@@ -3554,7 +3864,7 @@ export function upsertCustomPrompt(input: {
   accessScope?: ModelAccessScope;
   name: string;
   slug?: string;
-  description?: string;
+  description?: string | null;
   content: string;
   enabled?: boolean;
 }): CustomPrompt {
@@ -3695,7 +4005,7 @@ export function upsertSkill(input: {
   accessScope?: ModelAccessScope;
   name: string;
   slug?: string;
-  description?: string;
+  description?: string | null;
   instructions: string;
   enabled?: boolean;
 }): CustomSkill {

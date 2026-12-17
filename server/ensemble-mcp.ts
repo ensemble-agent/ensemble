@@ -18,6 +18,7 @@ import {
   upsertConversationArtifact,
 } from './db.js';
 import { scanConversationListeningPorts, validatePortExposable } from './port-scanner.js';
+import { recordMcpToolExecution } from './mcp-tool-history.js';
 import { resolvePublicBaseUrl } from './public-url.js';
 import { readWorkspaceFileContent, writeWorkspaceTextFile } from './workspace-files.js';
 
@@ -100,7 +101,7 @@ const MCP_TOOLS = [
   {
     name: 'expose_port',
     description:
-      'Expose a running web server or API port inside your chat container through Ensemble and return the full public URL (including host) to share with the user (e.g. "The website is running on <url>"). Note: the server inside the container should bind to 0.0.0.0 so Ensemble can proxy traffic to it.',
+      'Expose a running web server or API port inside your chat container through Ensemble and return the full public URL (including host) to share with the user (e.g. "The website is running on <url>"). Note: the server inside the container must bind to 0.0.0.0 and be started detached (e.g. `nohup ... >/tmp/server.log 2>&1 </dev/null &` or `setsid`) so it keeps running after your turn finishes.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -379,16 +380,25 @@ export async function handleEnsembleMcpHttp(
       return;
     }
 
+    const sendToolCallResult = (result: unknown) => {
+      recordMcpToolExecution({
+        conversationId: conv.id,
+        serverName: 'ensemble',
+        toolName,
+        args,
+        result,
+      });
+      res.json(jsonRpcResult(id, result));
+    };
+
     try {
       if (toolName === 'scan_ports') {
         if (!allowPorts) throw new Error('Port tools are disabled for this agent.');
         const detected = await scanConversationListeningPorts(conv.id, scoped.userId);
         const forwards = listUserPortForwards(scoped.userId, conv.id);
-        res.json(
-          jsonRpcResult(id, {
-            content: [{ type: 'text', text: JSON.stringify({ detected, forwards }, null, 2) }],
-          })
-        );
+        sendToolCallResult({
+          content: [{ type: 'text', text: JSON.stringify({ detected, forwards }, null, 2) }],
+        });
         return;
       }
 
@@ -399,11 +409,9 @@ export async function handleEnsembleMcpHttp(
           ...f,
           ...buildForwardPublicUrl(baseUrl, f),
         }));
-        res.json(
-          jsonRpcResult(id, {
-            content: [{ type: 'text', text: JSON.stringify({ baseUrl, forwards }, null, 2) }],
-          })
-        );
+        sendToolCallResult({
+          content: [{ type: 'text', text: JSON.stringify({ baseUrl, forwards }, null, 2) }],
+        });
         return;
       }
 
@@ -425,25 +433,23 @@ export async function handleEnsembleMcpHttp(
         const already = existingForwards.find((f) => f.containerPort === port && f.status === 'active');
         if (already) {
           const { proxyPath, url } = buildForwardPublicUrl(baseUrl, already);
-          res.json(
-            jsonRpcResult(id, {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify(
-                    {
-                      forward: already,
-                      url,
-                      proxyPath,
-                      message: `The website is running on ${url}`,
-                    },
-                    null,
-                    2
-                  ),
-                },
-              ],
-            })
-          );
+          sendToolCallResult({
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    forward: already,
+                    url,
+                    proxyPath,
+                    message: `The website is running on ${url}`,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          });
           return;
         }
 
@@ -471,25 +477,23 @@ export async function handleEnsembleMcpHttp(
         });
         const { proxyPath, url } = buildForwardPublicUrl(baseUrl, created);
 
-        res.json(
-          jsonRpcResult(id, {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify(
-                  {
-                    forward: created,
-                    url,
-                    proxyPath,
-                    message: `The website is running on ${url}`,
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          })
-        );
+        sendToolCallResult({
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  forward: created,
+                  url,
+                  proxyPath,
+                  message: `The website is running on ${url}`,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        });
         return;
       }
 
@@ -506,11 +510,9 @@ export async function handleEnsembleMcpHttp(
           conversationId: conv.id,
           forwards: listUserPortForwards(scoped.userId, conv.id),
         });
-        res.json(
-          jsonRpcResult(id, {
-            content: [{ type: 'text', text: JSON.stringify({ removed: true, forwardId }) }],
-          })
-        );
+        sendToolCallResult({
+          content: [{ type: 'text', text: JSON.stringify({ removed: true, forwardId }) }],
+        });
         return;
       }
 
@@ -527,11 +529,9 @@ export async function handleEnsembleMcpHttp(
           version: a.version,
           updatedAt: a.updatedAt,
         }));
-        res.json(
-          jsonRpcResult(id, {
-            content: [{ type: 'text', text: JSON.stringify({ artifacts }, null, 2) }],
-          })
-        );
+        sendToolCallResult({
+          content: [{ type: 'text', text: JSON.stringify({ artifacts }, null, 2) }],
+        });
         return;
       }
 
@@ -600,40 +600,36 @@ export async function handleEnsembleMcpHttp(
           artifact: saved,
           focus: true,
         });
-        res.json(
-          jsonRpcResult(id, {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify(
-                  {
-                    artifact: {
-                      id: saved.id,
-                      title: saved.title,
-                      filePath: saved.filePath,
-                      type: saved.type,
-                      version: saved.version,
-                    },
-                    message: `Artifact "${saved.title}" (v${saved.version}) from ${saved.filePath} is now displayed to the user.`,
+        sendToolCallResult({
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  artifact: {
+                    id: saved.id,
+                    title: saved.title,
+                    filePath: saved.filePath,
+                    type: saved.type,
+                    version: saved.version,
                   },
-                  null,
-                  2
-                ),
-              },
-            ],
-          })
-        );
+                  message: `Artifact "${saved.title}" (v${saved.version}) from ${saved.filePath} is now displayed to the user.`,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        });
         return;
       }
 
       res.json(jsonRpcError(id, -32601, `Unknown tool: ${toolName}`));
     } catch (err) {
-      res.json(
-        jsonRpcResult(id, {
-          isError: true,
-          content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
-        })
-      );
+      sendToolCallResult({
+        isError: true,
+        content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+      });
     }
     return;
   }

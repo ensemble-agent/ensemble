@@ -115,6 +115,44 @@ pre {
   animation: cgpt-shimmer 2.2s linear infinite;
 }
 
+/* Compact themed range slider for audio scrub & playback speed */
+.ensemble-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--cgpt-border);
+  outline: none;
+  cursor: pointer;
+}
+
+.ensemble-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  background: var(--cgpt-text);
+  border: 2px solid var(--cgpt-bg);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform 140ms ease;
+}
+
+.ensemble-range:hover::-webkit-slider-thumb,
+.ensemble-range:active::-webkit-slider-thumb {
+  transform: scale(1.16);
+}
+
+.ensemble-range::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  background: var(--cgpt-text);
+  border: 2px solid var(--cgpt-bg);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform 140ms ease;
+}
+
 /* Highlight.js ChatGPT code block syntax tokens */
 .hljs {
   color: #e4e4e7;
@@ -159,4 +197,21 @@ pre {
 }
 :root:not(.dark) .hljs-type {
   color: #1d4ed8;
+}
+
+/* KaTeX math rendering & responsive horizontal scroll on narrow screens */
+.katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.35rem 0;
+  margin: 0.85rem 0;
+}
+
+.katex {
+  font-size: 1.04em;
+}
+
+.katex-display > .katex {
+  white-space: nowrap;
 }

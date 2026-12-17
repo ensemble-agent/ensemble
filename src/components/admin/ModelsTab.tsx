@@ -20,6 +20,7 @@ import type {
   ModelAccessScope,
   ModelEntry,
   ModelIconKey,
+  PermissionPolicy,
   ProviderAccount,
   ProviderConfig,
   ThinkingLevel,
@@ -91,6 +92,7 @@ export function ModelsTab({
   const [customDisplayName, setCustomDisplayName] = useState('');
   const [customIconKey, setCustomIconKey] = useState<ModelIconKey | 'auto'>('auto');
   const [modelProviderGroup, setModelProviderGroup] = useState('');
+  const [modelDescription, setModelDescription] = useState('');
   const [modelAccessScope, setModelAccessScope] = useState<ModelAccessScope>('all');
   const [modelSystemPrompt, setModelSystemPrompt] = useState('');
   const [modelTemperature, setModelTemperature] = useState('');
@@ -102,17 +104,22 @@ export function ModelsTab({
   ]);
   const [modelDefaultThinking, setModelDefaultThinking] = useState<ThinkingLevel>('medium');
   const [modelAccountId, setModelAccountId] = useState('');
+  const [modelDefaultPerm, setModelDefaultPerm] = useState<PermissionPolicy | ''>('');
+  const [modelMaxPerm, setModelMaxPerm] = useState<PermissionPolicy | ''>('');
 
   // Inline single-model full edit
   const [editingModel, setEditingModel] = useState<{
     id: string;
     displayName: string;
     providerGroup: string;
+    description: string;
     temperature: string;
     systemPrompt: string;
     contextWindowTokens: string;
     thinkingLevels: ThinkingLevel[];
     defaultThinkingLevel: ThinkingLevel | '';
+    defaultPermissionPolicy: PermissionPolicy | '';
+    maxPermissionPolicy: PermissionPolicy | '';
   } | null>(null);
 
   // Bulk edit controls
@@ -120,11 +127,14 @@ export function ModelsTab({
   const [bulkAccess, setBulkAccess] = useState<ModelAccessScope | '__keep__'>('__keep__');
   const [bulkGroupInput, setBulkGroupInput] = useState('');
   const [showBulkSpecs, setShowBulkSpecs] = useState(false);
+  const [bulkDescription, setBulkDescription] = useState('');
   const [bulkTemperature, setBulkTemperature] = useState('');
   const [bulkSystemPrompt, setBulkSystemPrompt] = useState('');
   const [bulkContextWindow, setBulkContextWindow] = useState('');
   const [bulkThinkingLevels, setBulkThinkingLevels] = useState<ThinkingLevel[]>([]);
   const [bulkDefaultThinking, setBulkDefaultThinking] = useState<ThinkingLevel | ''>('');
+  const [bulkDefaultPerm, setBulkDefaultPerm] = useState<PermissionPolicy | '' | '__keep__'>('__keep__');
+  const [bulkMaxPerm, setBulkMaxPerm] = useState<PermissionPolicy | '' | '__keep__'>('__keep__');
   const [bulkBusy, setBulkBusy] = useState(false);
 
   useEffect(() => {
@@ -247,6 +257,7 @@ export function ModelsTab({
       displayName: customDisplayName.trim() || undefined,
       iconKey: customIconKey === 'auto' ? undefined : customIconKey,
       providerGroup: modelProviderGroup.trim() || null,
+      description: modelDescription.trim() || undefined,
       accessScope: modelAccessScope,
       enabled: modelAccessScope !== 'hidden',
       systemPrompt: modelSystemPrompt.trim() || undefined,
@@ -260,17 +271,22 @@ export function ModelsTab({
         modelDefaultThinking && modelThinkingLevels.includes(modelDefaultThinking)
           ? modelDefaultThinking
           : modelThinkingLevels[0] ?? null,
+      defaultPermissionPolicy: modelDefaultPerm || null,
+      maxPermissionPolicy: modelMaxPerm || null,
       source: 'manual',
     });
     setRawModelId('');
     setCustomDisplayName('');
     setCustomIconKey('auto');
     setModelProviderGroup('');
+    setModelDescription('');
     setModelAccessScope('all');
     setModelSystemPrompt('');
     setModelTemperature('');
     setModelContextWindow('');
     setModelAccountId('');
+    setModelDefaultPerm('');
+    setModelMaxPerm('');
     setShowAddDrawer(false);
     await onReload();
     await onModelsUpdated();
@@ -493,6 +509,12 @@ export function ModelsTab({
                   className={ADMIN_INPUT}
                 />
                 <input
+                  value={modelDescription}
+                  onChange={(e) => setModelDescription(e.target.value)}
+                  placeholder="Description (shown in model picker)"
+                  className={ADMIN_INPUT}
+                />
+                <input
                   type="number"
                   min={0}
                   max={2}
@@ -516,6 +538,30 @@ export function ModelsTab({
                   onChange={(e) => setModelContextWindow(e.target.value)}
                   placeholder="Context window tokens (optional)"
                   className={ADMIN_INPUT}
+                />
+                <ThemedSelect<PermissionPolicy | ''>
+                  size="sm"
+                  ariaLabel="Default tool permission policy"
+                  value={modelDefaultPerm}
+                  onChange={(v) => setModelDefaultPerm(v as PermissionPolicy | '')}
+                  options={[
+                    { value: '', label: 'Perm Default: Inherit Provider' },
+                    { value: 'ask', label: 'Perm Default: Ask' },
+                    { value: 'auto-read', label: 'Perm Default: Auto reads' },
+                    { value: 'auto-all', label: 'Perm Default: Auto all' },
+                  ]}
+                />
+                <ThemedSelect<PermissionPolicy | ''>
+                  size="sm"
+                  ariaLabel="Max tool permission policy"
+                  value={modelMaxPerm}
+                  onChange={(v) => setModelMaxPerm(v as PermissionPolicy | '')}
+                  options={[
+                    { value: '', label: 'Perm Cap: Inherit Provider' },
+                    { value: 'auto-all', label: 'Perm Cap: Up to Auto all' },
+                    { value: 'auto-read', label: 'Perm Cap: Auto reads' },
+                    { value: 'ask', label: 'Perm Cap: Ask only' },
+                  ]}
                 />
               </div>
 
@@ -729,6 +775,33 @@ export function ModelsTab({
                   <div className="mt-3 grid grid-cols-1 gap-2.5 border-t border-[var(--cgpt-border)] pt-3 sm:grid-cols-3">
                     <div>
                       <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                        Description
+                      </label>
+                      <div className="flex gap-1.5">
+                        <input
+                          value={bulkDescription}
+                          onChange={(e) => setBulkDescription(e.target.value)}
+                          placeholder="Picker description (blank clears)"
+                          className={ADMIN_INPUT}
+                        />
+                        <button
+                          type="button"
+                          disabled={bulkBusy}
+                          onClick={() =>
+                            applyBulkPatch(
+                              { description: bulkDescription.trim() || null },
+                              'Applied description to selected models'
+                            )
+                          }
+                          className={ADMIN_BTN.primary}
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
                         Temperature
                       </label>
                       <div className="flex gap-1.5">
@@ -894,6 +967,58 @@ export function ModelsTab({
                         </button>
                       </div>
                     </div>
+
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                        Default Tool Permission
+                      </label>
+                      <ThemedSelect<PermissionPolicy | '' | '__keep__'>
+                        size="sm"
+                        ariaLabel="Bulk set default permission"
+                        value={bulkDefaultPerm}
+                        onChange={async (val) => {
+                          setBulkDefaultPerm('__keep__');
+                          if (val === '__keep__') return;
+                          await applyBulkPatch(
+                            { defaultPermissionPolicy: val || null },
+                            'Applied default tool permission to selected models'
+                          );
+                        }}
+                        options={[
+                          { value: '__keep__', label: 'Set Default Permission...' },
+                          { value: '', label: 'Inherit Provider Default' },
+                          { value: 'ask', label: 'Ask' },
+                          { value: 'auto-read', label: 'Auto reads' },
+                          { value: 'auto-all', label: 'Auto all' },
+                        ]}
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                        Max Allowed Tool Permission
+                      </label>
+                      <ThemedSelect<PermissionPolicy | '' | '__keep__'>
+                        size="sm"
+                        ariaLabel="Bulk set max permission"
+                        value={bulkMaxPerm}
+                        onChange={async (val) => {
+                          setBulkMaxPerm('__keep__');
+                          if (val === '__keep__') return;
+                          await applyBulkPatch(
+                            { maxPermissionPolicy: val || null },
+                            'Applied permission cap to selected models'
+                          );
+                        }}
+                        options={[
+                          { value: '__keep__', label: 'Set Permission Cap...' },
+                          { value: '', label: 'Inherit Provider Cap' },
+                          { value: 'auto-all', label: 'Up to Auto all' },
+                          { value: 'auto-read', label: 'Cap at Auto reads' },
+                          { value: 'ask', label: 'Force Ask only' },
+                        ]}
+                      />
+                    </div>
                   </div>
                 </motion.div>
               )}
@@ -1005,10 +1130,25 @@ export function ModelsTab({
                                       thinking: {m.thinkingLevels.join('/')}
                                     </span>
                                   )}
+                                  {m.defaultPermissionPolicy && (
+                                    <span className={ADMIN_BADGE.info}>
+                                      perm: {m.defaultPermissionPolicy}
+                                    </span>
+                                  )}
+                                  {m.maxPermissionPolicy && m.maxPermissionPolicy !== 'auto-all' && (
+                                    <span className={ADMIN_BADGE.warning}>
+                                      cap: {m.maxPermissionPolicy}
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
                                   {m.rawModelId} · {provName} · {m.source}
                                 </div>
+                                {m.description && (
+                                  <div className="mt-0.5 line-clamp-1 text-[11px] text-[var(--cgpt-text-secondary)]">
+                                    {m.description}
+                                  </div>
+                                )}
                               </div>
                             </div>
 
@@ -1058,6 +1198,7 @@ export function ModelsTab({
                                           id: m.id,
                                           displayName: m.displayName,
                                           providerGroup: m.providerGroup ?? '',
+                                          description: m.description ?? '',
                                           temperature:
                                             typeof m.temperature === 'number'
                                               ? String(m.temperature)
@@ -1068,6 +1209,8 @@ export function ModelsTab({
                                             : '',
                                           thinkingLevels: m.thinkingLevels ?? [],
                                           defaultThinkingLevel: m.defaultThinkingLevel ?? '',
+                                          defaultPermissionPolicy: m.defaultPermissionPolicy ?? '',
+                                          maxPermissionPolicy: m.maxPermissionPolicy ?? '',
                                         }
                                   )
                                 }
@@ -1181,6 +1324,65 @@ export function ModelsTab({
                                         className={ADMIN_INPUT}
                                       />
                                     </div>
+                                    <div>
+                                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                                        Default Tool Permission
+                                      </label>
+                                      <ThemedSelect<PermissionPolicy | ''>
+                                        size="sm"
+                                        value={editingModel.defaultPermissionPolicy}
+                                        onChange={(v) =>
+                                          setEditingModel({
+                                            ...editingModel,
+                                            defaultPermissionPolicy: v as PermissionPolicy | '',
+                                          })
+                                        }
+                                        options={[
+                                          { value: '', label: 'Inherit Provider' },
+                                          { value: 'ask', label: 'Ask' },
+                                          { value: 'auto-read', label: 'Auto reads' },
+                                          { value: 'auto-all', label: 'Auto all' },
+                                        ]}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                                        Max Tool Permission Cap
+                                      </label>
+                                      <ThemedSelect<PermissionPolicy | ''>
+                                        size="sm"
+                                        value={editingModel.maxPermissionPolicy}
+                                        onChange={(v) =>
+                                          setEditingModel({
+                                            ...editingModel,
+                                            maxPermissionPolicy: v as PermissionPolicy | '',
+                                          })
+                                        }
+                                        options={[
+                                          { value: '', label: 'Inherit Provider' },
+                                          { value: 'auto-all', label: 'Up to Auto all' },
+                                          { value: 'auto-read', label: 'Cap at Auto reads' },
+                                          { value: 'ask', label: 'Force Ask only' },
+                                        ]}
+                                      />
+                                    </div>
+                                  </div>
+
+                                  <div>
+                                    <label className="mb-1 block text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+                                      Description
+                                    </label>
+                                    <input
+                                      value={editingModel.description}
+                                      onChange={(e) =>
+                                        setEditingModel({
+                                          ...editingModel,
+                                          description: e.target.value,
+                                        })
+                                      }
+                                      placeholder="Short description shown under the model in the picker"
+                                      className={ADMIN_INPUT}
+                                    />
                                   </div>
 
                                   <div>
@@ -1263,6 +1465,8 @@ export function ModelsTab({
                                               editingModel.displayName.trim() || m.displayName,
                                             providerGroup:
                                               editingModel.providerGroup.trim() || null,
+                                            description:
+                                              editingModel.description.trim() || null,
                                             temperature: Number.isFinite(temp) ? temp : null,
                                             contextWindowTokens:
                                               ctxWin !== null &&
@@ -1283,6 +1487,10 @@ export function ModelsTab({
                                               )
                                                 ? editingModel.defaultThinkingLevel
                                                 : editingModel.thinkingLevels[0] ?? null,
+                                            defaultPermissionPolicy:
+                                              editingModel.defaultPermissionPolicy || null,
+                                            maxPermissionPolicy:
+                                              editingModel.maxPermissionPolicy || null,
                                             source: 'manual',
                                           });
                                           setEditingModel(null);

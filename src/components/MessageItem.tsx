@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Activity,
@@ -13,9 +13,12 @@ import {
   FileText,
   Film,
   Loader2,
+  Pause,
   Pencil,
+  Play,
   RotateCcw,
   ShieldAlert,
+  Square,
   Terminal,
   Volume2,
   VolumeX,
@@ -30,6 +33,14 @@ import type {
   PermissionRequestItem,
   ToolCallItem,
 } from '../../shared/types';
+import { extractSpeakableMessageText } from '../../shared/speech-text';
+import {
+  getSpeechPlaybackState,
+  seekSpeechAudio,
+  setSpeechPlaybackRate,
+  subscribeSpeechPlayback,
+  togglePauseSpeaking,
+} from '../lib/tts';
 import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
 import { artifactIcon } from './ArtifactViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -123,9 +134,30 @@ function extractRawOutputSummary(rawOutput: unknown): {
     obj.stdout,
     obj.output,
     obj.text,
+    obj.resultString,
+    obj.mcp_tool_output,
+    obj.result,
     obj.preview,
     obj.error,
   ].find((v) => typeof v === 'string' && v.length > 0) as string | undefined;
+
+  if (!textField && Array.isArray(obj.content)) {
+    const mcpTexts = obj.content
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const b = item as Record<string, unknown>;
+        if (typeof b.text === 'string' && b.text.length > 0) return b.text;
+        if (b.resource && typeof b.resource === 'object') {
+          const r = b.resource as Record<string, unknown>;
+          if (typeof r.text === 'string' && r.text.length > 0) return r.text;
+        }
+        return null;
+      })
+      .filter((v): v is string => Boolean(v));
+    if (mcpTexts.length > 0) {
+      return { exitCode, displayText: mcpTexts.join('\n') };
+    }
+  }
 
   const stderrField = typeof obj.stderr === 'string' && obj.stderr.length > 0 ? obj.stderr : null;
 
@@ -139,6 +171,9 @@ function extractRawOutputSummary(rawOutput: unknown): {
       k !== 'stderr' &&
       k !== 'output' &&
       k !== 'text' &&
+      k !== 'resultString' &&
+      k !== 'mcp_tool_output' &&
+      k !== 'result' &&
       k !== 'preview' &&
       k !== 'error'
   );
@@ -168,6 +203,10 @@ function ToolCallRow({
   const contentParts = tool.content ?? [];
   const hasContent = contentParts.length > 0;
   const { exitCode, displayText: rawOutputText } = extractRawOutputSummary(tool.rawOutput);
+  const duplicateRawOutput =
+    hasContent &&
+    Boolean(rawOutputText) &&
+    contentParts.some((p) => p.type === 'text' && p.text?.trim() === rawOutputText?.trim());
 
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/55">
@@ -331,7 +370,7 @@ function ToolCallRow({
                   })}
                 </div>
               )}
-              {rawOutputText && (
+              {rawOutputText && !duplicateRawOutput && (
                 <div>
                   {!hasContent && (
                     <div className="mb-1 text-[10px] font-sans font-semibold uppercase tracking-wider text-[var(--cgpt-text-muted)]">
@@ -462,13 +501,152 @@ function ThoughtBlockDisclosure({
             transition={{ type: 'spring', stiffness: 420, damping: 36 }}
             className="overflow-hidden"
           >
-            <div className="mt-2 border-l-2 border-[var(--cgpt-border)] pl-3.5 text-[13px] leading-relaxed text-[var(--cgpt-text-muted)] whitespace-pre-wrap">
+            <div className="mt-2 break-words [overflow-wrap:anywhere] border-l-2 border-[var(--cgpt-border)] pl-3.5 text-[13px] leading-relaxed text-[var(--cgpt-text-muted)] whitespace-pre-wrap">
               {text}
             </div>
           </motion.div>
         )}
       </AnimatePresence>
     </div>
+  );
+}
+
+function formatAudioDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
+  const total = Math.floor(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function InlineSpeechPlayerBar({
+  isLoading,
+  onStop,
+}: {
+  isLoading: boolean;
+  onStop: () => void;
+}) {
+  const playback = useSyncExternalStore(subscribeSpeechPlayback, getSpeechPlaybackState);
+  const [scrubTime, setScrubTime] = useState<number | null>(null);
+
+  const effectiveTime = scrubTime ?? playback.currentTime;
+  const duration = playback.duration > 0 ? playback.duration : 0;
+  const progressPct =
+    duration > 0 ? Math.min(100, Math.max(0, (effectiveTime / duration) * 100)) : 0;
+  const speedPct = ((playback.playbackRate - 0.5) / 2.5) * 100;
+
+  return (
+    <motion.div
+      initial={{ height: 0, opacity: 0, y: 4 }}
+      animate={{ height: 'auto', opacity: 1, y: 0 }}
+      exit={{ height: 0, opacity: 0 }}
+      transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+      className="overflow-hidden"
+    >
+      <div
+        data-no-swipe
+        className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/80 px-3 py-2 text-xs text-[var(--cgpt-text)]"
+      >
+        <div className="flex min-w-0 flex-1 basis-full items-center gap-2 sm:basis-auto">
+          {isLoading ? (
+            <>
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+              <span className="truncate text-[11.5px] font-medium text-[var(--cgpt-text-secondary)]">
+                Synthesizing audio…
+              </span>
+              <div className="flex-1" />
+            </>
+          ) : playback.mode === 'openai' ? (
+            <>
+              <button
+                type="button"
+                onClick={togglePauseSpeaking}
+                aria-label={playback.status === 'paused' ? 'Resume playback' : 'Pause playback'}
+                title={playback.status === 'paused' ? 'Resume' : 'Pause'}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+              >
+                {playback.status === 'paused' ? (
+                  <Play className="h-3 w-3 translate-x-[0.5px]" />
+                ) : (
+                  <Pause className="h-3 w-3" />
+                )}
+              </button>
+              <span className="w-8 shrink-0 font-mono text-[11px] tabular-nums text-[var(--cgpt-text-secondary)]">
+                {formatAudioDuration(effectiveTime)}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={duration > 0 ? duration : 1}
+                step={0.02}
+                disabled={!playback.seekable}
+                value={Math.min(effectiveTime, duration > 0 ? duration : 1)}
+                onPointerDown={() => setScrubTime(playback.currentTime)}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setScrubTime(val);
+                  seekSpeechAudio(val);
+                }}
+                onPointerUp={() => setScrubTime(null)}
+                onPointerCancel={() => setScrubTime(null)}
+                onBlur={() => setScrubTime(null)}
+                aria-label="Audio progress"
+                data-no-swipe
+                style={{
+                  background: `linear-gradient(to right, var(--cgpt-text) ${progressPct}%, var(--cgpt-border) ${progressPct}%)`,
+                }}
+                className="ensemble-range min-w-[80px] flex-1 disabled:opacity-50"
+              />
+              <span className="w-8 shrink-0 text-right font-mono text-[11px] tabular-nums text-[var(--cgpt-text-muted)]">
+                {formatAudioDuration(duration)}
+              </span>
+            </>
+          ) : (
+            <span className="flex-1 truncate text-[11.5px] font-medium text-[var(--cgpt-text-secondary)]">
+              Reading aloud…
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={onStop}
+            aria-label="Stop audio"
+            title="Stop"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+          >
+            <Square className="h-2.5 w-2.5 fill-current" />
+          </button>
+        </div>
+
+        <div className="flex w-full items-center gap-2 sm:w-auto">
+          <span className="shrink-0 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
+            Speed
+          </span>
+          <input
+            type="range"
+            min={0.5}
+            max={3}
+            step={0.1}
+            value={playback.playbackRate}
+            onChange={(e) => setSpeechPlaybackRate(Number(e.target.value))}
+            aria-label="Playback speed"
+            data-no-swipe
+            style={{
+              background: `linear-gradient(to right, var(--cgpt-text) ${speedPct}%, var(--cgpt-border) ${speedPct}%)`,
+            }}
+            className="ensemble-range min-w-0 flex-1 sm:w-24 sm:flex-initial"
+          />
+          <button
+            type="button"
+            onClick={() => setSpeechPlaybackRate(1)}
+            title="Reset speed to 1.0x"
+            className="w-9 shrink-0 rounded-md border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-1 py-0.5 text-center font-mono text-[10.5px] font-medium tabular-nums text-[var(--cgpt-text-secondary)] transition hover:text-[var(--cgpt-text)]"
+          >
+            {playback.playbackRate.toFixed(1)}x
+          </button>
+        </div>
+      </div>
+    </motion.div>
   );
 }
 
@@ -500,6 +678,7 @@ export function MessageItem({
       .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
       .map((b) => b.text)
       .join('');
+  const speakableContent = extractSpeakableMessageText(message);
 
   const handleCopy = async () => {
     const res = await onCopy(copyableContent);
@@ -516,7 +695,7 @@ export function MessageItem({
         transition={{ type: 'spring', stiffness: 420, damping: 36 }}
         className="group flex justify-end"
       >
-        <div className="max-w-[88%] space-y-1 sm:max-w-[75%]">
+        <div className="min-w-0 max-w-[90%] space-y-1 sm:max-w-[75%]">
           <AnimatePresence mode="wait" initial={false}>
             {editing ? (
               <motion.div
@@ -669,8 +848,8 @@ export function MessageItem({
                   </div>
                 )}
                 {message.content.trim().length > 0 && (
-                  <div className="rounded-[24px] bg-[var(--cgpt-surface)] px-5 py-2.5 text-[15.5px] leading-[1.6] text-[var(--cgpt-text)]">
-                    <div className="whitespace-pre-wrap">{message.content}</div>
+                  <div className="max-w-full overflow-hidden rounded-[24px] bg-[var(--cgpt-surface)] px-4 py-2.5 text-[15.5px] leading-[1.6] text-[var(--cgpt-text)] sm:px-5">
+                    <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{message.content}</div>
                   </div>
                 )}
               </motion.div>
@@ -729,17 +908,24 @@ export function MessageItem({
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ type: 'spring', stiffness: 400, damping: 36 }}
-      className="group flex items-start gap-2.5 sm:gap-4"
+      className="group flex flex-col gap-2 sm:flex-row sm:items-start sm:gap-4"
     >
-      {/* ChatGPT-style crisp model avatar */}
-      <div
-        aria-label={message.modelDisplayName ?? 'Ensemble'}
-        className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] sm:h-7 sm:w-7"
-      >
-        <ModelIcon iconKey={modelIcon} className="h-3.5 w-3.5" />
+      {/* ChatGPT-style crisp model avatar (inline compact header on mobile, side gutter on desktop) */}
+      <div className="flex items-center gap-2 sm:block">
+        <div
+          aria-label={message.modelDisplayName ?? 'Ensemble'}
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] sm:mt-0.5 sm:h-7 sm:w-7"
+        >
+          <ModelIcon iconKey={modelIcon} className="h-3.5 w-3.5" />
+        </div>
+        {message.modelDisplayName && (
+          <span className="truncate text-[12px] font-medium text-[var(--cgpt-text-secondary)] sm:hidden">
+            {message.modelDisplayName}
+          </span>
+        )}
       </div>
 
-      <div className="min-w-0 flex-1 space-y-3">
+      <div className="min-w-0 w-full flex-1 space-y-3">
         {/* Execution Plan / Tasks */}
         <AnimatePresence initial={false}>
           {tasksEnabled && hasPlan && (
@@ -915,10 +1101,10 @@ export function MessageItem({
                 {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
               </button>
             )}
-            {ttsEnabled && onToggleSpeak && copyableContent && (
+            {ttsEnabled && onToggleSpeak && speakableContent && (
               <button
                 type="button"
-                onClick={() => onToggleSpeak(copyableContent)}
+                onClick={() => onToggleSpeak(speakableContent)}
                 aria-label={isSpeaking ? 'Stop speaking' : 'Read aloud'}
                 title={isSpeaking ? 'Stop reading' : 'Read aloud'}
                 className={`rounded-lg p-1.5 transition ${
@@ -962,6 +1148,15 @@ export function MessageItem({
               </button>
             )}
             </motion.div>
+          )}
+        </AnimatePresence>
+
+        <AnimatePresence initial={false}>
+          {!message.isStreaming && ttsEnabled && onToggleSpeak && speakableContent && (isSpeaking || isSpeakLoading) && (
+            <InlineSpeechPlayerBar
+              isLoading={isSpeakLoading}
+              onStop={() => onToggleSpeak(speakableContent)}
+            />
           )}
         </AnimatePresence>
 

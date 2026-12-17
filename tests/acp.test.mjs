@@ -11,9 +11,20 @@ process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 const {
   AcpManager,
   extractTasksFromToolCall,
+  isHardenedEnsembleSessionImage,
   mapContainerPathToHost,
   parseMarkdownPlanEntries,
 } = await import('../dist/server/acp-manager.js');
+const {
+  derivePermissionPolicyForMode,
+  isAgentPermissionModeList,
+  resolveModeIdForPermissionPolicy,
+} = await import('../dist/shared/acp-modes.js');
+const { normalizeLatexDelimiters } = await import('../dist/shared/markdown-math.js');
+const { handleHttpPortProxy } = await import('../dist/server/proxy.js');
+const { default: express } = await import('express');
+const { default: http } = await import('node:http');
+const { recordMcpToolExecution } = await import('../dist/server/mcp-tool-history.js');
 const {
   bulkDeleteModels,
   bulkUpdateModels,
@@ -28,6 +39,7 @@ const {
   deleteCustomPrompt,
   deleteMcpServer,
   deleteModelEntry,
+  deletePortForward,
   deleteProvider,
   deleteProviderAccount,
   deleteSkill,
@@ -43,10 +55,12 @@ const {
   getProvider,
   getProviderAccount,
   getSiteSettings,
+  getSpeechSecretsInternal,
   getUserByEmailOrUsername,
   getUserConversation,
   getUserProject,
   getUserWorkspaceDir,
+  hasAppFlag,
   installMarketplaceMcpServer,
   listAdminUsers,
   listAgentFiles,
@@ -54,6 +68,7 @@ const {
   listAllMcpServers,
   listConversationArtifacts,
   listMarketplaceMcpServers,
+  listProviderAccounts,
   listUserMcpServers,
   listUserMessages,
   listUserModels,
@@ -65,6 +80,7 @@ const {
   resolveModelOrAgentForUser,
   saveAgentFile,
   saveMessage,
+  seedDefaultProviderAccounts,
   setUserHiddenModelIds,
   setUserModelHidden,
   setUserSkillEnabled,
@@ -116,13 +132,16 @@ const {
 const {
   buildIsolatedAccountEnv,
   completeManualAccountAuth,
+  deriveDefaultShellCommand,
   discoverAccountAuth,
+  ensureCopilotPlaintextConfig,
   getAccountCredentialEnvForContainer,
   getAuthFlow,
   getServerAuthPresetMethods,
   logoutAccountAuth,
   mergeAuthMethods,
   normalizeAuthMethods,
+  resolveTerminalLoginSpawn,
   respondToAuthFlow,
   startAccountLoginFlow,
 } = await import('../dist/server/acp-auth.js');
@@ -150,6 +169,16 @@ const {
   synthesizeSpeechWithSettings,
   transcribeAudioWithSettings,
 } = await import('../dist/server/speech.js');
+const {
+  extractSpeakableMessageText,
+  sanitizeSpeechText,
+} = await import('../dist/shared/speech-text.js');
+const {
+  buildRealtimeWsUrl,
+  handleLiveVoiceWs,
+  notifyLiveVoiceBroadcast,
+} = await import('../dist/server/live-voice.js');
+const { WebSocket, WebSocketServer } = await import('ws');
 const { uploadConversationAttachment } = await import('../dist/server/workspace-files.js');
 const {
   prepareAttachmentContextForPrompt,
@@ -2215,10 +2244,11 @@ test('model accessScope enforces user vs admin_only vs hidden visibility and bul
     assert.equal(canUserAccessModel('admin', mAdmin, prov), true);
     assert.equal(canUserAccessModel('admin', mHidden, prov), false);
 
-    // Bulk update icon, permission, group, and temperature together
+    // Bulk update icon, permission, group, description, and temperature together
     const updated = bulkUpdateModels([idAll, idHidden], {
       iconKey: 'glm',
       providerGroup: 'Zhipu AI',
+      description: 'Fast reasoning model',
       accessScope: 'admin_only',
       temperature: 0.4,
       systemPrompt: 'Bulk prompt active',
@@ -2227,11 +2257,15 @@ test('model accessScope enforces user vs admin_only vs hidden visibility and bul
     for (const m of updated) {
       assert.equal(m.iconKey, 'glm');
       assert.equal(m.providerGroup, 'Zhipu AI');
+      assert.equal(m.description, 'Fast reasoning model');
       assert.equal(m.accessScope, 'admin_only');
       assert.equal(m.enabled, true);
       assert.equal(m.temperature, 0.4);
       assert.equal(m.systemPrompt, 'Bulk prompt active');
     }
+
+    const clearedDesc = bulkUpdateModels([idAll], { description: null });
+    assert.equal(clearedDesc[0]?.description, undefined);
 
     const adminAfterBulk = new Set(listUserModels('admin').map((m) => m.id));
     assert.equal(adminAfterBulk.has(idAll), true);
@@ -3604,6 +3638,180 @@ test('OpenAI-compatible STT and TTS use encrypted admin keys and handle GroqClou
   }
 });
 
+test('OpenRouter STT JSON input_audio, Gemini/Voxtral TTS format negotiation, and PCM->WAV wrapping work reliably', async () => {
+  const { createServer } = await import('node:http');
+  const prevSettings = getSiteSettings();
+  const seenSttRequests = [];
+  const seenTtsFormats = [];
+  let ttsScenario = 'reject-mp3-return-wav';
+
+  const srv = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks);
+      if (req.method === 'POST' && req.url === '/v1/audio/transcriptions') {
+        const ct = String(req.headers['content-type'] || '');
+        seenSttRequests.push({
+          ct,
+          xTitle: req.headers['x-title'],
+          body: buf.toString('utf8'),
+        });
+        if (ct.includes('application/json')) {
+          const parsed = JSON.parse(buf.toString('utf8'));
+          assert.equal(parsed.model, 'microsoft/mai-transcribe-2.5');
+          assert.equal(parsed.input_audio?.format, 'wav');
+          assert.equal(
+            Buffer.from(parsed.input_audio?.data || '', 'base64').toString('utf8'),
+            'RIFF_WAV_BYTES'
+          );
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ text: 'Hello from OpenRouter STT' }));
+          return;
+        }
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Expected JSON' } }));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/audio/speech') {
+        const parsed = JSON.parse(buf.toString('utf8'));
+        seenTtsFormats.push(parsed.response_format);
+        if (ttsScenario === 'reject-mp3-return-wav') {
+          if (parsed.response_format === 'mp3') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: {
+                  message: 'response_format "mp3" is not supported by this provider. Supported: pcm, wav.',
+                  code: 400,
+                },
+              })
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'audio/wav' });
+          res.end(Buffer.from('RIFF_OR_WAV'));
+          return;
+        }
+
+        if (ttsScenario === 'pcm-only') {
+          if (parsed.response_format !== 'pcm') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: {
+                  message: `response_format "${parsed.response_format}" is not supported by this provider. Supported: pcm.`,
+                  code: 400,
+                },
+              })
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'audio/pcm;rate=24000;channels=1' });
+          res.end(Buffer.from([1, 2, 3, 4]));
+          return;
+        }
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  try {
+    updateSiteSettings({
+      voiceInputEnabled: true,
+      ttsEnabled: true,
+      sttMode: 'openai',
+      sttPreset: 'openrouter',
+      sttBaseUrl: `http://127.0.0.1:${port}/v1`,
+      sttModel: 'microsoft/mai-transcribe-2.5',
+      sttApiKey: 'sk-or-test-stt',
+      ttsMode: 'openai',
+      ttsPreset: 'openrouter',
+      ttsBaseUrl: `http://127.0.0.1:${port}/v1`,
+      ttsModel: 'google/gemini-3.8-flash-lite-tts',
+      ttsVoice: 'zephyr',
+      ttsApiKey: 'sk-or-test-tts',
+    });
+
+    const sttRes = await transcribeAudioWithSettings({
+      audioBuffer: Buffer.from('RIFF_WAV_BYTES'),
+      mimeType: 'audio/wav',
+      filename: 'recording.wav',
+    });
+    assert.equal(sttRes.text, 'Hello from OpenRouter STT');
+    assert.equal(seenSttRequests.length, 1);
+    assert.equal(seenSttRequests[0].xTitle, 'Ensemble');
+
+    // 1) Gemini model starts directly with 'wav'
+    const geminiRes = await synthesizeSpeechWithSettings({ text: 'Math $x^2 + y^2$' });
+    assert.equal(geminiRes.contentType, 'audio/wav');
+    assert.equal(geminiRes.audioBuffer.toString('utf8'), 'RIFF_OR_WAV');
+    assert.deepEqual(seenTtsFormats, ['wav']);
+
+    // 2) Unknown OpenRouter TTS model starts with 'mp3', negotiates 'wav' from error message
+    updateSiteSettings({ ttsModel: 'custom/new-tts-model' });
+    seenTtsFormats.length = 0;
+    const negRes = await synthesizeSpeechWithSettings({ text: 'Fallback test' });
+    assert.equal(negRes.contentType, 'audio/wav');
+    assert.deepEqual(seenTtsFormats, ['mp3', 'wav']);
+
+    // 3) PCM-only provider gets wrapped into a playable RIFF/WAVE header
+    ttsScenario = 'pcm-only';
+    seenTtsFormats.length = 0;
+    const pcmRes = await synthesizeSpeechWithSettings({ text: 'PCM wrap test' });
+    assert.equal(pcmRes.contentType, 'audio/wav');
+    assert.equal(pcmRes.audioBuffer.slice(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(pcmRes.audioBuffer.slice(8, 12).toString('ascii'), 'WAVE');
+    assert.equal(pcmRes.audioBuffer.readUInt32LE(24), 24000);
+    assert.equal(pcmRes.audioBuffer.length, 48);
+  } finally {
+    updateSiteSettings({
+      ...prevSettings,
+      sttApiKey: '__CLEAR__',
+      ttsApiKey: '__CLEAR__',
+    });
+    srv.close();
+  }
+});
+
+test('extractSpeakableMessageText and sanitizeSpeechText read only prose text and skip code blocks, reasoning, tool calls, images, and URLs', () => {
+  const fromBlocks = extractSpeakableMessageText({
+    content: '<think>hidden internal reasoning</think> ignored duplicate',
+    blocks: [
+      { id: 'b1', type: 'thought', text: 'Chain of thought reasoning step' },
+      { id: 'b2', type: 'tool_call', toolCallId: 'tc_1' },
+      { id: 'b3', type: 'artifact', artifactId: 'art_1' },
+      {
+        id: 'b4',
+        type: 'text',
+        text: [
+          '<think>inline think</think>',
+          '<tool_call>{"name":"bash"}</tool_call>',
+          'Here is the end-to-end summary.',
+          '```typescript',
+          'const secret = 123;',
+          'console.log(secret);',
+          '```',
+          '![diagram](https://example.com/diagram.png)',
+          'Read [the guide](https://example.com/docs) or check https://example.com/raw.',
+        ].join('\n'),
+      },
+    ],
+  });
+  assert.equal(fromBlocks, 'Here is the end-to-end summary. Read the guide or check.');
+  assert.ok(!/code block/i.test(fromBlocks));
+  assert.ok(!/reasoning|thought|secret|bash|https?:\/\//i.test(fromBlocks));
+
+  const codeOnly = sanitizeSpeechText(
+    '<thinking>Internal plan</thinking>\n```python\nprint("hello")\n```'
+  );
+  assert.equal(codeOnly, '');
+});
+
 test('file input uploads save all types under /workspace/uploads and attach text/image/video/doc context while keeping databases disk-only', () => {
   const prevSettings = getSiteSettings();
   const owner = createUser({
@@ -3791,5 +3999,774 @@ test('reapExpiredContainers auto-stops idle chat containers after containerIdleT
   } finally {
     mgr.stopReaper();
     updateSiteSettings(prevSettings);
+  }
+});
+
+test('isHardenedEnsembleSessionImage recognizes local and GHCR session image refs', () => {
+  assert.equal(isHardenedEnsembleSessionImage('ensemble-acp-session:latest'), true);
+  assert.equal(isHardenedEnsembleSessionImage('ghcr.io/ensemble-agent/ensemble-acp-session:latest'), true);
+  assert.equal(isHardenedEnsembleSessionImage('ghcr.io/ensemble-agent/ensemble-acp-session:sha-abc1234'), true);
+  assert.equal(isHardenedEnsembleSessionImage('ubuntu:24.04'), false);
+});
+
+test('Copilot & Kiro auth presets, terminal-auth spawn resolution, plaintext config, and fast probe exit errors work cleanly', async () => {
+  const now = Date.now();
+  const copilotProv = upsertProvider({
+    id: `reg-copilot-${now}`,
+    name: 'GitHub Copilot',
+    kind: 'acp',
+    description: 'Copilot CLI',
+    command: 'npx',
+    args: ['-y', '@github/copilot@1.0.128', '--acp'],
+    registryAgentId: 'github-copilot-cli',
+    enabled: true,
+  });
+  assert.equal(deriveDefaultShellCommand(copilotProv), 'npx -y @github/copilot login --device-code');
+  const copilotPresets = getServerAuthPresetMethods(copilotProv);
+  const cliPreset = copilotPresets.find((m) => m.id === 'copilot-cli-login');
+  assert.equal(cliPreset?.shellCommand, 'npx -y @github/copilot login --device-code');
+
+  const normalizedCopilot = normalizeAuthMethods([
+    {
+      id: 'copilot-login',
+      name: 'Log in with Copilot CLI',
+      description: 'Run `copilot login` in the terminal',
+      _meta: {
+        'terminal-auth': {
+          command: '/nonexistent/_npx/abc/node_modules/@github/copilot-linux-x64/copilot',
+          args: ['login'],
+        },
+      },
+    },
+  ]);
+  assert.equal(normalizedCopilot[0]?.type, 'terminal');
+  assert.equal(
+    normalizedCopilot[0]?.command,
+    '/nonexistent/_npx/abc/node_modules/@github/copilot-linux-x64/copilot'
+  );
+
+  // Even if cached _meta command path doesn't exist, fallback strips --acp and passes --device-code
+  const spawnSpec = resolveTerminalLoginSpawn(copilotProv, normalizedCopilot[0]);
+  assert.equal(spawnSpec.command, 'npx');
+  assert.deepEqual(spawnSpec.args, ['-y', '@github/copilot@1.0.128', 'login', '--device-code']);
+
+  const tmpHome = mkdtempSync(join(tmpdir(), 'copilot-cfg-'));
+  try {
+    mkdirSync(join(tmpHome, '.copilot'), { recursive: true });
+    // Simulate Copilot CLI-managed config.json with JSONC header comments and saved tokens
+    const rawConfig = [
+      '// User settings belong in settings.json.',
+      '// This file is managed automatically.',
+      JSON.stringify({ copilot_tokens: { 'github.com:octocat': 'tok_123' }, logged_in_users: ['octocat'] }, null, 2),
+      '',
+    ].join('\n');
+    writeFileSync(join(tmpHome, '.copilot', 'config.json'), rawConfig);
+    writeFileSync(
+      join(tmpHome, '.copilot', 'settings.json'),
+      `// user settings\n${JSON.stringify({ theme: 'dim' })}\n`
+    );
+
+    ensureCopilotPlaintextConfig(tmpHome);
+
+    const settings = JSON.parse(readFileSync(join(tmpHome, '.copilot', 'settings.json'), 'utf8'));
+    assert.equal(settings.storeTokenPlaintext, true);
+    assert.equal(settings.theme, 'dim');
+    // config.json (and its JSONC comments + saved tokens) must remain untouched
+    assert.equal(readFileSync(join(tmpHome, '.copilot', 'config.json'), 'utf8'), rawConfig);
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  const kiroProv = upsertProvider({
+    id: `reg-kiro-${now}`,
+    name: 'Kiro CLI',
+    kind: 'acp',
+    description: 'Kiro agent',
+    command: '/opt/acp-tools/kiro/kirocli/bin/kiro-cli',
+    args: ['acp'],
+    registryAgentId: 'kiro',
+    installedToolDir: '/tmp',
+    enabled: true,
+  });
+  assert.equal(deriveDefaultShellCommand(kiroProv), 'kiro-cli login --use-device-flow || kiro login --use-device-flow');
+  const kiroPresets = getServerAuthPresetMethods(kiroProv);
+  assert.equal(kiroPresets.some((m) => m.id === 'kiro-api-key' && m.envVarNames?.includes('KIRO_API_KEY')), true);
+
+  // Exiting ACP binary should fail fast with stderr message instead of timing out at 45s
+  const failingProv = upsertProvider({
+    id: `failing-acp-${now}`,
+    name: 'Failing ACP',
+    kind: 'acp',
+    description: 'Exits immediately',
+    command: process.execPath,
+    args: ['-e', 'process.stderr.write("missing auth configuration\\n"); process.exit(2);'],
+    enabled: true,
+  });
+  const acc = upsertProviderAccount({
+    id: `acc_fail_${now}`,
+    providerId: failingProv.id,
+    label: 'Failing Test',
+    authSubdir: `acc_fail_${now}`,
+    authState: 'unknown',
+    status: 'active',
+  });
+  await assert.rejects(
+    () => discoverAccountAuth(acc.id),
+    /missing auth configuration/
+  );
+});
+
+test('deleted default provider accounts stay deleted across server reseeding restarts', () => {
+  const accId = 'acc-gemini-primary';
+  const before = listProviderAccounts('gemini-acp');
+  assert.equal(before.some((a) => a.id === accId), true);
+
+  assert.equal(deleteProviderAccount(accId), true);
+  assert.equal(listProviderAccounts('gemini-acp').some((a) => a.id === accId), false);
+  assert.equal(hasAppFlag(`deleted_default_account:${accId}`), true);
+  assert.equal(hasAppFlag('provider_account_deleted:gemini-acp'), true);
+
+  // Simulate server restart reseeding
+  seedDefaultProviderAccounts();
+  assert.equal(listProviderAccounts('gemini-acp').some((a) => a.id === accId), false);
+});
+
+test('agent permission-level modes unify with permissionPolicy and MCP gateway output enriches empty ACP tool updates', async () => {
+  // 1. Permission-level mode detection & policy sync helpers
+  const agyModes = [
+    { id: 'default', name: 'Default' },
+    { id: 'accept-edits', name: 'Accept Edits' },
+    { id: 'auto', name: 'Auto' },
+    { id: 'plan', name: 'Plan' },
+  ];
+  const sandboxModes = [
+    { id: 'code', name: 'Code' },
+    { id: 'architect', name: 'Architect' },
+    { id: 'ask', name: 'Ask' },
+  ];
+  assert.equal(isAgentPermissionModeList(agyModes), true);
+  assert.equal(isAgentPermissionModeList(sandboxModes), false);
+  assert.equal(resolveModeIdForPermissionPolicy(agyModes, 'auto-all'), 'auto');
+  assert.equal(resolveModeIdForPermissionPolicy(agyModes, 'ask'), null);
+  assert.equal(derivePermissionPolicyForMode('default', 'auto-all'), 'ask');
+  assert.equal(derivePermissionPolicyForMode('accept-edits', 'auto-all'), 'ask');
+  assert.equal(derivePermissionPolicyForMode('plan', 'auto-all'), 'auto-read');
+  assert.equal(derivePermissionPolicyForMode('bypassPermissions', 'ask'), 'auto-all');
+
+  // 2. End-to-end ACP mock agent exposing permission modes & omitting MCP tool_call_update output
+  const now = Date.now();
+  const scriptDir = mkdtempSync(join(tmpdir(), 'agy-mode-mcp-'));
+  const scriptPath = join(scriptDir, 'mock-agy.mjs');
+  writeFileSync(
+    scriptPath,
+    `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+let modeId = 'default';
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: false } },
+    }) + '\\n');
+    return;
+  }
+  if (req.method === 'session/new') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: {
+        sessionId: 'sess-agy-1',
+        modes: {
+          currentModeId: modeId,
+          availableModes: [
+            { id: 'default', name: 'Default' },
+            { id: 'accept-edits', name: 'Accept Edits' },
+            { id: 'auto', name: 'Auto' },
+            { id: 'plan', name: 'Plan' },
+          ],
+        },
+      },
+    }) + '\\n');
+    return;
+  }
+  if (req.method === 'session/set_mode') {
+    modeId = req.params.modeId;
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} }) + '\\n');
+    return;
+  }
+  if (req.method === 'session/prompt') {
+    const sid = req.params.sessionId;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-mcp-1',
+          title: 'MCP Tool query_items',
+          name: 'query_items',
+          kind: 'other',
+          status: 'in_progress',
+          rawInput: { q: 'status' },
+        },
+      },
+    }) + '\\n');
+    // Complete without content/rawOutput (simulating Antigravity MCP output omission)
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-mcp-1',
+          status: 'completed',
+        },
+      },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Done.' },
+        },
+      },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: { stopReason: 'end_turn' },
+    }) + '\\n');
+  }
+});
+`
+  );
+
+  const user = createUser({
+    username: `agy_mode_u_${now}`,
+    email: `agy_mode_${now}@example.com`,
+    passwordHash: 'hash',
+    role: 'user',
+  });
+  const provId = `prov_agy_mode_${now}`;
+  upsertProvider({
+    id: provId,
+    name: 'Mock Agy ACP',
+    kind: 'acp',
+    command: process.execPath,
+    args: [scriptPath],
+    enabled: true,
+  });
+  const model = upsertModelEntry({
+    id: `mdl_agy_mode_${now}`,
+    providerId: provId,
+    rawModelId: 'gemini-4-hydrogen',
+    enabled: true,
+  });
+  const convId = `conv_agy_mode_${now}`;
+  const conv = createConversation({
+    id: convId,
+    userId: user.id,
+    title: 'Agy Mode & MCP Test',
+    modelEntryId: model.id,
+    permissionPolicy: 'auto-all',
+  });
+
+  const emittedStates = [];
+  const manager = new AcpManager((_cid, msg) => {
+    if (msg.type === 'session_state') emittedStates.push(msg.state);
+  });
+
+  const prevDisable = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  try {
+    // Record an MCP tools/call result as if Ensemble's MCP gateway served it to agy
+    recordMcpToolExecution({
+      conversationId: convId,
+      serverName: 'custom-srv',
+      toolName: 'query_items',
+      args: { q: 'status' },
+      result: {
+        content: [{ type: 'text', text: 'Item A: healthy (42)' }],
+      },
+    });
+
+    const userMsg = saveMessage({
+      id: `u_${now}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'user',
+      content: 'Run query_items',
+      createdAt: now,
+    });
+    const assistantMsg = saveMessage({
+      id: `a_${now}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      isStreaming: true,
+      createdAt: now + 1,
+    });
+
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      promptText: 'Run query_items',
+      modelEntry: model,
+      provider: getProvider(provId),
+      permissionPolicy: 'auto-all',
+      assistantMessage: assistantMsg,
+    });
+
+    // Session started with permissionPolicy 'auto-all' -> auto-selected 'auto' mode on agy
+    const readyState = emittedStates.find((s) => s.status === 'ready');
+    assert.equal(readyState?.modes?.currentModeId, 'auto');
+
+    // Switching back to 'default' mode resets permissionPolicy from 'auto-all' to 'ask'
+    await manager.setMode(convId, 'default');
+    const afterSetMode = emittedStates[emittedStates.length - 1];
+    assert.equal(afterSetMode?.modes?.currentModeId, 'default');
+    assert.equal(afterSetMode?.permissionPolicy, 'ask');
+    assert.equal(getUserConversation(convId, user.id)?.permissionPolicy, 'ask');
+
+    // Switching to 'plan' sets 'auto-read'
+    await manager.setMode(convId, 'plan');
+    assert.equal(getUserConversation(convId, user.id)?.permissionPolicy, 'auto-read');
+
+    // Verify MCP output fallback populated the tool call
+    const saved = listUserMessages(convId, user.id).find((m) => m.id === assistantMsg.id);
+    assert.equal(saved?.toolCalls?.length, 1);
+    assert.equal(saved?.toolCalls?.[0]?.content?.[0]?.text, 'Item A: healthy (42)');
+  } finally {
+    await manager.closeActiveAcpProcess(convId);
+    if (prevDisable === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisable;
+    deleteModelEntry(model.id);
+    deleteProvider(provId);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    rmSync(scriptDir, { recursive: true, force: true });
+  }
+});
+
+test('normalizeLatexDelimiters converts LaTeX delimiters outside code blocks and inline code', () => {
+  const input = [
+    'Inline math \\( x^2 + y^2 = z^2 \\) and escaped \\\\(not math\\\\).',
+    'Block math:',
+    '\\[',
+    '\\int_0^1 x^2 \\, dx = \\frac{1}{3}',
+    '\\]',
+    'Inline code `\\(a + b\\)` stays raw.',
+    '```latex',
+    '\\[ E = mc^2 \\]',
+    '```',
+  ].join('\n');
+
+  const out = normalizeLatexDelimiters(input);
+  assert.ok(out.includes('$x^2 + y^2 = z^2$'));
+  assert.ok(out.includes('$$\n\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n$$'));
+  assert.ok(out.includes('`\\(a + b\\)`'));
+  assert.ok(out.includes('```latex\n\\[ E = mc^2 \\]\n```'));
+  assert.ok(out.includes('\\\\(not math\\\\)'));
+});
+
+test('port forwarding HTTP proxy streams POST JSON bodies intact when mounted before express.json', async () => {
+  const prevDisable = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  const user = createUser({
+    username: `proxytest_${Date.now()}`,
+    email: `proxytest_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const conv = createConversation({
+    id: `conv_proxy_${Date.now()}`,
+    userId: user.id,
+    modelEntryId: 'model-ensemble-sandbox-pro',
+    title: 'Proxy test',
+  });
+
+  // Upstream target server echoing POST JSON body and serving chunked GET responses
+  const upstream = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/chunked') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', Connection: 'keep-alive' });
+      res.write('chunk-one-');
+      res.end('chunk-two');
+      return;
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ method: req.method, path: req.url, body: JSON.parse(body) }));
+    });
+  });
+
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const upstreamPort = upstream.address().port;
+
+  const pf = createPortForward({
+    userId: user.id,
+    conversationId: conv.id,
+    containerName: '',
+    containerPort: upstreamPort,
+    label: 'JSON Echo',
+    publicAccess: true,
+  });
+
+  const proxyApp = express();
+  proxyApp.all('/p/:forwardId', handleHttpPortProxy);
+  proxyApp.all('/p/:forwardId/*splat', handleHttpPortProxy);
+  proxyApp.use(express.json({ limit: '4mb' }));
+
+  const proxyServer = http.createServer(proxyApp);
+  await new Promise((r) => proxyServer.listen(0, '127.0.0.1', r));
+  const proxyPort = proxyServer.address().port;
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/p/${pf.id}/api/echo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hello: 'world', n: 42 }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.method, 'POST');
+    assert.equal(data.path, '/api/echo');
+    assert.deepEqual(data.body, { hello: 'world', n: 42 });
+
+    // Base /p/:id without trailing slash redirects cleanly to /p/:id/
+    const redir = await fetch(`http://127.0.0.1:${proxyPort}/p/${pf.id}`, { redirect: 'manual' });
+    assert.equal(redir.status, 302);
+    assert.equal(redir.headers.get('location'), `/p/${pf.id}/`);
+
+    // Chunked upstream response streams intact without double-chunking errors
+    const chunkedRes = await fetch(`http://127.0.0.1:${proxyPort}/p/${pf.id}/chunked`);
+    assert.equal(chunkedRes.status, 200);
+    assert.equal(await chunkedRes.text(), 'chunk-one-chunk-two');
+  } finally {
+    await new Promise((r) => proxyServer.close(r));
+    await new Promise((r) => upstream.close(r));
+    deletePortForward(pf.id);
+    deleteUserConversation(conv.id, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    if (prevDisable === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisable;
+  }
+});
+
+test('Live Voice: URL normalization, encrypted settings, and WS tool delegation relay', async () => {
+  assert.equal(
+    buildRealtimeWsUrl('https://openrouter.ai/api/alpha/realtime', 'openrouter', 'google/gemini-live-1'),
+    'wss://openrouter.ai/api/alpha/realtime?model=google%2Fgemini-live-1'
+  );
+  assert.equal(
+    buildRealtimeWsUrl('wss://api.openai.com/v1', 'openai', 'gpt-realtime'),
+    'wss://api.openai.com/v1/realtime?model=gpt-realtime'
+  );
+
+  const prevSettings = getSiteSettings();
+  const prevSecrets = getSpeechSecretsInternal();
+  const user = createUser({
+    username: `live_voice_user_${Date.now()}`,
+    email: `live_voice_${Date.now()}@example.com`,
+    passwordHash: hashPassword('password123'),
+    role: 'user',
+  });
+  const acc = upsertProviderAccount({
+    id: `acc_lv_${Date.now()}`,
+    providerId: 'ensemble-sandbox',
+    label: 'Live Test Account',
+    priority: 1,
+    apiFormat: 'openai-compatible',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-live-test',
+    authState: 'not_required',
+  });
+  const model = upsertModelEntry({
+    id: `model_lv_${Date.now()}`,
+    rawModelId: 'test-model',
+    providerId: 'ensemble-sandbox',
+    accountId: acc.id,
+    displayName: 'Test Coding Agent',
+    iconKey: 'openai',
+    source: 'manual',
+    enabled: true,
+  });
+  const conv = createConversation({
+    id: `conv_lv_${Date.now()}`,
+    userId: user.id,
+    modelEntryId: model.id,
+    title: 'Live Voice Test',
+  });
+
+  // Start mock upstream Realtime WS server
+  const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise((r) => upstreamWss.once('listening', r));
+  const upstreamPort = upstreamWss.address().port;
+
+  let sessionUpdateCount = 0;
+  let receivedSessionUpdate = null;
+  let receivedFunctionOutputs = [];
+  let receivedImages = [];
+  let agentUpdateForwarded = false;
+  upstreamWss.on('connection', (ws, req) => {
+    assert.ok(req.url?.includes('model=google%2Fgemini-live-1'));
+    assert.equal(req.headers.authorization, 'Bearer live-secret-123');
+    ws.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_test' } }));
+    ws.on('message', (raw) => {
+      const ev = JSON.parse(raw.toString());
+      if (ev.type === 'session.update') {
+        sessionUpdateCount += 1;
+        if (ev.session?.input_audio_transcription) {
+          ws.send(JSON.stringify({
+            type: 'error',
+            error: {
+              message: 'session.input_audio_transcription is not supported on this realtime endpoint; the event was not applied and the session is still open.',
+            },
+          }));
+          return;
+        }
+        receivedSessionUpdate = ev.session;
+        ws.send(JSON.stringify({ type: 'session.updated', session: ev.session }));
+        // Trigger a response containing audio delta + delegate_to_agent tool call
+        ws.send(JSON.stringify({ type: 'response.created', response: { id: 'resp_1' } }));
+        ws.send(JSON.stringify({
+          type: 'response.output_audio.delta',
+          delta: Buffer.from(new Int16Array([100, -100, 250]).buffer).toString('base64'),
+        }));
+        ws.send(JSON.stringify({
+          type: 'response.output_audio_transcript.delta',
+          item_id: 'item_asst_1',
+          delta: 'Checking files now.',
+        }));
+        ws.send(JSON.stringify({
+          type: 'response.function_call_arguments.done',
+          call_id: 'call_del_1',
+          name: 'delegate_to_agent',
+          arguments: JSON.stringify({ prompt: 'Inspect src/App.tsx' }),
+        }));
+        ws.send(JSON.stringify({ type: 'response.output_audio.done' }));
+        ws.send(JSON.stringify({ type: 'response.done', response: { id: 'resp_1' } }));
+        // Simulate a second response where speech_started arrives mid-sentence, then deltas continue
+        ws.send(JSON.stringify({ type: 'response.created', response: { id: 'resp_2' } }));
+        ws.send(JSON.stringify({
+          type: 'response.output_audio_transcript.delta',
+          item_id: 'item_asst_2',
+          delta: 'Jasne, zajmę się tym. Przygotuję',
+        }));
+        ws.send(JSON.stringify({ type: 'input_audio_buffer.speech_started' }));
+        ws.send(JSON.stringify({
+          type: 'response.output_audio_transcript.delta',
+          item_id: 'item_asst_2',
+          delta: ' wszystko i sprawdzę testy.',
+        }));
+        ws.send(JSON.stringify({ type: 'response.done', response: { id: 'resp_2' } }));
+        // Query get_agent_status while running
+        ws.send(JSON.stringify({
+          type: 'response.function_call_arguments.done',
+          call_id: 'call_status_1',
+          name: 'get_agent_status',
+          arguments: '{}',
+        }));
+      } else if (ev.type === 'conversation.item.create' && ev.item?.type === 'function_call_output') {
+        receivedFunctionOutputs.push(ev.item);
+      } else if (
+        ev.type === 'conversation.item.create' &&
+        ev.item?.type === 'message' &&
+        Array.isArray(ev.item.content) &&
+        ev.item.content.some((c) => c.type === 'input_image')
+      ) {
+        receivedImages.push(ev.item);
+      } else if (
+        ev.type === 'conversation.item.create' &&
+        ev.item?.type === 'message' &&
+        JSON.stringify(ev.item).includes('[Agent update')
+      ) {
+        agentUpdateForwarded = true;
+      }
+    });
+  });
+
+  // Start local proxy WS server simulating /ws/realtime
+  const localWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise((r) => localWss.once('listening', r));
+  const localPort = localWss.address().port;
+
+  const submittedPrompts = [];
+  localWss.on('connection', (ws) => {
+    void handleLiveVoiceWs(
+      { url: `/ws/realtime?conversationId=${conv.id}&modelEntryId=${model.id}` },
+      ws,
+      user,
+      null,
+      {
+        broadcast: () => {},
+        submitPrompt: async ({ conversationId, userId, content, permissionPolicy }) => {
+          submittedPrompts.push({ conversationId, userId, content, permissionPolicy });
+          return { action: 'started', item: null };
+        },
+        stopPrompt: async () => true,
+        resolvePermission: () => {},
+        isRunning: () => true,
+      }
+    );
+  });
+
+  try {
+    updateSiteSettings({
+      liveVoiceEnabled: true,
+      liveVoiceCameraEnabled: true,
+      liveVoiceAutoApprovePermissions: true,
+      liveVoicePreset: 'custom',
+      liveVoiceBaseUrl: `ws://127.0.0.1:${upstreamPort}/realtime`,
+      liveVoiceModel: 'google/gemini-live-1',
+      liveVoiceVoice: 'alloy',
+      liveVoiceApiKey: 'live-secret-123',
+    });
+
+    const updated = getSiteSettings();
+    assert.equal(updated.liveVoiceEnabled, true);
+    assert.equal(updated.liveVoiceCameraEnabled, true);
+    assert.equal(updated.liveVoiceHasApiKey, true);
+    assert.equal('liveVoiceApiKey' in updated, false);
+    assert.equal(getSpeechSecretsInternal().liveVoiceApiKey, 'live-secret-123');
+
+    const clientEvents = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${localPort}`);
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`Timed out waiting for Live Voice delegation; events=${JSON.stringify(clientEvents)}`));
+        }, 4000);
+        clientWs.on('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        clientWs.on('close', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`clientWs closed early (${code}); events=${JSON.stringify(clientEvents)}`));
+        });
+        clientWs.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString());
+          clientEvents.push(msg);
+          if (msg.type === 'error') {
+            clearTimeout(timer);
+            reject(new Error(`Live Voice client error: ${msg.error}`));
+            return;
+          }
+          if (msg.type === 'agent_status' && msg.status === 'delegating' && submittedPrompts.length > 0) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      // Wait briefly so output_audio_transcript persistence & function_call_output roundtrip settle
+      await new Promise((r) => setTimeout(r, 80));
+
+      assert.equal(sessionUpdateCount, 2);
+      assert.ok(receivedSessionUpdate);
+      assert.equal(receivedSessionUpdate.input_audio_transcription, undefined);
+      assert.ok(receivedSessionUpdate.turn_detection.prefix_padding_ms >= 400);
+      assert.ok(receivedSessionUpdate.turn_detection.silence_duration_ms >= 700);
+      assert.ok(Array.isArray(receivedSessionUpdate.tools));
+      assert.equal(receivedSessionUpdate.tools[0].name, 'delegate_to_agent');
+      assert.equal(submittedPrompts.length, 1);
+      assert.equal(submittedPrompts[0].conversationId, conv.id);
+      assert.equal(submittedPrompts[0].content, 'Inspect src/App.tsx');
+      assert.equal(submittedPrompts[0].permissionPolicy, 'auto-all');
+      assert.ok(clientEvents.some((e) => e.type === 'ready' && e.cameraAllowed === true && e.permissionPolicy === 'auto-all'));
+      assert.ok(clientEvents.some((e) => e.type === 'audio' && typeof e.data === 'string'));
+      assert.ok(receivedFunctionOutputs.some((f) => f.call_id === 'call_del_1'));
+      const statusOut = receivedFunctionOutputs.find((f) => f.call_id === 'call_status_1');
+      assert.ok(statusOut);
+      assert.equal(JSON.parse(statusOut.output).running, true);
+
+      // Simulate steered earlier turn cancellation while coordinator still has task running:
+      // must NOT drop delegation or send premature [Agent update]
+      notifyLiveVoiceBroadcast(conv.id, {
+        type: 'turn_complete',
+        conversationId: conv.id,
+        messageId: 'msg-steered-old',
+        stopReason: 'cancelled',
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(agentUpdateForwarded, false);
+
+      // Send a camera frame from client and verify upstream input_image forwarding
+      clientWs.send(
+        JSON.stringify({
+          type: 'image',
+          dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBD',
+        })
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(receivedImages.length, 1);
+
+      // Simulate underlying agent turn completion broadcast and ensure bridge forwards [Agent update]
+      const assistantMsg = {
+        id: 'msg-agent-done-1',
+        conversationId: conv.id,
+        userId: user.id,
+        role: 'assistant',
+        content: 'Finished inspecting src/App.tsx.',
+        createdAt: Date.now(),
+      };
+      saveMessage(assistantMsg);
+      notifyLiveVoiceBroadcast(conv.id, {
+        type: 'turn_complete',
+        conversationId: conv.id,
+        messageId: assistantMsg.id,
+        stopReason: 'end_turn',
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(agentUpdateForwarded, true);
+      const savedMsgs = listUserMessages(conv.id, user.id);
+      assert.ok(savedMsgs.some((m) => m.role === 'assistant' && m.content.includes('Checking files now.')));
+      const continuedMatches = savedMsgs.filter(
+        (m) =>
+          m.role === 'assistant' &&
+          m.content === 'Jasne, zajmę się tym. Przygotuję wszystko i sprawdzę testy.'
+      );
+      assert.equal(continuedMatches.length, 1);
+    } finally {
+      try {
+        clientWs.terminate();
+      } catch {
+        // ignore
+      }
+    }
+  } finally {
+    for (const c of localWss.clients) c.terminate();
+    for (const c of upstreamWss.clients) c.terminate();
+    await new Promise((r) => localWss.close(r));
+    await new Promise((r) => upstreamWss.close(r));
+    updateSiteSettings({
+      liveVoiceEnabled: prevSettings.liveVoiceEnabled,
+      liveVoiceCameraEnabled: prevSettings.liveVoiceCameraEnabled,
+      liveVoiceAutoApprovePermissions: prevSettings.liveVoiceAutoApprovePermissions,
+      liveVoicePreset: prevSettings.liveVoicePreset,
+      liveVoiceBaseUrl: prevSettings.liveVoiceBaseUrl,
+      liveVoiceModel: prevSettings.liveVoiceModel,
+      liveVoiceVoice: prevSettings.liveVoiceVoice,
+      liveVoiceApiKey: prevSecrets.liveVoiceApiKey,
+    });
+    deleteUserConversation(conv.id, user.id);
+    deleteModelEntry(model.id);
+    deleteProviderAccount(acc.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
   }
 });

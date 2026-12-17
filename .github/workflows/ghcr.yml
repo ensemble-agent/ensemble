@@ -1,0 +1,93 @@
+name: Publish Docker Images (GHCR)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  publish:
+    name: Build & Push ${{ matrix.name }} to GHCR
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ensemble
+            dockerfile: Dockerfile
+            build_args: |
+              NODE_IMAGE=mirror.gcr.io/library/node:24-bookworm-slim
+              DOCKER_CLI_IMAGE=mirror.gcr.io/library/docker:cli
+          - name: ensemble-acp-session
+            dockerfile: Dockerfile.acp-session
+            build_args: |
+              NODE_IMAGE=mirror.gcr.io/library/node:24-bookworm-slim
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Build and push Docker image
+        env:
+          DOCKER_TAGS: ${{ steps.meta.outputs.tags }}
+          DOCKER_LABELS: ${{ steps.meta.outputs.labels }}
+          DOCKER_BUILD_ARGS: ${{ matrix.build_args }}
+        run: |
+          set -euo pipefail
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=(-t "$tag")
+          done <<< "$DOCKER_TAGS"
+
+          LABEL_ARGS=()
+          while IFS= read -r lbl; do
+            [ -n "$lbl" ] && LABEL_ARGS+=(--label "$lbl")
+          done <<< "$DOCKER_LABELS"
+
+          BUILD_ARGS=()
+          while IFS= read -r ba; do
+            [ -n "$ba" ] && BUILD_ARGS+=(--build-arg "$ba")
+          done <<< "$DOCKER_BUILD_ARGS"
+
+          docker build \
+            -f "${{ matrix.dockerfile }}" \
+            "${TAG_ARGS[@]}" \
+            "${LABEL_ARGS[@]}" \
+            "${BUILD_ARGS[@]}" \
+            .
+
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && docker push "$tag"
+          done <<< "$DOCKER_TAGS"
