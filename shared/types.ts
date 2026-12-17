@@ -1,3 +1,8 @@
+import type {
+  DeviceClientMessage,
+  DeviceServerMessage,
+} from './device-protocol.js';
+
 export type ProviderKind = 'acp' | 'openai-compatible' | 'anthropic';
 
 export type ApiFormat = 'openai-compatible' | 'anthropic' | 'gemini';
@@ -799,7 +804,8 @@ export type WsClientMessage =
   | { type: 'set_mode'; conversationId: string; modeId: string }
   | { type: 'set_thinking_level'; conversationId: string; thinkingLevel: ThinkingLevel }
   | { type: 'end_chat'; conversationId: string }
-  | { type: 'ping' };
+  | { type: 'ping' }
+  | DeviceClientMessage;
 
 export type WsServerMessage =
   | { type: 'session_state'; state: SessionRuntimeState }
@@ -864,4 +870,5 @@ export type WsServerMessage =
       messageId?: string | null;
       artifact: ArtifactItem;
       focus?: boolean;
-    };
+    }
+  | DeviceServerMessage;
