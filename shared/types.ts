@@ -101,6 +101,8 @@ export interface SiteSettings {
   ttsHasApiKey?: boolean;
   ttsApiKey?: string;
   liveVoiceEnabled: boolean;
+  liveVoiceCameraEnabled: boolean;
+  liveVoiceAutoApprovePermissions: boolean;
   liveVoicePreset: LiveVoicePreset;
   liveVoiceBaseUrl: string;
   liveVoiceModel: string;

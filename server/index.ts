@@ -405,6 +405,7 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     sttMode: settings.sttMode,
     ttsMode: settings.ttsMode,
     liveVoiceEnabled: settings.liveVoiceEnabled,
+    liveVoiceCameraEnabled: settings.liveVoiceCameraEnabled,
     draftsEnabled: settings.draftsEnabled,
     fileUploadsEnabled: settings.fileUploadsEnabled,
   });
@@ -1839,6 +1840,7 @@ app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
     sttMode: settings.sttMode,
     ttsMode: settings.ttsMode,
     liveVoiceEnabled: settings.liveVoiceEnabled,
+    liveVoiceCameraEnabled: settings.liveVoiceCameraEnabled,
     draftsEnabled: settings.draftsEnabled,
     fileUploadsEnabled: settings.fileUploadsEnabled,
   });
@@ -3331,6 +3333,7 @@ server.on('upgrade', (req, socket, head) => {
         stopPrompt: (cid) => promptQueue.stop(cid),
         resolvePermission: (cid, reqId, optId, cancelled) =>
           acpManager.resolvePermission(cid, reqId, optId, cancelled),
+        isRunning: (cid) => isConversationRunning(cid),
       });
     });
     return;

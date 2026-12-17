@@ -620,6 +620,8 @@ export function AdminPanel({
       ttsVoice: settings.ttsVoice,
       ...(ttsApiKeyInput.trim() ? { ttsApiKey: ttsApiKeyInput.trim() } : {}),
       liveVoiceEnabled: settings.liveVoiceEnabled,
+      liveVoiceCameraEnabled: settings.liveVoiceCameraEnabled,
+      liveVoiceAutoApprovePermissions: settings.liveVoiceAutoApprovePermissions,
       liveVoicePreset: settings.liveVoicePreset,
       liveVoiceBaseUrl: settings.liveVoiceBaseUrl,
       liveVoiceModel: settings.liveVoiceModel,
@@ -3039,6 +3041,23 @@ export function AdminPanel({
 
                               <SpringCollapse open={settings.liveVoiceEnabled}>
                                 <div className="space-y-2.5 pt-1">
+                                  <AdminSwitch
+                                    checked={settings.liveVoiceCameraEnabled}
+                                    onChange={(checked) =>
+                                      setSettings({ ...settings, liveVoiceCameraEnabled: checked })
+                                    }
+                                    label="Allow Front & Back Camera Sharing During Live Calls"
+                                  />
+                                  <AdminSwitch
+                                    checked={settings.liveVoiceAutoApprovePermissions}
+                                    onChange={(checked) =>
+                                      setSettings({
+                                        ...settings,
+                                        liveVoiceAutoApprovePermissions: checked,
+                                      })
+                                    }
+                                    label="Switch Main LLM to All Permissions During Live Calls"
+                                  />
                                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                                     <div>
                                       <label className="mb-1 block text-[11px] text-[var(--cgpt-text-secondary)]">

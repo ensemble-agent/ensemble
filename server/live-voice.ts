@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import WebSocket from 'ws';
 import { clampPermissionPolicy } from '../shared/permissions.js';
-import { sanitizeSpeechText } from '../shared/speech-text.js';
+import { extractSpeakableMessageText, sanitizeSpeechText } from '../shared/speech-text.js';
 import type {
   ChatMessage,
   LiveVoicePreset,
@@ -21,10 +21,12 @@ import {
   getUserConversation,
   listUserMessages,
   listUserModels,
+  listUserPortForwards,
   resolveModelOrAgentForUser,
   saveMessage,
+  updateConversation,
 } from './db.js';
-import { setConversationOrigin } from './public-url.js';
+import { resolvePublicBaseUrl, setConversationOrigin } from './public-url.js';
 
 export const LIVE_VOICE_PRESET_DEFAULTS: Record<
   LiveVoicePreset,
@@ -64,6 +66,14 @@ export interface LiveVoiceDeps {
     optionId?: string,
     cancelled?: boolean
   ) => void;
+  isRunning?: (conversationId: string) => boolean;
+}
+
+interface AssistantTurnEntry {
+  messageId: string;
+  text: string;
+  createdAt: number;
+  saved: boolean;
 }
 
 interface ActiveLiveVoiceSession {
@@ -71,15 +81,23 @@ interface ActiveLiveVoiceSession {
   userId: string;
   modelDisplayName: string;
   liveModel: string;
+  cameraAllowed: boolean;
+  lastImageSentAt: number;
   clientWs: WebSocket;
   upstreamWs: WebSocket | null;
   upstreamReady: boolean;
+  upstreamResponseInProgress: boolean;
+  pendingAgentUpdates: string[];
   closed: boolean;
   hasDelegationInFlight: boolean;
   pendingPermissions: Map<string, PermissionRequestItem>;
   announcedPermissionIds: Set<string>;
   assistantTranscriptBuf: string;
-  savedAssistantItemIds: Set<string>;
+  currentResponseId: string;
+  currentAssistantItemId: string;
+  assistantAudioActive: boolean;
+  lastAssistantAudioAt: number;
+  assistantTurnStates: Map<string, AssistantTurnEntry>;
   savedUserItemIds: Set<string>;
   deps: LiveVoiceDeps;
 }
@@ -146,6 +164,7 @@ function buildLiveSessionInstructions(params: {
   conversationId: string;
   userId: string;
   underlyingModelName: string;
+  cameraAllowed: boolean;
 }): string {
   const history = listUserMessages(params.conversationId, params.userId)
     .slice(-10)
@@ -160,8 +179,15 @@ function buildLiveSessionInstructions(params: {
     `You are the real-time voice interface inside Ensemble for a chat backed by "${params.underlyingModelName}".`,
     'Speak concisely, naturally, and conversationally. Never read raw code blocks or long URLs out loud.',
     `When the user asks you to inspect files, edit code, run commands, browse the web, check workspace artifacts, or perform deep multi-step analysis, call the delegate_to_agent tool immediately with a clear task prompt and briefly let the user know you started "${params.underlyingModelName}" on it.`,
+    `If the user asks whether "${params.underlyingModelName}" has finished or asks for progress, call get_agent_status to check the latest result and active exposed URLs.`,
     'When you receive an [Agent update] message after delegating, summarize the outcome concisely by voice. If a [Permission required] message arrives, read what tool needs approval and call resolve_permission once the user answers.',
   ];
+
+  if (params.cameraAllowed) {
+    lines.push(
+      'When the user enables their camera, periodic camera frames are supplied as user image inputs. Use the latest camera frame naturally when answering visual questions without announcing every incoming frame.'
+    );
+  }
 
   if (history) {
     lines.push('', 'Recent conversation context:', history);
@@ -197,12 +223,17 @@ function saveVoiceTurnMessage(params: {
   session: ActiveLiveVoiceSession;
   role: 'user' | 'assistant';
   content: string;
-}): void {
+  messageId?: string;
+  createdAt?: number;
+  isUpdate?: boolean;
+}): ChatMessage | null {
   const trimmed = params.content.trim();
-  if (!trimmed) return;
-  const now = Date.now();
+  if (!trimmed) return null;
+  const now = params.createdAt ?? Date.now();
   const msg: ChatMessage = {
-    id: `msg_lv_${params.role === 'user' ? 'u' : 'a'}_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    id:
+      params.messageId ||
+      `msg_lv_${params.role === 'user' ? 'u' : 'a'}_${now}_${Math.random().toString(36).slice(2, 6)}`,
     conversationId: params.session.conversationId,
     userId: params.session.userId,
     role: params.role,
@@ -212,10 +243,19 @@ function saveVoiceTurnMessage(params: {
     createdAt: now,
   };
   saveMessage(msg);
-  params.session.deps.broadcast(params.session.conversationId, {
-    type: 'message_created',
-    message: msg,
-  });
+  if (params.isUpdate) {
+    params.session.deps.broadcast(params.session.conversationId, {
+      type: 'message_snapshot',
+      message: msg,
+      replace: true,
+    });
+  } else {
+    params.session.deps.broadcast(params.session.conversationId, {
+      type: 'message_created',
+      message: msg,
+    });
+  }
+  return msg;
 }
 
 function closeSession(conversationId: string): void {
@@ -240,6 +280,31 @@ function closeSession(conversationId: string): void {
   }
 }
 
+function dispatchOrQueueAgentUpdate(session: ActiveLiveVoiceSession, text: string): void {
+  if (!text.trim() || session.closed || !session.upstreamReady) return;
+  if (session.upstreamResponseInProgress) {
+    session.pendingAgentUpdates.push(text);
+    return;
+  }
+  session.upstreamResponseInProgress = true;
+  sendUpstreamEvent(session, {
+    type: 'conversation.item.create',
+    item: {
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text }],
+    },
+  });
+  sendUpstreamEvent(session, { type: 'response.create' });
+}
+
+function flushNextQueuedAgentUpdate(session: ActiveLiveVoiceSession): void {
+  if (session.closed || !session.upstreamReady || session.upstreamResponseInProgress) return;
+  const next = session.pendingAgentUpdates.shift();
+  if (!next) return;
+  dispatchOrQueueAgentUpdate(session, next);
+}
+
 /**
  * Notify an active Live Voice session about background agent progress or permission prompts
  * occurring on the same conversation.
@@ -254,20 +319,10 @@ export function notifyLiveVoiceBroadcast(conversationId: string, msg: WsServerMe
       if (!session.announcedPermissionIds.has(p.requestId)) {
         session.announcedPermissionIds.add(p.requestId);
         const title = p.toolCall.title || p.toolCall.name || 'Tool action';
-        sendUpstreamEvent(session, {
-          type: 'conversation.item.create',
-          item: {
-            type: 'message',
-            role: 'user',
-            content: [
-              {
-                type: 'input_text',
-                text: `[Permission required] "${session.modelDisplayName}" needs approval to run: "${title}" (requestId: "${p.requestId}"). Ask the user out loud whether to allow or deny, then call resolve_permission.`,
-              },
-            ],
-          },
-        });
-        sendUpstreamEvent(session, { type: 'response.create' });
+        dispatchOrQueueAgentUpdate(
+          session,
+          `[Permission required] "${session.modelDisplayName}" needs approval to run: "${title}" (requestId: "${p.requestId}"). Ask the user out loud whether to allow or deny, then call resolve_permission.`
+        );
       }
     } else {
       session.pendingPermissions.delete(p.requestId);
@@ -291,18 +346,35 @@ export function notifyLiveVoiceBroadcast(conversationId: string, msg: WsServerMe
     return;
   }
 
-  if (msg.type === 'turn_complete' && session.hasDelegationInFlight) {
+  if (msg.type === 'turn_complete') {
+    const isNonLiveAssistantTurn = Boolean(msg.messageId && !msg.messageId.startsWith('msg_lv_'));
+    if (!session.hasDelegationInFlight && (!isNonLiveAssistantTurn || msg.stopReason === 'cancelled')) {
+      return;
+    }
+
+    // If a steered prompt cancelled an earlier turn and the coordinator still has the next turn running,
+    // wait for that steered turn's turn_complete instead of clearing delegation early.
+    if (
+      session.hasDelegationInFlight &&
+      msg.stopReason === 'cancelled' &&
+      session.deps.isRunning?.(conversationId)
+    ) {
+      return;
+    }
+
     session.hasDelegationInFlight = false;
     sendClientEvent(session.clientWs, { type: 'agent_status', status: 'idle' });
 
     let summaryText = '';
     if (msg.error) {
       summaryText = `The task hit an error: ${msg.error}`;
+    } else if (msg.stopReason === 'cancelled') {
+      summaryText = 'The task was cancelled.';
     } else if (msg.messageId) {
       const msgs = listUserMessages(conversationId, session.userId);
       const target = msgs.find((m) => m.id === msg.messageId);
       if (target) {
-        const clean = sanitizeSpeechText(target.content).slice(0, 1200);
+        const clean = extractSpeakableMessageText(target).slice(0, 1400);
         const toolCount = target.toolCalls?.length ?? 0;
         summaryText =
           clean ||
@@ -312,21 +384,24 @@ export function notifyLiveVoiceBroadcast(conversationId: string, msg: WsServerMe
       }
     }
 
+    const activeForwards = listUserPortForwards(session.userId, conversationId).filter(
+      (f) => f.status === 'active'
+    );
+    if (activeForwards.length > 0) {
+      const baseUrl = resolvePublicBaseUrl(conversationId);
+      const links = activeForwards
+        .map((f) => `${f.label}: ${baseUrl}${f.publicAccess ? `/p/${f.id}/` : `/p/${f.id}/?token=${f.shareToken}`}`)
+        .join(', ');
+      summaryText = summaryText
+        ? `${summaryText}\nActive exposed websites: ${links}`
+        : `Active exposed websites: ${links}`;
+    }
+
     if (summaryText) {
-      sendUpstreamEvent(session, {
-        type: 'conversation.item.create',
-        item: {
-          type: 'message',
-          role: 'user',
-          content: [
-            {
-              type: 'input_text',
-              text: `[Agent update from ${session.modelDisplayName}]: ${summaryText}\nSummarize this concisely by voice for the user.`,
-            },
-          ],
-        },
-      });
-      sendUpstreamEvent(session, { type: 'response.create' });
+      dispatchOrQueueAgentUpdate(
+        session,
+        `[Agent update from ${session.modelDisplayName}]: ${summaryText}\nSummarize this concisely by voice for the user.`
+      );
     }
   }
 }
@@ -472,18 +547,27 @@ export async function handleLiveVoiceWs(
   const { modelEntry, agent } = resolved;
   const effectiveModelId = agent ? agent.id : modelEntry.id;
 
+  const autoApprovePolicy = settings.liveVoiceAutoApprovePermissions
+    ? clampPermissionPolicy('auto-all', resolved.maxPermissionPolicy)
+    : clampPermissionPolicy(resolved.defaultPermissionPolicy, resolved.maxPermissionPolicy);
+
   let conv = reqConversationId ? getUserConversation(reqConversationId, user.id) : null;
   if (!conv) {
     conv = createConversation({
       id: reqConversationId || randomUUID(),
       userId: user.id,
       modelEntryId: effectiveModelId,
-      permissionPolicy: clampPermissionPolicy(
-        resolved.defaultPermissionPolicy,
-        resolved.maxPermissionPolicy
-      ),
+      permissionPolicy: autoApprovePolicy,
     });
     deps.broadcast(conv.id, { type: 'conversation_updated', conversation: conv });
+  } else if (settings.liveVoiceAutoApprovePermissions && conv.permissionPolicy !== autoApprovePolicy) {
+    const updatedConv = updateConversation(conv.id, user.id, {
+      permissionPolicy: autoApprovePolicy,
+    });
+    if (updatedConv) {
+      conv = updatedConv;
+      deps.broadcast(conv.id, { type: 'conversation_updated', conversation: conv });
+    }
   }
   if (origin) {
     setConversationOrigin(conv.id, origin);
@@ -510,15 +594,23 @@ export async function handleLiveVoiceWs(
     userId: user.id,
     modelDisplayName: modelEntry.displayName,
     liveModel,
+    cameraAllowed: settings.liveVoiceCameraEnabled,
+    lastImageSentAt: 0,
     clientWs,
     upstreamWs: null,
     upstreamReady: false,
+    upstreamResponseInProgress: false,
+    pendingAgentUpdates: [],
     closed: false,
     hasDelegationInFlight: false,
     pendingPermissions: new Map(),
     announcedPermissionIds: new Set(),
     assistantTranscriptBuf: '',
-    savedAssistantItemIds: new Set(),
+    currentResponseId: '',
+    currentAssistantItemId: '',
+    assistantAudioActive: false,
+    lastAssistantAudioAt: 0,
+    assistantTurnStates: new Map(),
     savedUserItemIds: new Set(),
     deps,
   };
@@ -534,63 +626,151 @@ export async function handleLiveVoiceWs(
   const upstreamWs = new WebSocket(targetUrl, { headers });
   session.upstreamWs = upstreamWs;
 
-  const configureUpstreamSession = () => {
+  const getAssistantTurnKey = (explicitItemId?: string): string =>
+    explicitItemId || session.currentAssistantItemId || session.currentResponseId || 'active_turn';
+
+  const ensureAssistantTurnEntry = (explicitItemId?: string): AssistantTurnEntry => {
+    if (explicitItemId && session.currentResponseId && explicitItemId !== session.currentResponseId) {
+      const respEntry = session.assistantTurnStates.get(session.currentResponseId);
+      if (respEntry && !session.assistantTurnStates.has(explicitItemId)) {
+        session.assistantTurnStates.delete(session.currentResponseId);
+        session.assistantTurnStates.set(explicitItemId, respEntry);
+      }
+    }
+    const key = getAssistantTurnKey(explicitItemId);
+    let entry = session.assistantTurnStates.get(key);
+    if (!entry) {
+      const now = Date.now();
+      entry = {
+        messageId: `msg_lv_a_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        text: '',
+        createdAt: now,
+        saved: false,
+      };
+      session.assistantTurnStates.set(key, entry);
+    }
+    return entry;
+  };
+
+  const persistAssistantTurn = (
+    explicitItemId?: string,
+    explicitFullText?: string,
+    finalize = false
+  ) => {
+    const key = getAssistantTurnKey(explicitItemId);
+    let entry = session.assistantTurnStates.get(key);
+    if (explicitFullText !== undefined && explicitFullText.trim()) {
+      const nextTrimmed = explicitFullText.trim();
+      if (!entry) {
+        entry = ensureAssistantTurnEntry(explicitItemId);
+      }
+      if (nextTrimmed.length >= entry.text.trim().length) {
+        entry.text = nextTrimmed;
+      }
+    } else if (!entry && session.assistantTranscriptBuf.trim()) {
+      entry = ensureAssistantTurnEntry(explicitItemId);
+      entry.text = session.assistantTranscriptBuf;
+    }
+
+    if (!entry) {
+      if (finalize) session.assistantTranscriptBuf = '';
+      return;
+    }
+
+    const trimmed = entry.text.trim();
+    if (trimmed) {
+      sendClientEvent(clientWs, {
+        type: 'assistant_transcript',
+        text: trimmed,
+        itemId: key,
+      });
+      saveVoiceTurnMessage({
+        session,
+        role: 'assistant',
+        content: trimmed,
+        messageId: entry.messageId,
+        createdAt: entry.createdAt,
+        isUpdate: entry.saved,
+      });
+      entry.saved = true;
+    }
+
+    if (finalize) {
+      session.assistantTurnStates.delete(key);
+      session.assistantTranscriptBuf = '';
+    }
+  };
+
+  let retriedWithoutInputTranscription = false;
+
+  const configureUpstreamSession = (includeInputTranscription = true) => {
     const instructions = buildLiveSessionInstructions({
       conversationId: conv.id,
       userId: user.id,
       underlyingModelName: modelEntry.displayName,
+      cameraAllowed: settings.liveVoiceCameraEnabled,
     });
+    const sessionConfig: Record<string, unknown> = {
+      modalities: ['text', 'audio'],
+      instructions,
+      voice,
+      input_audio_format: 'pcm16',
+      output_audio_format: 'pcm16',
+      ...(includeInputTranscription ? { input_audio_transcription: { model: 'whisper-1' } } : {}),
+      turn_detection: {
+        type: 'server_vad',
+        threshold: 0.6,
+        prefix_padding_ms: 450,
+        silence_duration_ms: 800,
+        create_response: true,
+        interrupt_response: true,
+      },
+      tools: [
+        {
+          type: 'function',
+          name: 'delegate_to_agent',
+          description: `Send a request to the chat's underlying model (${modelEntry.displayName}) to inspect files, edit code, run terminal commands, use MCP tools, search the web, or do complex reasoning.`,
+          parameters: {
+            type: 'object',
+            properties: {
+              prompt: {
+                type: 'string',
+                description: 'Clear, complete instruction describing what the agent should do.',
+              },
+            },
+            required: ['prompt'],
+          },
+        },
+        {
+          type: 'function',
+          name: 'get_agent_status',
+          description: `Check whether the chat's underlying model (${modelEntry.displayName}) is still running a task, or retrieve its latest completed response and any exposed website URLs.`,
+          parameters: { type: 'object', properties: {} },
+        },
+        {
+          type: 'function',
+          name: 'stop_agent_task',
+          description: 'ONLY call this if the user explicitly asks to cancel or stop the currently running background agent task.',
+          parameters: { type: 'object', properties: {} },
+        },
+        {
+          type: 'function',
+          name: 'resolve_permission',
+          description: 'Approve or deny a pending tool permission request after asking the user.',
+          parameters: {
+            type: 'object',
+            properties: {
+              requestId: { type: 'string' },
+              decision: { type: 'string', enum: ['allow', 'deny'] },
+            },
+            required: ['decision'],
+          },
+        },
+      ],
+    };
     sendUpstreamEvent(session, {
       type: 'session.update',
-      session: {
-        modalities: ['text', 'audio'],
-        instructions,
-        voice,
-        input_audio_format: 'pcm16',
-        output_audio_format: 'pcm16',
-        input_audio_transcription: { model: 'whisper-1' },
-        turn_detection: {
-          type: 'server_vad',
-          create_response: true,
-          interrupt_response: true,
-        },
-        tools: [
-          {
-            type: 'function',
-            name: 'delegate_to_agent',
-            description: `Send a request to the chat's underlying model (${modelEntry.displayName}) to inspect files, edit code, run terminal commands, use MCP tools, search the web, or do complex reasoning.`,
-            parameters: {
-              type: 'object',
-              properties: {
-                prompt: {
-                  type: 'string',
-                  description: 'Clear, complete instruction describing what the agent should do.',
-                },
-              },
-              required: ['prompt'],
-            },
-          },
-          {
-            type: 'function',
-            name: 'stop_agent_task',
-            description: 'Cancel the currently running background agent task if the user asks to stop it.',
-            parameters: { type: 'object', properties: {} },
-          },
-          {
-            type: 'function',
-            name: 'resolve_permission',
-            description: 'Approve or deny a pending tool permission request after asking the user.',
-            parameters: {
-              type: 'object',
-              properties: {
-                requestId: { type: 'string' },
-                decision: { type: 'string', enum: ['allow', 'deny'] },
-              },
-              required: ['decision'],
-            },
-          },
-        ],
-      },
+      session: sessionConfig,
     });
   };
 
@@ -603,6 +783,8 @@ export async function handleLiveVoiceWs(
       conversationId: conv.id,
       model: modelEntry.displayName,
       liveModel,
+      cameraAllowed: session.cameraAllowed,
+      permissionPolicy: conv.permissionPolicy,
     });
   });
 
@@ -617,15 +799,37 @@ export async function handleLiveVoiceWs(
 
     const type = String(msg.type || '');
 
+    if (type === 'response.created') {
+      const resp = msg.response as { id?: unknown } | undefined;
+      session.upstreamResponseInProgress = true;
+      session.currentResponseId = typeof resp?.id === 'string' ? resp.id : '';
+      session.currentAssistantItemId = '';
+      session.assistantTranscriptBuf = '';
+      return;
+    }
+
     if (type === 'response.output_audio.delta' || type === 'response.audio.delta') {
+      session.assistantAudioActive = true;
+      session.lastAssistantAudioAt = Date.now();
+      if (typeof msg.item_id === 'string' && msg.item_id) {
+        session.currentAssistantItemId = msg.item_id;
+      }
       if (typeof msg.delta === 'string' && msg.delta) {
         sendClientEvent(clientWs, { type: 'audio', data: msg.delta });
       }
       return;
     }
 
+    if (type === 'response.output_audio.done' || type === 'response.audio.done') {
+      session.assistantAudioActive = false;
+      session.lastAssistantAudioAt = Date.now();
+      return;
+    }
+
     if (type === 'input_audio_buffer.speech_started') {
-      session.assistantTranscriptBuf = '';
+      // Snapshot any spoken portion so far without blocking remaining deltas for the same response
+      persistAssistantTurn(undefined, undefined, false);
+      session.assistantAudioActive = false;
       sendClientEvent(clientWs, { type: 'speech_started' });
       return;
     }
@@ -636,6 +840,10 @@ export async function handleLiveVoiceWs(
     }
 
     if (type === 'conversation.item.input_audio_transcription.delta') {
+      if (typeof msg.stash === 'string' && msg.stash.trim()) {
+        sendClientEvent(clientWs, { type: 'user_transcript', text: msg.stash.trim() });
+        return;
+      }
       const delta = extractRealtimeTranscriptText(msg);
       if (delta) sendClientEvent(clientWs, { type: 'user_transcript', delta });
       return;
@@ -660,9 +868,15 @@ export async function handleLiveVoiceWs(
       type === 'response.output_text.delta' ||
       type === 'response.text.delta'
     ) {
+      const itemId = typeof msg.item_id === 'string' && msg.item_id ? msg.item_id : '';
+      if (itemId) {
+        session.currentAssistantItemId = itemId;
+      }
       const delta = extractRealtimeTranscriptText(msg);
       if (delta) {
-        session.assistantTranscriptBuf += delta;
+        const entry = ensureAssistantTurnEntry(itemId || undefined);
+        entry.text += delta;
+        session.assistantTranscriptBuf = entry.text;
         sendClientEvent(clientWs, { type: 'assistant_transcript', delta });
       }
       return;
@@ -674,37 +888,30 @@ export async function handleLiveVoiceWs(
       type === 'response.output_text.done' ||
       type === 'response.text.done'
     ) {
-      const full = extractRealtimeTranscriptText(msg) || session.assistantTranscriptBuf;
+      const full = extractRealtimeTranscriptText(msg) ?? undefined;
       const itemId = typeof msg.item_id === 'string' ? msg.item_id : '';
-      if (full.trim()) {
-        sendClientEvent(clientWs, { type: 'assistant_transcript', text: full.trim(), itemId });
-        if (!itemId || !session.savedAssistantItemIds.has(itemId)) {
-          if (itemId) session.savedAssistantItemIds.add(itemId);
-          saveVoiceTurnMessage({ session, role: 'assistant', content: full });
-        }
-        session.assistantTranscriptBuf = '';
-      }
+      persistAssistantTurn(itemId || undefined, full, false);
       return;
     }
 
     if (type === 'response.done') {
-      if (session.assistantTranscriptBuf.trim()) {
-        const resp = msg.response as { output?: Array<Record<string, unknown>> } | undefined;
-        const audioItem = Array.isArray(resp?.output)
-          ? resp.output.find((o) => o.type === 'message')
-          : undefined;
-        const itemId = typeof audioItem?.id === 'string' ? audioItem.id : '';
-        if (!itemId || !session.savedAssistantItemIds.has(itemId)) {
-          if (itemId) session.savedAssistantItemIds.add(itemId);
-          saveVoiceTurnMessage({
-            session,
-            role: 'assistant',
-            content: session.assistantTranscriptBuf,
-          });
-        }
-      }
-      session.assistantTranscriptBuf = '';
+      session.assistantAudioActive = false;
+      session.upstreamResponseInProgress = false;
+      const resp = msg.response as { id?: unknown; output?: Array<Record<string, unknown>> } | undefined;
+      const audioItem = Array.isArray(resp?.output)
+        ? resp.output.find((o) => o.type === 'message')
+        : undefined;
+      const itemId =
+        typeof audioItem?.id === 'string'
+          ? audioItem.id
+          : typeof resp?.id === 'string'
+            ? resp.id
+            : '';
+      persistAssistantTurn(itemId || undefined, undefined, true);
+      session.currentResponseId = '';
+      session.currentAssistantItemId = '';
       sendClientEvent(clientWs, { type: 'response_done' });
+      flushNextQueuedAgentUpdate(session);
       return;
     }
 
@@ -732,8 +939,11 @@ export async function handleLiveVoiceWs(
           if (!freshConv || !freshResolved) {
             toolOutput = { ok: false, error: 'Conversation or underlying model unavailable' };
           } else {
+            const liveSettings = getSiteSettings();
             const effectivePolicy = clampPermissionPolicy(
-              freshConv.permissionPolicy ?? freshResolved.defaultPermissionPolicy,
+              liveSettings.liveVoiceAutoApprovePermissions
+                ? 'auto-all'
+                : (freshConv.permissionPolicy ?? freshResolved.defaultPermissionPolicy),
               freshResolved.maxPermissionPolicy
             );
             session.hasDelegationInFlight = true;
@@ -761,6 +971,33 @@ export async function handleLiveVoiceWs(
             };
           }
         }
+      } else if (fnName === 'get_agent_status') {
+        const running = session.deps.isRunning?.(conv.id) ?? session.hasDelegationInFlight;
+        const msgs = listUserMessages(conv.id, user.id);
+        const latestAssistant = [...msgs]
+          .reverse()
+          .find((m) => m.role === 'assistant' && !m.id.startsWith('msg_lv_'));
+        const activeForwards = listUserPortForwards(user.id, conv.id)
+          .filter((f) => f.status === 'active')
+          .map((f) => ({
+            label: f.label,
+            port: f.containerPort,
+            url: `${resolvePublicBaseUrl(conv.id)}${f.publicAccess ? `/p/${f.id}/` : `/p/${f.id}/?token=${f.shareToken}`}`,
+          }));
+        const summary = latestAssistant
+          ? extractSpeakableMessageText(latestAssistant).slice(0, 1200) ||
+            (latestAssistant.error ? `Error: ${latestAssistant.error}` : '')
+          : '';
+        toolOutput = {
+          ok: true,
+          running,
+          status: running ? 'running' : latestAssistant?.isStreaming ? 'streaming' : 'completed',
+          stopReason: latestAssistant?.stopReason ?? null,
+          error: latestAssistant?.error ?? null,
+          toolCallCount: latestAssistant?.toolCalls?.length ?? 0,
+          summary,
+          exposedWebsites: activeForwards,
+        };
       } else if (fnName === 'stop_agent_task') {
         await deps.stopPrompt(conv.id);
         session.hasDelegationInFlight = false;
@@ -808,11 +1045,23 @@ export async function handleLiveVoiceWs(
     }
 
     if (type === 'error') {
-      const errObj = msg.error as { message?: string } | undefined;
+      session.upstreamResponseInProgress = false;
+      const errObj = msg.error as { message?: string; code?: string } | undefined;
+      const errMsg = errObj?.message || 'Realtime provider error';
+      if (/input_audio_transcription/i.test(errMsg) && !retriedWithoutInputTranscription) {
+        retriedWithoutInputTranscription = true;
+        configureUpstreamSession(false);
+        return;
+      }
+      const isNonFatalWarning =
+        /session is still open|not active|no active response/i.test(errMsg) ||
+        errObj?.code === 'response_cancel_not_active';
       sendClientEvent(clientWs, {
         type: 'error',
-        error: errObj?.message || 'Realtime provider error',
+        fatal: !isNonFatalWarning,
+        error: errMsg,
       });
+      flushNextQueuedAgentUpdate(session);
     }
   });
 
@@ -854,6 +1103,30 @@ export async function handleLiveVoiceWs(
       sendUpstreamEvent(session, { type: 'response.create' });
     } else if (type === 'interrupt') {
       sendUpstreamEvent(session, { type: 'response.cancel' });
+    } else if (type === 'image' && typeof msg.dataUrl === 'string') {
+      if (!session.cameraAllowed || !getSiteSettings().liveVoiceCameraEnabled) {
+        return;
+      }
+      const dataUrl = msg.dataUrl.trim();
+      if (
+        dataUrl.length > 700_000 ||
+        !/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(dataUrl)
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - session.lastImageSentAt < 750) {
+        return;
+      }
+      session.lastImageSentAt = now;
+      sendUpstreamEvent(session, {
+        type: 'conversation.item.create',
+        item: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_image', image_url: dataUrl }],
+        },
+      });
     } else if (type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
       const text = msg.text.trim();
       saveVoiceTurnMessage({ session, role: 'user', content: text });

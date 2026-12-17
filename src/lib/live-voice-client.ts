@@ -1,11 +1,26 @@
 const TARGET_SAMPLE_RATE = 24_000;
+const CAMERA_MAX_DIM = 512;
+const CAMERA_JPEG_QUALITY = 0.68;
+const CAMERA_TICK_MS = 1400;
+const CAMERA_MIN_SEND_MS = 1200;
+const CAMERA_HEARTBEAT_MS = 6000;
+const ECHO_TAIL_MS = 340;
+const ECHO_GATE_RMS = 0.12;
+
+export type CameraFacing = 'environment' | 'user';
 
 export interface LiveVoiceClientState {
   status: 'connecting' | 'listening' | 'speaking' | 'error' | 'closed';
   conversationId: string | null;
   model: string;
   liveModel: string;
+  permissionPolicy: string | null;
   muted: boolean;
+  cameraAllowed: boolean;
+  cameraEnabled: boolean;
+  cameraFacing: CameraFacing;
+  cameraError: string | null;
+  videoStreamVersion: number;
   delegating: boolean;
   delegatingPrompt: string;
   userTranscript: string;
@@ -21,7 +36,7 @@ export function downsampleFloatToPcm16(
   targetRate = TARGET_SAMPLE_RATE
 ): Int16Array {
   if (input.length === 0) return new Int16Array(0);
-  if (sourceRate <= targetRate && sourceRate === targetRate) {
+  if (sourceRate === targetRate) {
     const out = new Int16Array(input.length);
     for (let i = 0; i < input.length; i += 1) {
       const s = Math.max(-1, Math.min(1, input[i]));
@@ -73,7 +88,7 @@ const CAPTURE_WORKLET_CODE = `
 class EnsemblePcmCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this._buf = new Float32Array(2048);
+    this._buf = new Float32Array(1024);
     this._offset = 0;
   }
   process(inputs) {
@@ -83,7 +98,7 @@ class EnsemblePcmCaptureProcessor extends AudioWorkletProcessor {
       this._buf[this._offset++] = channel[i];
       if (this._offset >= this._buf.length) {
         this.port.postMessage(this._buf);
-        this._buf = new Float32Array(2048);
+        this._buf = new Float32Array(1024);
         this._offset = 0;
       }
     }
@@ -93,18 +108,157 @@ class EnsemblePcmCaptureProcessor extends AudioWorkletProcessor {
 registerProcessor('ensemble-pcm-capture', EnsemblePcmCaptureProcessor);
 `;
 
+const PLAYBACK_WORKLET_CODE = `
+class EnsemblePcmPlaybackProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.inputRate = 24000;
+    this.cap = 24000 * 14;
+    this.buf = new Float32Array(this.cap);
+    this.writeCount = 0;
+    this.readPos = 0;
+    this.playing = false;
+    this.utteranceEnded = false;
+    this.prebufferSamples = 2400; // 100ms at 24kHz prevents start-of-sentence clipping
+    this.fadeInRemaining = 0;
+    this.flushFadeRemaining = 0;
+    this.flushing = false;
+
+    this.port.onmessage = (ev) => {
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'push' && msg.samples instanceof Float32Array) {
+        const samples = msg.samples;
+        if (this.flushing) {
+          this.flushing = false;
+          this.flushFadeRemaining = 0;
+          this.writeCount = 0;
+          this.readPos = 0;
+        }
+        this.utteranceEnded = false;
+        const avail = this.writeCount - this.readPos;
+        if (avail + samples.length > this.cap) {
+          this.readPos = this.writeCount + samples.length - this.cap;
+        }
+        for (let i = 0; i < samples.length; i += 1) {
+          this.buf[(this.writeCount + i) % this.cap] = samples[i];
+        }
+        this.writeCount += samples.length;
+      } else if (msg.type === 'end_of_utterance') {
+        this.utteranceEnded = true;
+      } else if (msg.type === 'flush') {
+        if (this.playing) {
+          this.flushing = true;
+          this.flushFadeRemaining = 128;
+        } else {
+          this.writeCount = 0;
+          this.readPos = 0;
+          this.utteranceEnded = false;
+        }
+      }
+    };
+  }
+
+  process(_inputs, outputs) {
+    const out = outputs[0]?.[0];
+    if (!out) return true;
+
+    const avail = this.writeCount - this.readPos;
+    if (!this.playing) {
+      if (avail >= this.prebufferSamples || (this.utteranceEnded && avail > 1)) {
+        this.playing = true;
+        this.fadeInRemaining = 64;
+        this.port.postMessage({ type: 'playing', playing: true });
+      } else {
+        out.fill(0);
+        return true;
+      }
+    }
+
+    const step = this.inputRate / sampleRate;
+    for (let i = 0; i < out.length; i += 1) {
+      if (this.flushing) {
+        if (this.flushFadeRemaining > 0 && this.readPos + 1 < this.writeCount) {
+          const idx0 = Math.floor(this.readPos);
+          const frac = this.readPos - idx0;
+          const s0 = this.buf[idx0 % this.cap];
+          const s1 = this.buf[(idx0 + 1) % this.cap];
+          out[i] = (s0 + (s1 - s0) * frac) * (this.flushFadeRemaining / 128);
+          this.flushFadeRemaining -= 1;
+          this.readPos += step;
+        } else {
+          this.readPos = this.writeCount;
+          this.playing = false;
+          this.flushing = false;
+          this.utteranceEnded = false;
+          this.port.postMessage({ type: 'playing', playing: false });
+          out.fill(0, i);
+          break;
+        }
+        continue;
+      }
+
+      if (this.readPos + 1 >= this.writeCount) {
+        if (this.readPos < this.writeCount) {
+          out[i] = this.buf[Math.floor(this.readPos) % this.cap] * 0.5;
+          i += 1;
+        }
+        this.readPos = this.writeCount;
+        this.playing = false;
+        this.utteranceEnded = false;
+        if (this.writeCount > 10000000) {
+          this.writeCount = 0;
+          this.readPos = 0;
+        }
+        this.port.postMessage({ type: 'playing', playing: false });
+        if (i < out.length) out.fill(0, i);
+        break;
+      }
+
+      const idx0 = Math.floor(this.readPos);
+      const frac = this.readPos - idx0;
+      const s0 = this.buf[idx0 % this.cap];
+      const s1 = this.buf[(idx0 + 1) % this.cap];
+      let sample = s0 + (s1 - s0) * frac;
+      if (this.fadeInRemaining > 0) {
+        sample *= (64 - this.fadeInRemaining) / 64;
+        this.fadeInRemaining -= 1;
+      }
+      out[i] = sample;
+      this.readPos += step;
+    }
+    return true;
+  }
+}
+registerProcessor('ensemble-pcm-playback', EnsemblePcmPlaybackProcessor);
+`;
+
 export class LiveVoiceClient {
   private ws: WebSocket | null = null;
   private audioCtx: AudioContext | null = null;
   private mediaStream: MediaStream | null = null;
   private captureNode: AudioNode | null = null;
+  private playbackNode: AudioWorkletNode | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
-  private workletUrl: string | null = null;
+  private captureWorkletUrl: string | null = null;
+  private playbackWorkletUrl: string | null = null;
   private scheduledSources = new Set<AudioBufferSourceNode>();
   private nextPlayTime = 0;
+  private playbackActive = false;
+  private echoTailUntil = 0;
   private closed = false;
   private state: LiveVoiceClientState;
   private onState: (next: LiveVoiceClientState) => void;
+
+  // Camera capture state
+  private videoStream: MediaStream | null = null;
+  private activeVideoDeviceId: string | null = null;
+  private hiddenVideoEl: HTMLVideoElement | null = null;
+  private captureCanvas: HTMLCanvasElement | null = null;
+  private diffCanvas: HTMLCanvasElement | null = null;
+  private lastDiffPixels: Uint8Array | null = null;
+  private cameraTimer: number | null = null;
+  private lastImageSentAt = 0;
 
   constructor(
     initialConversationId: string | null,
@@ -116,7 +270,13 @@ export class LiveVoiceClient {
       conversationId: initialConversationId,
       model: '',
       liveModel: '',
+      permissionPolicy: null,
       muted: false,
+      cameraAllowed: true,
+      cameraEnabled: false,
+      cameraFacing: 'environment',
+      cameraError: null,
+      videoStreamVersion: 0,
       delegating: false,
       delegatingPrompt: '',
       userTranscript: '',
@@ -126,12 +286,34 @@ export class LiveVoiceClient {
     };
   }
 
+  getVideoStream(): MediaStream | null {
+    return this.videoStream;
+  }
+
   private emit(patch: Partial<LiveVoiceClientState>): void {
     this.state = { ...this.state, ...patch };
     this.onState(this.state);
   }
 
+  private setPlaybackActive(active: boolean): void {
+    if (this.playbackActive && !active) {
+      this.echoTailUntil = Date.now() + ECHO_TAIL_MS;
+    }
+    this.playbackActive = active;
+    if (active) {
+      this.echoTailUntil = Date.now() + ECHO_TAIL_MS;
+      if (this.state.status !== 'speaking' && !this.closed) {
+        this.emit({ status: 'speaking' });
+      }
+    } else if (this.state.status === 'speaking' && !this.closed) {
+      this.emit({ status: 'listening' });
+    }
+  }
+
   private flushPlayback(): void {
+    if (this.playbackNode) {
+      this.playbackNode.port.postMessage({ type: 'flush' });
+    }
     for (const node of this.scheduledSources) {
       try {
         node.onended = null;
@@ -143,9 +325,7 @@ export class LiveVoiceClient {
     }
     this.scheduledSources.clear();
     this.nextPlayTime = 0;
-    if (this.state.status === 'speaking') {
-      this.emit({ status: 'listening' });
-    }
+    this.setPlaybackActive(false);
   }
 
   private enqueueOutputPcm(base64Audio: string): void {
@@ -157,6 +337,13 @@ export class LiveVoiceClient {
     const floats = base64ToFloat32Pcm16(base64Audio);
     if (floats.length === 0) return;
 
+    if (this.playbackNode) {
+      this.echoTailUntil = Date.now() + ECHO_TAIL_MS;
+      this.playbackNode.port.postMessage({ type: 'push', samples: floats }, [floats.buffer]);
+      return;
+    }
+
+    // Fallback when AudioWorklet is unavailable
     const audioBuf = ctx.createBuffer(1, floats.length, TARGET_SAMPLE_RATE);
     audioBuf.getChannelData(0).set(floats);
 
@@ -164,17 +351,16 @@ export class LiveVoiceClient {
     src.buffer = audioBuf;
     src.connect(ctx.destination);
 
-    const startAt = Math.max(ctx.currentTime + 0.02, this.nextPlayTime);
+    const leadIn = this.scheduledSources.size === 0 ? 0.09 : 0.02;
+    const startAt = Math.max(ctx.currentTime + leadIn, this.nextPlayTime);
     this.nextPlayTime = startAt + audioBuf.duration;
     this.scheduledSources.add(src);
-    if (this.state.status !== 'speaking') {
-      this.emit({ status: 'speaking' });
-    }
+    this.setPlaybackActive(true);
 
     src.onended = () => {
       this.scheduledSources.delete(src);
-      if (this.scheduledSources.size === 0 && !this.closed && this.state.status === 'speaking') {
-        this.emit({ status: 'listening' });
+      if (this.scheduledSources.size === 0 && !this.closed) {
+        this.setPlaybackActive(false);
       }
     };
     src.start(startAt);
@@ -183,10 +369,7 @@ export class LiveVoiceClient {
   async start(params: { conversationId?: string | null; modelEntryId?: string | null }): Promise<void> {
     this.emit({ status: 'connecting', error: null });
 
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices?.getUserMedia
-    ) {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       this.emit({
         status: 'error',
         error: 'Microphone capture requires HTTPS or localhost.',
@@ -202,12 +385,8 @@ export class LiveVoiceClient {
       return;
     }
 
-    // Create/resume AudioContext synchronously during click gesture for mobile Safari/Chrome
-    try {
-      this.audioCtx = new AudioCtx({ sampleRate: TARGET_SAMPLE_RATE });
-    } catch {
-      this.audioCtx = new AudioCtx();
-    }
+    // Use native hardware sample rate so WebRTC AEC stays synchronized and glitch-free
+    this.audioCtx = new AudioCtx();
     if (this.audioCtx.state === 'suspended') {
       await this.audioCtx.resume().catch(() => {});
     }
@@ -252,16 +431,24 @@ export class LiveVoiceClient {
       if (type === 'ready') {
         this.emit({
           status: 'listening',
-          conversationId: typeof msg.conversationId === 'string' ? msg.conversationId : this.state.conversationId,
+          conversationId:
+            typeof msg.conversationId === 'string' ? msg.conversationId : this.state.conversationId,
           model: typeof msg.model === 'string' ? msg.model : '',
           liveModel: typeof msg.liveModel === 'string' ? msg.liveModel : '',
+          permissionPolicy: typeof msg.permissionPolicy === 'string' ? msg.permissionPolicy : null,
+          cameraAllowed: msg.cameraAllowed !== false,
         });
-        void this.startMicPipeline();
+        void this.startAudioPipelines();
       } else if (type === 'audio' && typeof msg.data === 'string') {
         this.enqueueOutputPcm(msg.data);
+      } else if (type === 'response_done') {
+        this.playbackNode?.port.postMessage({ type: 'end_of_utterance' });
       } else if (type === 'speech_started') {
         this.flushPlayback();
         this.emit({ assistantTranscript: '' });
+        if (this.state.cameraEnabled) {
+          this.captureAndSendFrame(true);
+        }
       } else if (type === 'user_transcript') {
         const next =
           typeof msg.text === 'string'
@@ -280,6 +467,7 @@ export class LiveVoiceClient {
           delegatingPrompt: typeof msg.prompt === 'string' ? msg.prompt : '',
         });
       } else if (type === 'error') {
+        if (msg.fatal === false) return;
         this.emit({
           status: 'error',
           error: typeof msg.error === 'string' ? msg.error : 'Live Voice error',
@@ -306,32 +494,64 @@ export class LiveVoiceClient {
       if (this.state.micLevel !== 0) this.emit({ micLevel: 0 });
       return;
     }
+
     let sumSq = 0;
     for (let i = 0; i < samples.length; i += 1) {
       sumSq += samples[i] * samples[i];
     }
     const rms = Math.min(1, Math.sqrt(sumSq / samples.length) * 4);
-    if (Math.abs(rms - this.state.micLevel) > 0.04) {
-      this.emit({ micLevel: rms });
+
+    // Suppress residual speaker echo while assistant is actively playing (or during brief echo tail)
+    // so speaker bleed doesn't cut off sentences or transcribe the agent as a user message.
+    const inEchoWindow = this.playbackActive || Date.now() < this.echoTailUntil;
+    const echoSuppressed = inEchoWindow && rms < ECHO_GATE_RMS;
+
+    const displayLevel = echoSuppressed ? 0 : rms;
+    if (Math.abs(displayLevel - this.state.micLevel) > 0.04) {
+      this.emit({ micLevel: displayLevel });
     }
+
     const sourceRate = this.audioCtx?.sampleRate || TARGET_SAMPLE_RATE;
     const pcm16 = downsampleFloatToPcm16(samples, sourceRate, TARGET_SAMPLE_RATE);
-    if (pcm16.length > 0) {
+    if (pcm16.length === 0) return;
+
+    if (echoSuppressed) {
+      const silent = new Int16Array(pcm16.length);
+      this.ws.send(JSON.stringify({ type: 'audio', data: int16ToBase64(silent) }));
+    } else {
       this.ws.send(JSON.stringify({ type: 'audio', data: int16ToBase64(pcm16) }));
     }
   }
 
-  private async startMicPipeline(): Promise<void> {
+  private async startAudioPipelines(): Promise<void> {
     if (!this.audioCtx || !this.mediaStream || this.closed) return;
     const source = this.audioCtx.createMediaStreamSource(this.mediaStream);
     this.sourceNode = source;
 
     if (this.audioCtx.audioWorklet) {
       try {
-        const blob = new Blob([CAPTURE_WORKLET_CODE], { type: 'application/javascript' });
-        const url = URL.createObjectURL(blob);
-        this.workletUrl = url;
-        await this.audioCtx.audioWorklet.addModule(url);
+        const pbBlob = new Blob([PLAYBACK_WORKLET_CODE], { type: 'application/javascript' });
+        const pbUrl = URL.createObjectURL(pbBlob);
+        this.playbackWorkletUrl = pbUrl;
+        await this.audioCtx.audioWorklet.addModule(pbUrl);
+        if (this.closed) return;
+        const pbNode = new AudioWorkletNode(this.audioCtx, 'ensemble-pcm-playback');
+        pbNode.port.onmessage = (ev) => {
+          if (ev.data?.type === 'playing') {
+            this.setPlaybackActive(Boolean(ev.data.playing));
+          }
+        };
+        pbNode.connect(this.audioCtx.destination);
+        this.playbackNode = pbNode;
+      } catch {
+        this.playbackNode = null;
+      }
+
+      try {
+        const capBlob = new Blob([CAPTURE_WORKLET_CODE], { type: 'application/javascript' });
+        const capUrl = URL.createObjectURL(capBlob);
+        this.captureWorkletUrl = capUrl;
+        await this.audioCtx.audioWorklet.addModule(capUrl);
         if (this.closed) return;
         const worklet = new AudioWorkletNode(this.audioCtx, 'ensemble-pcm-capture');
         worklet.port.onmessage = (ev) => {
@@ -343,11 +563,11 @@ export class LiveVoiceClient {
         this.captureNode = worklet;
         return;
       } catch {
-        // Fall through cleanly to ScriptProcessorNode fallback
+        // Fall through to ScriptProcessorNode fallback
       }
     }
 
-    const processor = this.audioCtx.createScriptProcessor(2048, 1, 1);
+    const processor = this.audioCtx.createScriptProcessor(1024, 1, 1);
     processor.onaudioprocess = (ev) => {
       const input = ev.inputBuffer.getChannelData(0);
       this.handleCapturedFloatFrame(new Float32Array(input));
@@ -355,6 +575,247 @@ export class LiveVoiceClient {
     source.connect(processor);
     processor.connect(this.audioCtx.destination);
     this.captureNode = processor;
+  }
+
+  private stopCameraStream(): void {
+    if (this.cameraTimer !== null) {
+      window.clearInterval(this.cameraTimer);
+      this.cameraTimer = null;
+    }
+    if (this.hiddenVideoEl) {
+      try {
+        this.hiddenVideoEl.pause();
+        this.hiddenVideoEl.srcObject = null;
+      } catch {
+        // ignore
+      }
+      this.hiddenVideoEl = null;
+    }
+    for (const track of this.videoStream?.getTracks() ?? []) {
+      try {
+        track.stop();
+      } catch {
+        // ignore
+      }
+    }
+    this.videoStream = null;
+    this.lastDiffPixels = null;
+  }
+
+  private async openCameraStream(facing: CameraFacing, excludeDeviceId?: string | null): Promise<void> {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Camera access requires HTTPS or localhost.');
+    }
+
+    let stream: MediaStream | null = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { exact: facing },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        },
+        audio: false,
+      });
+    } catch {
+      // Try picking another camera device if switching on devices where exact facingMode fails
+      if (excludeDeviceId && navigator.mediaDevices.enumerateDevices) {
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+          const alt = videoInputs.find((d) => d.deviceId && d.deviceId !== excludeDeviceId);
+          if (alt) {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                deviceId: { exact: alt.deviceId },
+                width: { ideal: 640 },
+                height: { ideal: 480 },
+              },
+              audio: false,
+            });
+          }
+        } catch {
+          // fall through to ideal constraint
+        }
+      }
+      if (!stream) {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facing },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          },
+          audio: false,
+        });
+      }
+    }
+
+    if (this.closed) {
+      for (const t of stream.getTracks()) t.stop();
+      return;
+    }
+
+    const track = stream.getVideoTracks()[0];
+    this.activeVideoDeviceId = track?.getSettings?.().deviceId ?? null;
+    this.videoStream = stream;
+
+    const videoEl = document.createElement('video');
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+    videoEl.autoplay = true;
+    videoEl.srcObject = stream;
+    this.hiddenVideoEl = videoEl;
+
+    const sendFirstFrame = () => {
+      if (!this.closed && this.state.cameraEnabled) {
+        this.captureAndSendFrame(true);
+      }
+    };
+    videoEl.addEventListener('loadeddata', sendFirstFrame, { once: true });
+    void videoEl.play().catch(() => {});
+
+    this.cameraTimer = window.setInterval(() => {
+      this.captureAndSendFrame(false);
+    }, CAMERA_TICK_MS);
+  }
+
+  private captureAndSendFrame(force: boolean): void {
+    if (
+      this.closed ||
+      !this.state.cameraEnabled ||
+      !this.state.cameraAllowed ||
+      !this.hiddenVideoEl ||
+      !this.ws ||
+      this.ws.readyState !== WebSocket.OPEN
+    ) {
+      return;
+    }
+    const video = this.hiddenVideoEl;
+    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) return;
+
+    const now = Date.now();
+    const minInterval = force ? 750 : CAMERA_MIN_SEND_MS;
+    if (now - this.lastImageSentAt < minInterval) return;
+
+    // Smart change detection on 16x16 thumbnail so stationary scenes don't burn tokens
+    if (!this.diffCanvas) {
+      this.diffCanvas = document.createElement('canvas');
+      this.diffCanvas.width = 16;
+      this.diffCanvas.height = 16;
+    }
+    const dCtx = this.diffCanvas.getContext('2d', { willReadFrequently: true });
+    let sceneChanged = true;
+    let nextLuma: Uint8Array | null = null;
+    if (dCtx) {
+      dCtx.drawImage(video, 0, 0, 16, 16);
+      const rgba = dCtx.getImageData(0, 0, 16, 16).data;
+      nextLuma = new Uint8Array(256);
+      let diffSum = 0;
+      for (let i = 0; i < 256; i += 1) {
+        const y = Math.round(rgba[i * 4] * 0.299 + rgba[i * 4 + 1] * 0.587 + rgba[i * 4 + 2] * 0.114);
+        nextLuma[i] = y;
+        if (this.lastDiffPixels) {
+          diffSum += Math.abs(y - this.lastDiffPixels[i]);
+        }
+      }
+      if (this.lastDiffPixels) {
+        const meanDiff = diffSum / 256;
+        sceneChanged = meanDiff >= 4.5;
+      }
+    }
+
+    const heartbeatDue = now - this.lastImageSentAt >= CAMERA_HEARTBEAT_MS;
+    if (!force && !sceneChanged && !heartbeatDue) return;
+
+    const maxSrc = Math.max(video.videoWidth, video.videoHeight);
+    const scale = maxSrc > CAMERA_MAX_DIM ? CAMERA_MAX_DIM / maxSrc : 1;
+    const w = Math.max(1, Math.round(video.videoWidth * scale));
+    const h = Math.max(1, Math.round(video.videoHeight * scale));
+
+    if (!this.captureCanvas) {
+      this.captureCanvas = document.createElement('canvas');
+    }
+    if (this.captureCanvas.width !== w || this.captureCanvas.height !== h) {
+      this.captureCanvas.width = w;
+      this.captureCanvas.height = h;
+    }
+    const ctx = this.captureCanvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.drawImage(video, 0, 0, w, h);
+    const dataUrl = this.captureCanvas.toDataURL('image/jpeg', CAMERA_JPEG_QUALITY);
+    if (!dataUrl.startsWith('data:image/jpeg;base64,')) return;
+
+    this.lastImageSentAt = now;
+    if (nextLuma) this.lastDiffPixels = nextLuma;
+    this.ws.send(JSON.stringify({ type: 'image', dataUrl }));
+  }
+
+  async setCameraEnabled(enabled: boolean): Promise<void> {
+    if (this.closed) return;
+    if (!enabled) {
+      this.stopCameraStream();
+      this.emit({
+        cameraEnabled: false,
+        cameraError: null,
+        videoStreamVersion: this.state.videoStreamVersion + 1,
+      });
+      return;
+    }
+    if (!this.state.cameraAllowed) {
+      this.emit({ cameraError: 'Camera mode is disabled by the administrator.' });
+      return;
+    }
+
+    this.emit({ cameraEnabled: true, cameraError: null });
+    this.stopCameraStream();
+    try {
+      await this.openCameraStream(this.state.cameraFacing);
+      if (!this.closed && this.state.cameraEnabled) {
+        this.emit({
+          cameraError: null,
+          videoStreamVersion: this.state.videoStreamVersion + 1,
+        });
+      }
+    } catch {
+      this.stopCameraStream();
+      this.emit({
+        cameraEnabled: false,
+        cameraError: 'Camera permission denied or unavailable.',
+        videoStreamVersion: this.state.videoStreamVersion + 1,
+      });
+    }
+  }
+
+  async switchCamera(): Promise<void> {
+    if (this.closed || !this.state.cameraAllowed) return;
+    const nextFacing: CameraFacing =
+      this.state.cameraFacing === 'environment' ? 'user' : 'environment';
+    const prevDeviceId = this.activeVideoDeviceId;
+    this.emit({ cameraFacing: nextFacing, cameraError: null });
+
+    if (!this.state.cameraEnabled) return;
+
+    // Must stop active camera track before opening the opposite camera on mobile devices
+    this.stopCameraStream();
+    try {
+      await this.openCameraStream(nextFacing, prevDeviceId);
+      if (!this.closed) {
+        this.emit({
+          cameraEnabled: true,
+          cameraFacing: nextFacing,
+          cameraError: null,
+          videoStreamVersion: this.state.videoStreamVersion + 1,
+        });
+      }
+    } catch {
+      this.stopCameraStream();
+      this.emit({
+        cameraEnabled: false,
+        cameraError: `Could not switch to ${nextFacing === 'user' ? 'front' : 'back'} camera.`,
+        videoStreamVersion: this.state.videoStreamVersion + 1,
+      });
+    }
   }
 
   setMuted(muted: boolean): void {
@@ -372,6 +833,7 @@ export class LiveVoiceClient {
   }
 
   private cleanupMedia(): void {
+    this.stopCameraStream();
     this.flushPlayback();
     try {
       this.captureNode?.disconnect();
@@ -380,19 +842,28 @@ export class LiveVoiceClient {
     }
     this.captureNode = null;
     try {
+      this.playbackNode?.disconnect();
+    } catch {
+      // ignore
+    }
+    this.playbackNode = null;
+    try {
       this.sourceNode?.disconnect();
     } catch {
       // ignore
     }
     this.sourceNode = null;
-    if (this.workletUrl) {
-      try {
-        URL.revokeObjectURL(this.workletUrl);
-      } catch {
-        // ignore
+    for (const url of [this.captureWorkletUrl, this.playbackWorkletUrl]) {
+      if (url) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
       }
-      this.workletUrl = null;
     }
+    this.captureWorkletUrl = null;
+    this.playbackWorkletUrl = null;
     for (const track of this.mediaStream?.getTracks() ?? []) {
       track.stop();
     }
@@ -417,6 +888,12 @@ export class LiveVoiceClient {
     }
     this.ws = null;
     this.cleanupMedia();
-    this.emit({ status: 'closed', delegating: false, micLevel: 0 });
+    this.emit({
+      status: 'closed',
+      delegating: false,
+      cameraEnabled: false,
+      micLevel: 0,
+      videoStreamVersion: this.state.videoStreamVersion + 1,
+    });
   }
 }
