@@ -6,8 +6,10 @@ import type {
   AgentToolsConfig,
   ModelAccessScope,
   ModelIconKey,
+  PermissionPolicy,
   ThinkingLevel,
 } from '../../../shared/types';
+import { isPermissionPolicyAllowed } from '../../../shared/permissions';
 import { notifySaved } from '../../lib/toast';
 import { ModelIcon } from '../ModelIcon';
 import { ThemedSelect } from '../ThemedSelect';
@@ -39,6 +41,7 @@ export interface BaseModelOption {
   iconKey: ModelIconKey;
   providerGroup?: string | null;
   thinkingLevels?: ThinkingLevel[] | null;
+  maxPermissionPolicy?: PermissionPolicy | null;
 }
 
 export interface AvailableMcpOption {
@@ -63,6 +66,8 @@ interface AgentEditorFormProps {
     systemPrompt: string;
     temperature: number | null;
     defaultThinkingLevel: ThinkingLevel | null;
+    defaultPermissionPolicy?: PermissionPolicy | null;
+    maxPermissionPolicy?: PermissionPolicy | null;
     enabledTools: AgentToolsConfig;
     enabled: boolean;
   }) => Promise<AgentConfig>;
@@ -100,6 +105,12 @@ export function AgentEditorForm({
   );
   const [defaultThinkingLevel, setDefaultThinkingLevel] = useState<ThinkingLevel | ''>(
     initialAgent?.defaultThinkingLevel ?? ''
+  );
+  const [defaultPermissionPolicy, setDefaultPermissionPolicy] = useState<PermissionPolicy | ''>(
+    initialAgent?.defaultPermissionPolicy ?? ''
+  );
+  const [maxPermissionPolicy, setMaxPermissionPolicy] = useState<PermissionPolicy | ''>(
+    initialAgent?.maxPermissionPolicy ?? ''
   );
   const [enabledTools, setEnabledTools] = useState<AgentToolsConfig>(
     initialAgent?.enabledTools ?? {
@@ -155,11 +166,18 @@ export function AgentEditorForm({
         name: name.trim(),
         description: description.trim(),
         iconKey,
-        ...(isAdmin ? { providerGroup: providerGroup.trim() || null, accessScope } : {}),
+        ...(isAdmin
+          ? {
+              providerGroup: providerGroup.trim() || null,
+              accessScope,
+              maxPermissionPolicy: maxPermissionPolicy || null,
+            }
+          : {}),
         baseModelId,
         systemPrompt,
         temperature: parsedTemp !== null && Number.isFinite(parsedTemp) ? parsedTemp : null,
         defaultThinkingLevel: defaultThinkingLevel || null,
+        defaultPermissionPolicy: defaultPermissionPolicy || null,
         enabledTools,
         enabled,
       });
@@ -324,6 +342,81 @@ export function AgentEditorForm({
               />
             </label>
           </>
+        )}
+
+        <div className="text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+          <div className="mb-1">Default Tool Permissions</div>
+          <ThemedSelect<PermissionPolicy | ''>
+            size="sm"
+            value={defaultPermissionPolicy}
+            onChange={(v) => setDefaultPermissionPolicy(v as PermissionPolicy | '')}
+            options={[
+              {
+                value: '',
+                label: 'Inherit from Base Model',
+                description: 'Use base model / harness default policy',
+              },
+              ...(
+                [
+                  {
+                    value: 'ask' as const,
+                    label: 'Ask',
+                    description: 'Prompt before running tools or edits',
+                  },
+                  {
+                    value: 'auto-read' as const,
+                    label: 'Auto reads',
+                    description: 'Allow reads; ask for writes',
+                  },
+                  {
+                    value: 'auto-all' as const,
+                    label: 'Auto all',
+                    description: 'Auto-approve tool requests',
+                  },
+                ] as const
+              ).filter((opt) =>
+                isAdmin
+                  ? isPermissionPolicyAllowed(opt.value, maxPermissionPolicy || 'auto-all')
+                  : isPermissionPolicyAllowed(
+                      opt.value,
+                      selectedBaseModel?.maxPermissionPolicy ?? 'auto-all'
+                    )
+              ),
+            ]}
+          />
+        </div>
+
+        {isAdmin && (
+          <div className="text-[11px] font-medium text-[var(--cgpt-text-secondary)]">
+            <div className="mb-1">Max Allowed Permission Policy</div>
+            <ThemedSelect<PermissionPolicy | ''>
+              size="sm"
+              value={maxPermissionPolicy}
+              onChange={(v) => setMaxPermissionPolicy(v as PermissionPolicy | '')}
+              options={[
+                {
+                  value: '',
+                  label: 'Unrestricted (Inherit)',
+                  description: 'Inherit base model / provider cap',
+                },
+                {
+                  value: 'auto-all',
+                  label: 'Up to Auto all',
+                  description: 'Allow full tool auto-approval',
+                },
+                {
+                  value: 'auto-read',
+                  label: 'Cap at Auto reads',
+                  description: 'Block Auto all; writes always ask',
+                },
+                {
+                  value: 'ask',
+                  label: 'Force Ask only',
+                  description: 'Always prompt for tool approvals',
+                },
+              ]}
+            />
+          </div>
         )}
       </div>
 

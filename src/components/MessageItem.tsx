@@ -490,7 +490,7 @@ function ThoughtBlockDisclosure({
             transition={{ type: 'spring', stiffness: 420, damping: 36 }}
             className="overflow-hidden"
           >
-            <div className="mt-2 border-l-2 border-[var(--cgpt-border)] pl-3.5 text-[13px] leading-relaxed text-[var(--cgpt-text-muted)] whitespace-pre-wrap">
+            <div className="mt-2 break-words [overflow-wrap:anywhere] border-l-2 border-[var(--cgpt-border)] pl-3.5 text-[13px] leading-relaxed text-[var(--cgpt-text-muted)] whitespace-pre-wrap">
               {text}
             </div>
           </motion.div>
@@ -544,7 +544,7 @@ export function MessageItem({
         transition={{ type: 'spring', stiffness: 420, damping: 36 }}
         className="group flex justify-end"
       >
-        <div className="max-w-[88%] space-y-1 sm:max-w-[75%]">
+        <div className="min-w-0 max-w-[90%] space-y-1 sm:max-w-[75%]">
           <AnimatePresence mode="wait" initial={false}>
             {editing ? (
               <motion.div
@@ -697,8 +697,8 @@ export function MessageItem({
                   </div>
                 )}
                 {message.content.trim().length > 0 && (
-                  <div className="rounded-[24px] bg-[var(--cgpt-surface)] px-5 py-2.5 text-[15.5px] leading-[1.6] text-[var(--cgpt-text)]">
-                    <div className="whitespace-pre-wrap">{message.content}</div>
+                  <div className="max-w-full overflow-hidden rounded-[24px] bg-[var(--cgpt-surface)] px-4 py-2.5 text-[15.5px] leading-[1.6] text-[var(--cgpt-text)] sm:px-5">
+                    <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{message.content}</div>
                   </div>
                 )}
               </motion.div>
@@ -757,17 +757,24 @@ export function MessageItem({
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ type: 'spring', stiffness: 400, damping: 36 }}
-      className="group flex items-start gap-2.5 sm:gap-4"
+      className="group flex flex-col gap-2 sm:flex-row sm:items-start sm:gap-4"
     >
-      {/* ChatGPT-style crisp model avatar */}
-      <div
-        aria-label={message.modelDisplayName ?? 'Ensemble'}
-        className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] sm:h-7 sm:w-7"
-      >
-        <ModelIcon iconKey={modelIcon} className="h-3.5 w-3.5" />
+      {/* ChatGPT-style crisp model avatar (inline compact header on mobile, side gutter on desktop) */}
+      <div className="flex items-center gap-2 sm:block">
+        <div
+          aria-label={message.modelDisplayName ?? 'Ensemble'}
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] sm:mt-0.5 sm:h-7 sm:w-7"
+        >
+          <ModelIcon iconKey={modelIcon} className="h-3.5 w-3.5" />
+        </div>
+        {message.modelDisplayName && (
+          <span className="truncate text-[12px] font-medium text-[var(--cgpt-text-secondary)] sm:hidden">
+            {message.modelDisplayName}
+          </span>
+        )}
       </div>
 
-      <div className="min-w-0 flex-1 space-y-3">
+      <div className="min-w-0 w-full flex-1 space-y-3">
         {/* Execution Plan / Tasks */}
         <AnimatePresence initial={false}>
           {tasksEnabled && hasPlan && (

@@ -446,22 +446,24 @@ export function WorkspacePanel({
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 px-3 pb-3 pt-1 sm:px-4 sm:pb-4">
       {/* Sub-header toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 px-3 py-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+      <div className="flex flex-col gap-2 rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 px-2.5 py-2 sm:px-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
             onClick={onBackToChat}
-            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-3 py-1.5 text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)] sm:px-3"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            <span>Back to Chat</span>
+            <span className="hidden xs:inline sm:inline">Back to Chat</span>
+            <span className="xs:hidden sm:hidden">Chat</span>
           </button>
 
-          <div className="flex items-center gap-1.5 text-xs text-[var(--cgpt-text-secondary)]">
-            <span className="hidden sm:inline">Workspace:</span>
-            <div className="w-52 max-w-[60vw]">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-[var(--cgpt-text-secondary)]">
+            <span className="hidden shrink-0 sm:inline">Workspace:</span>
+            <div className="min-w-0 flex-1 lg:w-64 lg:flex-none">
               <ThemedSelect
-                variant="pill"
+                variant="field"
+                size="sm"
                 ariaLabel="Select chat workspace"
                 value={activeConversationId}
                 onChange={onSelectConversation}
@@ -476,7 +478,7 @@ export function WorkspacePanel({
         </div>
 
         {/* Mobile pane switcher */}
-        <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5 lg:hidden">
+        <div className="flex w-full items-center gap-0.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5 lg:hidden">
           {(['files', 'editor', 'terminal'] as const).map((pane) => {
             const active = mobilePane === pane;
             return (
@@ -484,7 +486,7 @@ export function WorkspacePanel({
                 key={pane}
                 type="button"
                 onClick={() => setMobilePane(pane)}
-                className={`relative rounded-full px-3 py-1 text-[11.5px] font-medium capitalize transition ${
+                className={`relative flex-1 rounded-full px-3 py-1.5 text-center text-[12px] font-medium capitalize transition ${
                   active ? 'text-[var(--cgpt-bg)]' : 'text-[var(--cgpt-text-secondary)]'
                 }`}
               >
@@ -826,9 +828,9 @@ export function WorkspacePanel({
                 </div>
               ) : (
                 <>
-                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--cgpt-border)] px-3.5 py-2 text-xs">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="truncate font-mono font-medium text-[var(--cgpt-text)]">
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--cgpt-border)] px-3 py-2 text-xs sm:px-3.5">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <span className="min-w-0 truncate font-mono font-medium text-[var(--cgpt-text)]">
                         /workspace/{openFile.path}
                       </span>
                       {openFile.highlightLine && (

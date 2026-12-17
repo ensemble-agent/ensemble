@@ -128,6 +128,8 @@ export interface ProviderConfig {
   enabled: boolean;
   builtIn?: boolean;
   contextWindowTokens?: number | null;
+  defaultPermissionPolicy?: PermissionPolicy | null;
+  maxPermissionPolicy?: PermissionPolicy | null;
   cachedCommands?: AcpCommandInfo[];
   createdAt: number;
   updatedAt: number;
@@ -233,6 +235,8 @@ export interface ModelEntry {
   thinkingLevels?: ThinkingLevel[] | null;
   defaultThinkingLevel?: ThinkingLevel | null;
   contextWindowTokens?: number | null;
+  defaultPermissionPolicy?: PermissionPolicy | null;
+  maxPermissionPolicy?: PermissionPolicy | null;
   source: 'manual' | 'scanned';
   enabled: boolean;
   accessScope: ModelAccessScope;
@@ -256,6 +260,9 @@ export interface UserModelOption {
   isGlobalAgent?: boolean;
   isHidden?: boolean;
   contextWindowTokens?: number | null;
+  defaultPermissionPolicy?: PermissionPolicy;
+  maxPermissionPolicy?: PermissionPolicy;
+  userPermissionPolicy?: PermissionPolicy | null;
   availableCommands?: AcpCommandInfo[];
 }
 
@@ -405,6 +412,8 @@ export interface AgentConfig {
   temperature?: number | null;
   defaultThinkingLevel?: ThinkingLevel | null;
   thinkingLevels?: ThinkingLevel[] | null;
+  defaultPermissionPolicy?: PermissionPolicy | null;
+  maxPermissionPolicy?: PermissionPolicy | null;
   enabledTools: AgentToolsConfig;
   enabled: boolean;
   files?: AgentFileInfo[];
@@ -760,7 +769,8 @@ export type WsClientMessage =
     }
   | { type: 'set_mode'; conversationId: string; modeId: string }
   | { type: 'set_thinking_level'; conversationId: string; thinkingLevel: ThinkingLevel }
-  | { type: 'end_chat'; conversationId: string };
+  | { type: 'end_chat'; conversationId: string }
+  | { type: 'ping' };
 
 export type WsServerMessage =
   | { type: 'session_state'; state: SessionRuntimeState }
@@ -816,6 +826,7 @@ export type WsServerMessage =
   | { type: 'conversation_running'; conversationId: string; running: boolean }
   | { type: 'queue_updated'; conversationId: string; queue: QueuedPromptItem[] }
   | { type: 'message_snapshot'; message: ChatMessage; replace?: boolean }
+  | { type: 'pong' }
   | { type: 'forwards_updated'; conversationId: string; forwards: PortForward[] }
   | { type: 'context_usage'; conversationId: string; usage: ConversationContextUsage }
   | {

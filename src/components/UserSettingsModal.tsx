@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { resolveModelProviderGroup } from '../../shared/model-providers';
+import { isPermissionPolicyAllowed } from '../../shared/permissions';
 import type {
   AgentConfig,
   CustomPrompt,
@@ -59,6 +60,7 @@ import {
   saveUserAgent,
   saveUserHiddenModels,
   saveUserMcpCredentials,
+  saveUserModelPermission,
   saveUserPersonalMcpServer,
   saveUserPrompt,
   saveUserSkill,
@@ -253,6 +255,7 @@ export function UserSettingsModal({
           iconKey: m.iconKey,
           providerGroup: m.providerGroup,
           thinkingLevels: m.thinkingLevels,
+          maxPermissionPolicy: m.maxPermissionPolicy,
         })),
     [allModels]
   );
@@ -375,6 +378,27 @@ export function UserSettingsModal({
     notifySaved('All models visible');
   };
 
+  const handleChangeEntryPermission = async (
+    entry: UserModelOption,
+    policy: PermissionPolicy | ''
+  ) => {
+    setVisibilityBusyId(entry.id);
+    try {
+      const updated = await saveUserModelPermission(entry.id, policy || null);
+      if (updated) {
+        setAllModels((prev) => prev.map((m) => (m.id === entry.id ? updated : m)));
+      }
+      await onModelsUpdated();
+      notifySaved(
+        policy
+          ? `Set ${entry.displayName} default permissions to ${policy}`
+          : `Reset ${entry.displayName} permissions to default`
+      );
+    } finally {
+      setVisibilityBusyId(null);
+    }
+  };
+
   const editingAgent =
     editingAgentId && editingAgentId !== 'new'
       ? agents.find((a) => a.id === editingAgentId) ?? null
@@ -388,15 +412,15 @@ export function UserSettingsModal({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           onClick={onClose}
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+          className="fixed inset-0 z-50 flex items-stretch justify-center bg-black/60 p-0 backdrop-blur-sm sm:items-center sm:p-4"
         >
           <motion.div
-            initial={{ opacity: 0, scale: 0.96, y: 10 }}
+            initial={{ opacity: 0, scale: 0.98, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.96, y: 8 }}
+            exit={{ opacity: 0, scale: 0.98, y: 8 }}
             transition={{ type: 'spring', stiffness: 420, damping: 34 }}
             onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] shadow-2xl sm:rounded-2xl"
+            className="flex h-full w-full flex-col overflow-hidden rounded-none border-0 bg-[var(--cgpt-bg)] pt-[env(safe-area-inset-top)] text-[var(--cgpt-text)] shadow-2xl sm:h-auto sm:max-h-[90dvh] sm:max-w-2xl sm:rounded-2xl sm:border sm:border-[var(--cgpt-border)] sm:pt-0"
           >
             {/* Header */}
             <div className="flex shrink-0 items-center justify-between border-b border-[var(--cgpt-border)] px-5 py-3.5">
@@ -458,7 +482,7 @@ export function UserSettingsModal({
             </LayoutGroup>
 
             {/* Body */}
-            <div className="min-h-0 flex-1 overflow-y-auto p-5 text-xs">
+            <div className="min-h-0 flex-1 overflow-y-auto p-4 pb-[max(1rem,env(safe-area-inset-bottom))] text-xs sm:p-5">
               <AnimatePresence mode="wait" initial={false}>
                 <motion.div
                   key={tab}
@@ -470,18 +494,18 @@ export function UserSettingsModal({
                 >
                   {tab === 'general' && (
                     <>
-                      <div className={`${ADMIN_CARD} flex items-center justify-between`}>
-                        <div>
+                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-2`}>
+                        <div className="min-w-0">
                           <div className="font-medium text-[var(--cgpt-text)]">Account</div>
-                          <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                          <div className="mt-0.5 truncate text-[11px] text-[var(--cgpt-text-muted)]">
                             {user.username} • {user.email}
                           </div>
                         </div>
-                        <span className={`${ADMIN_BADGE.neutral} capitalize`}>{user.role}</span>
+                        <span className={`${ADMIN_BADGE.neutral} shrink-0 capitalize`}>{user.role}</span>
                       </div>
 
-                      <div className={`${ADMIN_CARD} flex items-center justify-between`}>
-                        <div>
+                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-2`}>
+                        <div className="min-w-0">
                           <div className="font-medium text-[var(--cgpt-text)]">Appearance</div>
                           <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
                             Switch between dark and light theme
@@ -617,6 +641,11 @@ export function UserSettingsModal({
                                         {ag.defaultThinkingLevel === 'xhigh'
                                           ? 'XHigh'
                                           : ag.defaultThinkingLevel}
+                                      </span>
+                                    )}
+                                    {ag.defaultPermissionPolicy && (
+                                      <span className={ADMIN_BADGE.info}>
+                                        perm: {ag.defaultPermissionPolicy}
                                       </span>
                                     )}
                                     {(ag.files?.length ?? 0) > 0 && (
@@ -1712,10 +1741,10 @@ export function UserSettingsModal({
                       <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-2`}>
                         <div>
                           <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
-                            Model &amp; Agent Visibility
+                            Models &amp; Agent Permissions
                           </h3>
                           <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                            Hide models or agents you do not use from your model selector.
+                            Customize visibility and default tool approval policy per model or agent.
                           </p>
                         </div>
                         {hiddenCount > 0 && (
@@ -1744,10 +1773,29 @@ export function UserSettingsModal({
                         {filteredVisibilityModels.map((entry) => {
                           const group = resolveModelProviderGroup(entry);
                           const isHidden = Boolean(entry.isHidden);
+                          const maxPerm = entry.maxPermissionPolicy ?? 'auto-all';
+                          const permOptions: Array<{
+                            value: PermissionPolicy | '';
+                            label: string;
+                            description?: string;
+                          }> = [
+                            {
+                              value: '',
+                              label: `Default (${entry.defaultPermissionPolicy ?? 'ask'})`,
+                              description: 'Use admin/agent default',
+                            },
+                            ...(
+                              [
+                                { value: 'ask' as const, label: 'Ask' },
+                                { value: 'auto-read' as const, label: 'Auto reads' },
+                                { value: 'auto-all' as const, label: 'Auto all' },
+                              ] as const
+                            ).filter((o) => isPermissionPolicyAllowed(o.value, maxPerm)),
+                          ];
                           return (
                             <div
                               key={entry.id}
-                              className="flex items-center justify-between gap-3 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/25 px-3 py-2"
+                              className="flex flex-col gap-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/25 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
                             >
                               <div className="flex min-w-0 items-center gap-2.5">
                                 <ModelIcon
@@ -1755,7 +1803,7 @@ export function UserSettingsModal({
                                   className={`h-4 w-4 shrink-0 ${isHidden ? 'opacity-40' : ''}`}
                                 />
                                 <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
                                     <span
                                       className={`truncate text-xs font-medium ${
                                         isHidden
@@ -1766,26 +1814,46 @@ export function UserSettingsModal({
                                       {entry.displayName}
                                     </span>
                                     <span className={ADMIN_BADGE.neutral}>{group.label}</span>
+                                    {maxPerm !== 'auto-all' && (
+                                      <span className={ADMIN_BADGE.warning}>max: {maxPerm}</span>
+                                    )}
                                   </div>
                                 </div>
                               </div>
 
-                              <button
-                                type="button"
-                                disabled={visibilityBusyId === entry.id}
-                                onClick={() => handleToggleHidden(entry)}
-                                className={isHidden ? ADMIN_BTN.secondary : ADMIN_BTN.icon}
-                                title={isHidden ? 'Show in model picker' : 'Hide from model picker'}
-                              >
-                                {isHidden ? (
-                                  <>
-                                    <Eye className="h-3.5 w-3.5" />
-                                    <span>Show</span>
-                                  </>
-                                ) : (
-                                  <EyeOff className="h-3.5 w-3.5" />
-                                )}
-                              </button>
+                              <div className="flex shrink-0 items-center justify-end gap-2">
+                                <div className="w-40 max-w-full">
+                                  <ThemedSelect<PermissionPolicy | ''>
+                                    size="sm"
+                                    ariaLabel={`Default permission policy for ${entry.displayName}`}
+                                    disabled={visibilityBusyId === entry.id}
+                                    value={entry.userPermissionPolicy ?? ''}
+                                    onChange={(val) =>
+                                      void handleChangeEntryPermission(
+                                        entry,
+                                        val as PermissionPolicy | ''
+                                      )
+                                    }
+                                    options={permOptions}
+                                  />
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={visibilityBusyId === entry.id}
+                                  onClick={() => handleToggleHidden(entry)}
+                                  className={isHidden ? ADMIN_BTN.secondary : ADMIN_BTN.icon}
+                                  title={isHidden ? 'Show in model picker' : 'Hide from model picker'}
+                                >
+                                  {isHidden ? (
+                                    <>
+                                      <Eye className="h-3.5 w-3.5" />
+                                      <span>Show</span>
+                                    </>
+                                  ) : (
+                                    <EyeOff className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              </div>
                             </div>
                           );
                         })}
