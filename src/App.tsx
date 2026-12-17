@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowDown,
@@ -671,6 +671,11 @@ export function App() {
         setInput(restoredDraft);
         const knownTarget = conversationsRef.current.find((c) => c.id === convId);
         const expectMessages = !knownTarget || (knownTarget.messageCount ?? 0) > 0;
+        if (knownTarget) {
+          setSelectedModelId(knownTarget.modelEntryId);
+          setPermissionPolicy(knownTarget.permissionPolicy);
+          setThinkingLevel(knownTarget.thinkingLevel ?? null);
+        }
         setLoadingConvId(expectMessages ? convId : null);
         setMessages([]);
         setRuntimeState(null);
@@ -1627,7 +1632,7 @@ export function App() {
     }
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
@@ -3624,14 +3629,14 @@ export function App() {
                 isEmpty ? 'flex flex-col justify-end pb-5 sm:pb-7' : 'pb-4 pt-3 sm:pb-6 sm:pt-4'
               }`}
             >
-              <AnimatePresence mode="popLayout" initial={false}>
+              <AnimatePresence initial={false}>
                 {isEmpty ? (
                   <motion.h1
                     key="empty-heading"
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -8 }}
-                    transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+                    exit={{ opacity: 0, y: -6 }}
+                    transition={{ type: 'spring', stiffness: 380, damping: 34 }}
                     className="mx-auto w-full max-w-[48rem] text-center text-[24px] font-semibold tracking-tight text-[var(--cgpt-text)] sm:text-[32px]"
                   >
                     What can I help with?
@@ -3693,10 +3698,9 @@ export function App() {
 
             <motion.div
               layout="position"
-              transition={{ type: 'spring', stiffness: 320, damping: 32, mass: 0.9 }}
-              className={`relative shrink-0 bg-[var(--cgpt-bg)] px-3 sm:px-4 ${
-                isEmpty ? 'pt-0' : 'pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:pb-3'
-              }`}
+              transition={{ type: 'spring', stiffness: 380, damping: 36, mass: 0.9 }}
+              style={{ willChange: 'transform' }}
+              className="relative shrink-0 bg-[var(--cgpt-bg)] px-3 pt-1 sm:px-4"
             >
               <AnimatePresence>
                 {!isEmpty && showScrollToBottom && (
@@ -3741,36 +3745,25 @@ export function App() {
                 )}
               </AnimatePresence>
               {composerElement}
-              <AnimatePresence initial={false}>
-                {!isEmpty && (
-                  <motion.p
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: 'auto', opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-                    className="hidden overflow-hidden pt-2 text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block"
-                  >
-                    Each chat runs in an isolated container with persistent workspace storage.
-                  </motion.p>
-                )}
-              </AnimatePresence>
             </motion.div>
 
             <div
               className={
                 isEmpty
-                  ? 'flex-1 px-3 pt-4 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16'
-                  : 'h-0 shrink-0 overflow-hidden'
+                  ? 'relative flex-1 px-3 pt-4 pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-16'
+                  : 'relative shrink-0 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:px-4 sm:pb-3 sm:pt-2'
               }
             >
               <AnimatePresence initial={false}>
-                {isEmpty && (
+                {isEmpty ? (
                   <motion.div
+                    key="starter-chips"
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: 6 }}
-                    transition={{ delay: 0.04, duration: 0.18 }}
+                    exit={{ opacity: 0, transition: { duration: 0.1 } }}
+                    transition={{ duration: 0.18, ease: 'easeOut' }}
                     className="mx-auto flex max-w-[48rem] flex-wrap items-center justify-center gap-1.5 sm:gap-2"
+                    style={isEmpty ? undefined : { position: 'absolute', left: 0, right: 0, top: 0, pointerEvents: 'none' }}
                   >
                     {STARTER_CHIPS.map((chip) => {
                       const Icon = chip.icon;
@@ -3787,6 +3780,17 @@ export function App() {
                       );
                     })}
                   </motion.div>
+                ) : (
+                  <motion.p
+                    key="chat-disclaimer"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0, transition: { duration: 0.08 } }}
+                    transition={{ duration: 0.16, ease: 'easeOut' }}
+                    className="hidden text-center text-[11.5px] text-[var(--cgpt-text-muted)] sm:block"
+                  >
+                    Each chat runs in an isolated container with persistent workspace storage.
+                  </motion.p>
                 )}
               </AnimatePresence>
             </div>
