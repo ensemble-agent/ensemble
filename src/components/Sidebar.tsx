@@ -410,6 +410,16 @@ export function Sidebar({
               : 'opacity-80 md:opacity-0 md:group-hover:opacity-100'
           }`}
         >
+          <button
+            type="button"
+            onClick={() => onTogglePin(conv)}
+            aria-label={conv.pinned ? 'Unpin' : 'Pin'}
+            className={`rounded-md p-1.5 hover:bg-black/10 dark:hover:bg-white/10 ${
+              conv.pinned ? 'text-[var(--cgpt-text)]' : 'text-[var(--cgpt-text-muted)]'
+            }`}
+          >
+            <Pin className="h-3.5 w-3.5" />
+          </button>
           {sharingEnabled && onShareConversation && (
             <button
               type="button"
@@ -431,16 +441,6 @@ export function Sidebar({
               <Share2 className="h-3.5 w-3.5" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => onTogglePin(conv)}
-            aria-label={conv.pinned ? 'Unpin' : 'Pin'}
-            className={`rounded-md p-1.5 hover:bg-black/10 dark:hover:bg-white/10 ${
-              conv.pinned ? 'text-[var(--cgpt-text)]' : 'text-[var(--cgpt-text-muted)]'
-            }`}
-          >
-            <Pin className="h-3.5 w-3.5" />
-          </button>
           <button
             type="button"
             onClick={() => onDeleteConversation(conv.id)}

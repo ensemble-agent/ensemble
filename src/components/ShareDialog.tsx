@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AnimatePresence, LayoutGroup, motion } from 'framer-motion';
 import {
+  CalendarClock,
   Check,
   Copy,
   Globe,
@@ -22,6 +23,22 @@ interface ShareDialogProps {
   onUpdated: (conversation: Conversation) => void;
 }
 
+function toDateTimeLocalValue(ts: number | null | undefined): string {
+  if (!ts) return '';
+  const date = new Date(ts);
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`;
+}
+
+function parseDateTimeLocalValue(value: string): number | null {
+  if (!value.trim()) return null;
+  const parsed = new Date(value).getTime();
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
 export function ShareDialog({
   open,
   conversation,
@@ -30,14 +47,21 @@ export function ShareDialog({
   onUpdated,
 }: ShareDialogProps) {
   const [selectedMode, setSelectedMode] = useState<ChatShareMode>('registered');
+  const [oneTime, setOneTime] = useState(false);
+  const [expiresInput, setExpiresInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (!open || !conversation) return;
+    const initialOneTime = Boolean(conversation.shareOneTime);
+    setOneTime(initialOneTime);
+    setExpiresInput(toDateTimeLocalValue(conversation.shareExpiresAt));
     setSelectedMode(
-      conversation.shareMode ?? (allowPublicSharing ? 'public' : 'registered')
+      initialOneTime
+        ? 'public'
+        : conversation.shareMode ?? (allowPublicSharing ? 'public' : 'registered')
     );
     setError(null);
     setCopied(false);
@@ -56,20 +80,47 @@ export function ShareDialog({
   }, [open, saving, onClose]);
 
   const currentMode = conversation?.shareMode ?? null;
+  const accessMode: ChatShareMode = oneTime ? 'public' : selectedMode;
   const shareUrl = conversation?.shareToken
     ? `${window.location.origin}/share/${conversation.shareToken}`
     : '';
-  const isDirty = currentMode !== selectedMode;
+  const parsedExpires = parseDateTimeLocalValue(expiresInput);
+  const expiresInvalid = parsedExpires !== null && !Number.isFinite(parsedExpires);
+  const nextExpiresAt = expiresInvalid ? null : parsedExpires;
+  const currentExpiresComparable =
+    conversation?.shareExpiresAt != null
+      ? Math.floor(conversation.shareExpiresAt / 60000) * 60000
+      : null;
+  const isDirty =
+    currentMode !== accessMode ||
+    Boolean(conversation?.shareOneTime) !== oneTime ||
+    nextExpiresAt !== currentExpiresComparable ||
+    expiresInvalid;
   const isShared = Boolean(currentMode && conversation?.shareToken);
+  const isExpired = Boolean(
+    currentMode && conversation?.shareExpiresAt && conversation.shareExpiresAt <= Date.now()
+  );
 
   const handleApply = async () => {
     if (!conversation || saving) return;
+    const parsed = parseDateTimeLocalValue(expiresInput);
+    if (parsed !== null && !Number.isFinite(parsed)) {
+      setError('Choose a valid expiration date.');
+      return;
+    }
+    if (parsed !== null && parsed <= Date.now()) {
+      setError('Expiration date must be in the future.');
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
-      const updated = await updateConversationShare(conversation.id, selectedMode);
+      const updated = await updateConversationShare(conversation.id, accessMode, {
+        expiresAt: parsed,
+        oneTime,
+      });
       onUpdated(updated);
-      setSelectedMode(selectedMode);
+      setSelectedMode(accessMode);
       setCopied(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update sharing');
@@ -163,16 +214,16 @@ export function ShareDialog({
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={selectedMode === 'public'}
+                      aria-selected={accessMode === 'public'}
                       disabled={!allowPublicSharing || saving}
                       onClick={() => setSelectedMode('public')}
                       className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-[12.5px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
-                        selectedMode === 'public'
+                        accessMode === 'public'
                           ? 'text-[var(--cgpt-bg)]'
                           : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
                       }`}
                     >
-                      {selectedMode === 'public' && (
+                      {accessMode === 'public' && (
                         <motion.span
                           layoutId="shareAccessPill"
                           transition={{ type: 'spring', stiffness: 450, damping: 34 }}
@@ -185,16 +236,16 @@ export function ShareDialog({
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={selectedMode === 'registered'}
-                      disabled={saving}
+                      aria-selected={accessMode === 'registered'}
+                      disabled={saving || oneTime}
                       onClick={() => setSelectedMode('registered')}
-                      className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-[12.5px] font-medium transition ${
-                        selectedMode === 'registered'
+                      className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-[12.5px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        accessMode === 'registered'
                           ? 'text-[var(--cgpt-bg)]'
                           : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
                       }`}
                     >
-                      {selectedMode === 'registered' && (
+                      {accessMode === 'registered' && (
                         <motion.span
                           layoutId="shareAccessPill"
                           transition={{ type: 'spring', stiffness: 450, damping: 34 }}
@@ -207,7 +258,7 @@ export function ShareDialog({
                   </div>
                 </LayoutGroup>
                 <p className="mt-2 text-[12px] leading-relaxed text-[var(--cgpt-text-secondary)]">
-                  {selectedMode === 'public'
+                  {accessMode === 'public'
                     ? 'Anyone who receives the link can view this chat read-only — no account required.'
                     : 'Only people signed in to a registered account on this site can view this chat read-only.'}
                 </p>
@@ -220,6 +271,82 @@ export function ShareDialog({
                 )}
               </div>
 
+              <div className="space-y-3 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/45 p-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium text-[var(--cgpt-text)]">
+                      One-time link
+                    </div>
+                    <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--cgpt-text-muted)]">
+                      Stops working after the first view. Must be public and cannot be opened while
+                      signed in to Ensemble.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={oneTime}
+                    aria-label="One-time link"
+                    disabled={saving || !allowPublicSharing}
+                    onClick={() => {
+                      const next = !oneTime;
+                      setOneTime(next);
+                      if (next) setSelectedMode('public');
+                    }}
+                    className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                      oneTime
+                        ? 'border-emerald-500/40 bg-emerald-500'
+                        : 'border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]'
+                    }`}
+                  >
+                    <motion.span
+                      layout
+                      transition={{ type: 'spring', stiffness: 520, damping: 32 }}
+                      className={`inline-block h-3.5 w-3.5 rounded-full shadow-sm ${
+                        oneTime
+                          ? 'translate-x-4 bg-white'
+                          : 'translate-x-0.5 bg-[var(--cgpt-text-secondary)]'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-[11.5px] font-medium text-[var(--cgpt-text-secondary)]">
+                    Expiration date &amp; time (optional)
+                  </label>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <div className="relative min-w-0 flex-1">
+                      <CalendarClock className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--cgpt-text-muted)]" />
+                      <input
+                        type="datetime-local"
+                        value={expiresInput}
+                        disabled={saving}
+                        onChange={(e) => {
+                          setExpiresInput(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        aria-label="Expiration date and time"
+                        className="h-9 w-full min-w-0 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] pl-8 pr-2.5 text-[12px] text-[var(--cgpt-text)] outline-none focus:border-[var(--cgpt-text-muted)] [color-scheme:light] disabled:opacity-50 dark:[color-scheme:dark]"
+                      />
+                    </div>
+                    {expiresInput && (
+                      <button
+                        type="button"
+                        onClick={() => setExpiresInput('')}
+                        disabled={saving}
+                        className="h-9 shrink-0 rounded-lg border border-[var(--cgpt-border)] px-2.5 text-[11.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] disabled:opacity-50"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--cgpt-text-muted)]">
+                    Leave empty for a link that never expires.
+                  </p>
+                </div>
+              </div>
+
               {isShared && shareUrl && (
                 <motion.div
                   initial={{ opacity: 0, y: 6 }}
@@ -227,21 +354,36 @@ export function ShareDialog({
                   transition={{ type: 'spring', stiffness: 420, damping: 34 }}
                   className="space-y-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/55 p-3"
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11.5px] font-medium text-[var(--cgpt-text-secondary)]">
                       Share link
                     </span>
-                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--cgpt-text-secondary)]">
-                      {currentMode === 'public' ? (
-                        <>
-                          <Globe className="h-3 w-3" />
-                          Anyone with link
-                        </>
-                      ) : (
-                        <>
-                          <Lock className="h-3 w-3" />
-                          Registered users
-                        </>
+                    <span className="inline-flex flex-wrap items-center gap-1">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${
+                          isExpired
+                            ? 'border-rose-500/35 bg-rose-500/10 text-rose-400'
+                            : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)]'
+                        }`}
+                      >
+                        {isExpired ? (
+                          'Expired'
+                        ) : currentMode === 'public' ? (
+                          <>
+                            <Globe className="h-3 w-3" />
+                            Anyone with link
+                          </>
+                        ) : (
+                          <>
+                            <Lock className="h-3 w-3" />
+                            Registered users
+                          </>
+                        )}
+                      </span>
+                      {conversation.shareOneTime && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium text-amber-500">
+                          One-time
+                        </span>
                       )}
                     </span>
                   </div>
@@ -271,9 +413,25 @@ export function ShareDialog({
                       )}
                     </button>
                   </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--cgpt-text-muted)]">
+                    <span>
+                      {conversation.shareOneTime
+                        ? 'Stops working after the first view.'
+                        : 'Can be viewed multiple times.'}
+                    </span>
+                    <span>
+                      {conversation.shareExpiresAt
+                        ? `${isExpired ? 'Expired' : 'Expires'} ${new Date(
+                            conversation.shareExpiresAt
+                          ).toLocaleString()}`
+                        : 'Never expires.'}
+                    </span>
+                  </div>
                   {isDirty && (
                     <p className="text-[11.5px] text-amber-500">
-                      Access mode changed — apply the update to switch who can open this link.
+                      {isExpired
+                        ? 'This link has expired — apply a future expiration date or stop sharing.'
+                        : 'Sharing options changed — apply the update to save them.'}
                     </p>
                   )}
                 </motion.div>
@@ -281,7 +439,8 @@ export function ShareDialog({
 
               {!isShared && (
                 <div className="rounded-xl border border-dashed border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/35 px-3.5 py-3 text-[12px] leading-relaxed text-[var(--cgpt-text-secondary)]">
-                  Sharing is off. Choose who can view this chat above, then create a share link.
+                  Sharing is off. Choose who can view this chat and link options above, then create
+                  a share link.
                 </div>
               )}
 

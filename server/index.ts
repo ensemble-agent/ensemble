@@ -18,6 +18,7 @@ import {
   calculateDirBytesSafe,
   canUserAccessMcpServer,
   canUserAccessModel,
+  consumeOneTimeShare,
   countAdmins,
   countUsers,
   createConversation,
@@ -917,7 +918,44 @@ app.put('/api/conversations/:id/share', requireAuth, (req: AuthedRequest, res) =
   }
   const mode = rawMode as 'public' | 'registered' | 'off';
   const settings = getSiteSettings();
+  const existing = getUserConversation(convId, req.user!.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+
+  let expiresAt: number | null | undefined;
+  if (req.body?.expiresAt !== undefined) {
+    if (req.body.expiresAt === null || req.body.expiresAt === '') {
+      expiresAt = null;
+    } else {
+      const parsed = Number(req.body.expiresAt);
+      if (!Number.isFinite(parsed)) {
+        res.status(400).json({ error: 'expiresAt must be a valid timestamp or null' });
+        return;
+      }
+      if (mode !== 'off' && parsed <= Date.now()) {
+        res.status(400).json({ error: 'Expiration date must be in the future.' });
+        return;
+      }
+      expiresAt = Math.round(parsed);
+    }
+  }
+
+  let oneTime: boolean | undefined;
+  if (req.body?.oneTime !== undefined) {
+    oneTime = Boolean(req.body.oneTime);
+  }
   if (mode !== 'off') {
+    const effectiveOneTime =
+      oneTime !== undefined ? oneTime : mode === 'public' ? Boolean(existing.shareOneTime) : false;
+    if (effectiveOneTime && mode !== 'public') {
+      res.status(400).json({ error: 'One-time links must use public access.' });
+      return;
+    }
+    if (oneTime === undefined && mode === 'registered') {
+      oneTime = false;
+    }
     if (!settings.chatSharingEnabled) {
       res.status(403).json({ error: 'Chat sharing is disabled by the administrator.' });
       return;
@@ -929,18 +967,23 @@ app.put('/api/conversations/:id/share', requireAuth, (req: AuthedRequest, res) =
       return;
     }
   }
-  const existing = getUserConversation(convId, req.user!.id);
-  if (!existing) {
-    res.status(404).json({ error: 'Conversation not found' });
-    return;
-  }
-  const updated = setConversationShare(convId, req.user!.id, mode);
+  const updated = setConversationShare(convId, req.user!.id, mode, {
+    expiresAt,
+    oneTime,
+  });
   if (!updated) {
     res.status(404).json({ error: 'Conversation not found' });
     return;
   }
   broadcast(updated.id, { type: 'conversation_updated', conversation: updated });
   res.json({ conversation: updated });
+});
+
+app.get('/api/user/shared-links', requireAuth, (req: AuthedRequest, res) => {
+  const shares = listUserConversations(req.user!.id).filter(
+    (conv) => Boolean(conv.shareMode && conv.shareToken)
+  );
+  res.json({ shares });
 });
 
 function sanitizeSharedMessage(message: ChatMessage): ChatMessage {
@@ -977,12 +1020,16 @@ app.get('/api/shared/:token', (req: AuthedRequest, res) => {
     res.status(404).json({ error: 'Shared chat not found' });
     return;
   }
+  if (conv.shareExpiresAt && Date.now() >= conv.shareExpiresAt) {
+    res.status(404).json({ error: 'Shared chat not found' });
+    return;
+  }
   if (conv.shareMode === 'public' && !settings.allowPublicChatSharing) {
     res.status(404).json({ error: 'Shared chat not found' });
     return;
   }
+  const viewer = authenticateCookieHeader(req.headers.cookie);
   if (conv.shareMode === 'registered') {
-    const viewer = authenticateCookieHeader(req.headers.cookie);
     if (!viewer) {
       res.status(401).json({
         error: 'Sign in to view this shared chat.',
@@ -991,10 +1038,26 @@ app.get('/api/shared/:token', (req: AuthedRequest, res) => {
       return;
     }
   }
+  // One-time links are intended for external recipients and cannot be opened
+  // while signed in to an Ensemble account. Do not reveal that it is one-time.
+  if (conv.shareOneTime && viewer) {
+    res.status(404).json({ error: 'Shared chat not found' });
+    return;
+  }
   const owner = getUserById(conv.userId);
   if (!owner) {
     res.status(404).json({ error: 'Shared chat not found' });
     return;
+  }
+  if (conv.shareOneTime) {
+    if (!consumeOneTimeShare(conv.id, token)) {
+      res.status(404).json({ error: 'Shared chat not found' });
+      return;
+    }
+    const updated = getUserConversation(conv.id, conv.userId);
+    if (updated) {
+      broadcast(updated.id, { type: 'conversation_updated', conversation: updated });
+    }
   }
   const messages = listUserMessages(conv.id, conv.userId).map(sanitizeSharedMessage);
   res.json({

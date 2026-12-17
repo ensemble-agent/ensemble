@@ -713,6 +713,8 @@ export interface Conversation {
   shareMode?: ChatShareMode | null;
   shareToken?: string | null;
   sharedAt?: number | null;
+  shareExpiresAt?: number | null;
+  shareOneTime?: boolean;
   createdAt: number;
   updatedAt: number;
 }

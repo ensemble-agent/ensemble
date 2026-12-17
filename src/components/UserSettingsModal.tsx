@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, motion } from 'framer-motion';
 import {
   BookOpen,
   Bot,
+  Check,
   CheckCircle2,
+  Clock,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -20,6 +23,7 @@ import {
   Save,
   Search,
   Settings,
+  Share2,
   SlidersHorizontal,
   Sparkles,
   Store,
@@ -33,6 +37,7 @@ import { resolveModelProviderGroup } from '../../shared/model-providers';
 import { isPermissionPolicyAllowed } from '../../shared/permissions';
 import type {
   AgentConfig,
+  Conversation,
   CustomPrompt,
   CustomSkill,
   McpMarketplaceItem,
@@ -54,6 +59,7 @@ import {
   fetchUserMcpServers,
   fetchUserModels,
   fetchUserPrompts,
+  fetchUserSharedLinks,
   fetchUserSkills,
   installMarketplaceMcpServer,
   pollUserMcpOAuth,
@@ -70,8 +76,10 @@ import {
   toggleUserMcpServer,
   toggleUserSkill,
   uninstallMarketplaceMcpServer,
+  updateConversationShare,
   uploadUserAgentFile,
 } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { notifySaved } from '../lib/toast';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ModelIcon } from './ModelIcon';
@@ -88,7 +96,14 @@ import {
   SpringCollapse,
 } from './admin/adminUi';
 
-export type UserSettingsTab = 'general' | 'agents' | 'prompts' | 'skills' | 'mcp' | 'models';
+export type UserSettingsTab =
+  | 'general'
+  | 'agents'
+  | 'prompts'
+  | 'skills'
+  | 'mcp'
+  | 'models'
+  | 'shares';
 
 interface UserSettingsModalProps {
   open: boolean;
@@ -102,7 +117,51 @@ interface UserSettingsModalProps {
   onPromptsUpdated?: () => Promise<void>;
   onSkillsUpdated?: () => Promise<void>;
   onMcpUpdated?: () => Promise<void>;
+  onConversationShareChanged?: (conversation: Conversation) => void;
   onClose: () => void;
+}
+
+function SmoothSettingsBody({ children }: { children: ReactNode }) {
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const [height, setHeight] = useState<number | null>(null);
+
+  useEffect(() => {
+    const el = innerRef.current;
+    if (!el) return;
+    const update = () => {
+      const next = el.scrollHeight;
+      if (next > 0) setHeight(next);
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    window.addEventListener('resize', update);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto text-xs">
+      <motion.div
+        animate={height !== null ? { height } : undefined}
+        transition={{ type: 'spring', stiffness: 360, damping: 34 }}
+        className="overflow-hidden"
+      >
+        <div
+          ref={innerRef}
+          className="p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:p-5"
+        >
+          {children}
+        </div>
+      </motion.div>
+    </div>
+  );
 }
 
 export function UserSettingsModal({
@@ -117,6 +176,7 @@ export function UserSettingsModal({
   onPromptsUpdated,
   onSkillsUpdated,
   onMcpUpdated,
+  onConversationShareChanged,
   onClose,
 }: UserSettingsModalProps) {
   const [tab, setTab] = useState<UserSettingsTab>(initialTab);
@@ -169,6 +229,10 @@ export function UserSettingsModal({
   const [modelSearch, setModelSearch] = useState('');
   const [visibilityBusyId, setVisibilityBusyId] = useState<string | null>(null);
 
+  // Shared links state
+  const [sharedLinks, setSharedLinks] = useState<Conversation[]>([]);
+  const [copiedShareId, setCopiedShareId] = useState<string | null>(null);
+
   // Confirmations
   const [confirmAction, setConfirmAction] = useState<{
     title: string;
@@ -188,13 +252,15 @@ export function UserSettingsModal({
   }, [open, confirmAction, onClose]);
 
   const loadData = useCallback(async () => {
-    const [modelsRes, agentsRes, promptsRes, skillsRes, mcpRes] = await Promise.all([
+    const [modelsRes, agentsRes, promptsRes, skillsRes, mcpRes, sharesRes] = await Promise.all([
       fetchUserModels(true),
       fetchUserAgents(),
       fetchUserPrompts(),
       fetchUserSkills(),
       fetchUserMcpServers(),
+      fetchUserSharedLinks().catch(() => []),
     ]);
+    setSharedLinks(sharesRes);
     setAllModels(modelsRes);
     setAgents(agentsRes.agents);
     setCustomAgentsEnabled(agentsRes.customAgentsEnabled);
@@ -222,6 +288,7 @@ export function UserSettingsModal({
     setCredSetupServerId(null);
     setOauthFlow(null);
     setMcpError(null);
+    setCopiedShareId(null);
     loadData().catch(() => {});
   }, [open, initialTab, loadData]);
 
@@ -290,6 +357,7 @@ export function UserSettingsModal({
     { id: 'skills', label: 'Skills', icon: Sparkles, badge: skills.length },
     { id: 'mcp', label: 'MCP Servers', icon: Plug, badge: mcpServers.length },
     { id: 'models', label: 'Models', icon: Eye, badge: hiddenCount > 0 ? hiddenCount : undefined },
+    { id: 'shares', label: 'Shared Links', icon: Share2, badge: sharedLinks.length },
   ];
 
   const handleOpenCredSetup = (srv: UserMcpServerView) => {
@@ -415,10 +483,11 @@ export function UserSettingsModal({
           className="fixed inset-0 z-50 flex items-stretch justify-center bg-black/60 p-0 backdrop-blur-sm sm:items-center sm:p-4"
         >
           <motion.div
+            layout
             initial={{ opacity: 0, scale: 0.98, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.98, y: 8 }}
-            transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+            transition={{ type: 'spring', stiffness: 420, damping: 34, mass: 0.9 }}
             onClick={(e) => e.stopPropagation()}
             className="flex h-full w-full flex-col overflow-hidden rounded-none border-0 bg-[var(--cgpt-bg)] pt-[env(safe-area-inset-top)] text-[var(--cgpt-text)] shadow-2xl sm:h-auto sm:max-h-[90dvh] sm:max-w-2xl sm:rounded-2xl sm:border sm:border-[var(--cgpt-border)] sm:pt-0"
           >
@@ -482,7 +551,7 @@ export function UserSettingsModal({
             </LayoutGroup>
 
             {/* Body */}
-            <div className="min-h-0 flex-1 overflow-y-auto p-4 pb-[max(1rem,env(safe-area-inset-bottom))] text-xs sm:p-5">
+            <SmoothSettingsBody>
               <AnimatePresence mode="wait" initial={false}>
                 <motion.div
                   key={tab}
@@ -1860,9 +1929,161 @@ export function UserSettingsModal({
                       </div>
                     </div>
                   )}
+
+                  {tab === 'shares' && (
+                    <div className="space-y-4">
+                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-2`}>
+                        <div>
+                          <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
+                            Shared Links
+                          </h3>
+                          <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                            All share links you have created. Removing a link immediately stops it
+                            from working.
+                          </p>
+                        </div>
+                        <span className={ADMIN_BADGE.neutral}>
+                          {sharedLinks.length} active
+                        </span>
+                      </div>
+
+                      {sharedLinks.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-[var(--cgpt-border)] px-4 py-10 text-center text-xs text-[var(--cgpt-text-muted)]">
+                          You have no shared chat links yet.
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {sharedLinks.map((conv) => {
+                            const url = `${window.location.origin}/share/${conv.shareToken}`;
+                            const expired = Boolean(
+                              conv.shareExpiresAt && conv.shareExpiresAt <= Date.now()
+                            );
+                            const copied = copiedShareId === conv.id;
+                            return (
+                              <div key={conv.id} className={`${ADMIN_CARD} space-y-2.5`}>
+                                <div className="flex flex-wrap items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="truncate text-xs font-semibold text-[var(--cgpt-text)]">
+                                      {conv.title}
+                                    </div>
+                                    <div className="mt-1 flex flex-wrap items-center gap-1">
+                                      <span className={ADMIN_BADGE.neutral}>
+                                        {conv.shareMode === 'public' ? (
+                                          <>
+                                            <Globe className="h-3 w-3" />
+                                            Anyone with link
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Lock className="h-3 w-3" />
+                                            Registered users
+                                          </>
+                                        )}
+                                      </span>
+                                      {conv.shareOneTime && (
+                                        <span className={ADMIN_BADGE.warning}>
+                                          <Clock className="h-3 w-3" />
+                                          One-time
+                                        </span>
+                                      )}
+                                      {expired ? (
+                                        <span className={ADMIN_BADGE.danger}>Expired</span>
+                                      ) : conv.shareExpiresAt ? (
+                                        <span className={ADMIN_BADGE.info}>
+                                          <Clock className="h-3 w-3" />
+                                          Expires {new Date(conv.shareExpiresAt).toLocaleString()}
+                                        </span>
+                                      ) : (
+                                        <span className={ADMIN_BADGE.neutral}>Never expires</span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmAction({
+                                        title: 'Remove shared link?',
+                                        description: `The share link for "${
+                                          conv.title
+                                        }" will stop working immediately${
+                                          conv.shareOneTime ? ' and will be deleted.' : '.'
+                                        }`,
+                                        label: 'Remove Link',
+                                        run: async () => {
+                                          const updated = await updateConversationShare(conv.id, 'off');
+                                          setSharedLinks((prev) =>
+                                            prev.filter((item) => item.id !== conv.id)
+                                          );
+                                          onConversationShareChanged?.(updated);
+                                          notifySaved('Shared link removed');
+                                        },
+                                      })
+                                    }
+                                    className={ADMIN_BTN.danger}
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                    Remove
+                                  </button>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    readOnly
+                                    value={url}
+                                    onFocus={(e) => e.currentTarget.select()}
+                                    aria-label={`Share URL for ${conv.title}`}
+                                    className={`${ADMIN_INPUT} min-w-0 flex-1 font-mono`}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      const ok = await copyToClipboard(url);
+                                      if (!ok) return;
+                                      setCopiedShareId(conv.id);
+                                      window.setTimeout(
+                                        () =>
+                                          setCopiedShareId((cur) =>
+                                            cur === conv.id ? null : cur
+                                          ),
+                                        1600
+                                      );
+                                    }}
+                                    className={ADMIN_BTN.secondary}
+                                    title="Copy share link"
+                                  >
+                                    {copied ? (
+                                      <>
+                                        <Check className="h-3.5 w-3.5" />
+                                        Copied
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="h-3.5 w-3.5" />
+                                        Copy
+                                      </>
+                                    )}
+                                  </button>
+                                  <a
+                                    href={url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className={ADMIN_BTN.icon}
+                                    title="Open share link"
+                                    aria-label={`Open share link for ${conv.title}`}
+                                  >
+                                    <ExternalLink className="h-3.5 w-3.5" />
+                                  </a>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </motion.div>
               </AnimatePresence>
-            </div>
+            </SmoothSettingsBody>
           </motion.div>
 
           <ConfirmDialog

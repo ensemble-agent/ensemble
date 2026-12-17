@@ -3589,10 +3589,11 @@ export function App() {
         {mainTab === 'project' && activeProjectId && projects.some((p) => p.id === activeProjectId) ? (
           <motion.div
             key={`main-project-tab-${activeProjectId}`}
+            layout
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.16, ease: 'easeOut' }}
+            transition={{ type: 'spring', stiffness: 360, damping: 32, mass: 0.9 }}
             className="flex min-h-0 flex-1 flex-col overflow-hidden"
           >
             <ProjectView
@@ -3617,10 +3618,11 @@ export function App() {
         ) : mainTab === 'workspace' && workspaceExplorerEnabled && activeId ? (
           <motion.div
             key="main-workspace-tab"
+            layout
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.16, ease: 'easeOut' }}
+            transition={{ type: 'spring', stiffness: 360, damping: 32, mass: 0.9 }}
             className="flex min-h-0 flex-1 flex-col overflow-hidden"
           >
             <WorkspacePanel
@@ -3647,10 +3649,11 @@ export function App() {
         ) : (
         <motion.div
           key="main-chat-tab"
+          layout
           initial={{ opacity: 0, y: 6 }}
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: -4 }}
-          transition={{ duration: 0.16, ease: 'easeOut' }}
+          transition={{ type: 'spring', stiffness: 360, damping: 32, mass: 0.9 }}
           className="flex min-h-0 flex-1 overflow-hidden"
         >
           {/* Single persistent flex column so the composer smoothly slides UP from bottom to center on New Chat */}
@@ -3889,6 +3892,11 @@ export function App() {
         onPromptsUpdated={refreshPrompts}
         onSkillsUpdated={refreshSkills}
         onMcpUpdated={refreshMcpServers}
+        onConversationShareChanged={(updated) => {
+          setConversations((prev) =>
+            prev.map((c) => (c.id === updated.id ? updated : c))
+          );
+        }}
         onClose={() => {
           setSettingsOpen(false);
           setSettingsTab('general');

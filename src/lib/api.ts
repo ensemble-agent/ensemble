@@ -491,16 +491,25 @@ export function removeConversation(id: string): Promise<{ ok: boolean }> {
 
 export async function updateConversationShare(
   id: string,
-  mode: ChatShareMode | 'off'
+  mode: ChatShareMode | 'off',
+  options?: { expiresAt?: number | null; oneTime?: boolean }
 ): Promise<Conversation> {
+  const body: Record<string, unknown> = { mode };
+  if (options?.expiresAt !== undefined) body.expiresAt = options.expiresAt;
+  if (options?.oneTime !== undefined) body.oneTime = options.oneTime;
   const data = await apiFetch<{ conversation: Conversation }>(
     `/api/conversations/${encodeURIComponent(id)}/share`,
     {
       method: 'PUT',
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify(body),
     }
   );
   return data.conversation;
+}
+
+export async function fetchUserSharedLinks(): Promise<Conversation[]> {
+  const data = await apiFetch<{ shares: Conversation[] }>('/api/user/shared-links');
+  return data.shares;
 }
 
 export class SharedChatError extends Error {
