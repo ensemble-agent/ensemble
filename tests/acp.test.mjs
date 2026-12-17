@@ -168,6 +168,10 @@ const {
   synthesizeSpeechWithSettings,
   transcribeAudioWithSettings,
 } = await import('../dist/server/speech.js');
+const {
+  extractSpeakableMessageText,
+  sanitizeSpeechText,
+} = await import('../dist/shared/speech-text.js');
 const { uploadConversationAttachment } = await import('../dist/server/workspace-files.js');
 const {
   prepareAttachmentContextForPrompt,
@@ -3765,6 +3769,40 @@ test('OpenRouter STT JSON input_audio, Gemini/Voxtral TTS format negotiation, an
     });
     srv.close();
   }
+});
+
+test('extractSpeakableMessageText and sanitizeSpeechText read only prose text and skip code blocks, reasoning, tool calls, images, and URLs', () => {
+  const fromBlocks = extractSpeakableMessageText({
+    content: '<think>hidden internal reasoning</think> ignored duplicate',
+    blocks: [
+      { id: 'b1', type: 'thought', text: 'Chain of thought reasoning step' },
+      { id: 'b2', type: 'tool_call', toolCallId: 'tc_1' },
+      { id: 'b3', type: 'artifact', artifactId: 'art_1' },
+      {
+        id: 'b4',
+        type: 'text',
+        text: [
+          '<think>inline think</think>',
+          '<tool_call>{"name":"bash"}</tool_call>',
+          'Here is the end-to-end summary.',
+          '```typescript',
+          'const secret = 123;',
+          'console.log(secret);',
+          '```',
+          '![diagram](https://example.com/diagram.png)',
+          'Read [the guide](https://example.com/docs) or check https://example.com/raw.',
+        ].join('\n'),
+      },
+    ],
+  });
+  assert.equal(fromBlocks, 'Here is the end-to-end summary. Read the guide or check.');
+  assert.ok(!/code block/i.test(fromBlocks));
+  assert.ok(!/reasoning|thought|secret|bash|https?:\/\//i.test(fromBlocks));
+
+  const codeOnly = sanitizeSpeechText(
+    '<thinking>Internal plan</thinking>\n```python\nprint("hello")\n```'
+  );
+  assert.equal(codeOnly, '');
 });
 
 test('file input uploads save all types under /workspace/uploads and attach text/image/video/doc context while keeping databases disk-only', () => {

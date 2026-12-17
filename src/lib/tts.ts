@@ -1,21 +1,8 @@
+import { sanitizeSpeechText } from '../../shared/speech-text';
 import type { SpeechEngineMode } from '../../shared/types';
 import { synthesizeSpeechAudio } from './api';
 
-export function markdownToSpeechText(markdown: string): string {
-  if (!markdown) return '';
-  return markdown
-    .replace(/```[\s\S]*?```/g, ' Code block omitted. ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/https?:\/\/\S+/g, '')
-    .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
-    .replace(/\$([^$\n]+)\$/g, '$1')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/[*_~>-]{1,3}/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+export const markdownToSpeechText = sanitizeSpeechText;
 
 export function isSpeechSynthesisSupported(): boolean {
   return (

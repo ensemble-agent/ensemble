@@ -30,6 +30,7 @@ import type {
   PermissionRequestItem,
   ToolCallItem,
 } from '../../shared/types';
+import { extractSpeakableMessageText } from '../../shared/speech-text';
 import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
 import { artifactIcon } from './ArtifactViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -528,6 +529,7 @@ export function MessageItem({
       .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
       .map((b) => b.text)
       .join('');
+  const speakableContent = extractSpeakableMessageText(message);
 
   const handleCopy = async () => {
     const res = await onCopy(copyableContent);
@@ -950,10 +952,10 @@ export function MessageItem({
                 {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
               </button>
             )}
-            {ttsEnabled && onToggleSpeak && copyableContent && (
+            {ttsEnabled && onToggleSpeak && speakableContent && (
               <button
                 type="button"
-                onClick={() => onToggleSpeak(copyableContent)}
+                onClick={() => onToggleSpeak(speakableContent)}
                 aria-label={isSpeaking ? 'Stop speaking' : 'Read aloud'}
                 title={isSpeaking ? 'Stop reading' : 'Read aloud'}
                 className={`rounded-lg p-1.5 transition ${

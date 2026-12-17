@@ -1,7 +1,10 @@
 import { existsSync } from 'node:fs';
+import { sanitizeSpeechText } from '../shared/speech-text.js';
 import type { SpeechApiPreset } from '../shared/types.js';
 import { isSafeOutboundUrl } from './custom-mcp.js';
 import { getSiteSettings, getSpeechSecretsInternal } from './db.js';
+
+export { sanitizeSpeechText };
 
 export const SPEECH_PRESET_DEFAULTS: Record<
   SpeechApiPreset,
@@ -26,22 +29,6 @@ export const SPEECH_PRESET_DEFAULTS: Record<
     ttsVoice: 'alloy',
   },
 };
-
-export function sanitizeSpeechText(markdown: string): string {
-  if (!markdown) return '';
-  return markdown
-    .replace(/```[\s\S]*?```/g, ' Code block omitted. ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/https?:\/\/\S+/g, '')
-    .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
-    .replace(/\$([^$\n]+)\$/g, '$1')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/[*_~>-]{1,3}/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 function buildSpeechEndpoint(
   rawBaseUrl: string,
