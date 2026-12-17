@@ -1,6 +1,17 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <img src="assets/banner.svg" alt="Ensemble — multi-user ACP &amp; Direct API AI workspace" width="100%" />
+</p>
 
-# Ensemble
+<h1 align="center">Ensemble</h1>
+
+<p align="center">
+  <a href="https://github.com/ensemble-agent/ensemble/actions/workflows/ci.yml"><img src="https://github.com/ensemble-agent/ensemble/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
+  <a href="https://github.com/ensemble-agent/ensemble/actions/workflows/ghcr.yml"><img src="https://github.com/ensemble-agent/ensemble/actions/workflows/ghcr.yml/badge.svg" alt="Publish Docker images" /></a>
+  <a href="https://chat.kkuczewski.xyz"><img src="https://img.shields.io/badge/live-chat.kkuczewski.xyz-06B6D4?style=flat-square" alt="Live deployment" /></a>
+  <a href="https://github.com/ensemble-agent/ensemble/pkgs/container/ensemble"><img src="https://img.shields.io/badge/GHCR-ensemble-6366F1?style=flat-square" alt="GHCR image" /></a>
+</p>
+
+<p align="center"><strong>Multi-user ACP &amp; Direct API AI workspace with isolated per-chat Docker containers.</strong></p>
 
 **Ensemble** is a ChatGPT, LibreChat, and Apple-animation-inspired web workspace that connects to **official AI coding harnesses via the Agent Client Protocol (ACP)** — alongside your existing LibreChat-style OpenAI/Anthropic/Ollama API endpoints — without token scraping or unofficial OAuth proxies.
 
@@ -45,3 +56,9 @@ npm run dev
 ```bash
 npm test
 ```
+
+## Branding
+
+Logo, banner, palette, typography, and voice guidelines live in [`docs/branding.md`](docs/branding.md). Source assets are in [`assets/`](assets/):
+- [`assets/icon.svg`](assets/icon.svg) — application mark
+- [`assets/banner.svg`](assets/banner.svg) — README / social banner
