@@ -6803,3 +6803,282 @@ test('Container lifecycle lock prevents reaper/reconcile from racing standalone 
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
   }
 });
+
+test('AppArmor setting toggle removes relaxed Antigravity containers/sessions and recreates stale containers (#75)', async () => {
+  const suffix = `${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const prevSettings = getSiteSettings();
+  const user = createUser({
+    username: `aa_toggle_${suffix}`,
+    email: `aa_toggle_${suffix}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const provId = `prov_aa_${suffix}`;
+  const modelId = `mdl_aa_${suffix}`;
+  const provider = upsertProvider({
+    id: provId,
+    name: 'Mock Antigravity ACP',
+    kind: 'acp',
+    command: 'agy',
+    args: ['acp'],
+    registryAgentId: 'antigravity-acp',
+    enabled: true,
+  });
+  upsertModelEntry({
+    id: modelId,
+    providerId: provId,
+    rawModelId: 'mock-aa-model',
+    displayName: 'Mock AA Model',
+    enabled: true,
+  });
+
+  const manager = new AcpManager(
+    () => {},
+    null,
+    () => {}
+  );
+
+  const makeDockerSim = ({ convId, userId, containerName, sec, running = true }) => {
+    const containers = new Map([
+      [containerName, { running, sec, account: 'none', convId, userId }],
+    ]);
+    const ops = [];
+    const docker = async (args, _timeout, signal) => {
+      if (signal?.aborted) throw new Error('aborted');
+      const op = args[0];
+      ops.push(args);
+      if (op === 'network') return '';
+      if (op === 'ps') {
+        // Simulate `docker ps -a --filter label=ensemble.sec_v2=... --format ...`
+        const format = args[args.indexOf('--format') + 1] ?? '';
+        const wantsRelaxed = args.includes('label=ensemble.sec_v2=v3-userns-aa-unconfined');
+        return Array.from(containers.entries())
+          .filter(([, c]) => !wantsRelaxed || c.sec === 'v3-userns-aa-unconfined')
+          .map(([name, c]) =>
+            format.includes('ensemble.conversation')
+              ? `${name}\t${c.convId}\t${c.userId}`
+              : `${name}\t${c.running ? 'running' : 'exited'}\t${c.convId}\t${c.userId}`
+          )
+          .join('\n');
+      }
+      if (op === 'inspect') {
+        const name = args[args.length - 1];
+        const c = containers.get(name);
+        if (!c) throw new Error('No such container');
+        const format = args[args.indexOf('-f') + 1] ?? '';
+        if (format.includes('ensemble.conversation')) {
+          return `${c.running}\t${c.convId}\t${c.userId}`;
+        }
+        return `${c.running}\t${c.sec}\t${c.account}`;
+      }
+      if (op === 'exec') return '';
+      if (op === 'run') {
+        const nameIdx = args.indexOf('--name');
+        const name = nameIdx >= 0 ? args[nameIdx + 1] : 'ensemble-chat-auto';
+        const getLabel = (key) => {
+          const idx = args.findIndex(
+            (a, i) =>
+              a === '--label' &&
+              typeof args[i + 1] === 'string' &&
+              args[i + 1].startsWith(`${key}=`)
+          );
+          return idx >= 0 ? args[idx + 1].slice(key.length + 1) : '';
+        };
+        containers.set(name, {
+          running: true,
+          sec: getLabel('ensemble.sec_v2') || 'v3',
+          account: getLabel('ensemble.account') || 'none',
+          convId: getLabel('ensemble.conversation'),
+          userId: getLabel('ensemble.user'),
+        });
+        return 'fake-container-id';
+      }
+      if (op === 'rm') {
+        containers.delete(args[args.length - 1]);
+        return '';
+      }
+      if (op === 'start') {
+        const c = containers.get(args[args.length - 1]);
+        if (!c) throw new Error('No such container');
+        c.running = true;
+        return '';
+      }
+      if (op === 'stop') {
+        const c = containers.get(args[args.length - 1]);
+        if (c) c.running = false;
+        return '';
+      }
+      throw new Error(`unexpected docker op: ${args.join(' ')}`);
+    };
+    return { docker, containers, ops };
+  };
+
+  const makeFakeSession = (convId, containerName) => ({
+    conversationId: convId,
+    userId: user.id,
+    providerId: provId,
+    modelEntryId: modelId,
+    rawModelId: 'mock-aa-model',
+    agentId: null,
+    agentTools: null,
+    accountId: null,
+    workspaceHostDir: '',
+    projectMount: null,
+    containerCwd: '/workspace',
+    containerName,
+    dockerMode: true,
+    permissionPolicy: 'ask',
+    thinkingLevel: null,
+    thoughtConfigOptionId: null,
+    thoughtOptionValues: [],
+    child: {
+      stdin: { destroy() {} },
+      stdout: { destroy() {} },
+      stderr: { destroy() {} },
+      killed: true,
+      exitCode: 0,
+      kill() {},
+    },
+    connection: {
+      close() {},
+      agent: {},
+    },
+    acpSessionId: 'sess_aa',
+    historyNeedsReplay: false,
+    workspaceGuidanceSent: false,
+    hadAttachedDevices: false,
+    state: {
+      conversationId: convId,
+      status: 'idle',
+      containerStatus: 'ready',
+      containerName,
+    },
+    activeTurn: null,
+    pendingPermissions: new Map(),
+    terminals: new Map(),
+    releasedTerminalOutputs: new Map(),
+    stderrBuffer: '',
+  });
+
+  const convIds = [];
+  try {
+    updateSiteSettings({ allowAntigravityAppArmorUnconfined: true });
+
+    // Direction 1: setting ON recreates a stale non-relaxed Antigravity container with
+    // the AppArmor-relaxed label and `--security-opt apparmor=unconfined`.
+    const convOnId = `aaon_${suffix}`.slice(0, 40);
+    createConversation({ id: convOnId, userId: user.id, title: 'AA On', modelEntryId: modelId });
+    convIds.push(convOnId);
+    const containerOn = `ensemble-chat-${convOnId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`;
+    updateConversation(convOnId, user.id, {
+      containerName: containerOn,
+      containerStatus: 'ready',
+    });
+    const simOn = makeDockerSim({
+      convId: convOnId,
+      userId: user.id,
+      containerName: containerOn,
+      sec: 'v3-userns',
+      running: true,
+    });
+    const ensuredOn = await manager.ensureChatContainer({
+      conversationId: convOnId,
+      userId: user.id,
+      provider,
+      account: null,
+      standalone: true,
+      execDockerFn: simOn.docker,
+      containerRuntime: 'docker',
+      hostAppArmorEnabled: true,
+    });
+    assert.equal(ensuredOn.containerName, containerOn);
+    assert.equal(simOn.ops[0]?.[0] === 'rm' || simOn.ops.some((a) => a[0] === 'rm'), true);
+    assert.ok(
+      simOn.ops.some((a) => a[0] === 'run' && a.includes('apparmor=unconfined')),
+      'setting ON must create relaxed Antigravity container with apparmor=unconfined'
+    );
+    assert.equal(simOn.containers.get(containerOn)?.sec, 'v3-userns-aa-unconfined');
+    assert.equal(getUserConversation(convOnId, user.id)?.containerStatus, 'ready');
+
+    // Direction 2a: setting OFF with an existing relaxed container must stop/remove it,
+    // end its live session, clear DB state, and then fail closed naming the setting.
+    updateSiteSettings({ allowAntigravityAppArmorUnconfined: false });
+    manager.sessions.set(convOnId, makeFakeSession(convOnId, containerOn));
+    const opsBeforeOff = simOn.ops.length;
+    await assert.rejects(
+      () =>
+        manager.ensureChatContainer({
+          conversationId: convOnId,
+          userId: user.id,
+          provider,
+          account: null,
+          standalone: true,
+          execDockerFn: simOn.docker,
+          containerRuntime: 'docker',
+          hostAppArmorEnabled: true,
+        }),
+      /Allow AppArmor relaxation for Antigravity sandbox.*allowAntigravityAppArmorUnconfined/
+    );
+    assert.equal(simOn.containers.has(containerOn), false, 'relaxed container must be removed');
+    const offOps = simOn.ops.slice(opsBeforeOff);
+    assert.ok(offOps.some((a) => a[0] === 'stop'), 'relaxed running container must be stopped');
+    assert.ok(offOps.some((a) => a[0] === 'rm'), 'relaxed container must be removed');
+    assert.equal(manager.sessions.has(convOnId), false, 'live session must be ended');
+    const convAfterOff = getUserConversation(convOnId, user.id);
+    assert.equal(convAfterOff?.containerName, null);
+    assert.equal(convAfterOff?.containerStatus, 'none');
+
+    // Direction 2b: disabling the setting immediately tears down running relaxed containers
+    // using the per-conversation container lifecycle lock (waits behind an in-flight op).
+    const convOffId = `aaoff_${suffix}`.slice(0, 40);
+    createConversation({ id: convOffId, userId: user.id, title: 'AA Off', modelEntryId: modelId });
+    convIds.push(convOffId);
+    const containerOff = `ensemble-chat-${convOffId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`;
+    updateConversation(convOffId, user.id, {
+      containerName: containerOff,
+      containerStatus: 'ready',
+    });
+    const simOff = makeDockerSim({
+      convId: convOffId,
+      userId: user.id,
+      containerName: containerOff,
+      sec: 'v3-userns-aa-unconfined',
+      running: true,
+    });
+    manager.sessions.set(convOffId, makeFakeSession(convOffId, containerOff));
+
+    const releaseLock = await manager.acquireContainerLock(convOffId);
+    const enforcePromise = manager.enforceAntigravityAppArmorContainers({
+      execDockerFn: simOff.docker,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(simOff.containers.has(containerOff), true, 'teardown must wait for lock');
+    assert.equal(
+      simOff.ops.some((a) => a[0] === 'stop' || a[0] === 'rm'),
+      false,
+      'teardown must not touch container while lock is held'
+    );
+    releaseLock();
+    const removed = await enforcePromise;
+    assert.deepEqual(removed.removed, [containerOff]);
+    assert.equal(simOff.containers.has(containerOff), false);
+    assert.ok(simOff.ops.some((a) => a[0] === 'stop'));
+    assert.ok(simOff.ops.some((a) => a[0] === 'rm'));
+    assert.equal(manager.sessions.has(convOffId), false);
+    const convOffAfter = getUserConversation(convOffId, user.id);
+    assert.equal(convOffAfter?.containerName, null);
+    assert.equal(convOffAfter?.containerStatus, 'none');
+    assert.deepEqual(await manager.enforceAntigravityAppArmorContainers({ execDockerFn: simOff.docker }), {
+      removed: [],
+    });
+  } finally {
+    updateSiteSettings(prevSettings);
+    for (const convId of convIds) {
+      await manager.closeActiveAcpProcess(convId).catch(() => {});
+      deleteUserConversation(convId, user.id);
+    }
+    deleteModelEntry(modelId);
+    deleteProvider(provId);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});

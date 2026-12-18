@@ -127,6 +127,32 @@ test('admin settings endpoint enforces admin auth and persists Antigravity AppAr
     });
     assert.equal((await adminGetOff.json()).settings.allowAntigravityAppArmorUnconfined, false);
 
+    // Non-boolean payloads must be rejected with 400 and never flip the setting back on
+    for (const method of ['PATCH', 'PUT']) {
+      for (const invalidValue of ['false', 0, 1, null, {}, []]) {
+        const invalidRes = await fetch(`${baseUrl}/api/admin/settings`, {
+          method,
+          headers: { 'Content-Type': 'application/json', Cookie: admin.cookie },
+          body: JSON.stringify({ allowAntigravityAppArmorUnconfined: invalidValue }),
+        });
+        assert.equal(
+          invalidRes.status,
+          400,
+          `${method} with ${JSON.stringify(invalidValue)} must return 400`
+        );
+        const invalidBody = await invalidRes.json();
+        assert.match(invalidBody.error, /allowAntigravityAppArmorUnconfined.*boolean/);
+      }
+    }
+    const adminGetStillOff = await fetch(`${baseUrl}/api/admin/settings`, {
+      headers: { Cookie: admin.cookie },
+    });
+    assert.equal(
+      (await adminGetStillOff.json()).settings.allowAntigravityAppArmorUnconfined,
+      false,
+      'invalid payloads must leave the disabled setting unchanged'
+    );
+
     const patchOn = await fetch(`${baseUrl}/api/admin/settings`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', Cookie: admin.cookie },

@@ -392,6 +392,11 @@ test('Chat sharing generates opaque tokens, switches modes, and revokes cleanly'
   const aaOff = updateSiteSettings({ allowAntigravityAppArmorUnconfined: false });
   assert.equal(aaOff.allowAntigravityAppArmorUnconfined, false);
   assert.equal(getSiteSettings().allowAntigravityAppArmorUnconfined, false);
+  // Malformed non-boolean values must never fail open and re-enable the security switch
+  for (const invalidValue of ['false', 0, 1, null, {}, []]) {
+    const unchanged = updateSiteSettings({ allowAntigravityAppArmorUnconfined: invalidValue });
+    assert.equal(unchanged.allowAntigravityAppArmorUnconfined, false);
+  }
   const aaOn = updateSiteSettings({ allowAntigravityAppArmorUnconfined: true });
   assert.equal(aaOn.allowAntigravityAppArmorUnconfined, true);
   assert.equal(getSiteSettings().allowAntigravityAppArmorUnconfined, true);

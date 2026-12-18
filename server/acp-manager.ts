@@ -386,26 +386,44 @@ export function detectContainerAppArmorEnabled(): boolean {
   return enabled;
 }
 
+export function createUsernsSandboxAppArmorDisabledError(): Error {
+  return new Error(
+    'Antigravity sandbox cannot start on this AppArmor-enabled Docker host because the admin setting "Allow AppArmor relaxation for Antigravity sandbox" (allowAntigravityAppArmorUnconfined) is disabled. Enable it in Admin Panel → Containers, or disable AppArmor/configure a custom profile on the Docker host. Refusing to start Antigravity without a working sbox user-namespace sandbox.'
+  );
+}
+
+export function evaluateUsernsSandboxAppArmor(options: {
+  usernsSandbox: boolean;
+  containerRuntime: ContainerRuntime;
+  hostAppArmorEnabled?: boolean;
+  allowAppArmorUnconfined?: boolean;
+}): { appArmorEnabled: boolean; relaxAppArmor: boolean; blockedBySetting: boolean } {
+  if (!options.usernsSandbox || options.containerRuntime !== 'docker') {
+    return { appArmorEnabled: false, relaxAppArmor: false, blockedBySetting: false };
+  }
+  const appArmorEnabled = options.hostAppArmorEnabled ?? detectContainerAppArmorEnabled();
+  if (!appArmorEnabled) {
+    return { appArmorEnabled: false, relaxAppArmor: false, blockedBySetting: false };
+  }
+  const allowed = options.allowAppArmorUnconfined ?? getSiteSettings().allowAntigravityAppArmorUnconfined;
+  return {
+    appArmorEnabled: true,
+    relaxAppArmor: allowed,
+    blockedBySetting: !allowed,
+  };
+}
+
 export function resolveUsernsSandboxAppArmor(options: {
   usernsSandbox: boolean;
   containerRuntime: ContainerRuntime;
   hostAppArmorEnabled?: boolean;
   allowAppArmorUnconfined?: boolean;
 }): { appArmorEnabled: boolean; relaxAppArmor: boolean } {
-  if (!options.usernsSandbox || options.containerRuntime !== 'docker') {
-    return { appArmorEnabled: false, relaxAppArmor: false };
+  const state = evaluateUsernsSandboxAppArmor(options);
+  if (state.blockedBySetting) {
+    throw createUsernsSandboxAppArmorDisabledError();
   }
-  const appArmorEnabled = options.hostAppArmorEnabled ?? detectContainerAppArmorEnabled();
-  if (!appArmorEnabled) {
-    return { appArmorEnabled: false, relaxAppArmor: false };
-  }
-  const allowed = options.allowAppArmorUnconfined ?? getSiteSettings().allowAntigravityAppArmorUnconfined;
-  if (!allowed) {
-    throw new Error(
-      'Antigravity sandbox cannot start on this AppArmor-enabled Docker host because the admin setting "Allow AppArmor relaxation for Antigravity sandbox" (allowAntigravityAppArmorUnconfined) is disabled. Enable it in Admin Panel → Containers, or disable AppArmor/configure a custom profile on the Docker host. Refusing to start Antigravity without a working sbox user-namespace sandbox.'
-    );
-  }
-  return { appArmorEnabled: true, relaxAppArmor: true };
+  return { appArmorEnabled: state.appArmorEnabled, relaxAppArmor: state.relaxAppArmor };
 }
 
 export function buildContainerSecurityArgs(options: {
@@ -1755,6 +1773,168 @@ export class AcpManager {
     }
   }
 
+  /**
+   * Stops and removes an existing relaxed (AppArmor-unconfined) Antigravity container and ends
+   * its live session. Caller must hold the per-conversation container lifecycle lock.
+   */
+  private async removeRelaxedAntigravityContainerLocked(params: {
+    conversationId: string;
+    userId?: string;
+    containerName: string;
+    dockerFn: (args: string[], timeout?: number, signal?: AbortSignal) => Promise<string>;
+    signal?: AbortSignal;
+    setupCtx?: ActiveSetupContext;
+  }): Promise<boolean> {
+    if (!params.containerName.startsWith('ensemble-chat-')) return false;
+    let stateStr = '';
+    let secLabel = '';
+    try {
+      const inspectOut = await params.dockerFn(
+        [
+          'inspect',
+          '-f',
+          '{{.State.Running}}\t{{index .Config.Labels "ensemble.sec_v2"}}\t{{index .Config.Labels "ensemble.account"}}',
+          params.containerName,
+        ],
+        4000,
+        params.signal
+      );
+      const [running = '', sec = ''] = inspectOut.split('\t');
+      stateStr = running;
+      secLabel = sec;
+    } catch (err) {
+      if (params.signal?.aborted || err instanceof SetupCancelledError) {
+        throw new SetupCancelledError();
+      }
+      return false;
+    }
+    if (!stateStr || secLabel !== 'v3-userns-aa-unconfined') return false;
+
+    this.clearContainerReconciliations(params.conversationId);
+    await this.closeActiveAcpProcess(params.conversationId);
+    await closeConversationSocketServer(params.conversationId);
+    if (stateStr === 'true') {
+      try {
+        await params.dockerFn(['stop', '-t', '3', params.containerName], 10_000, params.signal);
+      } catch (err) {
+        if (params.signal?.aborted || err instanceof SetupCancelledError) {
+          throw new SetupCancelledError();
+        }
+      }
+    }
+    await this.removeContainerByName(params.containerName, params.dockerFn);
+
+    const conv = getConversationInternal(params.conversationId);
+    const ownerId = conv?.userId ?? params.userId;
+    if (ownerId) {
+      const updated = updateConversation(params.conversationId, ownerId, {
+        containerName: null,
+        containerStatus: 'none',
+        endedAt: Date.now(),
+        removeAfterAt: null,
+      });
+      if (updated) {
+        this.broadcast(params.conversationId, { type: 'conversation_updated', conversation: updated });
+      }
+    }
+    this.broadcast(params.conversationId, {
+      type: 'session_state',
+      state: {
+        conversationId: params.conversationId,
+        status: 'stopped',
+        containerStatus: 'none',
+        containerName: null,
+      },
+    });
+    params.setupCtx?.onContainerRemoved?.(params.containerName);
+    return true;
+  }
+
+  /**
+   * Immediately stops/removes running Antigravity containers created with AppArmor relaxation
+   * when an admin disables allowAntigravityAppArmorUnconfined. Uses the per-conversation
+   * container lifecycle lock so it never races an in-flight setup/reaper operation.
+   */
+  async enforceAntigravityAppArmorContainers(options?: {
+    execDockerFn?: (args: string[], timeout?: number, signal?: AbortSignal) => Promise<string>;
+  }): Promise<{ removed: string[] }> {
+    if (getSiteSettings().allowAntigravityAppArmorUnconfined) return { removed: [] };
+    const dockerFn = options?.execDockerFn ?? execDocker;
+    const candidates = new Map<
+      string,
+      { containerName: string; conversationId: string; userId: string }
+    >();
+
+    if (options?.execDockerFn || isDockerAvailable()) {
+      try {
+        const out = await dockerFn(
+          [
+            'ps',
+            '-a',
+            '--filter',
+            'label=ensemble.managed=true',
+            '--filter',
+            'label=ensemble.sec_v2=v3-userns-aa-unconfined',
+            '--format',
+            '{{.Names}}\t{{.Label "ensemble.conversation"}}\t{{.Label "ensemble.user"}}',
+          ],
+          5000
+        );
+        for (const line of out.split('\n')) {
+          if (!line.trim()) continue;
+          const [containerName = '', labelConvId = '', labelUserId = ''] = line.split('\t');
+          if (!containerName.startsWith('ensemble-chat-')) continue;
+          let conversationId = labelConvId;
+          let userId = labelUserId;
+          if (!conversationId) {
+            const conv = getConversationByContainerName(containerName);
+            if (conv) {
+              conversationId = conv.id;
+              userId = conv.userId;
+            }
+          }
+          if (!conversationId) continue;
+          candidates.set(containerName, { containerName, conversationId, userId });
+        }
+      } catch {
+        // Docker ps failure: still tear down any live Antigravity sessions tracked below.
+      }
+    }
+
+    for (const [conversationId, session] of this.sessions) {
+      if (!session.dockerMode) continue;
+      const provider = getProvider(session.providerId);
+      if (!provider || !providerRequiresUsernsSandbox(provider)) continue;
+      const conv = getConversationInternal(conversationId);
+      const containerName = conv?.containerName;
+      if (!containerName || !containerName.startsWith('ensemble-chat-')) continue;
+      if (!candidates.has(containerName)) {
+        candidates.set(containerName, { containerName, conversationId, userId: session.userId });
+      }
+    }
+
+    const removed: string[] = [];
+    for (const candidate of candidates.values()) {
+      let release: (() => void) | null = null;
+      try {
+        release = await this.acquireContainerLock(candidate.conversationId);
+        if (getSiteSettings().allowAntigravityAppArmorUnconfined) continue;
+        const didRemove = await this.removeRelaxedAntigravityContainerLocked({
+          conversationId: candidate.conversationId,
+          userId: candidate.userId,
+          containerName: candidate.containerName,
+          dockerFn,
+        });
+        if (didRemove) removed.push(candidate.containerName);
+      } catch {
+        // Best-effort per container; ensureChatContainer still fails closed on next use.
+      } finally {
+        release?.();
+      }
+    }
+    return { removed };
+  }
+
   async reapExpiredContainers(
     nowOverride?: number,
     execDockerFn?: (args: string[], timeout?: number, signal?: AbortSignal) => Promise<string>
@@ -2012,6 +2192,8 @@ export class AcpManager {
     standalone?: boolean;
     setupContext?: ActiveSetupContext;
     execDockerFn?: (args: string[], timeout?: number, signal?: AbortSignal) => Promise<string>;
+    containerRuntime?: ContainerRuntime;
+    hostAppArmorEnabled?: boolean;
   }): Promise<{ containerName: string | null; workspaceHostDir: string; containerCwd: string; dockerMode: boolean }> {
     const setupCtx = params.setupContext;
     const signal = setupCtx?.signal;
@@ -2035,6 +2217,8 @@ export class AcpManager {
     standalone?: boolean;
     setupContext?: ActiveSetupContext;
     execDockerFn?: (args: string[], timeout?: number, signal?: AbortSignal) => Promise<string>;
+    containerRuntime?: ContainerRuntime;
+    hostAppArmorEnabled?: boolean;
   }): Promise<{ containerName: string | null; workspaceHostDir: string; containerCwd: string; dockerMode: boolean }> {
     const setupCtx = params.setupContext;
     const signal = setupCtx?.signal;
@@ -2074,17 +2258,33 @@ export class AcpManager {
     const image = params.provider.containerImage || settings.defaultContainerImage || DEFAULT_SESSION_IMAGE;
     const memory = params.provider.containerMemory || settings.defaultContainerMemory || '512m';
     const cpus = params.provider.containerCpus || settings.defaultContainerCpus || '1';
-    const sandboxNetwork = await ensureSandboxNetwork(signal, dockerFn);
-    assertNotCancelled();
     const accountLabel = params.account?.authSubdir || 'none';
     const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
     const usernsSandbox = providerRequiresUsernsSandbox(params.provider);
-    const appArmorPolicy = resolveUsernsSandboxAppArmor({
+    const containerRuntime = params.containerRuntime ?? detectContainerRuntime();
+    const appArmorState = evaluateUsernsSandboxAppArmor({
       usernsSandbox,
-      containerRuntime: detectContainerRuntime(),
+      containerRuntime,
+      hostAppArmorEnabled: params.hostAppArmorEnabled,
       allowAppArmorUnconfined: settings.allowAntigravityAppArmorUnconfined,
     });
-    const expectedSecLabel = getContainerSecurityLabel(usernsSandbox, appArmorPolicy.relaxAppArmor);
+    if (appArmorState.blockedBySetting) {
+      // Setting is off on an AppArmor Docker host: tear down any existing relaxed container
+      // (and its live session) before failing closed so it cannot keep running unconfined.
+      await this.removeRelaxedAntigravityContainerLocked({
+        conversationId: params.conversationId,
+        userId: params.userId,
+        containerName,
+        dockerFn,
+        signal,
+        setupCtx,
+      });
+      assertNotCancelled();
+      throw createUsernsSandboxAppArmorDisabledError();
+    }
+    const expectedSecLabel = getContainerSecurityLabel(usernsSandbox, appArmorState.relaxAppArmor);
+    const sandboxNetwork = await ensureSandboxNetwork(signal, dockerFn);
+    assertNotCancelled();
 
     // Ensure workspace is owned by sandbox user (10002:10002) with group write so acp (10001:10002) can collaborate
     chownRecursiveBestEffort(workspaceHostDir, SANDBOX_UID, SANDBOX_GID, 0o775);
@@ -2269,6 +2469,8 @@ export class AcpManager {
       ...buildContainerSecurityArgs({
         usernsSandbox,
         pidsLimit: 256,
+        containerRuntime,
+        hostAppArmorEnabled: params.hostAppArmorEnabled,
         allowAppArmorUnconfined: settings.allowAntigravityAppArmorUnconfined,
       }),
       '--tmpfs',

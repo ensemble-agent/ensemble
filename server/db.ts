@@ -1267,7 +1267,15 @@ export function getSpeechSecretsInternal(): {
 export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
   const cur = getSiteSettings();
   const prevSecrets = getSpeechSecretsInternal();
-  const next: SiteSettings = { ...cur, ...patch };
+  const next: SiteSettings = {
+    ...cur,
+    ...patch,
+    // Never let malformed/non-boolean values fail open for this security switch.
+    allowAntigravityAppArmorUnconfined:
+      typeof patch.allowAntigravityAppArmorUnconfined === 'boolean'
+        ? patch.allowAntigravityAppArmorUnconfined
+        : cur.allowAntigravityAppArmorUnconfined,
+  };
   const nextSttMode: SpeechEngineMode = next.sttMode === 'openai' ? 'openai' : 'web';
   const nextSttPreset: SpeechApiPreset =
     next.sttPreset === 'openrouter' || next.sttPreset === 'custom' ? next.sttPreset : 'groqcloud';
