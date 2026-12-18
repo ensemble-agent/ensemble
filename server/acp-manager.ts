@@ -369,10 +369,23 @@ export function detectContainerAppArmorEnabledFromCli(
   return parseContainerAppArmorEnabled(infoJson);
 }
 
-export function detectContainerAppArmorEnabled(): boolean {
-  if (process.env.ENSEMBLE_DISABLE_DOCKER === '1') return false;
-  if (cachedHostAppArmorEnabled !== null) return cachedHostAppArmorEnabled;
-  const enabled = detectContainerAppArmorEnabledFromCli((args) => {
+function isParsableDockerInfo(infoJson: string | null): boolean {
+  const raw = (infoJson || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Only caches a definitive answer from a successful `docker info`; a transient Docker
+ * failure returns false for this call but is retried on the next call.
+ */
+export function detectContainerAppArmorEnabled(
+  runDockerSync: (args: string[]) => string | null = (args) => {
     try {
       return execFileSync('docker', args, {
         encoding: 'utf8',
@@ -382,8 +395,18 @@ export function detectContainerAppArmorEnabled(): boolean {
     } catch {
       return null;
     }
+  }
+): boolean {
+  if (process.env.ENSEMBLE_DISABLE_DOCKER === '1') return false;
+  if (cachedHostAppArmorEnabled !== null) return cachedHostAppArmorEnabled;
+  let infoJson: string | null = null;
+  const enabled = detectContainerAppArmorEnabledFromCli((args) => {
+    infoJson = runDockerSync(args);
+    return infoJson;
   });
-  cachedHostAppArmorEnabled = enabled;
+  if (isParsableDockerInfo(infoJson)) {
+    cachedHostAppArmorEnabled = enabled;
+  }
   return enabled;
 }
 

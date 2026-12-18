@@ -15,7 +15,9 @@ const {
   buildContainerSecurityArgs,
   buildDisposableProbeTargetArgs,
   buildProbeTmpfsArgs,
+  detectContainerAppArmorEnabled,
   detectContainerAppArmorEnabledFromCli,
+  resetDetectedContainerRuntimeCacheForTest,
   detectContainerRuntimeFromCli,
   describeUsernsSandboxFailure,
   extractTasksFromToolCall,
@@ -5368,6 +5370,32 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
     ),
     false
   );
+
+  // #78: a Docker failure during detection must not be cached; recovery is picked up on the next call.
+  {
+    const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+    delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    try {
+      resetDetectedContainerRuntimeCacheForTest();
+      let dockerUp = false;
+      let calls = 0;
+      const runDocker = () => {
+        calls += 1;
+        return dockerUp ? JSON.stringify({ SecurityOptions: ['name=apparmor,profile=default'] }) : null;
+      };
+      assert.equal(detectContainerAppArmorEnabled(runDocker), false);
+      assert.equal(detectContainerAppArmorEnabled(() => 'not-json'), false);
+      dockerUp = true;
+      assert.equal(detectContainerAppArmorEnabled(runDocker), true);
+      dockerUp = false;
+      assert.equal(detectContainerAppArmorEnabled(runDocker), true, 'successful detection is cached');
+      assert.equal(calls, 2);
+    } finally {
+      resetDetectedContainerRuntimeCacheForTest();
+      if (prevDisableDocker === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+      else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    }
+  }
 
   const agyContainerArgs = buildContainerSecurityArgs({
     usernsSandbox: true,
