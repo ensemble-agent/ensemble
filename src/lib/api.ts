@@ -13,6 +13,7 @@ import type {
   AgentConfig,
   AgentFileInfo,
   AgentToolsConfig,
+  AntigravityAppArmorEnforcementResult,
   ArtifactItem,
   ArtifactType,
   ChatAttachment,
@@ -740,12 +741,17 @@ export async function adminFetchSettings(): Promise<SiteSettings> {
   return data.settings;
 }
 
-export async function adminUpdateSettings(patch: Partial<SiteSettings>): Promise<SiteSettings> {
-  const data = await apiFetch<{ settings: SiteSettings }>('/api/admin/settings', {
+export async function adminUpdateSettings(patch: Partial<SiteSettings>): Promise<{
+  settings: SiteSettings;
+  enforcement?: AntigravityAppArmorEnforcementResult;
+}> {
+  return apiFetch<{
+    settings: SiteSettings;
+    enforcement?: AntigravityAppArmorEnforcementResult;
+  }>('/api/admin/settings', {
     method: 'PATCH',
     body: JSON.stringify(patch),
   });
-  return data.settings;
 }
 
 export async function adminTestLiveVoice(): Promise<{

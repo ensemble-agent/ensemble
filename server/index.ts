@@ -2,10 +2,11 @@ import { createServer } from 'node:http';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import express from 'express';
+import express, { type Response } from 'express';
 import cors from 'cors';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
+  AntigravityAppArmorEnforcementResult,
   ChatAttachment,
   ChatMessage,
   Conversation,
@@ -2299,18 +2300,59 @@ app.get('/api/mcp/oauth/callback', async (req: AuthedRequest, res) => {
 });
 
 // ---- Admin Panel Endpoints ----
+function validateAdminSettingsPatch(body: unknown): string | null {
+  if (
+    body &&
+    typeof body === 'object' &&
+    !Array.isArray(body) &&
+    Object.prototype.hasOwnProperty.call(body, 'allowAntigravityAppArmorUnconfined') &&
+    typeof (body as Record<string, unknown>).allowAntigravityAppArmorUnconfined !== 'boolean'
+  ) {
+    return 'allowAntigravityAppArmorUnconfined must be a boolean';
+  }
+  return null;
+}
+
+async function applyAdminSettingsUpdate(req: AuthedRequest, res: Response): Promise<void> {
+  const body = req.body ?? {};
+  const validationError = validateAdminSettingsPatch(body);
+  if (validationError) {
+    res.status(400).json({ error: validationError });
+    return;
+  }
+  const updated = updateSiteSettings(body);
+  let enforcement: AntigravityAppArmorEnforcementResult | undefined;
+  if (updated.allowAntigravityAppArmorUnconfined === false) {
+    try {
+      enforcement = await acpManager.enforceAntigravityAppArmorContainers();
+      if (enforcement.failed.length > 0) {
+        console.warn(
+          '[admin] Antigravity AppArmor enforcement partial failure:',
+          JSON.stringify({ settingsSaved: true, ...enforcement })
+        );
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      enforcement = { removed: [], failed: [{ target: 'enforcement', error }] };
+      console.warn(
+        '[admin] Antigravity AppArmor enforcement failed:',
+        JSON.stringify({ settingsSaved: true, ...enforcement })
+      );
+    }
+  }
+  res.json({ settings: updated, ...(enforcement ? { enforcement } : {}) });
+}
+
 app.get('/api/admin/settings', requireAuth, requireAdmin, (_req, res) => {
   res.json({ settings: getSiteSettings() });
 });
 
 app.patch('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
-  const updated = updateSiteSettings(req.body ?? {});
-  res.json({ settings: updated });
+  void applyAdminSettingsUpdate(req, res);
 });
 
 app.put('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
-  const updated = updateSiteSettings(req.body ?? {});
-  res.json({ settings: updated });
+  void applyAdminSettingsUpdate(req, res);
 });
 
 app.get('/api/admin/devices', requireAuth, requireAdmin, (_req, res) => {

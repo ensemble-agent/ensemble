@@ -25,6 +25,9 @@ export const ADMIN_BTN = {
     'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-muted)] transition hover:border-rose-500/35 hover:bg-rose-500/10 hover:text-rose-400 disabled:cursor-not-allowed disabled:opacity-40',
 } as const;
 
+export const ADMIN_WARNING =
+  'rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-400';
+
 export const ADMIN_BADGE = {
   neutral:
     'inline-flex items-center gap-1 rounded-md border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--cgpt-text-secondary)]',

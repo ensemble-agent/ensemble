@@ -112,6 +112,7 @@ import {
   ADMIN_CARD,
   ADMIN_INPUT,
   ADMIN_TEXTAREA,
+  ADMIN_WARNING,
   AdminSwitch,
   SpringCollapse,
   formatAuthMethodTypeLabel,
@@ -210,6 +211,7 @@ export function AdminPanel({
   const [users, setUsers] = useState<AdminUserSummary[]>([]);
   const [settings, setSettings] = useState<SiteSettings | null>(null);
   const [savedSettingsSnapshot, setSavedSettingsSnapshot] = useState<SiteSettings | null>(null);
+  const [enforcementWarning, setEnforcementWarning] = useState<string | null>(null);
   const [subTabDirty, setSubTabDirty] = useState(false);
 
   const [selectedProviderId, setSelectedProviderId] = useState('ensemble-sandbox');
@@ -600,12 +602,28 @@ export function AdminPanel({
   };
 
   const handleSaveSettings = async (patch: Partial<SiteSettings>) => {
-    const updated = await adminUpdateSettings(patch);
+    const result = await adminUpdateSettings(patch);
+    const updated = result.settings;
     setSettings(updated);
     setSavedSettingsSnapshot(updated);
+    if (patch.allowAntigravityAppArmorUnconfined === true) {
+      setEnforcementWarning(null);
+    }
+    if (result.enforcement?.failed?.length) {
+      const details = result.enforcement.failed
+        .map((failure) => `${failure.target}: ${failure.error}`)
+        .join('; ');
+      const warning = `Settings saved, but ${result.enforcement.failed.length} Antigravity AppArmor cleanup task(s) failed (${details}). Antigravity will fail closed and cleanup retries automatically.`;
+      setEnforcementWarning(warning);
+      notifySaved(warning, 'info');
+    } else if (result.enforcement) {
+      setEnforcementWarning(null);
+    }
     clearSpeechAudioCache();
     await onSettingsUpdated();
-    notifySaved('Settings saved');
+    if (!result.enforcement?.failed?.length) {
+      notifySaved('Settings saved');
+    }
   };
 
   const saveVoiceSettings = async () => {
@@ -2121,6 +2139,23 @@ export function AdminPanel({
                                 className={`${ADMIN_INPUT} mt-1`}
                               />
                             </label>
+                          </div>
+                          <div className="pt-1">
+                            {enforcementWarning && (
+                              <div className={`${ADMIN_WARNING} mb-2`} role="status">
+                                {enforcementWarning}
+                              </div>
+                            )}
+                            <AdminSwitch
+                              checked={settings.allowAntigravityAppArmorUnconfined}
+                              onChange={(checked) =>
+                                handleSaveSettings({
+                                  allowAntigravityAppArmorUnconfined: checked,
+                                })
+                              }
+                              label="Allow AppArmor relaxation for Antigravity sandbox"
+                              description="On AppArmor-enabled Docker hosts (e.g. Ubuntu/Debian), pass --security-opt apparmor=unconfined only to Antigravity containers so sbox can mount a private /proc in its user namespace. Seccomp, cap-drop ALL, no-new-privileges, read-only rootfs, /sys/firmware masking, and UID 10001 remain enforced. When off, Antigravity fails closed on AppArmor hosts."
+                            />
                           </div>
                           <div className="flex justify-end">
                             <button
