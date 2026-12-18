@@ -8,7 +8,7 @@ export function ContainerProgress({
   progress?: ContainerProgressType | null;
   notice?: string | null;
 }) {
-  if (!progress && !notice) return null;
+  if ((!progress || progress.step === 'stopped') && !notice) return null;
 
   const pct = Math.max(0, Math.min(100, progress?.progress ?? 0));
   const radius = 16;

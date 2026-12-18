@@ -727,6 +727,7 @@ export function App() {
       if (
         detail.runtimeState?.progress &&
         detail.runtimeState.progress.step !== 'ready' &&
+        detail.runtimeState.progress.step !== 'stopped' &&
         detail.runtimeState.progress.step !== 'error'
       ) {
         setContainerProgress(detail.runtimeState.progress);
@@ -978,6 +979,10 @@ export function App() {
               window.clearTimeout(progressClearTimerRef.current);
               progressClearTimerRef.current = null;
             }
+            if (msg.progress.step === 'stopped') {
+              setContainerProgress(null);
+              return;
+            }
             setContainerProgress(msg.progress);
             if (msg.progress.step === 'ready') {
               progressClearTimerRef.current = window.setTimeout(() => {
@@ -1019,11 +1024,34 @@ export function App() {
             if (
               msg.state.progress &&
               msg.state.progress.step !== 'ready' &&
+              msg.state.progress.step !== 'stopped' &&
               msg.state.progress.step !== 'error'
             ) {
               setContainerProgress(msg.state.progress);
-            } else if (msg.state.status === 'ready' || msg.state.status === 'streaming') {
-              setContainerProgress((cur) => (cur && cur.step !== 'ready' ? null : cur));
+            } else if (
+              msg.state.status === 'ready' ||
+              msg.state.status === 'streaming' ||
+              msg.state.status === 'idle' ||
+              msg.state.status === 'stopped' ||
+              msg.state.status === 'error'
+            ) {
+              if (
+                progressClearTimerRef.current &&
+                (msg.state.status === 'idle' || msg.state.status === 'stopped')
+              ) {
+                window.clearTimeout(progressClearTimerRef.current);
+                progressClearTimerRef.current = null;
+              }
+              setContainerProgress((cur) => {
+                if (!cur) return null;
+                if (msg.state.status === 'ready' || msg.state.status === 'streaming') {
+                  return cur.step === 'ready' ? cur : null;
+                }
+                if (msg.state.status === 'error') {
+                  return cur.step === 'error' ? cur : null;
+                }
+                return null;
+              });
             }
           }
           return;
@@ -1174,6 +1202,27 @@ export function App() {
 
         if (msg.type === 'turn_complete') {
           if (msg.conversationId !== activeIdRef.current) return;
+          if (msg.stopReason === 'cancelled') {
+            if (progressClearTimerRef.current) {
+              window.clearTimeout(progressClearTimerRef.current);
+              progressClearTimerRef.current = null;
+            }
+            setContainerProgress(null);
+            setRuntimeState((cur) =>
+              cur && cur.conversationId === msg.conversationId
+                ? {
+                    ...cur,
+                    status: cur.status === 'connecting' ? 'idle' : cur.status,
+                    progress: null,
+                    notice: null,
+                  }
+                : cur
+            );
+          } else {
+            setContainerProgress((cur) =>
+              cur && cur.step !== 'ready' && cur.step !== 'error' ? null : cur
+            );
+          }
           setMessages((prev) =>
             prev.map((m) =>
               m.id === msg.messageId
@@ -3161,7 +3210,25 @@ export function App() {
               <motion.button
                 type="button"
                 whileTap={{ scale: 0.92 }}
-                onClick={() => activeId && sendWs({ type: 'cancel_turn', conversationId: activeId })}
+                onClick={() => {
+                  if (!activeId) return;
+                  if (progressClearTimerRef.current) {
+                    window.clearTimeout(progressClearTimerRef.current);
+                    progressClearTimerRef.current = null;
+                  }
+                  setContainerProgress(null);
+                  setRuntimeState((cur) =>
+                    cur && cur.conversationId === activeId
+                      ? {
+                          ...cur,
+                          status: cur.status === 'connecting' ? 'idle' : cur.status,
+                          progress: null,
+                          notice: null,
+                        }
+                      : cur
+                  );
+                  sendWs({ type: 'cancel_turn', conversationId: activeId });
+                }}
                 aria-label="Stop generating"
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85"
               >
