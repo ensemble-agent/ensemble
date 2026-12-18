@@ -72,6 +72,17 @@ interface PendingDeviceRequest {
 }
 
 const ATTACHMENT_GRACE_MS = 10 * 60 * 1000;
+const MAX_DEVICE_LABEL_LENGTH = 64;
+const KNOWN_DEVICE_TOOL_NAMES = new Set<string>(DEVICE_TOOL_NAMES);
+
+function sanitizeDeviceLabel(raw: string, maxLen = MAX_DEVICE_LABEL_LENGTH): string {
+  return raw
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+    .trim();
+}
 
 const VALID_PLATFORMS = new Set<DevicePlatform>(['linux', 'windows', 'macos', 'android']);
 const VALID_APPROVAL_MODES = new Set<DeviceApprovalMode>([
@@ -217,6 +228,7 @@ function parseTools(raw: unknown): DeviceToolDescriptor[] | null {
     if (!isPlainObject(item)) return null;
     const name = typeof item.name === 'string' ? item.name.trim() : '';
     if (!name) return null;
+    if (!KNOWN_DEVICE_TOOL_NAMES.has(name)) continue;
     if (typeof item.description !== 'string') return null;
     if (!isPlainObject(item.inputSchema)) return null;
     if (!VALID_CAPABILITIES.has(item.capability as DeviceCapability)) return null;
@@ -301,13 +313,16 @@ function handleDeviceRegister(
     return;
   }
 
-  const name = typeof msg.name === 'string' ? msg.name.trim() : '';
+  const rawName = typeof msg.name === 'string' ? msg.name : '';
+  const name = sanitizeDeviceLabel(rawName, MAX_DEVICE_LABEL_LENGTH);
+  const deviceId = sanitizeDeviceLabel(rawDeviceId, MAX_DEVICE_LABEL_LENGTH);
   const platform = msg.platform as DevicePlatform;
   const approvalMode = msg.approvalMode as DeviceApprovalMode;
   const tools = parseTools(msg.tools);
 
   if (
     !rawDeviceId ||
+    rawDeviceId !== deviceId ||
     !name ||
     !VALID_PLATFORMS.has(platform) ||
     !VALID_APPROVAL_MODES.has(approvalMode) ||
@@ -569,13 +584,17 @@ export function getAttachedDeviceDetails(
   if (!settings.enabled) return [];
   const allowedSet = settings.allowedTools === null ? null : new Set(settings.allowedTools);
   return getAttachedOnlineDeviceEntries(userId, conversationId).map((d) => ({
-    deviceId: d.deviceId,
-    name: d.name,
+    deviceId: sanitizeDeviceLabel(d.deviceId, MAX_DEVICE_LABEL_LENGTH),
+    name: sanitizeDeviceLabel(d.name, MAX_DEVICE_LABEL_LENGTH),
     platform: d.platform,
     online: d.online,
     capabilities: { ...d.capabilities },
     tools: d.tools
-      .filter((t) => t.name !== 'list' && t.name !== 'call' && (!allowedSet || allowedSet.has(t.name)))
+      .filter(
+        (t) =>
+          KNOWN_DEVICE_TOOL_NAMES.has(t.name) &&
+          (!allowedSet || allowedSet.has(t.name))
+      )
       .map((t) => t.name),
   }));
 }
