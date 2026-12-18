@@ -3988,12 +3988,15 @@ export function App() {
               </AnimatePresence>
             </div>
 
+            {/* z-[15] lifts the composer's transform stacking context above the empty-state
+                overlay (z-10) so bottom-full popups aren't trapped beneath it, while staying
+                below the header (z-20) so header dropdowns render on top. */}
             <motion.div
               ref={setComposerWrapperEl}
               layout="position"
               transition={{ type: 'spring', stiffness: 380, damping: 36, mass: 0.9 }}
               style={{ willChange: 'transform' }}
-              className="relative shrink-0 bg-[var(--cgpt-bg)] px-3 pt-1 sm:px-4"
+              className="relative z-[15] shrink-0 bg-[var(--cgpt-bg)] px-3 pt-1 sm:px-4"
             >
               <AnimatePresence>
                 {!isEmpty && showScrollToBottom && (
