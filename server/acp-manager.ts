@@ -156,8 +156,9 @@ export function getUsernsSeccompProfilePath(): string | null {
   return existsSync(candidate) ? candidate : null;
 }
 
-export function getContainerSecurityLabel(usernsSandbox: boolean): string {
-  return usernsSandbox ? 'v3-userns' : 'v3';
+export function getContainerSecurityLabel(usernsSandbox: boolean, appArmorUnconfined = false): string {
+  if (!usernsSandbox) return 'v3';
+  return appArmorUnconfined ? 'v3-userns-aa-unconfined' : 'v3-userns';
 }
 
 const PODMAN_PROC_UNMASK_OPT =
@@ -166,9 +167,11 @@ const PODMAN_PROC_UNMASK_OPT =
 export type ContainerRuntime = 'docker' | 'podman' | 'unknown';
 
 let cachedContainerRuntime: 'docker' | 'podman' | null = null;
+let cachedHostAppArmorEnabled: boolean | null = null;
 
 export function resetDetectedContainerRuntimeCacheForTest(): void {
   cachedContainerRuntime = null;
+  cachedHostAppArmorEnabled = null;
 }
 
 export function parseContainerRuntimeInspection(input: {
@@ -343,11 +346,75 @@ export function detectContainerRuntime(): ContainerRuntime {
   return runtime;
 }
 
+/** Detects Docker's AppArmor profile from `docker info --format '{{json .}}'` SecurityOptions. */
+export function parseContainerAppArmorEnabled(infoJson?: string | null): boolean {
+  const raw = (infoJson || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const options = Array.isArray(parsed.SecurityOptions) ? parsed.SecurityOptions : [];
+    return options.some(
+      (opt) => typeof opt === 'string' && /^name=apparmor(?:,|$)/.test(opt.trim())
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function detectContainerAppArmorEnabledFromCli(
+  runDockerSync: (args: string[]) => string | null
+): boolean {
+  const infoJson = runDockerSync(['info', '--format', '{{json .}}']);
+  return parseContainerAppArmorEnabled(infoJson);
+}
+
+export function detectContainerAppArmorEnabled(): boolean {
+  if (process.env.ENSEMBLE_DISABLE_DOCKER === '1') return false;
+  if (cachedHostAppArmorEnabled !== null) return cachedHostAppArmorEnabled;
+  const enabled = detectContainerAppArmorEnabledFromCli((args) => {
+    try {
+      return execFileSync('docker', args, {
+        encoding: 'utf8',
+        timeout: 3000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      return null;
+    }
+  });
+  cachedHostAppArmorEnabled = enabled;
+  return enabled;
+}
+
+export function resolveUsernsSandboxAppArmor(options: {
+  usernsSandbox: boolean;
+  containerRuntime: ContainerRuntime;
+  hostAppArmorEnabled?: boolean;
+  allowAppArmorUnconfined?: boolean;
+}): { appArmorEnabled: boolean; relaxAppArmor: boolean } {
+  if (!options.usernsSandbox || options.containerRuntime !== 'docker') {
+    return { appArmorEnabled: false, relaxAppArmor: false };
+  }
+  const appArmorEnabled = options.hostAppArmorEnabled ?? detectContainerAppArmorEnabled();
+  if (!appArmorEnabled) {
+    return { appArmorEnabled: false, relaxAppArmor: false };
+  }
+  const allowed = options.allowAppArmorUnconfined ?? getSiteSettings().allowAntigravityAppArmorUnconfined;
+  if (!allowed) {
+    throw new Error(
+      'Antigravity sandbox cannot start on this AppArmor-enabled Docker host because the admin setting "Allow AppArmor relaxation for Antigravity sandbox" (allowAntigravityAppArmorUnconfined) is disabled. Enable it in Admin Panel → Containers, or disable AppArmor/configure a custom profile on the Docker host. Refusing to start Antigravity without a working sbox user-namespace sandbox.'
+    );
+  }
+  return { appArmorEnabled: true, relaxAppArmor: true };
+}
+
 export function buildContainerSecurityArgs(options: {
   usernsSandbox: boolean;
   pidsLimit: number;
   seccompProfilePath?: string | null;
   containerRuntime?: ContainerRuntime;
+  hostAppArmorEnabled?: boolean;
+  allowAppArmorUnconfined?: boolean;
 }): string[] {
   const args = [
     '--init',
@@ -394,6 +461,18 @@ export function buildContainerSecurityArgs(options: {
       '--security-opt',
       runtime === 'podman' ? PODMAN_PROC_UNMASK_OPT : 'systempaths=unconfined'
     );
+    const appArmor = resolveUsernsSandboxAppArmor({
+      usernsSandbox: options.usernsSandbox,
+      containerRuntime: runtime,
+      hostAppArmorEnabled: options.hostAppArmorEnabled,
+      allowAppArmorUnconfined: options.allowAppArmorUnconfined,
+    });
+    if (appArmor.relaxAppArmor) {
+      // Docker's default AppArmor profile (docker-default) denies mount() inside the
+      // sbox child user namespace with EACCES. On Ubuntu/Debian AppArmor hosts, relax
+      // AppArmor only for Antigravity containers; seccomp/cap-drop/read-only/userns remain.
+      args.push('--security-opt', 'apparmor=unconfined');
+    }
     args.push('--tmpfs', '/sys/firmware:ro,nosuid,nodev,noexec');
   }
   args.push('--cap-drop=ALL', '--pids-limit', String(options.pidsLimit), '--read-only');
@@ -520,7 +599,7 @@ if pid == 0:
     os.close(p2c_w); os.close(c2p_r)
     if libc.unshare(0x10000000 | 0x00020000 | 0x20000000 | 0x40000000 | 0x04000000) != 0:
         err = ctypes.get_errno()
-        sys.stderr.write(f"unshare(CLONE_NEWUSER) failed: {os.strerror(err)}\\n")
+        sys.stderr.write(f"unshare(CLONE_NEWUSER) failed: {os.strerror(err)} (errno={err})\\n")
         os._exit(2)
     os.write(c2p_w, b"1")
     os.read(p2c_r, 1)
@@ -528,12 +607,12 @@ if pid == 0:
     if pid2 == 0:
         if libc.mount(b"proc", proc_dir.encode(), b"proc", 0xe, b"") != 0:
             err = ctypes.get_errno()
-            sys.stderr.write(f"mount(proc) in userns failed: {os.strerror(err)}\\n")
+            sys.stderr.write(f"mount(proc) in userns failed: {os.strerror(err)} (errno={err})\\n")
             os._exit(3)
         libc.umount2(proc_dir.encode(), 2)
         if libc.sethostname(b"sbox-probe", 10) != 0:
             err = ctypes.get_errno()
-            sys.stderr.write(f"sethostname in userns failed: {os.strerror(err)}\\n")
+            sys.stderr.write(f"sethostname in userns failed: {os.strerror(err)} (errno={err})\\n")
             os._exit(6)
         for target in ("/proc/1/environ", f"/proc/{parent_pid}/environ"):
             try:
@@ -575,6 +654,33 @@ shutil.rmtree(probe_dir, ignore_errors=True)
 sys.exit(os.waitstatus_to_exitcode(st))
 `.trim();
 
+export function describeUsernsSandboxFailure(rawDetail: string): string {
+  const detail = rawDetail.trim();
+  const isMountProcFailure = /mount\(proc\) in userns failed/i.test(detail);
+  if (isMountProcFailure && /errno=13|Permission denied|EACCES/i.test(detail)) {
+    return (
+      `AppArmor denied mount("proc") inside the sbox user namespace with EACCES/errno 13 (${detail}). ` +
+      'Docker\'s default AppArmor profile blocks mount() in nested unprivileged user namespaces on Ubuntu/Debian hosts. ' +
+      'Enable the Admin Panel setting "Allow AppArmor relaxation for Antigravity sandbox" ' +
+      '(allowAntigravityAppArmorUnconfined) so Antigravity containers receive --security-opt apparmor=unconfined, ' +
+      'or switch the Docker host to a compatible AppArmor/custom profile. Existing Antigravity containers are recreated when the security profile changes.'
+    );
+  }
+  if (isMountProcFailure && /errno=1|Operation not permitted|EPERM/i.test(detail)) {
+    return (
+      `mount("proc") inside the sbox user namespace was rejected with EPERM/errno 1, typically because masked/read-only /proc paths in the parent namespace trigger Linux mnt_already_visible() (${detail}). ` +
+      'Ensure Antigravity containers use Docker --security-opt systempaths=unconfined or Podman unmask=/proc/... and --tmpfs /sys/firmware:ro,nosuid,nodev,noexec.'
+    );
+  }
+  if (/unshare\(CLONE_NEWUSER\) failed/i.test(detail) && /errno=1|Operation not permitted|EPERM/i.test(detail)) {
+    return (
+      `Unprivileged user namespaces are disabled or restricted by host policy (${detail}). ` +
+      'Enable unprivileged user namespaces (e.g. kernel.unprivileged_userns_clone=1 / kernel.apparmor_restrict_unprivileged_userns=0 on Ubuntu) or adjust the container runtime/sysctl policy.'
+    );
+  }
+  return detail || 'sbox user-namespace probe failed without diagnostic output';
+}
+
 /**
  * Verifies inside a running Antigravity session container that /sys/firmware is empty/unreadable,
  * unprivileged user namespaces and private procfs mounting work as uid 10001:10002, and parent
@@ -606,8 +712,9 @@ export async function verifyUsernsSandboxInContainer(
       throw new SetupCancelledError();
     }
     const detail = err instanceof Error ? err.message : String(err);
+    const explanation = describeUsernsSandboxFailure(detail);
     throw new Error(
-      `Antigravity terminal sandbox (unprivileged user namespaces / sbox) is unavailable in this container environment (${detail}). Refusing to start Antigravity unsandboxed without nodump isolation.`
+      `Antigravity terminal sandbox (unprivileged user namespaces / sbox) is unavailable in this container environment: ${explanation}. Refusing to start Antigravity unsandboxed without nodump isolation.`
     );
   }
 }
@@ -1972,7 +2079,12 @@ export class AcpManager {
     const accountLabel = params.account?.authSubdir || 'none';
     const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
     const usernsSandbox = providerRequiresUsernsSandbox(params.provider);
-    const expectedSecLabel = getContainerSecurityLabel(usernsSandbox);
+    const appArmorPolicy = resolveUsernsSandboxAppArmor({
+      usernsSandbox,
+      containerRuntime: detectContainerRuntime(),
+      allowAppArmorUnconfined: settings.allowAntigravityAppArmorUnconfined,
+    });
+    const expectedSecLabel = getContainerSecurityLabel(usernsSandbox, appArmorPolicy.relaxAppArmor);
 
     // Ensure workspace is owned by sandbox user (10002:10002) with group write so acp (10001:10002) can collaborate
     chownRecursiveBestEffort(workspaceHostDir, SANDBOX_UID, SANDBOX_GID, 0o775);
@@ -2154,7 +2266,11 @@ export class AcpManager {
     const dockerArgs: string[] = [
       'run',
       '-d',
-      ...buildContainerSecurityArgs({ usernsSandbox, pidsLimit: 256 }),
+      ...buildContainerSecurityArgs({
+        usernsSandbox,
+        pidsLimit: 256,
+        allowAppArmorUnconfined: settings.allowAntigravityAppArmorUnconfined,
+      }),
       '--tmpfs',
       '/tmp:rw,exec,nosuid,nodev,size=512m',
       '--tmpfs',

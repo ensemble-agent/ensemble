@@ -358,6 +358,7 @@ ensureColumn('site_settings', 'blocked_port_forwards', "TEXT NOT NULL DEFAULT '1
 ensureColumn('site_settings', 'file_uploads_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'chat_sharing_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'allow_public_chat_sharing', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'allow_antigravity_apparmor_unconfined', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'container_idle_timeout_minutes', 'INTEGER NOT NULL DEFAULT 30');
 ensureColumn('site_settings', 'device_control_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'device_tool_timeout_ms', 'INTEGER NOT NULL DEFAULT 120000');
@@ -1114,6 +1115,10 @@ export function getSiteSettings(): SiteSettings {
     defaultContainerImage: String(row.default_container_image),
     defaultContainerMemory: String(row.default_container_memory),
     defaultContainerCpus: String(row.default_container_cpus),
+    allowAntigravityAppArmorUnconfined:
+      row.allow_antigravity_apparmor_unconfined === undefined
+        ? true
+        : Boolean(row.allow_antigravity_apparmor_unconfined),
     containerIdleTimeoutMinutes:
       row.container_idle_timeout_minutes === undefined || row.container_idle_timeout_minutes === null
         ? 30
@@ -1338,6 +1343,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       default_container_image = ?,
       default_container_memory = ?,
       default_container_cpus = ?,
+      allow_antigravity_apparmor_unconfined = ?,
       container_idle_timeout_minutes = ?,
       container_retention_hours = ?,
       auto_scan_interval_minutes = ?,
@@ -1402,6 +1408,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.defaultContainerImage,
     next.defaultContainerMemory,
     next.defaultContainerCpus,
+    next.allowAntigravityAppArmorUnconfined === false ? 0 : 1,
     cleanIdleTimeoutMinutes,
     next.containerRetentionHours,
     next.autoScanIntervalMinutes,

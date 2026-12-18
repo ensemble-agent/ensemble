@@ -61,6 +61,7 @@ export interface SiteSettings {
   defaultContainerImage: string;
   defaultContainerMemory: string;
   defaultContainerCpus: string;
+  allowAntigravityAppArmorUnconfined: boolean;
   containerIdleTimeoutMinutes: number;
   containerRetentionHours: number;
   autoScanIntervalMinutes: number;

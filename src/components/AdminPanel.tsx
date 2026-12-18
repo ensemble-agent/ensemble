@@ -2122,6 +2122,18 @@ export function AdminPanel({
                               />
                             </label>
                           </div>
+                          <div className="pt-1">
+                            <AdminSwitch
+                              checked={settings.allowAntigravityAppArmorUnconfined}
+                              onChange={(checked) =>
+                                handleSaveSettings({
+                                  allowAntigravityAppArmorUnconfined: checked,
+                                })
+                              }
+                              label="Allow AppArmor relaxation for Antigravity sandbox"
+                              description="On AppArmor-enabled Docker hosts (e.g. Ubuntu/Debian), pass --security-opt apparmor=unconfined only to Antigravity containers so sbox can mount a private /proc in its user namespace. Seccomp, cap-drop ALL, no-new-privileges, read-only rootfs, /sys/firmware masking, and UID 10001 remain enforced. When off, Antigravity fails closed on AppArmor hosts."
+                            />
+                          </div>
                           <div className="flex justify-end">
                             <button
                               type="button"

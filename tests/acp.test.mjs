@@ -15,15 +15,19 @@ const {
   buildContainerSecurityArgs,
   buildDisposableProbeTargetArgs,
   buildProbeTmpfsArgs,
+  detectContainerAppArmorEnabledFromCli,
   detectContainerRuntimeFromCli,
+  describeUsernsSandboxFailure,
   extractTasksFromToolCall,
   getContainerSecurityLabel,
   getUsernsSeccompProfilePath,
   isHardenedEnsembleSessionImage,
   mapContainerPathToHost,
+  parseContainerAppArmorEnabled,
   parseContainerRuntimeInspection,
   parseMarkdownPlanEntries,
   providerRequiresUsernsSandbox,
+  resolveUsernsSandboxAppArmor,
   verifyFirmwareMaskedInContainer,
   verifyUsernsSandboxInContainer,
 } = await import('../dist/server/acp-manager.js');
@@ -5327,11 +5331,49 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
 
   assert.equal(getContainerSecurityLabel(true), 'v3-userns');
   assert.equal(getContainerSecurityLabel(false), 'v3');
+  assert.equal(getContainerSecurityLabel(true, true), 'v3-userns-aa-unconfined');
+  assert.equal(getContainerSecurityLabel(true, false), 'v3-userns');
+  assert.equal(getContainerSecurityLabel(false, true), 'v3');
+
+  assert.equal(
+    parseContainerAppArmorEnabled(
+      JSON.stringify({ SecurityOptions: ['name=apparmor,profile=default', 'name=seccomp,profile=builtin'] })
+    ),
+    true
+  );
+  assert.equal(
+    parseContainerAppArmorEnabled(JSON.stringify({ SecurityOptions: ['name=apparmor', 'name=seccomp,profile=builtin'] })),
+    true
+  );
+  assert.equal(
+    parseContainerAppArmorEnabled(JSON.stringify({ SecurityOptions: ['label=disable', 'name=seccomp,profile=builtin'] })),
+    false
+  );
+  assert.equal(parseContainerAppArmorEnabled(JSON.stringify({ SecurityOptions: ['name=selinux'] })), false);
+  assert.equal(parseContainerAppArmorEnabled(JSON.stringify({})), false);
+  assert.equal(parseContainerAppArmorEnabled('not-json'), false);
+  assert.equal(parseContainerAppArmorEnabled(null), false);
+  assert.equal(
+    detectContainerAppArmorEnabledFromCli((args) => {
+      if (args[0] === 'info' && args.includes('--format')) {
+        return JSON.stringify({ SecurityOptions: ['name=apparmor', 'name=seccomp,profile=builtin'] });
+      }
+      return null;
+    }),
+    true
+  );
+  assert.equal(
+    detectContainerAppArmorEnabledFromCli(() =>
+      JSON.stringify({ SecurityOptions: ['label=disable', 'name=seccomp,profile=builtin'] })
+    ),
+    false
+  );
 
   const agyContainerArgs = buildContainerSecurityArgs({
     usernsSandbox: true,
     pidsLimit: 256,
     containerRuntime: 'docker',
+    hostAppArmorEnabled: false,
   });
   assert.ok(agyContainerArgs.includes('label=disable'));
   assert.ok(agyContainerArgs.includes('no-new-privileges:true'));
@@ -5340,14 +5382,94 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
   assert.ok(agyContainerArgs.includes(`seccomp=${seccompPath}`));
   assert.ok(agyContainerArgs.includes('systempaths=unconfined'));
   assert.ok(agyContainerArgs.includes('/sys/firmware:ro,nosuid,nodev,noexec'));
+  assert.ok(!agyContainerArgs.includes('apparmor=unconfined'));
+
+  // AppArmor-enabled Docker host (Ubuntu/Debian): relax AppArmor only for Antigravity when allowed
+  const agyAppArmorArgs = buildContainerSecurityArgs({
+    usernsSandbox: true,
+    pidsLimit: 256,
+    containerRuntime: 'docker',
+    hostAppArmorEnabled: true,
+    allowAppArmorUnconfined: true,
+  });
+  const aaIdx = agyAppArmorArgs.indexOf('apparmor=unconfined');
+  assert.ok(aaIdx > 0);
+  assert.equal(agyAppArmorArgs[aaIdx - 1], '--security-opt');
+  assert.ok(agyAppArmorArgs.includes(`seccomp=${seccompPath}`));
+  assert.ok(agyAppArmorArgs.includes('systempaths=unconfined'));
+  assert.ok(agyAppArmorArgs.includes('no-new-privileges:true'));
+  assert.ok(agyAppArmorArgs.includes('--cap-drop=ALL'));
+  assert.ok(agyAppArmorArgs.includes('--read-only'));
+  assert.ok(agyAppArmorArgs.includes('/sys/firmware:ro,nosuid,nodev,noexec'));
+
+  const agyAppArmorPolicy = resolveUsernsSandboxAppArmor({
+    usernsSandbox: true,
+    containerRuntime: 'docker',
+    hostAppArmorEnabled: true,
+    allowAppArmorUnconfined: true,
+  });
+  assert.deepEqual(agyAppArmorPolicy, { appArmorEnabled: true, relaxAppArmor: true });
+  assert.deepEqual(
+    resolveUsernsSandboxAppArmor({
+      usernsSandbox: true,
+      containerRuntime: 'docker',
+      hostAppArmorEnabled: false,
+      allowAppArmorUnconfined: false,
+    }),
+    { appArmorEnabled: false, relaxAppArmor: false }
+  );
+
+  // Setting off on an AppArmor host must fail closed and name the setting
+  assert.throws(
+    () =>
+      buildContainerSecurityArgs({
+        usernsSandbox: true,
+        pidsLimit: 256,
+        containerRuntime: 'docker',
+        hostAppArmorEnabled: true,
+        allowAppArmorUnconfined: false,
+      }),
+    /Allow AppArmor relaxation for Antigravity sandbox.*allowAntigravityAppArmorUnconfined/
+  );
+  assert.throws(
+    () =>
+      resolveUsernsSandboxAppArmor({
+        usernsSandbox: true,
+        containerRuntime: 'docker',
+        hostAppArmorEnabled: true,
+        allowAppArmorUnconfined: false,
+      }),
+    /allowAntigravityAppArmorUnconfined/
+  );
+
+  // Non-Antigravity harnesses and SELinux/non-AppArmor hosts stay unchanged
+  const defaultOnAppArmorHost = buildContainerSecurityArgs({
+    usernsSandbox: false,
+    pidsLimit: 256,
+    containerRuntime: 'docker',
+    hostAppArmorEnabled: true,
+    allowAppArmorUnconfined: true,
+  });
+  assert.ok(!defaultOnAppArmorHost.includes('apparmor=unconfined'));
+  const selinuxHostArgs = buildContainerSecurityArgs({
+    usernsSandbox: true,
+    pidsLimit: 256,
+    containerRuntime: 'docker',
+    hostAppArmorEnabled: false,
+    allowAppArmorUnconfined: false,
+  });
+  assert.ok(!selinuxHostArgs.includes('apparmor=unconfined'));
 
   const agyPodmanArgs = buildContainerSecurityArgs({
     usernsSandbox: true,
     pidsLimit: 256,
     containerRuntime: 'podman',
+    hostAppArmorEnabled: true,
+    allowAppArmorUnconfined: true,
   });
   assert.ok(agyPodmanArgs.includes('label=disable'));
   assert.ok(!agyPodmanArgs.includes('systempaths=unconfined'));
+  assert.ok(!agyPodmanArgs.includes('apparmor=unconfined'));
   assert.ok(agyPodmanArgs.some((a) => a.startsWith('unmask=/proc/acpi:')));
   assert.ok(agyPodmanArgs.includes('/sys/firmware:ro,nosuid,nodev,noexec'));
 
@@ -5568,9 +5690,44 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
   await assert.rejects(
     () =>
       verifyUsernsSandboxInContainer('ensemble-chat-blocked', async () => {
-        throw new Error('unshare(CLONE_NEWUSER) failed: Operation not permitted');
+        throw new Error('unshare(CLONE_NEWUSER) failed: Operation not permitted (errno=1)');
       }),
     /Antigravity terminal sandbox.*unavailable.*Refusing to start Antigravity unsandboxed/i
+  );
+  await assert.rejects(
+    () =>
+      verifyUsernsSandboxInContainer('ensemble-chat-apparmor', async () => {
+        throw new Error('mount(proc) in userns failed: Permission denied (errno=13)');
+      }),
+    (err) =>
+      /Antigravity terminal sandbox.*unavailable/i.test(err.message) &&
+      /AppArmor denied mount\("proc"\).*EACCES\/errno 13/i.test(err.message) &&
+      /allowAntigravityAppArmorUnconfined/.test(err.message) &&
+      /Allow AppArmor relaxation for Antigravity sandbox/.test(err.message) &&
+      /Refusing to start Antigravity unsandboxed/i.test(err.message)
+  );
+  await assert.rejects(
+    () =>
+      verifyUsernsSandboxInContainer('ensemble-chat-systempaths', async () => {
+        throw new Error('mount(proc) in userns failed: Operation not permitted (errno=1)');
+      }),
+    (err) =>
+      /mount\("proc"\).*EPERM\/errno 1/i.test(err.message) &&
+      /mnt_already_visible/.test(err.message) &&
+      /systempaths=unconfined/.test(err.message) &&
+      !/AppArmor denied mount/.test(err.message)
+  );
+  assert.match(
+    describeUsernsSandboxFailure(
+      'mount(proc) in userns failed: Permission denied (errno=13)'
+    ),
+    /AppArmor denied mount\("proc"\).*allowAntigravityAppArmorUnconfined/
+  );
+  assert.match(
+    describeUsernsSandboxFailure(
+      'mount(proc) in userns failed: Operation not permitted (errno=1)'
+    ),
+    /EPERM\/errno 1.*systempaths=unconfined/
   );
   await verifyFirmwareMaskedInContainer('ensemble-chat-custom-ok', async (args) => {
     assert.equal(args[0], 'exec');
