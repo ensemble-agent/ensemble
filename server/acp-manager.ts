@@ -245,7 +245,20 @@ export function parseContainerRuntimeInspection(input: {
   if (infoObj) {
     const host = infoObj.host as Record<string, unknown> | undefined;
     const store = infoObj.store as Record<string, unknown> | undefined;
+    const plugins = infoObj.Plugins as Record<string, unknown> | undefined;
+    const logPlugins = Array.isArray(plugins?.Log) ? plugins.Log : [];
+    const driverStatus = Array.isArray(infoObj.DriverStatus) ? infoObj.DriverStatus : [];
+    const dockerRootDir = typeof infoObj.DockerRootDir === 'string' ? infoObj.DockerRootDir : '';
     const infoName = typeof infoObj.Name === 'string' ? infoObj.Name : '';
+    const hasPodmanCompatInfo = Boolean(
+      /\/containers\/storage\/?$/.test(dockerRootDir) ||
+        (logPlugins.includes('k8s-file') && logPlugins.includes('passthrough')) ||
+        driverStatus.some(
+          (entry) =>
+            Array.isArray(entry) &&
+            (entry[0] === 'Supports shifting' || entry[0] === 'Supports volatile')
+        )
+    );
     const hasPodmanInfo = Boolean(
       (host &&
         typeof host === 'object' &&
@@ -256,6 +269,7 @@ export function parseContainerRuntimeInspection(input: {
         (store &&
           typeof store === 'object' &&
           (store.containerStore || typeof store.graphDriverName === 'string')) ||
+        hasPodmanCompatInfo ||
         /^podman$/i.test(infoName)
     );
     const hasDockerInfo = Boolean(

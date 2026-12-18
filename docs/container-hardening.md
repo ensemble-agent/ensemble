@@ -33,9 +33,10 @@ To support `sbox` without permitting unsandboxed execution:
 
 3. **`systempaths=unconfined` (Docker) / `unmask=/proc/...` (Podman) & `/sys/firmware` Re-masking:**
    - `exebox.jailMain` unconditionally calls `mount("proc", ..., "proc", MS_NOSUID|MS_NODEV|MS_NOEXEC, "")` inside the child user namespace. Linux `mnt_already_visible()` rejects any `mount("proc", ...)` in a new user namespace with `EPERM` whenever submounts cover `/proc/*` in the parent mount namespace.
-   - `detectContainerRuntime()` inspects structured JSON from `docker version --format '{{json .}}'` and `docker info --format '{{json .}}'` (catching `podman-docker` shims and remote `DOCKER_HOST` Podman sockets, caching verified results). Unknown or ambiguous runtime detection fails closed rather than emitting `systempaths=unconfined`.
+   - `detectContainerRuntime()` inspects structured JSON from `docker version --format '{{json .}}'` and `docker info --format '{{json .}}'` (catching `podman-docker` shims and remote `DOCKER_HOST` Podman sockets via both native `host`/`store` metadata and Podman's Docker-compat `info` fields, caching verified results). Unknown or ambiguous runtime detection fails closed rather than emitting `systempaths=unconfined`.
    - On **Docker**, CLI flags cannot unmask `/proc/*` selectively (`--security-opt mask=/...` and `unmask=/...` are rejected), so `buildContainerSecurityArgs` passes `--security-opt systempaths=unconfined` together with `--tmpfs /sys/firmware:ro,nosuid,nodev,noexec`.
-   - On **Podman**, `buildContainerSecurityArgs` uses the narrower `--security-opt unmask=/proc/acpi:/proc/asound:/proc/interrupts:/proc/kcore:/proc/keys:/proc/latency_stats:/proc/scsi:/proc/timer_list:/proc/sysrq-trigger:/proc/bus:/proc/fs:/proc/irq:/proc/sys` plus `--tmpfs /sys/firmware:ro,nosuid,nodev,noexec`, keeping `/sys/firmware` and `/sys/devices/virtual/powercap` masked. Note that full hardened session creation still requires a Docker daemon (`ensureChatContainer` and unauthenticated `runDisposableAcpProbe` use pre-existing `--tmpfs ...uid=.../gid=.../mode=...` options on `/home/sandbox` and `/var/lib/ensemble-acp` which Podman 6.2 rejects; tracked in #47).
+   - On **Podman**, `buildContainerSecurityArgs` uses the narrower `--security-opt unmask=/proc/acpi:/proc/asound:/proc/interrupts:/proc/kcore:/proc/keys:/proc/latency_stats:/proc/scsi:/proc/timer_list:/proc/sysrq-trigger:/proc/bus:/proc/fs:/proc/irq:/proc/sys` plus `--tmpfs /sys/firmware:ro,nosuid,nodev,noexec`, keeping `/sys/firmware` and `/sys/devices/virtual/powercap` masked. Note that full session creation still requires a Docker daemon (`ensureChatContainer` adds `--tmpfs /home/sandbox:...uid=10002,gid=10002,mode=0770` for all providers/images, and hardened/unauthenticated `runDisposableAcpProbe` paths add `--tmpfs /var/lib/ensemble-acp:...uid=10001,gid=10001,mode=0700`, which Podman 6.2 rejects; tracked in #47).
+   - `--security-opt label=disable` has been set on all session containers since initial commit `fa79a40` (and on `ensemble-web` in `compose.yaml`). On SELinux enforcing hosts (both Docker 29.9 and Podman 6.2), removing it triggers `avc: denied { mount } ... dev="proc" ino=1 scontext=system_u:system_r:container_t:s0:c... tcontext=system_u:object_r:proc_t:s0 tclass=filesystem permissive=0`, causing `mount("proc", ...)` inside the `sbox` user namespace to fail with `EACCES` (`Permission denied`). Un-relabeled host bind mounts (`admin_home_t`, `gconf_home_t`) also fail under `container_t` without `:z`. See SELinux analysis below for narrower alternatives tested on Fedora CoreOS 45.
    - Every Antigravity container path enforces `/sys/firmware` masking before executing the agent: `verifyUsernsSandboxInContainer` (hardened session containers), `verifyFirmwareMaskedInContainer` (non-hardened/custom session containers), and `buildDisposableProbeTargetArgs` (disposable ACP probes on both hardened and custom images).
 
 ### Exact Exposure Breakdown under Docker `systempaths=unconfined` + `--tmpfs /sys/firmware:ro,nosuid,nodev,noexec`
@@ -48,3 +49,25 @@ To support `sbox` without permitting unsandboxed execution:
 | `/proc/keys`, `/proc/latency_stats` | **Read-only, minimal** | `/proc/keys` shows only the process's own empty keyring metadata (`keyctl` is blocked by seccomp). |
 | `/proc/scsi`, `/proc/acpi`, `/proc/asound`, `/proc/interrupts`, `/proc/bus`, `/proc/fs`, `/proc/irq` | **Accepted read-only host-hardware-inventory exposure** | Re-masking `/proc/*` subpaths re-triggers `mnt_already_visible()` `EPERM` on `sbox`'s `mount("proc", ...)`. Virtual SCSI model strings (`QEMU HARDDISK`/`DVD-ROM`) and ACPI wakeup/sound/IRQ listings are readable read-only. |
 | `/sys/devices/virtual/powercap` | **Unmasked if present on host** | Cannot be unconditionally `--tmpfs` mounted because `/sys` is read-only and hosts without `powercap` fail `mkdirat` with `EROFS`. Remains masked on Podman hosts via narrower `unmask=/proc/...`. |
+
+### SELinux Enforcement Analysis (Fedora CoreOS 45, Docker 29.9 & Podman 6.2)
+
+Under default `container_t` (without `--security-opt label=disable`), `remount_private`, `bind_root`, and `sethostname` succeed inside `sbox`, and only `mount("proc", ...)` fails with `EACCES`:
+
+```text
+type=AVC ... avc:  denied  { mount } ... name="/" dev="proc" ino=1
+  scontext=system_u:system_r:container_t:s0:c731,c888
+  tcontext=system_u:object_r:proc_t:s0 tclass=filesystem permissive=0
+```
+
+Alternatives verified on this host (`Enforcing`, `container-selinux` priority 200):
+
+| Option | Result | Notes / Trade-offs |
+| --- | --- | --- |
+| Default `container_t` + `virt_sandbox_use_sys_admin=on` | **Fails (`EACCES`)** | Boolean only grants `capability`/`cap_userns` `sys_admin`, not `filesystem mount` on `proc_t`. No boolean in `container.cil` grants `container_t` `proc_t:filesystem mount`. |
+| `--security-opt label=type:container_userns_t` (with `--init`) | **Fails (`entrypoint`)** | Built-in type keeps SELinux enforcing + MCS, and grants `proc_t:filesystem mount`, but `--init` bind-mounts host `/usr/sbin/docker-init` / `/run/podman-init` (`bin_t`), which `container_userns_t` lacks `entrypoint` on. |
+| `--security-opt label=type:container_userns_t` (no `--init`) | **Works (both runtimes)** | All `sbox` steps pass on Docker 29.9 and Podman 6.2 with MCS isolation (`s0:cX,cY`). Requires dropping `--init` (`server/container-init.ts` does not reap zombies), `:z` on bind mounts (`admin_home_t`/`gconf_home_t` otherwise denied), and a policy defining `container_userns_t`. |
+| Custom CIL `(allow container_t proc_t (filesystem (mount)))` | **Works (Docker)** | Minimal 1-line module allows `sbox` under `container_t` with `--init` and zero AVCs, but requires manual host-wide `semodule -i`. |
+| `--security-opt label=disable` (`spc_t`) | **Works (both runtimes)** | Disables SELinux confinement (`spc_t:s0`). Already set on all harnesses since `fa79a40` because bind mounts omit `:z` (host `admin_home_t`/`gconf_home_t` fail under `container_t`) and host-mode `gateway.sock` (`unconfined_t`) denies `connectto` from `container_t` (`spc_t` `ensemble-web` sockets succeed). |
+
+Before PR #40 (`241c1e8`), Antigravity ran without `USERNS_SANDBOX_PREFLIGHT_SCRIPT`, `--sandbox`, or `docker/seccomp-acp-sandbox.json`, so `mount("proc", ...)` was not probed at startup. On `main` (`53eff7c`), `label=disable` is already present, and both `scripts/verify-antigravity-sandbox.mjs` (Docker 29.9) and the exact preflight script (Podman 6.2 with `unmask=/proc/...`) pass; note that the live `ensemble-web` container inspected on this host was built `2026-12-17T14:30:33Z` (pre-#40).
