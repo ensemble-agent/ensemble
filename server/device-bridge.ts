@@ -13,6 +13,7 @@ import {
   type DeviceToolContent,
   type DeviceToolDescriptor,
   type DeviceToolError,
+  type DeviceToolName,
   type DeviceToolOutputStream,
   type DeviceToolResult,
   type DeviceToolRisk,
@@ -80,6 +81,32 @@ const VALID_CAPABILITIES = new Set<DeviceCapability>([
 ]);
 const VALID_RISKS = new Set<DeviceToolRisk>(['read', 'write', 'dangerous']);
 const VALID_OUTPUT_STREAMS = new Set<DeviceToolOutputStream>(['stdout', 'stderr', 'log']);
+const DEVICE_TOOL_CAPABILITY_MAP: Record<DeviceToolName, DeviceCapability> = {
+  device_info: 'info',
+  shell_exec: 'shell',
+  fs_list: 'files',
+  fs_read: 'files',
+  fs_write: 'files',
+  fs_delete: 'files',
+  fs_download: 'files',
+  screen_capture: 'screen',
+  input_click: 'input',
+  input_type: 'input',
+  input_key: 'input',
+  input_scroll: 'input',
+  input_drag: 'input',
+  ui_tree: 'uiTree',
+  ui_action: 'uiTree',
+  app_launch: 'apps',
+  app_install: 'apps',
+};
+
+function getCapabilityForDeviceTool(toolName: string): DeviceCapability | undefined {
+  if (!Object.prototype.hasOwnProperty.call(DEVICE_TOOL_CAPABILITY_MAP, toolName)) {
+    return undefined;
+  }
+  return DEVICE_TOOL_CAPABILITY_MAP[toolName as DeviceToolName];
+}
 const VALID_ERROR_CODES = new Set<DeviceToolError['code']>([
   'denied_by_user',
   'capability_disabled',
@@ -809,6 +836,16 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
   const target = resolved.device;
 
   if (!target.tools.some((t) => t.name === toolName)) {
+    const capability = getCapabilityForDeviceTool(toolName);
+    if (capability && target.capabilities[capability] === false) {
+      return Promise.resolve({
+        ok: false,
+        error: {
+          code: 'capability_disabled',
+          message: `Capability "${capability}" is disabled on device "${target.name}". Enable it in the client's Remote Control settings.`,
+        },
+      });
+    }
     return Promise.resolve({
       ok: false,
       error: {
