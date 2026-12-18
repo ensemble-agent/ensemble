@@ -24,6 +24,7 @@ COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts
 COPY --from=builder /app/dist ./dist
+COPY docker/seccomp-acp-sandbox.json ./docker/seccomp-acp-sandbox.json
 
 ENV NODE_ENV=production
 ENV PORT=3001
