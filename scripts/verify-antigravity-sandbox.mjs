@@ -87,6 +87,12 @@ if pid == 0:
                 raise AssertionError(f"FAIL: model command read {target}")
             except PermissionError:
                 pass
+        # Verify /sys/firmware stays masked (empty or unreadable) inside sbox as well
+        try:
+            fw_entries = os.listdir("/sys/firmware")
+            assert not fw_entries, f"FAIL: /sys/firmware exposed entries inside sbox: {fw_entries}"
+        except (PermissionError, FileNotFoundError):
+            pass
         # Also verify private proc mount shows only child PIDs
         child_pids = [p for p in os.listdir("/tmp/probe-proc") if p.isdigit()]
         assert "1" in child_pids and len(child_pids) <= 2, f"unexpected proc pids: {child_pids}"

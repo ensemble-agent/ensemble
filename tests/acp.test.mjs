@@ -5324,12 +5324,27 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
   assert.equal(getContainerSecurityLabel(true), 'v3-userns');
   assert.equal(getContainerSecurityLabel(false), 'v3');
 
-  const agyContainerArgs = buildContainerSecurityArgs({ usernsSandbox: true, pidsLimit: 256 });
+  const agyContainerArgs = buildContainerSecurityArgs({
+    usernsSandbox: true,
+    pidsLimit: 256,
+    containerRuntime: 'docker',
+  });
   assert.ok(agyContainerArgs.includes('no-new-privileges:true'));
   assert.ok(agyContainerArgs.includes('--cap-drop=ALL'));
   assert.ok(agyContainerArgs.includes('--read-only'));
   assert.ok(agyContainerArgs.includes(`seccomp=${seccompPath}`));
   assert.ok(agyContainerArgs.includes('systempaths=unconfined'));
+  assert.ok(agyContainerArgs.includes('/sys/firmware:ro,nosuid,nodev,noexec'));
+
+  const agyPodmanArgs = buildContainerSecurityArgs({
+    usernsSandbox: true,
+    pidsLimit: 256,
+    containerRuntime: 'podman',
+  });
+  assert.ok(!agyPodmanArgs.includes('systempaths=unconfined'));
+  assert.ok(agyPodmanArgs.some((a) => a.startsWith('unmask=/proc/acpi:')));
+  assert.ok(agyPodmanArgs.includes('/sys/firmware:ro,nosuid,nodev,noexec'));
+
   assert.throws(
     () => buildContainerSecurityArgs({ usernsSandbox: true, pidsLimit: 256, seccompProfilePath: '' }),
     /seccomp-acp-sandbox\.json/
@@ -5338,6 +5353,8 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
   const defaultContainerArgs = buildContainerSecurityArgs({ usernsSandbox: false, pidsLimit: 256 });
   assert.ok(!defaultContainerArgs.some((a) => a.startsWith('seccomp=')));
   assert.ok(!defaultContainerArgs.includes('systempaths=unconfined'));
+  assert.ok(!defaultContainerArgs.some((a) => a.startsWith('unmask=')));
+  assert.ok(!defaultContainerArgs.some((a) => a.includes('/sys/firmware')));
 
   const agyExecArgs = buildAcpHardenedEnvArgs({
     usernsSandbox: true,

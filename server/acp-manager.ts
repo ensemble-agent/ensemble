@@ -159,10 +159,32 @@ export function getContainerSecurityLabel(usernsSandbox: boolean): string {
   return usernsSandbox ? 'v3-userns' : 'v3';
 }
 
+const PODMAN_PROC_UNMASK_OPT =
+  'unmask=/proc/acpi:/proc/asound:/proc/interrupts:/proc/kcore:/proc/keys:/proc/latency_stats:/proc/scsi:/proc/timer_list:/proc/sysrq-trigger:/proc/bus:/proc/fs:/proc/irq:/proc/sys';
+
+let cachedContainerRuntime: 'docker' | 'podman' | null = null;
+
+export function detectContainerRuntime(): 'docker' | 'podman' {
+  if (process.env.ENSEMBLE_DISABLE_DOCKER === '1') return 'docker';
+  if (cachedContainerRuntime) return cachedContainerRuntime;
+  try {
+    const out = execFileSync('docker', ['--version'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    cachedContainerRuntime = /podman/i.test(out) ? 'podman' : 'docker';
+  } catch {
+    cachedContainerRuntime = 'docker';
+  }
+  return cachedContainerRuntime;
+}
+
 export function buildContainerSecurityArgs(options: {
   usernsSandbox: boolean;
   pidsLimit: number;
   seccompProfilePath?: string | null;
+  containerRuntime?: 'docker' | 'podman';
 }): string[] {
   const args = [
     '--init',
@@ -179,11 +201,32 @@ export function buildContainerSecurityArgs(options: {
       );
     }
     args.push('--security-opt', `seccomp=${seccompPath}`);
+    const runtime = options.containerRuntime ?? detectContainerRuntime();
     // Linux mnt_already_visible() denies mount("proc", ...) in a child userns with EPERM
-    // when Docker's maskedPaths/readonlyPaths cover /proc/*. With --cap-drop=ALL,
-    // no-new-privileges:true, --read-only, and uid 10001:10002, sensitive /proc entries
-    // (/proc/kcore, /proc/sysrq-trigger, /proc/sys/*) remain inaccessible to uid 10001/10002.
-    args.push('--security-opt', 'systempaths=unconfined');
+    // whenever any /proc/* submount is masked/read-only in the parent mount namespace.
+    // Docker CLI rejects per-path unmask= flags, so Docker requires systempaths=unconfined
+    // (Podman hosts can use the narrower colon-separated unmask=/proc/... option below).
+    //
+    // What systempaths=unconfined unmasks on Docker:
+    //   - /sys/firmware (re-masked immediately below via --tmpfs /sys/firmware:ro,nosuid,nodev,noexec
+    //     so memmap ranges and EFI pointers are hidden as an empty read-only directory)
+    //   - /sys/devices/virtual/powercap (when present on host; cannot be blindly tmpfs-mounted on
+    //     hosts lacking powercap because /sys is read-only)
+    //   - /proc/scsi, /proc/acpi (accepted read-only host-hardware-inventory exposure: remasking
+    //     /proc/* re-triggers mnt_already_visible() EPERM on sbox's procfs mount)
+    //   - /proc/asound, /proc/interrupts, /proc/keys (own empty keyring only), /proc/latency_stats
+    //   - /proc/kcore, /proc/timer_list, /proc/sysrq-trigger, /proc/bus, /proc/fs, /proc/irq, /proc/sys
+    // What remains denied for uid 10001:10002 (--cap-drop=ALL, no-new-privileges:true, --read-only):
+    //   - /proc/kcore, /proc/timer_list, /proc/sysrq-trigger (EACCES)
+    //   - All host /proc/sys/* writes (core_pattern, drop_caches -> EACCES; ns_last_pid -> EPERM
+    //     outside sbox and only affects the child's own PID namespace inside sbox)
+    //   - /sys/firmware (empty read-only tmpfs)
+    // See docs/container-hardening.md for full details.
+    args.push(
+      '--security-opt',
+      runtime === 'podman' ? PODMAN_PROC_UNMASK_OPT : 'systempaths=unconfined'
+    );
+    args.push('--tmpfs', '/sys/firmware:ro,nosuid,nodev,noexec');
   }
   args.push('--cap-drop=ALL', '--pids-limit', String(options.pidsLimit), '--read-only');
   return args;
@@ -241,6 +284,13 @@ const USERNS_SANDBOX_PREFLIGHT_SCRIPT = `
 import ctypes, os, shutil, sys
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
 parent_pid = os.getpid()
+try:
+    fw_entries = os.listdir("/sys/firmware")
+    if fw_entries:
+        sys.stderr.write(f"/sys/firmware is not masked/empty: {fw_entries}\\n")
+        sys.exit(7)
+except (PermissionError, FileNotFoundError):
+    pass
 probe_dir = f"/tmp/.ensemble-userns-probe-{parent_pid}"
 proc_dir = os.path.join(probe_dir, "proc")
 os.makedirs(proc_dir, exist_ok=True)
@@ -273,6 +323,13 @@ if pid == 0:
                 os._exit(4)
             except PermissionError:
                 pass
+        try:
+            fw_child = os.listdir("/sys/firmware")
+            if fw_child:
+                sys.stderr.write(f"child userns unexpectedly saw /sys/firmware entries: {fw_child}\\n")
+                os._exit(7)
+        except (PermissionError, FileNotFoundError):
+            pass
         os._exit(0)
     _, st2 = os.waitpid(pid2, 0)
     os._exit(os.waitstatus_to_exitcode(st2))
@@ -300,9 +357,10 @@ sys.exit(os.waitstatus_to_exitcode(st))
 `.trim();
 
 /**
- * Verifies inside a running Antigravity session container that unprivileged user namespaces
- * and private procfs mounting work as uid 10001:10002, and that parent /proc/1/environ is
- * unreadable from the child userns. Fails loudly rather than permitting unsandboxed execution.
+ * Verifies inside a running Antigravity session container that /sys/firmware is empty/unreadable,
+ * unprivileged user namespaces and private procfs mounting work as uid 10001:10002, and parent
+ * /proc/1/environ and /proc/<parent>/environ are unreadable from the child userns.
+ * Fails loudly rather than permitting unsandboxed execution.
  */
 export async function verifyUsernsSandboxInContainer(
   containerName: string,
