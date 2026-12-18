@@ -5333,6 +5333,7 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
     pidsLimit: 256,
     containerRuntime: 'docker',
   });
+  assert.ok(agyContainerArgs.includes('label=disable'));
   assert.ok(agyContainerArgs.includes('no-new-privileges:true'));
   assert.ok(agyContainerArgs.includes('--cap-drop=ALL'));
   assert.ok(agyContainerArgs.includes('--read-only'));
@@ -5345,6 +5346,7 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
     pidsLimit: 256,
     containerRuntime: 'podman',
   });
+  assert.ok(agyPodmanArgs.includes('label=disable'));
   assert.ok(!agyPodmanArgs.includes('systempaths=unconfined'));
   assert.ok(agyPodmanArgs.some((a) => a.startsWith('unmask=/proc/acpi:')));
   assert.ok(agyPodmanArgs.includes('/sys/firmware:ro,nosuid,nodev,noexec'));
@@ -5378,7 +5380,41 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
   const podmanEmulationVerJson = JSON.stringify({ Client: { APIVersion: '6.2.0', Version: '6.2.0' } });
   const remotePodmanVerJson = JSON.stringify({
     Client: { Version: '29.9.2' },
-    Server: { Platform: { Name: 'Podman Engine' }, Components: [{ Name: 'Podman Engine' }] },
+    Server: {
+      Platform: { Name: 'linux/amd64/fedora-45' },
+      Components: [
+        { Name: 'Podman Engine', Version: '6.2.0' },
+        { Name: 'Conmon', Version: 'conmon version 2.2.1' },
+        { Name: 'OCI Runtime (crun)', Version: 'crun version 1.31' },
+        { Name: 'Engine', Version: '6.2.0' },
+      ],
+    },
+  });
+  const remotePodmanCompatInfoJson = JSON.stringify({
+    ID: '2704ac44-e195-4cac-b4e9-12291f64d826',
+    Driver: 'overlay',
+    DriverStatus: [
+      ['Backing Filesystem', 'xfs'],
+      ['Supports shifting', 'true'],
+      ['Supports volatile', 'true'],
+    ],
+    Plugins: {
+      Volume: ['local'],
+      Network: ['bridge', 'macvlan', 'ipvlan'],
+      Log: ['k8s-file', 'none', 'passthrough', 'journald'],
+    },
+    DockerRootDir: '/var/lib/containers/storage',
+    ServerVersion: '6.2.0',
+  });
+  const remotePodmanCustomRootInfoJson = JSON.stringify({
+    ID: '2704ac44-e195-4cac-b4e9-12291f64d826',
+    Driver: 'overlay',
+    Plugins: {
+      Volume: ['local'],
+      Network: ['bridge'],
+      Log: ['k8s-file', 'none', 'passthrough', 'journald'],
+    },
+    DockerRootDir: '/srv/custom-podman-graphroot',
   });
 
   assert.equal(
@@ -5400,6 +5436,18 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
   assert.equal(
     parseContainerRuntimeInspection({ versionJson: remotePodmanVerJson, infoJson: null }).runtime,
     'podman'
+  );
+  assert.equal(
+    parseContainerRuntimeInspection({ versionJson: remotePodmanVerJson, infoJson: remotePodmanCompatInfoJson }).runtime,
+    'podman'
+  );
+  assert.equal(
+    parseContainerRuntimeInspection({ versionJson: remotePodmanVerJson, infoJson: remotePodmanCustomRootInfoJson }).runtime,
+    'podman'
+  );
+  assert.equal(
+    parseContainerRuntimeInspection({ versionJson: dockerVerJson, infoJson: remotePodmanCompatInfoJson }).runtime,
+    'unknown'
   );
   assert.equal(
     parseContainerRuntimeInspection({ versionJson: dockerVerJson, infoJson: podmanInfoJson }).runtime,
