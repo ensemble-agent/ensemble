@@ -9,16 +9,16 @@ const FULL_AUTO_PERMISSION_MODES = new Set([
   'yolo',
   'agent-full-access',
   'full-access',
+  'auto',
+  'auto-approve',
 ]);
 
 const KNOWN_PERMISSION_MODES = new Set([
   ...FULL_AUTO_PERMISSION_MODES,
   'accept-edits',
   'acceptedits',
-  'auto',
   'autoedit',
   'auto-edit',
-  'auto-approve',
   'read-only',
   'readonly',
   'suggest',
@@ -50,12 +50,14 @@ export function resolveModeIdForPermissionPolicy(
   const preferredOrder = [
     'bypasspermissions',
     'bypass-permissions',
-    'yolo',
+    'bypass',
     'dontask',
     'dont-ask',
-    'auto',
+    'yolo',
     'agent-full-access',
     'full-access',
+    'auto-approve',
+    'auto',
   ];
   for (const target of preferredOrder) {
     const match = modes.find((m) => m.id.trim().toLowerCase() === target);
@@ -65,9 +67,9 @@ export function resolveModeIdForPermissionPolicy(
 }
 
 /**
- * Maps an agent permission mode selection back to Ensemble's server-side PermissionPolicy
- * so Ensemble's permission handler never stays stuck on stale 'auto-all' when the user
- * picks Default / Accept Edits / Plan, and auto-approves full-bypass modes.
+ * Maps an explicit user agent permission mode selection back to Ensemble's server-side
+ * PermissionPolicy so Ensemble's permission handler never stays stuck on stale 'auto-all'
+ * when the user picks Default / Accept Edits / Plan, and auto-approves full-bypass and auto modes.
  */
 export function derivePermissionPolicyForMode(
   modeId: string,
@@ -87,7 +89,6 @@ export function derivePermissionPolicyForMode(
     lower === 'acceptedits' ||
     lower === 'autoedit' ||
     lower === 'auto-edit' ||
-    lower === 'auto' ||
     lower === 'suggest'
   ) {
     return currentPolicy === 'auto-read' && lower === 'default' ? 'auto-read' : 'ask';

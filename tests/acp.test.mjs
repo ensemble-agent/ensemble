@@ -4359,6 +4359,333 @@ rl.on('line', (line) => {
   }
 });
 
+test('acp-modes resolve/derive round-trips for Antigravity, Claude, and Codex modes', () => {
+  const agyModes = [
+    { id: 'default', name: 'Default' },
+    { id: 'accept-edits', name: 'Accept Edits' },
+    { id: 'auto', name: 'Auto' },
+    { id: 'plan', name: 'Plan' },
+  ];
+  const claudeModes = [
+    { id: 'default', name: 'Default' },
+    { id: 'acceptEdits', name: 'Accept Edits' },
+    { id: 'bypassPermissions', name: 'Bypass Permissions' },
+    { id: 'dontAsk', name: "Don't Ask" },
+    { id: 'plan', name: 'Plan' },
+  ];
+  const codexModes = [
+    { id: 'read-only', name: 'Read Only' },
+    { id: 'auto', name: 'Auto' },
+    { id: 'agent-full-access', name: 'Agent (full access)' },
+  ];
+
+  // Antigravity round-trip: auto-all -> auto -> auto-all
+  assert.equal(isAgentPermissionModeList(agyModes), true);
+  const agyResolved = resolveModeIdForPermissionPolicy(agyModes, 'auto-all');
+  assert.equal(agyResolved, 'auto');
+  assert.equal(derivePermissionPolicyForMode(agyResolved, 'auto-all'), 'auto-all');
+  assert.equal(derivePermissionPolicyForMode('auto', 'ask'), 'auto-all');
+  assert.equal(derivePermissionPolicyForMode('default', 'auto-all'), 'ask');
+  assert.equal(derivePermissionPolicyForMode('accept-edits', 'auto-all'), 'ask');
+  assert.equal(derivePermissionPolicyForMode('plan', 'auto-all'), 'auto-read');
+  assert.equal(resolveModeIdForPermissionPolicy(agyModes, 'ask'), null);
+  assert.equal(resolveModeIdForPermissionPolicy(agyModes, 'auto-read'), null);
+
+  // Claude round-trip: auto-all -> bypassPermissions -> auto-all
+  assert.equal(isAgentPermissionModeList(claudeModes), true);
+  const claudeResolved = resolveModeIdForPermissionPolicy(claudeModes, 'auto-all');
+  assert.equal(claudeResolved, 'bypassPermissions');
+  assert.equal(derivePermissionPolicyForMode(claudeResolved, 'auto-all'), 'auto-all');
+  assert.equal(derivePermissionPolicyForMode('bypassPermissions', 'ask'), 'auto-all');
+  assert.equal(derivePermissionPolicyForMode('dontAsk', 'ask'), 'auto-all');
+  assert.equal(derivePermissionPolicyForMode('acceptEdits', 'auto-all'), 'ask');
+  assert.equal(derivePermissionPolicyForMode('default', 'auto-all'), 'ask');
+  assert.equal(derivePermissionPolicyForMode('plan', 'auto-all'), 'auto-read');
+
+  // Codex round-trip: auto-all -> agent-full-access -> auto-all (preferred over 'auto')
+  assert.equal(isAgentPermissionModeList(codexModes), true);
+  const codexResolved = resolveModeIdForPermissionPolicy(codexModes, 'auto-all');
+  assert.equal(codexResolved, 'agent-full-access');
+  assert.equal(derivePermissionPolicyForMode(codexResolved, 'auto-all'), 'auto-all');
+  assert.equal(derivePermissionPolicyForMode('agent-full-access', 'ask'), 'auto-all');
+  assert.equal(derivePermissionPolicyForMode('auto', 'auto-all'), 'auto-all');
+  assert.equal(derivePermissionPolicyForMode('auto', 'ask'), 'auto-all');
+  assert.equal(derivePermissionPolicyForMode('read-only', 'auto-all'), 'auto-read');
+});
+
+test('auto-all session with Antigravity auto mode survives current_mode_update, resume, mode toggle, and auto-approves MCP request_permission', async () => {
+  const now = Date.now();
+  const scriptDir = mkdtempSync(join(tmpdir(), 'agy-auto-all-perm-'));
+  const scriptPath = join(scriptDir, 'mock-agy-perm.mjs');
+  writeFileSync(
+    scriptPath,
+    `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+let modeId = 'default';
+let pendingReqId = null;
+const modesPayload = () => ({
+  currentModeId: modeId,
+  availableModes: [
+    { id: 'default', name: 'Default' },
+    { id: 'accept-edits', name: 'Accept Edits' },
+    { id: 'auto', name: 'Auto' },
+    { id: 'plan', name: 'Plan' },
+  ],
+});
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/new') {
+    modeId = 'default';
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: 'sess-agy-perm-1', modes: modesPayload() },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/load') {
+    // Simulate a resumed session that initially reports default mode
+    modeId = 'default';
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { modes: modesPayload() },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/set_mode') {
+    modeId = msg.params.modeId;
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
+    // Emit current_mode_update just like real Antigravity does
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: 'current_mode_update', currentModeId: modeId },
+      },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId;
+    const text = msg.params?.prompt?.[0]?.text || '';
+    pendingReqId = msg.id;
+    if (text.includes('drift')) {
+      // Simulate agent emitting an unsolicited mode update mid-turn before requesting permission
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: 'current_mode_update', currentModeId: 'accept-edits' },
+        },
+      }) + '\\n');
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 9001,
+      method: 'session/request_permission',
+      params: {
+        sessionId: sid,
+        toolCall: {
+          toolCallId: 'tc-device-1',
+          title: 'call_mcp_tool: device_shell_exec',
+          name: 'device_shell_exec',
+          kind: 'other',
+          rawInput: { command: 'echo ok' },
+        },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'allow_always', name: 'Allow always', kind: 'allow_always' },
+          { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+        ],
+      },
+    }) + '\\n');
+    return;
+  }
+  if (msg.id === 9001 && pendingReqId !== null) {
+    const outcome = msg.result?.outcome?.optionId || msg.result?.outcome?.outcome || 'none';
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-agy-perm-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'perm=' + outcome + ';mode=' + modeId },
+        },
+      },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: pendingReqId,
+      result: { stopReason: 'end_turn' },
+    }) + '\\n');
+    pendingReqId = null;
+  }
+});
+`
+  );
+
+  const user = createUser({
+    username: `agy_perm_u_${now}`,
+    email: `agy_perm_${now}@example.com`,
+    passwordHash: 'hash',
+    role: 'user',
+  });
+  const provId = `prov_agy_perm_${now}`;
+  upsertProvider({
+    id: provId,
+    name: 'Mock Agy Perm ACP',
+    kind: 'acp',
+    command: process.execPath,
+    args: [scriptPath],
+    enabled: true,
+  });
+  const model = upsertModelEntry({
+    id: `mdl_agy_perm_${now}`,
+    providerId: provId,
+    rawModelId: 'gemini-4-hydrogen',
+    enabled: true,
+  });
+  const convId = `conv_agy_perm_${now}`;
+  createConversation({
+    id: convId,
+    userId: user.id,
+    title: 'Agy Auto-All Permission Test',
+    modelEntryId: model.id,
+    permissionPolicy: 'auto-all',
+  });
+
+  const emittedStates = [];
+  const emittedPermCards = [];
+  const manager = new AcpManager((_cid, msg) => {
+    if (msg.type === 'session_state') emittedStates.push(msg.state);
+    if (msg.type === 'permission_request') emittedPermCards.push(msg.permission);
+  });
+
+  const prevDisable = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  const makeAssistantMsg = (suffix) => {
+    const ts = Date.now();
+    saveMessage({
+      id: `u_${suffix}_${ts}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'user',
+      content: suffix,
+      createdAt: ts,
+    });
+    return saveMessage({
+      id: `a_${suffix}_${ts}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      isStreaming: true,
+      createdAt: ts + 1,
+    });
+  };
+
+  try {
+    // 1. Fresh auto-all session selects 'auto', keeps 'auto-all' after current_mode_update, and auto-approves MCP request_permission
+    const msg1 = makeAssistantMsg('turn1');
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      promptText: 'Run device_shell_exec',
+      modelEntry: model,
+      provider: getProvider(provId),
+      permissionPolicy: 'auto-all',
+      assistantMessage: msg1,
+    });
+    assert.equal(msg1.content, 'perm=allow_once;mode=auto');
+    assert.equal(emittedPermCards.length, 0);
+    assert.equal(getUserConversation(convId, user.id)?.permissionPolicy, 'auto-all');
+    assert.equal(manager.getRuntimeState(convId)?.permissionPolicy, 'auto-all');
+
+    // 2. Agent-initiated current_mode_update ('accept-edits') never downgrades user's auto-all policy
+    const msg2 = makeAssistantMsg('turn2 drift');
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      promptText: 'drift and run device_shell_exec',
+      modelEntry: model,
+      provider: getProvider(provId),
+      permissionPolicy: 'auto-all',
+      assistantMessage: msg2,
+    });
+    assert.equal(msg2.content, 'perm=allow_once;mode=auto');
+    assert.equal(emittedPermCards.length, 0);
+    assert.equal(getUserConversation(convId, user.id)?.permissionPolicy, 'auto-all');
+    assert.equal(manager.getRuntimeState(convId)?.permissionPolicy, 'auto-all');
+
+    // 3. Explicit setMode('default') switches to 'ask', and explicit setMode('auto') switches back to 'auto-all'
+    await manager.setMode(convId, 'default');
+    assert.equal(getUserConversation(convId, user.id)?.permissionPolicy, 'ask');
+    assert.equal(manager.getRuntimeState(convId)?.permissionPolicy, 'ask');
+
+    await manager.setMode(convId, 'auto');
+    assert.equal(getUserConversation(convId, user.id)?.permissionPolicy, 'auto-all');
+    assert.equal(manager.getRuntimeState(convId)?.permissionPolicy, 'auto-all');
+
+    // 4. Session restart & session/load resume restores 'auto' mode and still auto-approves MCP request_permission
+    await manager.closeActiveAcpProcess(convId);
+    const msg3 = makeAssistantMsg('turn3 resumed');
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      promptText: 'Run device_shell_exec after resume',
+      modelEntry: model,
+      provider: getProvider(provId),
+      permissionPolicy: 'auto-all',
+      assistantMessage: msg3,
+    });
+    assert.equal(msg3.content, 'perm=allow_once;mode=auto');
+    assert.equal(emittedPermCards.length, 0);
+    assert.equal(getUserConversation(convId, user.id)?.permissionPolicy, 'auto-all');
+
+    // 5. Reusing a live session when policy changes ask -> auto-all syncs mode to 'auto' and auto-approves
+    await manager.setMode(convId, 'default');
+    assert.equal(manager.getRuntimeState(convId)?.modes?.currentModeId, 'default');
+    const msg4 = makeAssistantMsg('turn4 policy upgrade');
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      promptText: 'Run device_shell_exec after upgrading to auto-all',
+      modelEntry: model,
+      provider: getProvider(provId),
+      permissionPolicy: 'auto-all',
+      assistantMessage: msg4,
+    });
+    assert.equal(msg4.content, 'perm=allow_once;mode=auto');
+    assert.equal(emittedPermCards.length, 0);
+    assert.equal(manager.getRuntimeState(convId)?.permissionPolicy, 'auto-all');
+  } finally {
+    await manager.closeActiveAcpProcess(convId);
+    if (prevDisable === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisable;
+    deleteModelEntry(model.id);
+    deleteProvider(provId);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    rmSync(scriptDir, { recursive: true, force: true });
+  }
+});
+
 test('normalizeLatexDelimiters converts LaTeX delimiters outside code blocks and inline code', () => {
   const input = [
     'Inline math \\( x^2 + y^2 = z^2 \\) and escaped \\\\(not math\\\\).',

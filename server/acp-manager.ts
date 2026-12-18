@@ -1332,7 +1332,39 @@ export class AcpManager {
       !existing.child.killed &&
       existing.child.exitCode === null
     ) {
+      const policyChanged = existing.permissionPolicy !== params.permissionPolicy;
       existing.permissionPolicy = params.permissionPolicy;
+      if (existing.state.permissionPolicy !== params.permissionPolicy) {
+        existing.state = { ...existing.state, permissionPolicy: params.permissionPolicy };
+        this.emitState(existing);
+      }
+      if (
+        (policyChanged || params.permissionPolicy === 'auto-all') &&
+        existing.state.modes
+      ) {
+        const targetMode = this.resolveTargetAgentMode(
+          existing.state.modes,
+          params.permissionPolicy,
+          existing.dockerMode
+        );
+        if (targetMode && targetMode !== existing.state.modes.currentModeId) {
+          await existing.connection.agent
+            .request(AGENT_METHODS.session_set_mode, {
+              sessionId: existing.acpSessionId,
+              modeId: targetMode,
+            })
+            .then(() => {
+              if (existing.state.modes) {
+                existing.state = {
+                  ...existing.state,
+                  modes: { ...existing.state.modes, currentModeId: targetMode },
+                };
+                this.emitState(existing);
+              }
+            })
+            .catch(() => {});
+        }
+      }
       if (params.thinkingLevel !== undefined && params.thinkingLevel !== existing.thinkingLevel) {
         await this.setThinkingLevel(params.conversationId, params.thinkingLevel).catch(() => {});
       }
@@ -1974,14 +2006,11 @@ export class AcpManager {
             initialModes = { ...initialModes!, currentModeId: 'agent-full-access' };
           })
           .catch(() => {});
-      } else if (
-        initialModes &&
-        isAgentPermissionModeList(initialModes.availableModes) &&
-        (initialModes.currentModeId === 'default' || initialModes.currentModeId === 'ask')
-      ) {
-        const targetMode = resolveModeIdForPermissionPolicy(
-          initialModes.availableModes,
-          params.permissionPolicy
+      } else if (initialModes && isAgentPermissionModeList(initialModes.availableModes)) {
+        const targetMode = this.resolveTargetAgentMode(
+          initialModes,
+          params.permissionPolicy,
+          dockerMode
         );
         if (targetMode && targetMode !== initialModes.currentModeId) {
           await connection.agent
@@ -2385,22 +2414,8 @@ export class AcpManager {
 
     if (update.sessionUpdate === 'current_mode_update') {
       if (session.state.modes) {
-        let nextPolicy = session.permissionPolicy;
-        if (isAgentPermissionModeList(session.state.modes.availableModes)) {
-          nextPolicy = derivePermissionPolicyForMode(
-            update.currentModeId,
-            session.permissionPolicy
-          );
-          if (nextPolicy !== session.permissionPolicy) {
-            session.permissionPolicy = nextPolicy;
-            updateConversation(session.conversationId, session.userId, {
-              permissionPolicy: nextPolicy,
-            });
-          }
-        }
         session.state = {
           ...session.state,
-          permissionPolicy: nextPolicy,
           modes: { ...session.state.modes, currentModeId: update.currentModeId },
         };
         this.emitState(session);
@@ -2629,6 +2644,30 @@ export class AcpManager {
       plan: entries,
     });
     this.addTrace(session, 'agent->client', 'session/update', traceLabel, entries);
+  }
+
+  private resolveTargetAgentMode(
+    modes: AcpModeState | null | undefined,
+    permissionPolicy: PermissionPolicy,
+    dockerMode: boolean
+  ): string | null {
+    if (!modes || !isAgentPermissionModeList(modes.availableModes)) return null;
+    if (permissionPolicy === 'auto-all') {
+      return resolveModeIdForPermissionPolicy(modes.availableModes, 'auto-all');
+    }
+    if (
+      permissionPolicy === 'ask' &&
+      derivePermissionPolicyForMode(modes.currentModeId, 'ask') === 'auto-all' &&
+      !(dockerMode && modes.currentModeId === 'agent-full-access')
+    ) {
+      return (
+        modes.availableModes.find((m) => {
+          const lower = m.id.trim().toLowerCase();
+          return lower === 'default' || lower === 'ask';
+        })?.id ?? null
+      );
+    }
+    return null;
   }
 
   private async handlePermissionRequest(
