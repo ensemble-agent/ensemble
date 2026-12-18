@@ -6359,3 +6359,290 @@ rl.on('line', (line) => {
     rmSync(scriptDir, { recursive: true, force: true });
   }
 });
+
+test('Container lifecycle lock prevents reaper/reconcile from racing standalone ensureChatContainer (#70)', async () => {
+  const suffix = `${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const user = createUser({
+    username: `lock_owner_${suffix}`,
+    email: `lock_owner_${suffix}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const provId = `prov_lock_${suffix}`;
+  const modelId = `mdl_lock_${suffix}`;
+  const provider = upsertProvider({
+    id: provId,
+    name: 'Mock Lock ACP',
+    kind: 'acp',
+    command: process.execPath,
+    args: ['--version'],
+    enabled: true,
+  });
+  upsertModelEntry({
+    id: modelId,
+    providerId: provId,
+    rawModelId: 'mock-lock-model',
+    displayName: 'Mock Lock Model',
+    enabled: true,
+  });
+
+  const { closeConversationSocketServer } = await import('../dist/server/secret-gateway.js');
+  const manager = new AcpManager(
+    () => {},
+    (_req, res) => {
+      res.end();
+    },
+    () => {}
+  );
+
+  const convIds = [];
+  const makeConversation = (label) => {
+    const convId = `lc${label}_${suffix}`.slice(0, 40);
+    createConversation({ id: convId, userId: user.id, title: `Lock ${label}`, modelEntryId: modelId });
+    updateConversation(convId, user.id, { containerName: null, containerStatus: 'none' });
+    convIds.push(convId);
+    const containerName = `ensemble-chat-${convId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`;
+    return { convId, containerName };
+  };
+
+  const makeDockerSim = ({ convId, userId, containerName }) => {
+    const containers = new Map();
+    containers.set(containerName, {
+      running: true,
+      sec: 'v3',
+      account: 'none',
+      convId,
+      userId,
+    });
+    const ops = [];
+    let hook = null;
+    const docker = async (args, _timeout, signal) => {
+      if (signal?.aborted) throw new Error('aborted');
+      const op = args[0];
+      ops.push(args);
+      if (hook) await hook(args);
+      if (op === 'network') return '';
+      if (op === 'ps') {
+        return Array.from(containers.entries())
+          .map(([name, c]) => `${name}\t${c.running ? 'running' : 'exited'}\t${c.convId}\t${c.userId}`)
+          .join('\n');
+      }
+      if (op === 'inspect') {
+        const name = args[args.length - 1];
+        const c = containers.get(name);
+        if (!c) throw new Error('No such container');
+        const format = args[args.indexOf('-f') + 1] ?? '';
+        if (format.includes('ensemble.conversation')) {
+          return `${c.running}\t${c.convId}\t${c.userId}`;
+        }
+        return `${c.running}\t${c.sec}\t${c.account}`;
+      }
+      if (op === 'exec') return '';
+      if (op === 'run') {
+        const nameIdx = args.indexOf('--name');
+        const name = nameIdx >= 0 ? args[nameIdx + 1] : 'ensemble-chat-auto';
+        const getLabel = (key) => {
+          const idx = args.findIndex(
+            (a, i) =>
+              a === '--label' &&
+              typeof args[i + 1] === 'string' &&
+              args[i + 1].startsWith(`${key}=`)
+          );
+          return idx >= 0 ? args[idx + 1].slice(key.length + 1) : '';
+        };
+        containers.set(name, {
+          running: true,
+          sec: getLabel('ensemble.sec_v2') || 'v3',
+          account: getLabel('ensemble.account') || 'none',
+          convId: getLabel('ensemble.conversation'),
+          userId: getLabel('ensemble.user'),
+        });
+        return 'fake-container-id';
+      }
+      if (op === 'rm') {
+        containers.delete(args[args.length - 1]);
+        return '';
+      }
+      if (op === 'start') {
+        const c = containers.get(args[args.length - 1]);
+        if (!c) throw new Error('No such container');
+        c.running = true;
+        return '';
+      }
+      if (op === 'stop') {
+        const c = containers.get(args[args.length - 1]);
+        if (c) c.running = false;
+        return '';
+      }
+      throw new Error(`unexpected docker op: ${args.join(' ')}`);
+    };
+    return {
+      docker,
+      containers,
+      ops,
+      setHook(fn) {
+        hook = fn;
+      },
+    };
+  };
+
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  try {
+    // Race 1 (#70): reaper during standalone ensureChatContainer socket check must skip, not remove.
+    {
+      const { convId, containerName } = makeConversation('r1');
+      const sim = makeDockerSim({ convId, userId: user.id, containerName });
+      const socketCheckEntered = deferred();
+      const releaseSocketCheck = deferred();
+      sim.setHook(async (args) => {
+        if (args[0] === 'exec') {
+          socketCheckEntered.resolve();
+          await releaseSocketCheck.promise;
+        }
+      });
+      const ensurePromise = manager.ensureChatContainer({
+        conversationId: convId,
+        userId: user.id,
+        provider,
+        account: null,
+        standalone: true,
+        execDockerFn: sim.docker,
+      });
+      try {
+        await socketCheckEntered.promise;
+        const reaperAffected = await manager.reapExpiredContainers(Date.now(), sim.docker);
+        assert.equal(reaperAffected, 0, 'race 1: reaper must skip while setup lock is held');
+        assert.equal(
+          sim.ops.some((args) => args[0] === 'rm'),
+          false,
+          'race 1: reaper must not remove container during socket check'
+        );
+        assert.equal(
+          sim.containers.has(containerName),
+          true,
+          'race 1: container must still exist while ensure is mid-setup'
+        );
+      } finally {
+        releaseSocketCheck.resolve();
+      }
+      const ensured = await ensurePromise;
+      assert.equal(ensured.containerName, containerName);
+      assert.equal(sim.containers.get(containerName)?.running, true);
+      const conv = getUserConversation(convId, user.id);
+      assert.equal(conv.containerStatus, 'ready');
+      assert.equal(conv.containerName, containerName);
+    }
+
+    // Race 2 (#70): standalone ensure during reaper rm -f must wait, then recreate against final state.
+    {
+      const { convId, containerName } = makeConversation('r2');
+      const sim = makeDockerSim({ convId, userId: user.id, containerName });
+      const rmEntered = deferred();
+      const releaseRm = deferred();
+      sim.setHook(async (args) => {
+        if (args[0] === 'rm') {
+          rmEntered.resolve();
+          await releaseRm.promise;
+        }
+      });
+      const reapPromise = manager.reapExpiredContainers(Date.now(), sim.docker);
+      let ensurePromise;
+      try {
+        await rmEntered.promise;
+        ensurePromise = manager.ensureChatContainer({
+          conversationId: convId,
+          userId: user.id,
+          provider,
+          account: null,
+          standalone: true,
+          execDockerFn: sim.docker,
+        });
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(
+          sim.ops.some((args) => args[0] === 'inspect' || args[0] === 'run'),
+          false,
+          'race 2: ensure must wait behind in-flight reaper rm before touching Docker'
+        );
+        const midConv = getUserConversation(convId, user.id);
+        assert.equal(midConv.containerStatus, 'none');
+        assert.equal(midConv.containerName, null);
+        assert.equal(sim.containers.has(containerName), true, 'race 2: rm is still in flight');
+      } finally {
+        releaseRm.resolve();
+      }
+      const [reaperAffected, ensured] = await Promise.all([reapPromise, ensurePromise]);
+      assert.equal(reaperAffected, 1);
+      assert.equal(ensured.containerName, containerName);
+      assert.equal(sim.containers.get(containerName)?.running, true, 'race 2: fresh container must exist');
+      const rmIdx = sim.ops.findIndex((args) => args[0] === 'rm');
+      const inspectIdx = sim.ops.findIndex((args, i) => i > rmIdx && args[0] === 'inspect');
+      const runIdx = sim.ops.findIndex((args) => args[0] === 'run');
+      assert.ok(rmIdx >= 0 && inspectIdx > rmIdx, 'race 2: ensure inspect must run after rm completes');
+      assert.ok(runIdx > rmIdx, 'race 2: ensure docker run must run after rm completes');
+      const conv = getUserConversation(convId, user.id);
+      assert.equal(conv.containerStatus, 'ready');
+      assert.equal(conv.containerName, containerName);
+    }
+
+    // Race 3 (#70): reconcile('remove') during standalone ensure socket check must skip.
+    {
+      const { convId, containerName } = makeConversation('r3');
+      const sim = makeDockerSim({ convId, userId: user.id, containerName });
+      const socketCheckEntered = deferred();
+      const releaseSocketCheck = deferred();
+      sim.setHook(async (args) => {
+        if (args[0] === 'exec') {
+          socketCheckEntered.resolve();
+          await releaseSocketCheck.promise;
+        }
+      });
+      const ensurePromise = manager.ensureChatContainer({
+        conversationId: convId,
+        userId: user.id,
+        provider,
+        account: null,
+        standalone: true,
+        execDockerFn: sim.docker,
+      });
+      try {
+        await socketCheckEntered.promise;
+        const outcome = await manager.reconcileAbortedContainer({
+          conversationId: convId,
+          userId: user.id,
+          containerName,
+          action: 'remove',
+          execDockerFn: sim.docker,
+        });
+        assert.equal(outcome, 'skipped', 'race 3: reconcile must skip while setup lock is held');
+        assert.equal(
+          sim.ops.some((args) => args[0] === 'rm'),
+          false,
+          'race 3: reconcile must not remove container during socket check'
+        );
+      } finally {
+        releaseSocketCheck.resolve();
+      }
+      const ensured = await ensurePromise;
+      assert.equal(ensured.containerName, containerName);
+      assert.equal(sim.containers.get(containerName)?.running, true);
+      const conv = getUserConversation(convId, user.id);
+      assert.equal(conv.containerStatus, 'ready');
+      assert.equal(conv.containerName, containerName);
+    }
+  } finally {
+    for (const convId of convIds) {
+      await closeConversationSocketServer(convId).catch(() => {});
+      deleteUserConversation(convId, user.id);
+    }
+    deleteModelEntry(modelId);
+    deleteProvider(provId);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+  }
+});
