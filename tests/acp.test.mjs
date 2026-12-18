@@ -13,14 +13,18 @@ const {
   buildAcpHardenedEnvArgs,
   buildAcpSpawnArgs,
   buildContainerSecurityArgs,
+  buildDisposableProbeTargetArgs,
   buildProbeTmpfsArgs,
+  detectContainerRuntimeFromCli,
   extractTasksFromToolCall,
   getContainerSecurityLabel,
   getUsernsSeccompProfilePath,
   isHardenedEnsembleSessionImage,
   mapContainerPathToHost,
+  parseContainerRuntimeInspection,
   parseMarkdownPlanEntries,
   providerRequiresUsernsSandbox,
+  verifyFirmwareMaskedInContainer,
   verifyUsernsSandboxInContainer,
 } = await import('../dist/server/acp-manager.js');
 const {
@@ -5349,6 +5353,82 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
     () => buildContainerSecurityArgs({ usernsSandbox: true, pidsLimit: 256, seccompProfilePath: '' }),
     /seccomp-acp-sandbox\.json/
   );
+  assert.throws(
+    () => buildContainerSecurityArgs({ usernsSandbox: true, pidsLimit: 256, containerRuntime: 'unknown' }),
+    /Refusing to apply systempaths=unconfined/
+  );
+
+  // Runtime inspection parsing: Docker, Podman, podman-docker emulation, remote Podman, conflicting & garbage
+  const dockerVerJson = JSON.stringify({
+    Client: { Version: '29.9.2' },
+    Server: {
+      Platform: { Name: '' },
+      Components: [{ Name: 'Engine', Details: { Module: 'github.com/moby/moby/v2' } }],
+    },
+  });
+  const dockerInfoJson = JSON.stringify({
+    ID: 'e2034927-f619-4969-b7c8-fe4e76396389',
+    Driver: 'overlayfs',
+    Plugins: { Volume: ['local'], Network: ['bridge'] },
+  });
+  const podmanInfoJson = JSON.stringify({
+    host: { buildahVersion: '1.46.0', conmon: { package: 'conmon-2.2.1' } },
+    store: { graphDriverName: 'overlay', containerStore: { number: 0 } },
+  });
+  const podmanEmulationVerJson = JSON.stringify({ Client: { APIVersion: '6.2.0', Version: '6.2.0' } });
+  const remotePodmanVerJson = JSON.stringify({
+    Client: { Version: '29.9.2' },
+    Server: { Platform: { Name: 'Podman Engine' }, Components: [{ Name: 'Podman Engine' }] },
+  });
+
+  assert.equal(
+    parseContainerRuntimeInspection({ versionJson: dockerVerJson, infoJson: dockerInfoJson }).runtime,
+    'docker'
+  );
+  assert.equal(
+    parseContainerRuntimeInspection({ versionJson: podmanEmulationVerJson, infoJson: podmanInfoJson }).runtime,
+    'podman'
+  );
+  assert.equal(
+    parseContainerRuntimeInspection({
+      versionJson: podmanEmulationVerJson,
+      infoJson: podmanInfoJson,
+      versionText: 'Client: Podman Engine\nVersion: 6.2.0',
+    }).runtime,
+    'podman'
+  );
+  assert.equal(
+    parseContainerRuntimeInspection({ versionJson: remotePodmanVerJson, infoJson: null }).runtime,
+    'podman'
+  );
+  assert.equal(
+    parseContainerRuntimeInspection({ versionJson: dockerVerJson, infoJson: podmanInfoJson }).runtime,
+    'unknown'
+  );
+  assert.equal(
+    parseContainerRuntimeInspection({ versionJson: 'not-json', infoJson: dockerInfoJson }).runtime,
+    'unknown'
+  );
+  assert.equal(
+    parseContainerRuntimeInspection({ versionJson: null, infoJson: null, versionText: 'docker version 6.2.0' }).runtime,
+    'unknown'
+  );
+  assert.equal(
+    parseContainerRuntimeInspection({
+      versionJson: JSON.stringify({ Client: { Version: '1.0' }, Server: { Components: [{ Name: 'Mystery' }] } }),
+      infoJson: null,
+    }).runtime,
+    'unknown'
+  );
+  assert.equal(
+    detectContainerRuntimeFromCli((args) => {
+      if (args[0] === 'version' && args.includes('--format')) return podmanEmulationVerJson;
+      if (args[0] === 'info' && args.includes('--format')) return podmanInfoJson;
+      return null;
+    }),
+    'podman'
+  );
+  assert.equal(detectContainerRuntimeFromCli(() => 'garbage-output'), 'unknown');
 
   const defaultContainerArgs = buildContainerSecurityArgs({ usernsSandbox: false, pidsLimit: 256 });
   assert.ok(!defaultContainerArgs.some((a) => a.startsWith('seccomp=')));
@@ -5396,6 +5476,42 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
   assert.deepEqual(buildProbeTmpfsArgs(false), ['--tmpfs', '/tmp:rw,nosuid,nodev,size=512m']);
   assert.deepEqual(buildProbeTmpfsArgs(true), ['--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=512m']);
 
+  const agyHardenedProbe = buildDisposableProbeTargetArgs({
+    usernsSandbox: true,
+    useHardenedSessionImage: true,
+    cmd: '/opt/acp-tools/antigravity-acp/antigravity',
+    args: ['acp'],
+  });
+  assert.equal(agyHardenedProbe.envTargetCmd, 'sh');
+  assert.equal(agyHardenedProbe.containerTargetArgs[0], '/usr/local/bin/acp-exec');
+  assert.equal(agyHardenedProbe.containerTargetArgs[1], '/bin/sh');
+  assert.ok(agyHardenedProbe.containerTargetArgs[3].includes('/sys/firmware'));
+  assert.equal(agyHardenedProbe.containerTargetArgs.at(-1), '--sandbox');
+
+  const agyCustomProbe = buildDisposableProbeTargetArgs({
+    usernsSandbox: true,
+    useHardenedSessionImage: false,
+    cmd: 'agy',
+    args: ['acp'],
+  });
+  assert.equal(agyCustomProbe.containerTargetArgs[0], '/bin/sh');
+  assert.ok(agyCustomProbe.containerTargetArgs[2].includes('/sys/firmware'));
+  assert.equal(agyCustomProbe.containerTargetArgs.at(-1), 'acp');
+
+  const codexProbe = buildDisposableProbeTargetArgs({
+    usernsSandbox: false,
+    useHardenedSessionImage: true,
+    cmd: 'npx',
+    args: ['-y', '@zed-industries/codex-acp'],
+  });
+  assert.equal(codexProbe.envTargetCmd, 'npx');
+  assert.deepEqual(codexProbe.containerTargetArgs, [
+    '/usr/local/bin/acp-exec',
+    'npx',
+    '-y',
+    '@zed-industries/codex-acp',
+  ]);
+
   await verifyUsernsSandboxInContainer('ensemble-chat-ok', async (args) => {
     assert.equal(args[0], 'exec');
     assert.ok(args.includes('10001:10002'));
@@ -5407,5 +5523,17 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
         throw new Error('unshare(CLONE_NEWUSER) failed: Operation not permitted');
       }),
     /Antigravity terminal sandbox.*unavailable.*Refusing to start Antigravity unsandboxed/i
+  );
+  await verifyFirmwareMaskedInContainer('ensemble-chat-custom-ok', async (args) => {
+    assert.equal(args[0], 'exec');
+    assert.equal(args[2], '/bin/sh');
+    return '';
+  });
+  await assert.rejects(
+    () =>
+      verifyFirmwareMaskedInContainer('ensemble-chat-custom-exposed', async () => {
+        throw new Error('/sys/firmware is not masked/empty: acpi dmi efi memmap');
+      }),
+    /\/sys\/firmware masking check failed/i
   );
 });

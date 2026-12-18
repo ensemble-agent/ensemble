@@ -162,29 +162,177 @@ export function getContainerSecurityLabel(usernsSandbox: boolean): string {
 const PODMAN_PROC_UNMASK_OPT =
   'unmask=/proc/acpi:/proc/asound:/proc/interrupts:/proc/kcore:/proc/keys:/proc/latency_stats:/proc/scsi:/proc/timer_list:/proc/sysrq-trigger:/proc/bus:/proc/fs:/proc/irq:/proc/sys';
 
+export type ContainerRuntime = 'docker' | 'podman' | 'unknown';
+
 let cachedContainerRuntime: 'docker' | 'podman' | null = null;
 
-export function detectContainerRuntime(): 'docker' | 'podman' {
+export function resetDetectedContainerRuntimeCacheForTest(): void {
+  cachedContainerRuntime = null;
+}
+
+export function parseContainerRuntimeInspection(input: {
+  versionJson?: string | null;
+  infoJson?: string | null;
+  versionText?: string | null;
+}): { runtime: ContainerRuntime; reason?: string } {
+  let versionObj: Record<string, unknown> | null = null;
+  let infoObj: Record<string, unknown> | null = null;
+
+  const vRaw = (input.versionJson || '').trim();
+  if (vRaw) {
+    try {
+      const parsed = JSON.parse(vRaw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { runtime: 'unknown', reason: 'docker version --format json did not return an object' };
+      }
+      versionObj = parsed as Record<string, unknown>;
+    } catch {
+      return { runtime: 'unknown', reason: 'Invalid JSON from docker version --format' };
+    }
+  }
+
+  const iRaw = (input.infoJson || '').trim();
+  if (iRaw) {
+    try {
+      const parsed = JSON.parse(iRaw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { runtime: 'unknown', reason: 'docker info --format json did not return an object' };
+      }
+      infoObj = parsed as Record<string, unknown>;
+    } catch {
+      return { runtime: 'unknown', reason: 'Invalid JSON from docker info --format' };
+    }
+  }
+
+  let serverRuntime: 'docker' | 'podman' | 'unrecognized' | null = null;
+  const server = versionObj?.Server;
+  if (server && typeof server === 'object' && !Array.isArray(server)) {
+    const srv = server as Record<string, unknown>;
+    const platform = srv.Platform as Record<string, unknown> | undefined;
+    const platformName = typeof platform?.Name === 'string' ? platform.Name : '';
+    const components = Array.isArray(srv.Components) ? srv.Components : [];
+    const compStrings = components.flatMap((c) => {
+      if (!c || typeof c !== 'object') return [];
+      const rec = c as Record<string, unknown>;
+      const details = rec.Details as Record<string, unknown> | undefined;
+      return [
+        typeof rec.Name === 'string' ? rec.Name : '',
+        typeof details?.Module === 'string' ? details.Module : '',
+      ];
+    });
+    const combinedServer = [platformName, ...compStrings].join(' ');
+    if (/podman/i.test(combinedServer)) {
+      serverRuntime = 'podman';
+    } else if (
+      /docker/i.test(platformName) ||
+      components.some(
+        (c) =>
+          c &&
+          typeof c === 'object' &&
+          ((c as Record<string, unknown>).Name === 'Engine' ||
+            /moby|docker/i.test(
+              String(((c as Record<string, unknown>).Details as Record<string, unknown> | undefined)?.Module || '')
+            ))
+      )
+    ) {
+      serverRuntime = 'docker';
+    } else {
+      serverRuntime = 'unrecognized';
+    }
+  }
+
+  let infoRuntime: 'docker' | 'podman' | 'unrecognized' | null = null;
+  if (infoObj) {
+    const host = infoObj.host as Record<string, unknown> | undefined;
+    const store = infoObj.store as Record<string, unknown> | undefined;
+    const infoName = typeof infoObj.Name === 'string' ? infoObj.Name : '';
+    const hasPodmanInfo = Boolean(
+      (host &&
+        typeof host === 'object' &&
+        (typeof host.buildahVersion === 'string' ||
+          (host.conmon && typeof host.conmon === 'object') ||
+          typeof host.ociRuntime === 'string' ||
+          (host.ociRuntime && typeof host.ociRuntime === 'object'))) ||
+        (store &&
+          typeof store === 'object' &&
+          (store.containerStore || typeof store.graphDriverName === 'string')) ||
+        /^podman$/i.test(infoName)
+    );
+    const hasDockerInfo = Boolean(
+      !hasPodmanInfo &&
+        typeof infoObj.Driver === 'string' &&
+        typeof infoObj.ID === 'string' &&
+        infoObj.Plugins &&
+        typeof infoObj.Plugins === 'object'
+    );
+    if (hasPodmanInfo) {
+      infoRuntime = 'podman';
+    } else if (hasDockerInfo) {
+      infoRuntime = 'docker';
+    } else {
+      infoRuntime = 'unrecognized';
+    }
+  }
+
+  if (serverRuntime === 'unrecognized' || infoRuntime === 'unrecognized') {
+    return { runtime: 'unknown', reason: 'Unrecognized container engine version/info payload' };
+  }
+  if (serverRuntime && infoRuntime && serverRuntime !== infoRuntime) {
+    return {
+      runtime: 'unknown',
+      reason: `Conflicting runtime signals between version (${serverRuntime}) and info (${infoRuntime})`,
+    };
+  }
+  if (serverRuntime || infoRuntime) {
+    return { runtime: (serverRuntime ?? infoRuntime)! };
+  }
+
+  // Note: plain `docker version` text alone without JSON daemon/info is insufficient to confirm
+  // daemon connectivity or remote DOCKER_HOST engine, so fail closed if JSON info is missing.
+  const vText = (input.versionText || '').trim();
+  if (/podman engine/i.test(vText)) {
+    return {
+      runtime: 'unknown',
+      reason: 'Podman CLI detected without structured info JSON; cannot verify engine configuration',
+    };
+  }
+  return { runtime: 'unknown', reason: 'No Docker or Podman engine metadata available' };
+}
+
+export function detectContainerRuntimeFromCli(
+  runDockerSync: (args: string[]) => string | null
+): ContainerRuntime {
+  const versionJson = runDockerSync(['version', '--format', '{{json .}}']);
+  const infoJson = runDockerSync(['info', '--format', '{{json .}}']);
+  const versionText = !versionJson && !infoJson ? runDockerSync(['version']) : null;
+  return parseContainerRuntimeInspection({ versionJson, infoJson, versionText }).runtime;
+}
+
+export function detectContainerRuntime(): ContainerRuntime {
   if (process.env.ENSEMBLE_DISABLE_DOCKER === '1') return 'docker';
   if (cachedContainerRuntime) return cachedContainerRuntime;
-  try {
-    const out = execFileSync('docker', ['--version'], {
-      encoding: 'utf8',
-      timeout: 3000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    cachedContainerRuntime = /podman/i.test(out) ? 'podman' : 'docker';
-  } catch {
-    cachedContainerRuntime = 'docker';
+  const runtime = detectContainerRuntimeFromCli((args) => {
+    try {
+      return execFileSync('docker', args, {
+        encoding: 'utf8',
+        timeout: 3000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      return null;
+    }
+  });
+  if (runtime === 'docker' || runtime === 'podman') {
+    cachedContainerRuntime = runtime;
   }
-  return cachedContainerRuntime;
+  return runtime;
 }
 
 export function buildContainerSecurityArgs(options: {
   usernsSandbox: boolean;
   pidsLimit: number;
   seccompProfilePath?: string | null;
-  containerRuntime?: 'docker' | 'podman';
+  containerRuntime?: ContainerRuntime;
 }): string[] {
   const args = [
     '--init',
@@ -202,10 +350,15 @@ export function buildContainerSecurityArgs(options: {
     }
     args.push('--security-opt', `seccomp=${seccompPath}`);
     const runtime = options.containerRuntime ?? detectContainerRuntime();
+    if (runtime !== 'docker' && runtime !== 'podman') {
+      throw new Error(
+        'Unable to verify container engine runtime (Docker vs Podman) for Antigravity user-namespace sandbox. Refusing to apply systempaths=unconfined without verified engine runtime.'
+      );
+    }
     // Linux mnt_already_visible() denies mount("proc", ...) in a child userns with EPERM
     // whenever any /proc/* submount is masked/read-only in the parent mount namespace.
     // Docker CLI rejects per-path unmask= flags, so Docker requires systempaths=unconfined
-    // (Podman hosts can use the narrower colon-separated unmask=/proc/... option below).
+    // (Podman hosts use the narrower colon-separated unmask=/proc/... option below).
     //
     // What systempaths=unconfined unmasks on Docker:
     //   - /sys/firmware (re-masked immediately below via --tmpfs /sys/firmware:ro,nosuid,nodev,noexec
@@ -278,6 +431,52 @@ export function buildProbeTmpfsArgs(usernsSandbox: boolean): string[] {
     '--tmpfs',
     usernsSandbox ? '/tmp:rw,exec,nosuid,nodev,size=512m' : '/tmp:rw,nosuid,nodev,size=512m',
   ];
+}
+
+const FIRMWARE_MASKED_GUARD_SH =
+  'if [ -d /sys/firmware ] && [ -r /sys/firmware ] && [ -n "$(ls -A /sys/firmware 2>/dev/null)" ]; then echo "/sys/firmware is not masked/empty: $(ls -A /sys/firmware)" >&2; exit 7; fi';
+
+export function buildDisposableProbeTargetArgs(options: {
+  usernsSandbox: boolean;
+  useHardenedSessionImage: boolean;
+  cmd: string;
+  args: string[];
+}): { envTargetCmd: string; containerTargetArgs: string[] } {
+  const effectiveArgs = buildAcpSpawnArgs({
+    usernsSandbox: options.usernsSandbox,
+    dockerMode: true,
+    useHardenedSessionImage: options.useHardenedSessionImage,
+    baseArgs: options.args,
+  });
+  if (options.usernsSandbox) {
+    const guarded = ['/bin/sh', '-c', `${FIRMWARE_MASKED_GUARD_SH}; exec "$@"`, '_', options.cmd, ...effectiveArgs];
+    return {
+      envTargetCmd: 'sh',
+      containerTargetArgs: options.useHardenedSessionImage
+        ? ['/usr/local/bin/acp-exec', ...guarded]
+        : guarded,
+    };
+  }
+  return {
+    envTargetCmd: options.cmd,
+    containerTargetArgs: options.useHardenedSessionImage
+      ? ['/usr/local/bin/acp-exec', options.cmd, ...effectiveArgs]
+      : [options.cmd, ...effectiveArgs],
+  };
+}
+
+export async function verifyFirmwareMaskedInContainer(
+  containerName: string,
+  execDockerFn: (args: string[], timeout?: number) => Promise<string> = execDocker
+): Promise<void> {
+  try {
+    await execDockerFn(['exec', containerName, '/bin/sh', '-c', FIRMWARE_MASKED_GUARD_SH], 6000);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Antigravity container /sys/firmware masking check failed (${detail}). Refusing to start Antigravity with exposed host firmware metadata.`
+    );
+  }
 }
 
 const USERNS_SANDBOX_PREFLIGHT_SCRIPT = `
@@ -1121,10 +1320,18 @@ export class AcpManager {
     }
   }
 
-  private async ensureVerifiedUsernsSandbox(containerName: string, forceRecheck = false): Promise<void> {
+  private async ensureVerifiedUsernsSandbox(
+    containerName: string,
+    useHardenedSessionImage: boolean,
+    forceRecheck = false
+  ): Promise<void> {
     if (!forceRecheck && this.verifiedUsernsContainers.has(containerName)) return;
     try {
-      await verifyUsernsSandboxInContainer(containerName);
+      if (useHardenedSessionImage) {
+        await verifyUsernsSandboxInContainer(containerName);
+      } else {
+        await verifyFirmwareMaskedInContainer(containerName);
+      }
       this.verifiedUsernsContainers.add(containerName);
     } catch (err) {
       await this.removeContainerByName(containerName).catch(() => {});
@@ -1383,9 +1590,9 @@ export class AcpManager {
 
     if (stateStr === 'true') {
       if (await verifyContainerSocketMount()) {
-        if (usernsSandbox && useHardenedSessionImage) {
+        if (usernsSandbox) {
           try {
-            await this.ensureVerifiedUsernsSandbox(containerName);
+            await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage);
           } catch (err) {
             if (params.standalone) {
               this.emitProgress(params.conversationId, {
@@ -1440,8 +1647,8 @@ export class AcpManager {
         updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
         await execDocker(['start', containerName], 15_000);
         if (await verifyContainerSocketMount()) {
-          if (usernsSandbox && useHardenedSessionImage) {
-            await this.ensureVerifiedUsernsSandbox(containerName, true);
+          if (usernsSandbox) {
+            await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage, true);
           }
           updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
           if (params.standalone) {
@@ -1566,8 +1773,8 @@ export class AcpManager {
     }
 
       await execDocker(dockerArgs, 25_000);
-      if (usernsSandbox && useHardenedSessionImage) {
-        await this.ensureVerifiedUsernsSandbox(containerName, true);
+      if (usernsSandbox) {
+        await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage, true);
       }
       updateConversation(params.conversationId, params.userId, {
         containerName,
@@ -3862,11 +4069,17 @@ export class AcpManager {
         '--cpus',
         '0.5',
       ];
+      const { envTargetCmd, containerTargetArgs } = buildDisposableProbeTargetArgs({
+        usernsSandbox,
+        useHardenedSessionImage,
+        cmd,
+        args,
+      });
       if (useHardenedSessionImage) {
         dArgs.push(
           ...buildAcpHardenedEnvArgs({
             usernsSandbox,
-            targetCmd: cmd,
+            targetCmd: envTargetCmd,
           })
         );
       }
@@ -3898,11 +4111,7 @@ export class AcpManager {
         const safeId = provider.registryAgentId.replace(/[^a-zA-Z0-9._-]/g, '');
         dArgs.push('-v', `${toHostWorkspacePath(provider.installedToolDir)}:/opt/acp-tools/${safeId}:ro`);
       }
-      if (useHardenedSessionImage) {
-        dArgs.push(image, '/usr/local/bin/acp-exec', cmd, ...args);
-      } else {
-        dArgs.push(image, cmd, ...args);
-      }
+      dArgs.push(image, ...containerTargetArgs);
       spawnArgs = dArgs;
       spawnEnv = { ...process.env };
     }

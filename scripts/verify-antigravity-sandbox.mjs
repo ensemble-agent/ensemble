@@ -17,8 +17,12 @@ import { resolve } from 'node:path';
 const {
   buildAcpHardenedEnvArgs,
   buildContainerSecurityArgs,
+  buildDisposableProbeTargetArgs,
+  detectContainerRuntime,
   verifyUsernsSandboxInContainer,
 } = await import('../dist/server/acp-manager.js');
+
+console.log('Detected container runtime:', detectContainerRuntime());
 
 const image = process.env.ENSEMBLE_SESSION_IMAGE || 'ghcr.io/ensemble-agent/ensemble-acp-session:latest';
 const agyBinary = process.env.AGY_BINARY || '/root/.local/bin/agy';
@@ -210,3 +214,33 @@ try {
     // ignore
   }
 }
+
+// 4. Verify disposable probe guard runs command cleanly with masked /sys/firmware and preserves env
+const probeTarget = buildDisposableProbeTargetArgs({
+  usernsSandbox: true,
+  useHardenedSessionImage: true,
+  cmd: 'python3',
+  args: ['-c', 'import os; print("PROBE_GUARD_OK", os.environ.get("HOME"))'],
+});
+const probeEnvArgs = buildAcpHardenedEnvArgs({
+  usernsSandbox: true,
+  targetCmd: probeTarget.envTargetCmd,
+});
+const guardedProbeOut = execFileSync(
+  'docker',
+  [
+    'run',
+    '--rm',
+    ...buildContainerSecurityArgs({ usernsSandbox: true, pidsLimit: 128 }),
+    ...probeEnvArgs,
+    '-e',
+    'HOME=/var/lib/ensemble-acp',
+    image,
+    ...probeTarget.containerTargetArgs,
+  ],
+  { encoding: 'utf8' }
+).trim();
+if (!guardedProbeOut.includes('PROBE_GUARD_OK /var/lib/ensemble-acp')) {
+  throw new Error(`Disposable probe guard failed or scrubbed HOME unexpectedly: ${guardedProbeOut}`);
+}
+console.log('Disposable probe guard:', guardedProbeOut);
