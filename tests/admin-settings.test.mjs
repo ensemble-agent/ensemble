@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -175,5 +175,120 @@ test('admin settings endpoint enforces admin auth and persists Antigravity AppAr
       });
     }
     rmSync(tempDataDir, { recursive: true, force: true });
+  }
+});
+
+test('disabling Antigravity AppArmor reports enforcement failures in response, logs them, and keeps setting false (#77)', async () => {
+  const tempDataDir = mkdtempSync(join(tmpdir(), 'ensemble-admin-aa-enforce-test-'));
+  const shimDir = mkdtempSync(join(tmpdir(), 'ensemble-admin-docker-shim-'));
+  const dockerShim = join(shimDir, 'docker');
+  writeFileSync(
+    dockerShim,
+    `#!/bin/sh
+if [ "$1" = "version" ]; then
+  echo "29.10.2"
+  exit 0
+fi
+if [ "$1" = "info" ]; then
+  echo '{"ID":"test","Driver":"overlayfs","Plugins":{"Volume":["local"],"Network":["bridge"],"Log":[]},"SecurityOptions":["name=apparmor,profile=default","name=seccomp,profile=builtin"]}'
+  exit 0
+fi
+if [ "$1" = "ps" ]; then
+  echo "Error response from daemon: simulated docker ps failure" >&2
+  exit 1
+fi
+echo "unexpected docker invocation: $*" >&2
+exit 1
+`,
+    'utf8'
+  );
+  chmodSync(dockerShim, 0o755);
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let logs = '';
+  const childEnv = {
+    ...process.env,
+    PORT: String(port),
+    ENSEMBLE_DATA_DIR: tempDataDir,
+    ENSEMBLE_SESSION_SECRET: 'test-admin-aa-enforce-secret',
+    PATH: `${shimDir}:${process.env.PATH ?? ''}`,
+  };
+  delete childEnv.ENSEMBLE_DISABLE_DOCKER;
+  const child = spawn(process.execPath, [resolve('dist/server/index.js')], {
+    env: childEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', (chunk) => {
+    logs += chunk.toString();
+  });
+  child.stderr.on('data', (chunk) => {
+    logs += chunk.toString();
+  });
+
+  try {
+    await waitForServer(baseUrl, child, () => logs);
+
+    const registerRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'admin_aa',
+        email: 'admin_aa@example.com',
+        password: 'password123',
+      }),
+    });
+    assert.equal(registerRes.status, 200);
+    const cookie = cookieFromResponse(registerRes);
+
+    const patchOff = await fetch(`${baseUrl}/api/admin/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ allowAntigravityAppArmorUnconfined: false }),
+    });
+    assert.equal(patchOff.status, 200);
+    const body = await patchOff.json();
+    assert.equal(body.settings.allowAntigravityAppArmorUnconfined, false, 'setting must remain saved as false');
+    assert.ok(body.enforcement, 'response must include enforcement report');
+    assert.deepEqual(body.enforcement.removed, []);
+    assert.ok(
+      body.enforcement.failed.length > 0,
+      'Docker enforcement failure must be reported instead of hidden'
+    );
+    assert.ok(
+      body.enforcement.failed.some(
+        (f) =>
+          /simulated docker ps failure/i.test(f.error) ||
+          /Docker is unavailable/i.test(f.error)
+      )
+    );
+
+    // Server-side failure must be logged
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && !/Antigravity AppArmor enforcement/.test(logs)) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.match(logs, /Antigravity AppArmor enforcement/);
+
+    const getAfter = await fetch(`${baseUrl}/api/admin/settings`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal((await getAfter.json()).settings.allowAntigravityAppArmorUnconfined, false);
+  } finally {
+    if (child.exitCode === null) {
+      child.kill('SIGTERM');
+      await new Promise((resolveExit) => {
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          resolveExit();
+        }, 5000);
+        child.once('exit', () => {
+          clearTimeout(timer);
+          resolveExit();
+        });
+      });
+    }
+    rmSync(tempDataDir, { recursive: true, force: true });
+    rmSync(shimDir, { recursive: true, force: true });
   }
 });

@@ -6,6 +6,7 @@ import express, { type Response } from 'express';
 import cors from 'cors';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
+  AntigravityAppArmorEnforcementResult,
   ChatAttachment,
   ChatMessage,
   Conversation,
@@ -2320,10 +2321,26 @@ async function applyAdminSettingsUpdate(req: AuthedRequest, res: Response): Prom
     return;
   }
   const updated = updateSiteSettings(body);
+  let enforcement: AntigravityAppArmorEnforcementResult | undefined;
   if (updated.allowAntigravityAppArmorUnconfined === false) {
-    await acpManager.enforceAntigravityAppArmorContainers().catch(() => {});
+    try {
+      enforcement = await acpManager.enforceAntigravityAppArmorContainers();
+      if (enforcement.failed.length > 0) {
+        console.warn(
+          '[admin] Antigravity AppArmor enforcement partial failure:',
+          JSON.stringify({ settingsSaved: true, ...enforcement })
+        );
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      enforcement = { removed: [], failed: [{ target: 'enforcement', error }] };
+      console.warn(
+        '[admin] Antigravity AppArmor enforcement failed:',
+        JSON.stringify({ settingsSaved: true, ...enforcement })
+      );
+    }
   }
-  res.json({ settings: updated });
+  res.json({ settings: updated, ...(enforcement ? { enforcement } : {}) });
 }
 
 app.get('/api/admin/settings', requireAuth, requireAdmin, (_req, res) => {

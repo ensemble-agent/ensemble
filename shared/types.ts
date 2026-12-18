@@ -56,6 +56,16 @@ export interface AdminUserSummary extends UserPublic {
   lastActiveAt: number | null;
 }
 
+export interface AntigravityAppArmorEnforcementFailure {
+  target: string;
+  error: string;
+}
+
+export interface AntigravityAppArmorEnforcementResult {
+  removed: string[];
+  failed: AntigravityAppArmorEnforcementFailure[];
+}
+
 export interface SiteSettings {
   allowRegistration: boolean;
   defaultContainerImage: string;
