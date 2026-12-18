@@ -1,11 +1,26 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Laptop, Loader2, MonitorSmartphone, RefreshCw, Save, Smartphone } from 'lucide-react';
 import {
+  DEFAULT_DEVICE_TRANSFER_BYTES,
   DEVICE_TOOL_NAMES,
+  MAX_DEVICE_TRANSFER_BYTES,
+  MIN_DEVICE_TRANSFER_BYTES,
   type DeviceControlSiteSettings,
   type DevicePlatform,
   type DeviceSummary,
 } from '../../../shared/device-protocol';
+
+const BYTES_PER_MB = 1024 * 1024;
+const MIN_TRANSFER_MB = MIN_DEVICE_TRANSFER_BYTES / BYTES_PER_MB;
+const MAX_TRANSFER_MB = MAX_DEVICE_TRANSFER_BYTES / BYTES_PER_MB;
+const DEFAULT_TRANSFER_MB = DEFAULT_DEVICE_TRANSFER_BYTES / BYTES_PER_MB;
+
+function bytesToMbInput(bytes: number | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
+    return String(DEFAULT_TRANSFER_MB);
+  }
+  return String(Math.round(bytes / BYTES_PER_MB));
+}
 import type { SiteSettings } from '../../../shared/types';
 import { notifySaved } from '../../lib/toast';
 import {
@@ -54,6 +69,8 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
   const [selectedTools, setSelectedTools] = useState<string[]>(
     settings?.deviceAllowedTools ?? [...DEVICE_TOOL_NAMES]
   );
+  const [maxUploadMbInput, setMaxUploadMbInput] = useState(String(DEFAULT_TRANSFER_MB));
+  const [maxDownloadMbInput, setMaxDownloadMbInput] = useState(String(DEFAULT_TRANSFER_MB));
 
   useEffect(() => {
     if (!settings) return;
@@ -79,6 +96,8 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
         setTimeoutInput(String(data.settings.toolTimeoutMs));
         setAllowAllTools(data.settings.allowedTools === null);
         setSelectedTools(data.settings.allowedTools ?? [...DEVICE_TOOL_NAMES]);
+        setMaxUploadMbInput(bytesToMbInput(data.settings.maxTransferUploadBytes));
+        setMaxDownloadMbInput(bytesToMbInput(data.settings.maxTransferDownloadBytes));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load remote devices');
@@ -95,6 +114,8 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
     enabled?: boolean;
     toolTimeoutMs?: number;
     allowedTools?: string[] | null;
+    maxTransferUploadBytes?: number;
+    maxTransferDownloadBytes?: number;
   }) => {
     setSaving(true);
     setError(null);
@@ -115,6 +136,8 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
         setTimeoutInput(String(data.settings.toolTimeoutMs));
         setAllowAllTools(data.settings.allowedTools === null);
         setSelectedTools(data.settings.allowedTools ?? [...DEVICE_TOOL_NAMES]);
+        setMaxUploadMbInput(bytesToMbInput(data.settings.maxTransferUploadBytes));
+        setMaxDownloadMbInput(bytesToMbInput(data.settings.maxTransferDownloadBytes));
       }
       await onReloadSettings();
       notifySaved('Remote device settings saved');
@@ -198,6 +221,77 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
             {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
             Save Timeout
           </button>
+        </div>
+
+        <div className="space-y-2.5 border-t border-[var(--cgpt-border)] pt-3">
+          <div>
+            <h4 className="text-[11px] font-semibold text-[var(--cgpt-text)]">
+              File Transfer Size Limits
+            </h4>
+            <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+              Enforced server-side during streaming for both single files and directory tar archives (1–2048 MB).
+            </p>
+          </div>
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="flex flex-wrap items-end gap-3">
+              <label className="w-56 max-w-full text-[11px] text-[var(--cgpt-text-secondary)]">
+                Max Upload (Device → Server, MB)
+                <input
+                  type="number"
+                  min={MIN_TRANSFER_MB}
+                  max={MAX_TRANSFER_MB}
+                  step={1}
+                  value={maxUploadMbInput}
+                  onChange={(e) => setMaxUploadMbInput(e.target.value)}
+                  className={`${ADMIN_INPUT} mt-1 font-mono`}
+                />
+              </label>
+              <label className="w-56 max-w-full text-[11px] text-[var(--cgpt-text-secondary)]">
+                Max Download (Server → Device, MB)
+                <input
+                  type="number"
+                  min={MIN_TRANSFER_MB}
+                  max={MAX_TRANSFER_MB}
+                  step={1}
+                  value={maxDownloadMbInput}
+                  onChange={(e) => setMaxDownloadMbInput(e.target.value)}
+                  className={`${ADMIN_INPUT} mt-1 font-mono`}
+                />
+              </label>
+            </div>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => {
+                const uploadMb = Number(maxUploadMbInput.trim());
+                const downloadMb = Number(maxDownloadMbInput.trim());
+                if (
+                  !Number.isInteger(uploadMb) ||
+                  uploadMb < MIN_TRANSFER_MB ||
+                  uploadMb > MAX_TRANSFER_MB
+                ) {
+                  setError(`Max upload size must be a whole number between ${MIN_TRANSFER_MB} and ${MAX_TRANSFER_MB} MB.`);
+                  return;
+                }
+                if (
+                  !Number.isInteger(downloadMb) ||
+                  downloadMb < MIN_TRANSFER_MB ||
+                  downloadMb > MAX_TRANSFER_MB
+                ) {
+                  setError(`Max download size must be a whole number between ${MIN_TRANSFER_MB} and ${MAX_TRANSFER_MB} MB.`);
+                  return;
+                }
+                void saveDeviceSettings({
+                  maxTransferUploadBytes: uploadMb * BYTES_PER_MB,
+                  maxTransferDownloadBytes: downloadMb * BYTES_PER_MB,
+                });
+              }}
+              className={ADMIN_BTN.primary}
+            >
+              {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+              Save Limits
+            </button>
+          </div>
         </div>
 
         <div className="space-y-2.5 border-t border-[var(--cgpt-border)] pt-3">

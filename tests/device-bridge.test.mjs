@@ -605,7 +605,10 @@ test('always exposes device_list and device_call when enabled even with nothing 
   const deviceCallSchema = baselineTools[1];
   assert.match(deviceCallSchema.description, /Share this device/);
   assert.match(deviceCallSchema.description, /device_list/);
-  assert.deepEqual(deviceCallSchema.inputSchema.properties.tool.enum, [...DEVICE_TOOL_NAMES]);
+  assert.deepEqual(
+    deviceCallSchema.inputSchema.properties.tool.enum,
+    DEVICE_TOOL_NAMES.filter((n) => n !== 'fs_transfer_download' && n !== 'fs_transfer_upload')
+  );
   assert.equal(deviceCallSchema.inputSchema.properties.args.type, 'object');
   assert.equal(deviceCallSchema.inputSchema.properties.device.type, 'string');
 
@@ -795,6 +798,8 @@ test('disabled capability returns capability_disabled on typed and device_call p
     fs_write: 'files',
     fs_delete: 'files',
     fs_download: 'files',
+    fs_transfer_download: 'files',
+    fs_transfer_upload: 'files',
     screen_capture: 'screen',
     input_click: 'input',
     input_type: 'input',
@@ -822,6 +827,7 @@ test('disabled capability returns capability_disabled on typed and device_call p
     tools: [],
   });
 
+  const internalPrimitives = new Set(['fs_transfer_download', 'fs_transfer_upload']);
   for (const [toolName, expectedCap] of Object.entries(expectedCapabilityByTool)) {
     const typedRes = await callDeviceTool({
       userId: user1.id,
@@ -830,8 +836,12 @@ test('disabled capability returns capability_disabled on typed and device_call p
       args: {},
     });
     assert.equal(typedRes.ok, false, `expected ${toolName} typed call to fail`);
-    assert.equal(typedRes.error?.code, 'capability_disabled', `expected capability_disabled for device_${toolName}`);
-    assert.match(typedRes.error?.message || '', new RegExp(`"${expectedCap}"`));
+    if (internalPrimitives.has(toolName)) {
+      assert.equal(typedRes.error?.code, 'not_supported', `expected internal primitive device_${toolName} blocked`);
+    } else {
+      assert.equal(typedRes.error?.code, 'capability_disabled', `expected capability_disabled for device_${toolName}`);
+      assert.match(typedRes.error?.message || '', new RegExp(`"${expectedCap}"`));
+    }
 
     const callRes = await callDeviceTool({
       userId: user1.id,
@@ -840,7 +850,11 @@ test('disabled capability returns capability_disabled on typed and device_call p
       args: { tool: toolName, args: {} },
     });
     assert.equal(callRes.ok, false, `expected ${toolName} device_call to fail`);
-    assert.equal(callRes.error?.code, 'capability_disabled', `expected capability_disabled for device_call ${toolName}`);
-    assert.match(callRes.error?.message || '', new RegExp(`"${expectedCap}"`));
+    if (internalPrimitives.has(toolName)) {
+      assert.equal(callRes.error?.code, 'not_supported', `expected internal primitive device_call ${toolName} blocked`);
+    } else {
+      assert.equal(callRes.error?.code, 'capability_disabled', `expected capability_disabled for device_call ${toolName}`);
+      assert.match(callRes.error?.message || '', new RegExp(`"${expectedCap}"`));
+    }
   }
 });

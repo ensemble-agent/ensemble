@@ -362,6 +362,8 @@ ensureColumn('site_settings', 'container_idle_timeout_minutes', 'INTEGER NOT NUL
 ensureColumn('site_settings', 'device_control_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'device_tool_timeout_ms', 'INTEGER NOT NULL DEFAULT 120000');
 ensureColumn('site_settings', 'device_allowed_tools', 'TEXT');
+ensureColumn('site_settings', 'device_max_transfer_upload_bytes', 'INTEGER NOT NULL DEFAULT 20971520');
+ensureColumn('site_settings', 'device_max_transfer_download_bytes', 'INTEGER NOT NULL DEFAULT 20971520');
 ensureColumn('messages', 'attachments_json', 'TEXT');
 ensureColumn('conversations', 'project_id', 'TEXT');
 ensureColumn('conversations', 'mcp_server_ids_json', 'TEXT');
@@ -1024,6 +1026,64 @@ function clampDeviceToolTimeoutMs(val: unknown): number {
   const n = Number(val);
   if (!Number.isFinite(n)) return 120_000;
   return Math.max(1000, Math.min(900_000, Math.round(n)));
+}
+
+const MIN_DEVICE_TRANSFER_BYTES = 1 * 1024 * 1024;
+const MAX_DEVICE_TRANSFER_BYTES = 2048 * 1024 * 1024;
+const DEFAULT_DEVICE_TRANSFER_BYTES = 20 * 1024 * 1024;
+
+function clampDeviceTransferBytes(val: unknown): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return DEFAULT_DEVICE_TRANSFER_BYTES;
+  return Math.max(MIN_DEVICE_TRANSFER_BYTES, Math.min(MAX_DEVICE_TRANSFER_BYTES, Math.round(n)));
+}
+
+export function getDeviceTransferLimits(): {
+  maxTransferUploadBytes: number;
+  maxTransferDownloadBytes: number;
+} {
+  const row = db
+    .prepare(
+      'SELECT device_max_transfer_upload_bytes, device_max_transfer_download_bytes FROM site_settings WHERE id = 1'
+    )
+    .get() as Record<string, unknown> | undefined;
+  return {
+    maxTransferUploadBytes:
+      row?.device_max_transfer_upload_bytes === undefined ||
+      row?.device_max_transfer_upload_bytes === null
+        ? DEFAULT_DEVICE_TRANSFER_BYTES
+        : clampDeviceTransferBytes(row.device_max_transfer_upload_bytes),
+    maxTransferDownloadBytes:
+      row?.device_max_transfer_download_bytes === undefined ||
+      row?.device_max_transfer_download_bytes === null
+        ? DEFAULT_DEVICE_TRANSFER_BYTES
+        : clampDeviceTransferBytes(row.device_max_transfer_download_bytes),
+  };
+}
+
+export function updateDeviceTransferLimits(patch: {
+  maxTransferUploadBytes?: number;
+  maxTransferDownloadBytes?: number;
+}): {
+  maxTransferUploadBytes: number;
+  maxTransferDownloadBytes: number;
+} {
+  const current = getDeviceTransferLimits();
+  const nextUpload =
+    patch.maxTransferUploadBytes === undefined
+      ? current.maxTransferUploadBytes
+      : clampDeviceTransferBytes(patch.maxTransferUploadBytes);
+  const nextDownload =
+    patch.maxTransferDownloadBytes === undefined
+      ? current.maxTransferDownloadBytes
+      : clampDeviceTransferBytes(patch.maxTransferDownloadBytes);
+  db.prepare(
+    `UPDATE site_settings SET
+      device_max_transfer_upload_bytes = ?,
+      device_max_transfer_download_bytes = ?
+    WHERE id = 1`
+  ).run(nextUpload, nextDownload);
+  return getDeviceTransferLimits();
 }
 
 function parseDeviceAllowedTools(raw: unknown): string[] | null {
