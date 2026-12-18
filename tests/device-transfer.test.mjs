@@ -48,6 +48,7 @@ const {
   extractTarStreamToWorkspace,
   handleDeviceTransferHttp,
   resolveWorkspaceTransferPath,
+  validateTarEntryPath,
 } = await import('../dist/server/device-transfer.js');
 const { buildDeviceContextAddon } = await import('../dist/server/agent-runtime.js');
 const {
@@ -769,7 +770,7 @@ test('end-to-end device_push_file and device_pull_file (file, dir, symlinks skip
   assert.equal(pullDirResult.ok, true);
   assert.deepEqual(JSON.parse(pullDirResult.content[0].text), {
     kind: 'directory',
-    bytes: incomingTar.length,
+    bytes: 'from-device-dir'.length,
     files: 1,
     skipped: 1,
     destination: 'pulled-dir',
@@ -799,4 +800,247 @@ test('end-to-end device_push_file and device_pull_file (file, dir, symlinks skip
     body: 'too late',
   });
   assert.equal(staleRes.status, 404);
+});
+
+function buildPaxHeaderRecord(key, value) {
+  const rest = Buffer.from(` ${key}=${value}\n`, 'utf8');
+  let len = rest.length + String(rest.length).length;
+  for (;;) {
+    const prefix = Buffer.from(String(len), 'ascii');
+    if (prefix.length + rest.length === len) {
+      return Buffer.concat([prefix, rest]);
+    }
+    len = prefix.length + rest.length;
+  }
+}
+
+test('regression #62: mergeDirectoryAtomic preflights all entries before mutating destination', async () => {
+  const outsideDir = mkdtempSync(join(tmpdir(), 'ensemble-merge-outside-'));
+  const dstDir = join(wsDir1, 'merge-dst');
+  mkdirSync(dstDir, { recursive: true });
+  writeFileSync(join(dstDir, 'existing.txt'), 'keep-me', 'utf8');
+  symlinkSync(outsideDir, join(dstDir, 'z_escape'));
+
+  // Symlink subdirectory inside destination: a_ok.txt must NOT be committed!
+  const tarSymDir = buildRawTar([
+    { name: 'a_ok.txt', type: '0', data: 'should-not-exist' },
+    { name: 'z_escape/pwn.txt', type: '0', data: 'escaped' },
+  ]);
+  await assert.rejects(
+    () =>
+      extractTarStreamToWorkspace({
+        stream: Readable.from([tarSymDir]),
+        workspaceRoot: wsDir1,
+        destinationHostPath: dstDir,
+        isRoot: false,
+        overwrite: true,
+        maxBytes: 1024 * 1024,
+        signal: new AbortController().signal,
+      }),
+    (err) => err.code === 'outside_scope'
+  );
+  assert.equal(existsSync(join(dstDir, 'a_ok.txt')), false);
+  assert.equal(existsSync(join(outsideDir, 'pwn.txt')), false);
+  assert.equal(readFileSync(join(dstDir, 'existing.txt'), 'utf8'), 'keep-me');
+
+  // Symlink file target inside destination: a_ok.txt must NOT be committed!
+  rmSync(join(dstDir, 'z_escape'));
+  symlinkSync(join(outsideDir, 'target.txt'), join(dstDir, 'z_file_sym'));
+  const tarSymFile = buildRawTar([
+    { name: 'a_ok.txt', type: '0', data: 'should-not-exist' },
+    { name: 'z_file_sym', type: '0', data: 'overwrite-link' },
+  ]);
+  await assert.rejects(
+    () =>
+      extractTarStreamToWorkspace({
+        stream: Readable.from([tarSymFile]),
+        workspaceRoot: wsDir1,
+        destinationHostPath: dstDir,
+        isRoot: false,
+        overwrite: true,
+        maxBytes: 1024 * 1024,
+        signal: new AbortController().signal,
+      }),
+    (err) => err.code === 'outside_scope'
+  );
+  assert.equal(existsSync(join(dstDir, 'a_ok.txt')), false);
+
+  // Dir-vs-file conflict inside destination: a_ok.txt must NOT be committed and existing dir stays intact!
+  mkdirSync(join(dstDir, 'z_subdir'), { recursive: true });
+  writeFileSync(join(dstDir, 'z_subdir', 'keep.txt'), 'safe', 'utf8');
+  const tarDirVsFile = buildRawTar([
+    { name: 'a_ok.txt', type: '0', data: 'should-not-exist' },
+    { name: 'z_subdir', type: '0', data: 'not-a-dir' },
+  ]);
+  await assert.rejects(
+    () =>
+      extractTarStreamToWorkspace({
+        stream: Readable.from([tarDirVsFile]),
+        workspaceRoot: wsDir1,
+        destinationHostPath: dstDir,
+        isRoot: false,
+        overwrite: true,
+        maxBytes: 1024 * 1024,
+        signal: new AbortController().signal,
+      }),
+    (err) => err.code === 'invalid_args'
+  );
+  assert.equal(existsSync(join(dstDir, 'a_ok.txt')), false);
+  assert.equal(readFileSync(join(dstDir, 'z_subdir', 'keep.txt'), 'utf8'), 'safe');
+
+  // File-vs-dir conflict inside destination: a_ok.txt must NOT be committed and existing file stays intact!
+  const tarFileVsDir = buildRawTar([
+    { name: 'a_ok.txt', type: '0', data: 'should-not-exist' },
+    { name: 'existing.txt/', type: '5' },
+  ]);
+  await assert.rejects(
+    () =>
+      extractTarStreamToWorkspace({
+        stream: Readable.from([tarFileVsDir]),
+        workspaceRoot: wsDir1,
+        destinationHostPath: dstDir,
+        isRoot: false,
+        overwrite: true,
+        maxBytes: 1024 * 1024,
+        signal: new AbortController().signal,
+      }),
+    (err) => err.code === 'invalid_args'
+  );
+  assert.equal(existsSync(join(dstDir, 'a_ok.txt')), false);
+  assert.equal(readFileSync(join(dstDir, 'existing.txt'), 'utf8'), 'keep-me');
+
+  rmSync(outsideDir, { recursive: true, force: true });
+});
+
+test('regression #63: resolveWorkspaceTransferPath follows multi-hop dangling symlinks and rejects escapes and loops', () => {
+  const outsidePath = join(tmpdir(), 'ensemble-nonexistent-outside-dir');
+  symlinkSync(outsidePath, join(wsDir1, 'hop2'));
+  symlinkSync('hop2', join(wsDir1, 'hop1'));
+
+  assert.throws(
+    () => resolveWorkspaceTransferPath(user1.id, conv1.id, 'hop1'),
+    (err) => err.code === 'outside_scope'
+  );
+  assert.throws(
+    () => resolveWorkspaceTransferPath(user1.id, conv1.id, 'hop1/evil.txt'),
+    (err) => err.code === 'outside_scope'
+  );
+
+  // Symlink loop must be rejected with outside_scope
+  symlinkSync('loop_b', join(wsDir1, 'loop_a'));
+  symlinkSync('loop_a', join(wsDir1, 'loop_b'));
+  assert.throws(
+    () => resolveWorkspaceTransferPath(user1.id, conv1.id, 'loop_a'),
+    (err) => err.code === 'outside_scope'
+  );
+});
+
+test('regression #64: failed uploads clean created parent dirs, reject malformed PAX size, reject ./C:/, handle legacy dir/', async () => {
+  // 1. Single-file 413 must remove parent directories created by this upload while keeping pre-existing ones
+  mkdirSync(join(wsDir1, 'preexisting'), { recursive: true });
+  const ulFile = createUploadTransferToken({
+    userId: user1.id,
+    deviceId: 'dev-1',
+    conversationId: conv1.id,
+    workspaceRoot: wsDir1,
+    destinationHostPath: join(wsDir1, 'preexisting', 'ghost-a', 'ghost-b', 'too-big.bin'),
+    isRoot: false,
+    overwrite: false,
+    maxBytes: 32,
+  });
+  const resFile413 = await fetch(`${baseUrl}${ulFile.url}`, {
+    method: 'PUT',
+    headers: { 'X-Ensemble-Transfer-Kind': 'file' },
+    body: Buffer.alloc(64, 0x58),
+  });
+  assert.equal(resFile413.status, 413);
+  assert.equal(existsSync(join(wsDir1, 'preexisting')), true);
+  assert.equal(existsSync(join(wsDir1, 'preexisting', 'ghost-a')), false);
+
+  // Tar 413 must also remove created parent dirs
+  const ulTar = createUploadTransferToken({
+    userId: user1.id,
+    deviceId: 'dev-1',
+    conversationId: conv1.id,
+    workspaceRoot: wsDir1,
+    destinationHostPath: join(wsDir1, 'tar-ghost-a', 'tar-ghost-b', 'dest'),
+    isRoot: false,
+    overwrite: false,
+    maxBytes: 200,
+  });
+  const resTar413 = await fetch(`${baseUrl}${ulTar.url}`, {
+    method: 'PUT',
+    headers: { 'X-Ensemble-Transfer-Kind': 'tar' },
+    body: buildRawTar([{ name: 'big.txt', type: '0', data: 'z'.repeat(300) }]),
+  });
+  assert.equal(resTar413.status, 413);
+  assert.equal(existsSync(join(wsDir1, 'tar-ghost-a')), false);
+
+  // 2. Non-numeric PAX size ("5abc") must be rejected
+  const paxBody = buildPaxHeaderRecord('size', '5abc');
+  const paxPad = (512 - (paxBody.length % 512)) % 512;
+  const badPaxTar = Buffer.concat([
+    createTarHeader('PaxHeader', 'x', paxBody.length),
+    paxBody,
+    Buffer.alloc(paxPad),
+    createTarHeader('f.txt', '0', 5),
+    Buffer.from('hello'),
+    Buffer.alloc(507),
+    Buffer.alloc(1024),
+  ]);
+  await assert.rejects(
+    () =>
+      extractTarStreamToWorkspace({
+        stream: Readable.from([badPaxTar]),
+        workspaceRoot: wsDir1,
+        destinationHostPath: join(wsDir1, 'bad-pax-dst'),
+        isRoot: false,
+        overwrite: false,
+        maxBytes: 1024 * 1024,
+        signal: new AbortController().signal,
+      }),
+    (err) => err.code === 'invalid_args'
+  );
+  assert.equal(existsSync(join(wsDir1, 'bad-pax-dst')), false);
+
+  // 3. Drive-prefix check runs after stripping leading './'
+  assert.throws(() => validateTarEntryPath('./C:/foo'), (err) => err.code === 'outside_scope');
+  assert.throws(() => validateTarEntryPath('.//D:/bar'), (err) => err.code === 'outside_scope');
+  assert.throws(() => validateTarEntryPath('C:/baz'), (err) => err.code === 'outside_scope');
+
+  // 4. Legacy type '0' entry ending in '/' extracted as a directory (zero size)
+  const legacyDirTar = buildRawTar([
+    { name: 'legacy-dir/', type: '0', data: '' },
+    { name: 'legacy-dir/item.txt', type: '0', data: 'inside' },
+  ]);
+  const legacyDest = join(wsDir1, 'legacy-dest');
+  const legacyRes = await extractTarStreamToWorkspace({
+    stream: Readable.from([legacyDirTar]),
+    workspaceRoot: wsDir1,
+    destinationHostPath: legacyDest,
+    isRoot: false,
+    overwrite: false,
+    maxBytes: 1024 * 1024,
+    signal: new AbortController().signal,
+  });
+  assert.equal(legacyRes.files, 1);
+  assert.equal(legacyRes.unpackedBytes, 6);
+  assert.equal(lstatSync(join(legacyDest, 'legacy-dir')).isDirectory(), true);
+  assert.equal(readFileSync(join(legacyDest, 'legacy-dir', 'item.txt'), 'utf8'), 'inside');
+
+  // Legacy type '0' entry ending in '/' with non-zero size rejected
+  const badLegacyTar = buildRawTar([{ name: 'bad-dir/', type: '0', data: 'nope' }]);
+  await assert.rejects(
+    () =>
+      extractTarStreamToWorkspace({
+        stream: Readable.from([badLegacyTar]),
+        workspaceRoot: wsDir1,
+        destinationHostPath: join(wsDir1, 'bad-legacy-dest'),
+        isRoot: false,
+        overwrite: false,
+        maxBytes: 1024 * 1024,
+        signal: new AbortController().signal,
+      }),
+    (err) => err.code === 'invalid_args'
+  );
 });

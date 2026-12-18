@@ -1307,7 +1307,9 @@ async function executeDeviceTransferTool(
       const outBytes =
         typeof deviceJson?.bytes === 'number' && Number.isFinite(deviceJson.bytes)
           ? deviceJson.bytes
-          : contentLength;
+          : manifest
+            ? manifest.unpackedBytes
+            : contentLength;
       const outFiles =
         typeof deviceJson?.files === 'number' && Number.isFinite(deviceJson.files)
           ? deviceJson.files

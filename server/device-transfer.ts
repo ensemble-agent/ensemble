@@ -12,6 +12,7 @@ import {
   readlinkSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -165,6 +166,141 @@ function tryChownTreeLikeRoot(targetPath: string, rootUid: number, rootGid: numb
   }
 }
 
+const MAX_SYMLINK_HOPS = 40;
+
+function ensureDirTracking(targetDir: string, stopAt: string): string[] {
+  const realStop = resolve(stopAt);
+  const absTarget = resolve(targetDir);
+  if (absTarget === realStop || !isPathInsideRoot(realStop, absTarget)) {
+    mkdirSync(absTarget, { recursive: true });
+    return [];
+  }
+  const missing: string[] = [];
+  let cur = absTarget;
+  while (cur !== realStop && isPathInsideRoot(realStop, cur)) {
+    if (lstatOrNull(cur) !== null) break;
+    missing.push(cur);
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  missing.reverse();
+  const created: string[] = [];
+  for (const dir of missing) {
+    mkdirSync(dir);
+    created.push(dir);
+  }
+  return created;
+}
+
+function cleanupCreatedDirs(createdDirs: string[]): void {
+  for (let i = createdDirs.length - 1; i >= 0; i -= 1) {
+    try {
+      rmdirSync(createdDirs[i]);
+    } catch {
+      // Leave non-empty or concurrently modified directories untouched
+    }
+  }
+}
+
+function verifyExistingAncestorInsideRoot(
+  targetPath: string,
+  realRoot: string,
+  requestedPath: string,
+  seen: Set<string>
+): void {
+  let probe = resolve(targetPath);
+  for (;;) {
+    const st = lstatOrNull(probe);
+    if (st) {
+      let resolvedAncestor: string;
+      try {
+        resolvedAncestor = realpathSync(probe);
+      } catch {
+        // Ancestor itself is a dangling symlink; resolve its chain iteratively
+        resolvedAncestor = resolveSymlinkChainInsideRoot(probe, realRoot, requestedPath, seen);
+      }
+      if (!isPathInsideRoot(realRoot, resolvedAncestor)) {
+        throw new DeviceTransferError(
+          'outside_scope',
+          `Symlink in path "${requestedPath}" escapes the conversation workspace.`,
+          403
+        );
+      }
+      return;
+    }
+    const parent = dirname(probe);
+    if (parent === probe) return;
+    probe = parent;
+  }
+}
+
+function resolveSymlinkChainInsideRoot(
+  startPath: string,
+  realRoot: string,
+  requestedPath: string,
+  seen = new Set<string>()
+): string {
+  let current = resolve(startPath);
+  for (let hops = 0; hops < MAX_SYMLINK_HOPS; hops += 1) {
+    if (!isPathInsideRoot(realRoot, current)) {
+      throw new DeviceTransferError(
+        'outside_scope',
+        `Symlink in path "${requestedPath}" escapes the conversation workspace.`,
+        403
+      );
+    }
+    const st = lstatOrNull(current);
+    if (!st) {
+      verifyExistingAncestorInsideRoot(dirname(current), realRoot, requestedPath, seen);
+      return current;
+    }
+    if (!st.isSymbolicLink()) {
+      const realTarget = realpathSync(current);
+      if (!isPathInsideRoot(realRoot, realTarget)) {
+        throw new DeviceTransferError(
+          'outside_scope',
+          `Symlink in path "${requestedPath}" escapes the conversation workspace.`,
+          403
+        );
+      }
+      return realTarget;
+    }
+    if (seen.has(current)) {
+      throw new DeviceTransferError(
+        'outside_scope',
+        `Symbolic link loop detected in path "${requestedPath}".`,
+        403
+      );
+    }
+    seen.add(current);
+    const linkTarget = readlinkSync(current);
+    if (linkTarget.includes('\0')) {
+      throw new DeviceTransferError(
+        'outside_scope',
+        `Symlink in path "${requestedPath}" contains null byte.`,
+        403
+      );
+    }
+    const next = isAbsolute(linkTarget)
+      ? resolve(linkTarget)
+      : resolve(dirname(current), linkTarget);
+    if (!isPathInsideRoot(realRoot, next)) {
+      throw new DeviceTransferError(
+        'outside_scope',
+        `Symlink in path "${requestedPath}" escapes the conversation workspace.`,
+        403
+      );
+    }
+    current = next;
+  }
+  throw new DeviceTransferError(
+    'outside_scope',
+    `Too many symbolic link levels in path "${requestedPath}".`,
+    403
+  );
+}
+
 /**
  * Strictly resolves a workspace path for a user's conversation.
  * Rejects absolute paths outside /workspace, any '..' traversal, and symlinks escaping the workspace root.
@@ -257,33 +393,7 @@ export function resolveWorkspaceTransferPath(
     }
     const st = lstatOrNull(candidate);
     if (st && st.isSymbolicLink()) {
-      let realTarget: string;
-      try {
-        realTarget = realpathSync(candidate);
-      } catch {
-        // Dangling symlink: still verify where its target points so callers cannot write outside root
-        const linkTarget = readlinkSync(candidate);
-        const resolvedLink = isAbsolute(linkTarget)
-          ? resolve(linkTarget)
-          : resolve(dirname(candidate), linkTarget);
-        if (!isPathInsideRoot(realRoot, resolvedLink)) {
-          throw new DeviceTransferError(
-            'outside_scope',
-            `Symlink in path "${requestedPath}" escapes the conversation workspace.`,
-            403
-          );
-        }
-        cur = candidate;
-        continue;
-      }
-      if (!isPathInsideRoot(realRoot, realTarget)) {
-        throw new DeviceTransferError(
-          'outside_scope',
-          `Symlink in path "${requestedPath}" escapes the conversation workspace.`,
-          403
-        );
-      }
-      cur = realTarget;
+      cur = resolveSymlinkChainInsideRoot(candidate, realRoot, requestedPath);
     } else {
       cur = candidate;
     }
@@ -506,13 +616,6 @@ export function validateTarEntryPath(rawEntryPath: string): string | null {
       400
     );
   }
-  if (/^[A-Za-z]:/.test(normalized)) {
-    throw new DeviceTransferError(
-      'outside_scope',
-      `Tar entry path "${rawEntryPath}" must not contain a drive prefix.`,
-      400
-    );
-  }
 
   const rawSegments = normalized.split('/');
   for (const seg of rawSegments) {
@@ -528,6 +631,13 @@ export function validateTarEntryPath(rawEntryPath: string): string | null {
   const cleanSegments = rawSegments.filter((seg) => seg !== '' && seg !== '.');
   if (cleanSegments.length === 0) {
     return null;
+  }
+  if (/^[A-Za-z]:/.test(cleanSegments[0])) {
+    throw new DeviceTransferError(
+      'outside_scope',
+      `Tar entry path "${rawEntryPath}" must not contain a drive prefix.`,
+      400
+    );
   }
 
   const joined = posix.normalize(cleanSegments.join('/'));
@@ -714,24 +824,30 @@ function mergeDirectoryAtomic(
   targetDir: string,
   workspaceRoot: string,
   rootUid: number,
-  rootGid: number
+  rootGid: number,
+  overwrite: boolean
 ): void {
   const realRoot = realpathSync(workspaceRoot);
-  const walkMerge = (srcDir: string, dstDir: string) => {
+
+  // Full read-only preflight over every staged entry against destination BEFORE any mutation
+  const preflightMerge = (srcDir: string, dstDir: string) => {
     const existingDst = lstatOrNull(dstDir);
     if (!existingDst) {
-      mkdirSync(dstDir, { recursive: true });
-      tryChownLikeRoot(dstDir, rootUid, rootGid);
-    } else if (existingDst.isSymbolicLink()) {
+      return;
+    }
+    if (existingDst.isSymbolicLink()) {
       throw new DeviceTransferError(
         'outside_scope',
         'Cannot extract into a symbolic link destination.',
         400
       );
-    } else if (!existingDst.isDirectory()) {
-      unlinkSync(dstDir);
-      mkdirSync(dstDir, { recursive: true });
-      tryChownLikeRoot(dstDir, rootUid, rootGid);
+    }
+    if (!existingDst.isDirectory()) {
+      throw new DeviceTransferError(
+        'invalid_args',
+        'Cannot merge directory over an existing file.',
+        409
+      );
     }
 
     const realDst = realpathSync(dstDir);
@@ -747,15 +863,61 @@ function mergeDirectoryAtomic(
         throw new DeviceTransferError('outside_scope', 'Extraction target escapes workspace.', 400);
       }
       const srcStat = lstatSync(srcPath);
+      const dstStat = lstatOrNull(dstPath);
+      if (!dstStat) continue;
+
+      if (dstStat.isSymbolicLink()) {
+        throw new DeviceTransferError(
+          'outside_scope',
+          'Cannot extract over or into a symbolic link destination.',
+          400
+        );
+      }
+      if (srcStat.isDirectory()) {
+        if (!dstStat.isDirectory()) {
+          throw new DeviceTransferError(
+            'invalid_args',
+            'Cannot replace an existing file with a directory during merge.',
+            409
+          );
+        }
+        preflightMerge(srcPath, dstPath);
+      } else if (srcStat.isFile()) {
+        if (dstStat.isDirectory()) {
+          throw new DeviceTransferError(
+            'invalid_args',
+            'Cannot replace an existing directory with a file during merge.',
+            409
+          );
+        }
+        if (!overwrite) {
+          throw new DeviceTransferError(
+            'already_exists',
+            'Destination already exists and overwrite is false.',
+            409
+          );
+        }
+      }
+    }
+  };
+
+  preflightMerge(stagingDir, targetDir);
+
+  const walkMerge = (srcDir: string, dstDir: string) => {
+    const existingDst = lstatOrNull(dstDir);
+    if (!existingDst) {
+      mkdirSync(dstDir, { recursive: true });
+      tryChownLikeRoot(dstDir, rootUid, rootGid);
+    }
+    const realDst = realpathSync(dstDir);
+    const items = readdirSync(srcDir);
+    for (const item of items) {
+      const srcPath = resolve(srcDir, item);
+      const dstPath = resolve(realDst, item);
+      const srcStat = lstatSync(srcPath);
       if (srcStat.isDirectory()) {
         walkMerge(srcPath, dstPath);
       } else if (srcStat.isFile()) {
-        const dstStat = lstatOrNull(dstPath);
-        if (dstStat && dstStat.isDirectory()) {
-          rmSync(dstPath, { recursive: true, force: true });
-        } else if (dstStat && dstStat.isSymbolicLink()) {
-          unlinkSync(dstPath);
-        }
         tryChownLikeRoot(srcPath, rootUid, rootGid);
         renameSync(srcPath, dstPath);
       }
@@ -767,6 +929,7 @@ function mergeDirectoryAtomic(
 
 interface TarExtractResult {
   bytes: number;
+  unpackedBytes: number;
   files: number;
   skipped: number;
 }
@@ -789,11 +952,37 @@ export async function extractTarStreamToWorkspace(opts: {
   const realRoot = realpathSync(workspaceRoot);
   const rootStat = statSync(realRoot);
 
+  // Fail fast before creating any directories or reading stream when overwrite is false and target exists
+  const initialExisting = lstatOrNull(destinationHostPath);
+  if (!overwrite && (initialExisting || isRoot)) {
+    throw new DeviceTransferError(
+      'already_exists',
+      isRoot
+        ? 'Workspace root already exists and overwrite is false.'
+        : 'Destination already exists and overwrite is false.',
+      409
+    );
+  }
+  if (initialExisting && initialExisting.isSymbolicLink()) {
+    throw new DeviceTransferError(
+      'outside_scope',
+      'Cannot extract into a symbolic link destination.',
+      400
+    );
+  }
+
   // Place staging directory on the same filesystem inside workspace root (or parent for root)
   const stagingParent = isRoot ? realRoot : dirname(destinationHostPath);
-  mkdirSync(stagingParent, { recursive: true });
-  const stagingDir = resolve(stagingParent, `.ensemble-transfer-${randomBytes(12).toString('hex')}`);
-  mkdirSync(stagingDir, { recursive: true });
+  const createdParentDirs = isRoot ? [] : ensureDirTracking(stagingParent, realRoot);
+  let committed = false;
+  let stagingDir: string;
+  try {
+    stagingDir = resolve(stagingParent, `.ensemble-transfer-${randomBytes(12).toString('hex')}`);
+    mkdirSync(stagingDir, { recursive: true });
+  } catch (err) {
+    cleanupCreatedDirs(createdParentDirs);
+    throw err;
+  }
 
   let rawBytes = 0;
   let unpackedBytes = 0;
@@ -861,7 +1050,10 @@ export async function extractTarStreamToWorkspace(opts: {
     const effectivePax = { ...globalPax, ...nextPax };
     const effectiveName = effectivePax.path ?? nextGnuLongName ?? ustarName;
     if (effectivePax.size !== undefined) {
-      const paxSize = Number.parseInt(effectivePax.size, 10);
+      if (!/^[0-9]+$/.test(effectivePax.size)) {
+        throw new DeviceTransferError('invalid_args', 'Invalid PAX size attribute.', 400);
+      }
+      const paxSize = Number(effectivePax.size);
       if (!Number.isSafeInteger(paxSize) || paxSize < 0) {
         throw new DeviceTransferError('invalid_args', 'Invalid PAX size attribute.', 400);
       }
@@ -889,10 +1081,21 @@ export async function extractTarStreamToWorkspace(opts: {
       return;
     }
 
+    // Legacy tar format encodes directories as type '0' with a trailing '/'
+    const endsWithSlash = effectiveName.replace(/\\/g, '/').endsWith('/');
+    const effectiveTypeFlag = typeFlag === '0' && endsWithSlash ? '5' : typeFlag;
+    if (effectiveTypeFlag === '5' && typeFlag === '0' && size > 0) {
+      throw new DeviceTransferError(
+        'invalid_args',
+        `Directory tar entry "${effectiveName}" must have zero size.`,
+        400
+      );
+    }
+
     const validatedRel = validateTarEntryPath(effectiveName);
     if (validatedRel === null) {
       // Root '.' entry
-      if (typeFlag === '5') {
+      if (effectiveTypeFlag === '5') {
         state = 'header';
         return;
       }
@@ -916,7 +1119,7 @@ export async function extractTarStreamToWorkspace(opts: {
       );
     }
 
-    if (typeFlag === '5') {
+    if (effectiveTypeFlag === '5') {
       mkdirSync(stagedPath, { recursive: true });
       try {
         chmodSync(stagedPath, (mode & 0o777) || 0o755);
@@ -1101,24 +1304,34 @@ export async function extractTarStreamToWorkspace(opts: {
           409
         );
       }
-      mergeDirectoryAtomic(stagingDir, destinationHostPath, realRoot, rootStat.uid, rootStat.gid);
+      mergeDirectoryAtomic(stagingDir, destinationHostPath, realRoot, rootStat.uid, rootStat.gid, overwrite);
     } else if (!existing) {
       mkdirSync(dirname(destinationHostPath), { recursive: true });
       tryChownTreeLikeRoot(stagingDir, rootStat.uid, rootStat.gid);
       renameSync(stagingDir, destinationHostPath);
+    } else if (existing.isSymbolicLink()) {
+      throw new DeviceTransferError(
+        'outside_scope',
+        'Cannot extract into a symbolic link destination.',
+        400
+      );
     } else if (existing.isDirectory()) {
-      mergeDirectoryAtomic(stagingDir, destinationHostPath, realRoot, rootStat.uid, rootStat.gid);
+      mergeDirectoryAtomic(stagingDir, destinationHostPath, realRoot, rootStat.uid, rootStat.gid, overwrite);
     } else {
-      // existing is a regular file or symlink and overwrite is true
+      // existing is a regular file and overwrite is true
       unlinkSync(destinationHostPath);
       tryChownTreeLikeRoot(stagingDir, rootStat.uid, rootStat.gid);
       renameSync(stagingDir, destinationHostPath);
     }
 
-    return { bytes: rawBytes, files, skipped };
+    committed = true;
+    return { bytes: rawBytes, unpackedBytes, files, skipped };
   } finally {
     closeCurrentFd();
     rmSync(stagingDir, { recursive: true, force: true });
+    if (!committed) {
+      cleanupCreatedDirs(createdParentDirs);
+    }
   }
 }
 
@@ -1163,12 +1376,18 @@ async function writeFileStreamToWorkspace(opts: {
   const realRoot = realpathSync(workspaceRoot);
   const rootStat = statSync(realRoot);
   const parentDir = dirname(destinationHostPath);
-  mkdirSync(parentDir, { recursive: true });
+  const createdParentDirs = ensureDirTracking(parentDir, realRoot);
   const tempPath = resolve(parentDir, `.ensemble-upload-${randomBytes(12).toString('hex')}.tmp`);
 
   let rawBytes = 0;
   let wsClosed = false;
-  const ws = createWriteStream(tempPath, { mode: 0o644 });
+  let ws: ReturnType<typeof createWriteStream>;
+  try {
+    ws = createWriteStream(tempPath, { mode: 0o644 });
+  } catch (err) {
+    cleanupCreatedDirs(createdParentDirs);
+    throw err;
+  }
 
   const closeAndUnlink = () => {
     if (!wsClosed) {
@@ -1270,6 +1489,13 @@ async function writeFileStreamToWorkspace(opts: {
         409
       );
     }
+    if (currentExisting && currentExisting.isSymbolicLink()) {
+      throw new DeviceTransferError(
+        'outside_scope',
+        'Cannot overwrite a symbolic link destination.',
+        400
+      );
+    }
     if (currentExisting && currentExisting.isDirectory()) {
       throw new DeviceTransferError(
         'invalid_args',
@@ -1282,6 +1508,7 @@ async function writeFileStreamToWorkspace(opts: {
     return { bytes: rawBytes };
   } catch (err) {
     closeAndUnlink();
+    cleanupCreatedDirs(createdParentDirs);
     throw err;
   }
 }
@@ -1605,7 +1832,7 @@ export async function handleDeviceTransferHttp(req: Request, res: Response): Pro
         });
         record.uploadResult = {
           kind: 'directory',
-          bytes: result.bytes,
+          bytes: result.unpackedBytes,
           files: result.files,
           skipped: result.skipped,
         };
