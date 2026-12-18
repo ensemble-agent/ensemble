@@ -22,7 +22,8 @@ export type DeviceErrorCode =
   | 'cancelled'
   | 'execution_failed'
   | 'device_offline'
-  | 'outside_scope';
+  | 'outside_scope'
+  | 'already_exists';
 
 export type DeviceToolRisk = 'read' | 'write' | 'dangerous';
 
@@ -34,6 +35,8 @@ export const DEVICE_TOOL_NAMES = [
   'fs_write',
   'fs_delete',
   'fs_download',
+  'fs_transfer_download',
+  'fs_transfer_upload',
   'screen_capture',
   'input_click',
   'input_type',
@@ -47,6 +50,19 @@ export const DEVICE_TOOL_NAMES = [
 ] as const;
 
 export type DeviceToolName = (typeof DEVICE_TOOL_NAMES)[number];
+
+/** Device primitives invoked only by the server during device_push_file / device_pull_file. */
+export const INTERNAL_DEVICE_TRANSFER_PRIMITIVES = [
+  'fs_transfer_download',
+  'fs_transfer_upload',
+] as const;
+
+export type InternalDeviceTransferPrimitive =
+  (typeof INTERNAL_DEVICE_TRANSFER_PRIMITIVES)[number];
+
+export const MIN_DEVICE_TRANSFER_BYTES = 1 * 1024 * 1024;
+export const MAX_DEVICE_TRANSFER_BYTES = 2048 * 1024 * 1024;
+export const DEFAULT_DEVICE_TRANSFER_BYTES = 20 * 1024 * 1024;
 
 export interface DeviceToolDescriptor {
   name: string;
@@ -84,12 +100,16 @@ export interface DeviceControlSiteSettings {
   enabled: boolean;
   toolTimeoutMs: number;
   allowedTools: string[] | null;
+  maxTransferUploadBytes: number;
+  maxTransferDownloadBytes: number;
 }
 
 export const DEFAULT_DEVICE_CONTROL_SETTINGS: DeviceControlSiteSettings = {
   enabled: true,
   toolTimeoutMs: 120_000,
   allowedTools: null,
+  maxTransferUploadBytes: DEFAULT_DEVICE_TRANSFER_BYTES,
+  maxTransferDownloadBytes: DEFAULT_DEVICE_TRANSFER_BYTES,
 };
 
 export type DeviceToolOutputStream = 'stdout' | 'stderr' | 'log';

@@ -10,7 +10,7 @@ import {
 import { recordMcpToolExecution } from './mcp-tool-history.js';
 
 export const DEVICE_MCP_INSTRUCTIONS =
-  "This MCP server operates on the USER'S own remote devices (computers, laptops, phones) attached to this conversation — NOT the Ensemble server sandbox. Use device_list, device_call, or device_* tools when acting on the user's own machine or device.";
+  "This MCP server operates on the USER'S own remote devices (computers, laptops, phones) attached to this conversation — NOT the Ensemble server sandbox. Use device_list, device_call, or device_* tools when acting on the user's own machine or device. When available, use device_push_file and device_pull_file to copy files or directories directly between the server workspace and the user's device instead of opening ports or ad-hoc HTTP uploads/downloads.";
 
 export interface DeviceMcpDeps {
   getDeviceToolsForConversation: typeof getDeviceToolsForConversation;

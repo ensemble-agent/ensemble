@@ -95,6 +95,7 @@ import {
   uninstallMarketplaceMcpServer,
   updateConversation,
   updatePortForward,
+  updateDeviceTransferLimits,
   updateSiteSettings,
   updateUserEmail,
   updateUserPassword,
@@ -141,6 +142,11 @@ import { derivePermissionPolicyForMode } from '../shared/acp-modes.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
 import { handleEnsembleMcpHttp, inferArtifactTypeAndLanguage } from './ensemble-mcp.js';
 import { handleDeviceMcpHttp } from './device-mcp.js';
+import { handleDeviceTransferHttp } from './device-transfer.js';
+import {
+  MAX_DEVICE_TRANSFER_BYTES,
+  MIN_DEVICE_TRANSFER_BYTES,
+} from '../shared/device-protocol.js';
 import {
   completeMcpOAuthFlow,
   getMcpOAuthFlowForUser,
@@ -238,6 +244,13 @@ app.all('/api/gateway/:token/:upstream', (req, res) => {
 });
 app.all('/api/gateway/:token/:upstream/*splat', (req, res) => {
   void handleGatewayExpress(req, res);
+});
+// Raw streaming device file transfers (before express.json so bodies stream untouched)
+app.get('/api/device-transfers/:token', (req, res) => {
+  void handleDeviceTransferHttp(req, res);
+});
+app.put('/api/device-transfers/:token', (req, res) => {
+  void handleDeviceTransferHttp(req, res);
 });
 // Reverse Proxy for Container Port Forwarding (before express.json so raw request bodies stream untouched)
 app.all('/p/:forwardId', handleHttpPortProxy);
@@ -2335,7 +2348,32 @@ app.put('/api/admin/devices/settings', requireAuth, requireAdmin, (req, res) => 
       ? body.deviceAllowedTools
       : null;
   }
-  const updated = updateSiteSettings(patch);
+
+  const transferPatch: {
+    maxTransferUploadBytes?: number;
+    maxTransferDownloadBytes?: number;
+  } = {};
+  for (const field of ['maxTransferUploadBytes', 'maxTransferDownloadBytes'] as const) {
+    if (body[field] === undefined) continue;
+    const rawVal = Number(body[field]);
+    if (
+      !Number.isFinite(rawVal) ||
+      !Number.isInteger(rawVal) ||
+      rawVal < MIN_DEVICE_TRANSFER_BYTES ||
+      rawVal > MAX_DEVICE_TRANSFER_BYTES
+    ) {
+      res.status(400).json({
+        error: `${field} must be an integer between ${MIN_DEVICE_TRANSFER_BYTES} (1 MB) and ${MAX_DEVICE_TRANSFER_BYTES} (2048 MB).`,
+      });
+      return;
+    }
+    transferPatch[field] = rawVal;
+  }
+
+  const updated = Object.keys(patch).length > 0 ? updateSiteSettings(patch) : getSiteSettings();
+  if (Object.keys(transferPatch).length > 0) {
+    updateDeviceTransferLimits(transferPatch);
+  }
   res.json({
     settings: getDeviceControlSettings(),
     siteSettings: updated,

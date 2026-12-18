@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import type { WebSocket } from 'ws';
 import {
   DEVICE_PROTOCOL_VERSION,
   DEVICE_TOOL_NAMES,
+  INTERNAL_DEVICE_TRANSFER_PRIMITIVES,
   type DeviceApprovalMode,
   type DeviceCapability,
   type DeviceControlSiteSettings,
@@ -18,7 +20,16 @@ import {
   type DeviceToolResult,
   type DeviceToolRisk,
 } from '../shared/device-protocol.js';
-import { getSiteSettings, getUserConversation } from './db.js';
+import { getDeviceTransferLimits, getSiteSettings, getUserConversation } from './db.js';
+import {
+  DeviceTransferError,
+  _resetDeviceTransfersForTests,
+  buildTarManifest,
+  cancelTransferTokensForPredicate,
+  createDownloadTransferToken,
+  createUploadTransferToken,
+  resolveWorkspaceTransferPath,
+} from './device-transfer.js';
 
 export interface ModelDeviceTool {
   name: string;
@@ -74,6 +85,10 @@ interface PendingDeviceRequest {
 const ATTACHMENT_GRACE_MS = 10 * 60 * 1000;
 const MAX_DEVICE_LABEL_LENGTH = 64;
 const KNOWN_DEVICE_TOOL_NAMES = new Set<string>(DEVICE_TOOL_NAMES);
+const INTERNAL_TRANSFER_PRIMITIVE_SET = new Set<string>(INTERNAL_DEVICE_TRANSFER_PRIMITIVES);
+const PUBLIC_DEVICE_TOOL_NAMES = DEVICE_TOOL_NAMES.filter(
+  (name) => !INTERNAL_TRANSFER_PRIMITIVE_SET.has(name)
+);
 
 function sanitizeDeviceLabel(raw: string, maxLen = MAX_DEVICE_LABEL_LENGTH): string {
   return raw
@@ -109,6 +124,8 @@ const DEVICE_TOOL_CAPABILITY_MAP: Record<DeviceToolName, DeviceCapability> = {
   fs_write: 'files',
   fs_delete: 'files',
   fs_download: 'files',
+  fs_transfer_download: 'files',
+  fs_transfer_upload: 'files',
   screen_capture: 'screen',
   input_click: 'input',
   input_type: 'input',
@@ -137,6 +154,7 @@ const VALID_ERROR_CODES = new Set<DeviceToolError['code']>([
   'execution_failed',
   'device_offline',
   'outside_scope',
+  'already_exists',
 ]);
 
 // userId -> deviceId -> RegisteredDevice
@@ -402,6 +420,9 @@ function handleDeviceUnregister(
     (req) => req.userId === userId && req.deviceId === deviceId,
     { code: 'device_offline', message: 'Device unregistered' }
   );
+  cancelTransferTokensForPredicate(
+    (info) => info.userId === userId && info.deviceId === deviceId
+  );
 
   userMap!.delete(deviceId);
   if (userMap!.size === 0) {
@@ -451,6 +472,12 @@ function handleDeviceDetach(
         req.deviceId === deviceId &&
         req.conversationId === conversationId,
       { code: 'cancelled', message: 'Device detached from conversation' }
+    );
+    cancelTransferTokensForPredicate(
+      (info) =>
+        info.userId === userId &&
+        info.deviceId === deviceId &&
+        info.conversationId === conversationId
     );
     notifyDeviceStateChange(userId);
   }
@@ -536,10 +563,23 @@ export function handleDeviceWsMessage(
 }
 
 export function handleDeviceSocketClosed(ws: WebSocket): void {
+  const closedDeviceIds = new Set<string>();
+  for (const [userId, userMap] of userDevices.entries()) {
+    for (const device of userMap.values()) {
+      if (device.ws === ws) {
+        closedDeviceIds.add(`${userId}\0${device.deviceId}`);
+      }
+    }
+  }
   rejectPendingForPredicate(
     (req) => req.ws === ws,
     { code: 'device_offline', message: 'Device disconnected' }
   );
+  if (closedDeviceIds.size > 0) {
+    cancelTransferTokensForPredicate((info) =>
+      closedDeviceIds.has(`${info.userId}\0${info.deviceId}`)
+    );
+  }
 
   const affectedUsers = new Set<string>();
   for (const [userId, userMap] of userDevices.entries()) {
@@ -576,6 +616,28 @@ export function getAttachedDevices(userId: string, conversationId: string): Devi
   return getAttachedOnlineDeviceEntries(userId, conversationId).map(toDeviceSummary);
 }
 
+function deviceSupportsFileTransfer(device: RegisteredDevice): boolean {
+  if (device.capabilities.files !== true) return false;
+  return (
+    device.tools.some((t) => t.name === 'fs_transfer_download') &&
+    device.tools.some((t) => t.name === 'fs_transfer_upload')
+  );
+}
+
+function deviceAdvertisesTransferPrimitives(device: RegisteredDevice): boolean {
+  return (
+    device.tools.some((t) => t.name === 'fs_transfer_download') &&
+    device.tools.some((t) => t.name === 'fs_transfer_upload')
+  );
+}
+
+function isTransferPrimitiveAllowedByAdmin(
+  settings: DeviceControlSiteSettings,
+  primitive: 'fs_transfer_download' | 'fs_transfer_upload'
+): boolean {
+  return settings.allowedTools === null || settings.allowedTools.includes(primitive);
+}
+
 export function getAttachedDeviceDetails(
   userId: string,
   conversationId: string
@@ -583,20 +645,32 @@ export function getAttachedDeviceDetails(
   const settings = getDeviceControlSettings();
   if (!settings.enabled) return [];
   const allowedSet = settings.allowedTools === null ? null : new Set(settings.allowedTools);
-  return getAttachedOnlineDeviceEntries(userId, conversationId).map((d) => ({
-    deviceId: sanitizeDeviceLabel(d.deviceId, MAX_DEVICE_LABEL_LENGTH),
-    name: sanitizeDeviceLabel(d.name, MAX_DEVICE_LABEL_LENGTH),
-    platform: d.platform,
-    online: d.online,
-    capabilities: { ...d.capabilities },
-    tools: d.tools
+  return getAttachedOnlineDeviceEntries(userId, conversationId).map((d) => {
+    const publicTools = d.tools
       .filter(
         (t) =>
           KNOWN_DEVICE_TOOL_NAMES.has(t.name) &&
+          !INTERNAL_TRANSFER_PRIMITIVE_SET.has(t.name) &&
           (!allowedSet || allowedSet.has(t.name))
       )
-      .map((t) => t.name),
-  }));
+      .map((t) => t.name);
+    if (deviceSupportsFileTransfer(d)) {
+      if (isTransferPrimitiveAllowedByAdmin(settings, 'fs_transfer_download')) {
+        publicTools.push('push_file');
+      }
+      if (isTransferPrimitiveAllowedByAdmin(settings, 'fs_transfer_upload')) {
+        publicTools.push('pull_file');
+      }
+    }
+    return {
+      deviceId: sanitizeDeviceLabel(d.deviceId, MAX_DEVICE_LABEL_LENGTH),
+      name: sanitizeDeviceLabel(d.name, MAX_DEVICE_LABEL_LENGTH),
+      platform: d.platform,
+      online: d.online,
+      capabilities: { ...d.capabilities },
+      tools: publicTools,
+    };
+  });
 }
 
 export function listUserDevices(userId: string): DeviceSummary[] {
@@ -648,7 +722,7 @@ export function getDeviceToolsForConversation(
         properties: {
           tool: {
             type: 'string',
-            enum: [...DEVICE_TOOL_NAMES],
+            enum: [...PUBLIC_DEVICE_TOOL_NAMES],
             description: 'Canonical tool name from device_list (e.g. shell_exec, fs_list, screen_capture).',
           },
           args: {
@@ -675,6 +749,7 @@ export function getDeviceToolsForConversation(
   for (const device of attached) {
     for (const desc of device.tools) {
       if (desc.name === 'list' || desc.name === 'call') continue;
+      if (INTERNAL_TRANSFER_PRIMITIVE_SET.has(desc.name)) continue;
       if (allowedSet && !allowedSet.has(desc.name)) continue;
 
       const baseSchema = isPlainObject(desc.inputSchema) ? desc.inputSchema : {};
@@ -711,6 +786,70 @@ export function getDeviceToolsForConversation(
         name: `device_${desc.name}`,
         description: `${desc.description} (Operates on the user's own attached remote device, not the server sandbox.)`,
         inputSchema,
+      });
+    }
+  }
+
+  const anySupportsTransfer = attached.some((d) => deviceSupportsFileTransfer(d));
+  if (anySupportsTransfer) {
+    if (isTransferPrimitiveAllowedByAdmin(settings, 'fs_transfer_download')) {
+      byToolName.set('push_file', {
+        name: 'device_push_file',
+        description:
+          "Copy a file or directory directly from the agent's server workspace to the user's attached remote device. Prefer this over opening ports or ad-hoc HTTP uploads.",
+        inputSchema: {
+          type: 'object',
+          properties: {
+            source: {
+              type: 'string',
+              description: 'Source file or directory path inside the conversation workspace.',
+            },
+            destination: {
+              type: 'string',
+              description: 'Destination file or directory path on the target device.',
+            },
+            overwrite: {
+              type: 'boolean',
+              description: 'Overwrite existing destination file or merge into existing directory (default false).',
+            },
+            device: {
+              type: 'string',
+              description:
+                'Target device ID or name. Optional when one device is attached; required when multiple devices are attached.',
+            },
+          },
+          required: ['source', 'destination'],
+        },
+      });
+    }
+    if (isTransferPrimitiveAllowedByAdmin(settings, 'fs_transfer_upload')) {
+      byToolName.set('pull_file', {
+        name: 'device_pull_file',
+        description:
+          "Copy a file or directory directly from the user's attached remote device into the agent's server workspace. Prefer this over opening ports or ad-hoc HTTP downloads.",
+        inputSchema: {
+          type: 'object',
+          properties: {
+            source: {
+              type: 'string',
+              description: 'Source file or directory path on the target device.',
+            },
+            destination: {
+              type: 'string',
+              description: 'Destination file or directory path inside the conversation workspace.',
+            },
+            overwrite: {
+              type: 'boolean',
+              description: 'Overwrite existing destination file or merge into existing directory (default false).',
+            },
+            device: {
+              type: 'string',
+              description:
+                'Target device ID or name. Optional when one device is attached; required when multiple devices are attached.',
+            },
+          },
+          required: ['source', 'destination'],
+        },
       });
     }
   }
@@ -792,6 +931,7 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
           (t) =>
             t.name !== 'list' &&
             t.name !== 'call' &&
+            !INTERNAL_TRANSFER_PRIMITIVE_SET.has(t.name) &&
             (settings.allowedTools === null || settings.allowedTools.includes(t.name))
         )
         .map((t) => ({
@@ -806,6 +946,10 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
       ok: true,
       content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
     });
+  }
+
+  if (opts.tool === 'device_push_file' || opts.tool === 'device_pull_file') {
+    return executeDeviceTransferTool(opts, settings, attached);
   }
 
   let toolName: string;
@@ -853,6 +997,16 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
     toolName = opts.tool.slice('device_'.length);
     forwardArgsSource = opts.args ?? {};
     deviceArg = typeof opts.args?.device === 'string' ? opts.args.device.trim() : '';
+  }
+
+  if (INTERNAL_TRANSFER_PRIMITIVE_SET.has(toolName)) {
+    return Promise.resolve({
+      ok: false,
+      error: {
+        code: 'not_supported',
+        message: `Tool "${toolName}" is an internal transfer primitive and cannot be called directly. Use device_push_file or device_pull_file instead.`,
+      },
+    });
   }
 
   if (settings.allowedTools !== null && !settings.allowedTools.includes(toolName)) {
@@ -916,14 +1070,399 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
     }
   }
 
+  return dispatchDeviceToolCall({
+    userId: opts.userId,
+    conversationId: opts.conversationId,
+    target,
+    toolName,
+    args: cleanArgs,
+    requestedTimeoutMs: opts.timeoutMs,
+    maxTimeoutMs: settings.toolTimeoutMs,
+    onOutput: opts.onOutput,
+    signal: opts.signal,
+  });
+}
+
+function parseDeviceJsonResult(result: DeviceToolResult): Record<string, unknown> | null {
+  const firstText = result.content?.find((c) => c.type === 'text')?.text;
+  if (!firstText) return null;
+  try {
+    const parsed = JSON.parse(firstText);
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function executeDeviceTransferTool(
+  opts: CallDeviceToolOptions,
+  settings: DeviceControlSiteSettings,
+  attached: RegisteredDevice[]
+): Promise<DeviceToolResult> {
+  const isPush = opts.tool === 'device_push_file';
+  const requiredPrimitive: 'fs_transfer_download' | 'fs_transfer_upload' = isPush
+    ? 'fs_transfer_download'
+    : 'fs_transfer_upload';
+
+  if (!isTransferPrimitiveAllowedByAdmin(settings, requiredPrimitive)) {
+    return {
+      ok: false,
+      error: {
+        code: 'not_supported',
+        message: `Tool "${opts.tool}" is not allowed by administrator policy.`,
+      },
+    };
+  }
+
+  if (attached.length === 0) {
+    return {
+      ok: false,
+      error: {
+        code: 'device_offline',
+        message:
+          'No remote device is attached to this conversation. Ask the user to attach one using "Share this device".',
+      },
+    };
+  }
+
+  const args = opts.args ?? {};
+  const deviceArg = typeof args.device === 'string' ? args.device.trim() : '';
+  const source = typeof args.source === 'string' ? args.source.trim() : '';
+  const destination = typeof args.destination === 'string' ? args.destination.trim() : '';
+  const overwrite = typeof args.overwrite === 'boolean' ? args.overwrite : false;
+
+  if (!source) {
+    return {
+      ok: false,
+      error: { code: 'invalid_args', message: `Missing required "source" argument for ${opts.tool}.` },
+    };
+  }
+  if (!destination) {
+    return {
+      ok: false,
+      error: { code: 'invalid_args', message: `Missing required "destination" argument for ${opts.tool}.` },
+    };
+  }
+  if (args.overwrite !== undefined && typeof args.overwrite !== 'boolean') {
+    return {
+      ok: false,
+      error: { code: 'invalid_args', message: 'The "overwrite" argument must be a boolean.' },
+    };
+  }
+
+  const resolved = resolveTargetDevice(attached, deviceArg);
+  if (!resolved.device) {
+    return { ok: false, error: resolved.error };
+  }
+  const target = resolved.device;
+
+  if (target.capabilities.files === false) {
+    return {
+      ok: false,
+      error: {
+        code: 'capability_disabled',
+        message: `Capability "files" is disabled on device "${target.name}". Enable it in the client's Remote Control settings.`,
+      },
+    };
+  }
+  if (!deviceAdvertisesTransferPrimitives(target)) {
+    return {
+      ok: false,
+      error: {
+        code: 'not_supported',
+        message: `Device "${target.name}" does not support file transfers (missing fs_transfer_download/fs_transfer_upload).`,
+      },
+    };
+  }
+  if (target.capabilities.files !== true) {
+    return {
+      ok: false,
+      error: {
+        code: 'capability_disabled',
+        message: `Capability "files" is not enabled on device "${target.name}".`,
+      },
+    };
+  }
+  if (!target.ws) {
+    return {
+      ok: false,
+      error: { code: 'device_offline', message: 'Device socket is closed.' },
+    };
+  }
+
+  if (isPush) {
+    const maxBytes = settings.maxTransferDownloadBytes;
+    let resolvedSource;
+    try {
+      resolvedSource = resolveWorkspaceTransferPath(opts.userId, opts.conversationId, source);
+    } catch (err) {
+      if (err instanceof DeviceTransferError) {
+        return { ok: false, error: { code: err.code, message: err.message } };
+      }
+      return {
+        ok: false,
+        error: { code: 'outside_scope', message: 'Invalid workspace source path.' },
+      };
+    }
+
+    let st;
+    try {
+      st = lstatSync(resolvedSource.hostPath);
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return {
+          ok: false,
+          error: { code: 'execution_failed', message: `Workspace source "${source}" does not exist.` },
+        };
+      }
+      return {
+        ok: false,
+        error: { code: 'execution_failed', message: `Failed to inspect workspace source "${source}".` },
+      };
+    }
+
+    let wireKind: 'file' | 'tar';
+    let contentLength: number;
+    let files: number;
+    let skipped = 0;
+    let manifest;
+
+    if (st.isFile()) {
+      wireKind = 'file';
+      contentLength = st.size;
+      files = 1;
+      if (contentLength > maxBytes) {
+        return {
+          ok: false,
+          error: {
+            code: 'execution_failed',
+            message: `File size (${contentLength} bytes) exceeds maxTransferDownloadBytes limit (${maxBytes} bytes).`,
+          },
+        };
+      }
+    } else if (st.isDirectory()) {
+      wireKind = 'tar';
+      try {
+        manifest = buildTarManifest(resolvedSource.hostPath, maxBytes);
+      } catch (err) {
+        if (err instanceof DeviceTransferError) {
+          return { ok: false, error: { code: err.code, message: err.message } };
+        }
+        return {
+          ok: false,
+          error: { code: 'execution_failed', message: 'Failed to prepare directory transfer.' },
+        };
+      }
+      contentLength = manifest.archiveBytes;
+      files = manifest.files;
+      skipped = manifest.skipped;
+    } else {
+      return {
+        ok: false,
+        error: {
+          code: 'invalid_args',
+          message: `Workspace source "${source}" must be a regular file or directory.`,
+        },
+      };
+    }
+
+    const handle = createDownloadTransferToken({
+      userId: opts.userId,
+      deviceId: target.deviceId,
+      conversationId: opts.conversationId,
+      hostPath: resolvedSource.hostPath,
+      wireKind,
+      contentLength,
+      files,
+      skipped,
+      maxBytes,
+      manifest,
+    });
+
+    try {
+      const result = await dispatchDeviceToolCall({
+        userId: opts.userId,
+        conversationId: opts.conversationId,
+        target,
+        toolName: 'fs_transfer_download',
+        args: {
+          url: handle.url,
+          path: destination,
+          kind: wireKind,
+          overwrite,
+          maxBytes,
+        },
+        requestedTimeoutMs: opts.timeoutMs,
+        maxTimeoutMs: settings.toolTimeoutMs,
+        onOutput: opts.onOutput,
+        signal: opts.signal,
+      });
+
+      if (!result.ok) {
+        return result;
+      }
+
+      const deviceJson = parseDeviceJsonResult(result);
+      const outPath = typeof deviceJson?.path === 'string' ? deviceJson.path : destination;
+      const outBytes =
+        typeof deviceJson?.bytes === 'number' && Number.isFinite(deviceJson.bytes)
+          ? deviceJson.bytes
+          : contentLength;
+      const outFiles =
+        typeof deviceJson?.files === 'number' && Number.isFinite(deviceJson.files)
+          ? deviceJson.files
+          : files;
+      const outSkipped =
+        typeof deviceJson?.skipped === 'number' && Number.isFinite(deviceJson.skipped)
+          ? deviceJson.skipped
+          : skipped;
+
+      const summary = {
+        kind: wireKind === 'tar' ? ('directory' as const) : ('file' as const),
+        bytes: outBytes,
+        files: outFiles,
+        ...(outSkipped > 0 ? { skipped: outSkipped } : {}),
+        destination: outPath,
+      };
+      return {
+        ok: true,
+        content: [{ type: 'text', text: JSON.stringify(summary) }],
+      };
+    } finally {
+      handle.cancel();
+    }
+  }
+
+  // device_pull_file
+  const maxBytes = settings.maxTransferUploadBytes;
+  let resolvedDest;
+  try {
+    resolvedDest = resolveWorkspaceTransferPath(opts.userId, opts.conversationId, destination);
+  } catch (err) {
+    if (err instanceof DeviceTransferError) {
+      return { ok: false, error: { code: err.code, message: err.message } };
+    }
+    return {
+      ok: false,
+      error: { code: 'outside_scope', message: 'Invalid workspace destination path.' },
+    };
+  }
+
+  if (!overwrite) {
+    let exists = false;
+    try {
+      lstatSync(resolvedDest.hostPath);
+      exists = true;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        return {
+          ok: false,
+          error: { code: 'execution_failed', message: `Failed to inspect destination "${destination}".` },
+        };
+      }
+    }
+    if (exists) {
+      return {
+        ok: false,
+        error: {
+          code: 'already_exists',
+          message: `Destination "${destination}" already exists in the workspace and overwrite is false.`,
+        },
+      };
+    }
+  }
+
+  const handle = createUploadTransferToken({
+    userId: opts.userId,
+    deviceId: target.deviceId,
+    conversationId: opts.conversationId,
+    workspaceRoot: resolvedDest.rootDir,
+    destinationHostPath: resolvedDest.hostPath,
+    isRoot: resolvedDest.isRoot,
+    overwrite,
+    maxBytes,
+  });
+
+  try {
+    const result = await dispatchDeviceToolCall({
+      userId: opts.userId,
+      conversationId: opts.conversationId,
+      target,
+      toolName: 'fs_transfer_upload',
+      args: {
+        url: handle.url,
+        path: source,
+        maxBytes,
+      },
+      requestedTimeoutMs: opts.timeoutMs,
+      maxTimeoutMs: settings.toolTimeoutMs,
+      onOutput: opts.onOutput,
+      signal: opts.signal,
+    });
+
+    if (!result.ok) {
+      return result;
+    }
+
+    const uploadResult = handle.getUploadResult();
+    if (!uploadResult) {
+      const serverErr = handle.getError();
+      return {
+        ok: false,
+        error: serverErr
+          ? { code: serverErr.code, message: serverErr.message }
+          : {
+              code: 'execution_failed',
+              message: 'Device reported success but server did not receive the uploaded file.',
+            },
+      };
+    }
+
+    const summary = {
+      kind: uploadResult.kind,
+      bytes: uploadResult.bytes,
+      files: uploadResult.files,
+      ...(uploadResult.skipped > 0 ? { skipped: uploadResult.skipped } : {}),
+      destination,
+    };
+    return {
+      ok: true,
+      content: [{ type: 'text', text: JSON.stringify(summary) }],
+    };
+  } finally {
+    handle.cancel();
+  }
+}
+
+function dispatchDeviceToolCall(params: {
+  userId: string;
+  conversationId: string;
+  target: RegisteredDevice;
+  toolName: string;
+  args: Record<string, unknown>;
+  requestedTimeoutMs?: number;
+  maxTimeoutMs: number;
+  onOutput?: (stream: 'stdout' | 'stderr' | 'log', chunk: string) => void;
+  signal?: AbortSignal;
+}): Promise<DeviceToolResult> {
+  const { target, toolName, args: cleanArgs } = params;
+  const targetWs = target.ws;
+  if (!targetWs) {
+    return Promise.resolve({
+      ok: false,
+      error: { code: 'device_offline', message: 'Device socket is closed.' },
+    });
+  }
+
   const requestedTimeout =
-    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-      ? Math.round(opts.timeoutMs)
-      : settings.toolTimeoutMs;
-  const timeoutMs = Math.max(1, Math.min(requestedTimeout, settings.toolTimeoutMs));
+    typeof params.requestedTimeoutMs === 'number' &&
+    Number.isFinite(params.requestedTimeoutMs) &&
+    params.requestedTimeoutMs > 0
+      ? Math.round(params.requestedTimeoutMs)
+      : params.maxTimeoutMs;
+  const timeoutMs = Math.max(1, Math.min(requestedTimeout, params.maxTimeoutMs));
 
   const requestId = `dreq_${randomUUID()}`;
-  const targetWs = target.ws;
 
   return new Promise<DeviceToolResult>((resolve) => {
     const timer = setTimeout(() => {
@@ -944,7 +1483,7 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
     timer.unref?.();
 
     let cleanupAbort: (() => void) | undefined;
-    if (opts.signal) {
+    if (params.signal) {
       const onAbort = () => {
         if (!pendingRequests.has(requestId)) return;
         sendWsMessage(targetWs, {
@@ -957,20 +1496,20 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
           error: { code: 'cancelled', message: 'Turn cancelled' },
         });
       };
-      opts.signal.addEventListener('abort', onAbort, { once: true });
+      params.signal.addEventListener('abort', onAbort, { once: true });
       cleanupAbort = () => {
-        opts.signal?.removeEventListener('abort', onAbort);
+        params.signal?.removeEventListener('abort', onAbort);
       };
     }
 
     pendingRequests.set(requestId, {
       requestId,
-      userId: opts.userId,
+      userId: params.userId,
       deviceId: target.deviceId,
-      conversationId: opts.conversationId,
+      conversationId: params.conversationId,
       ws: targetWs,
       timer,
-      onOutput: opts.onOutput,
+      onOutput: params.onOutput,
       resolve,
       cleanupAbort,
     });
@@ -979,7 +1518,7 @@ export function callDeviceTool(opts: CallDeviceToolOptions): Promise<DeviceToolR
       type: 'device_tool_call',
       requestId,
       deviceId: target.deviceId,
-      conversationId: opts.conversationId,
+      conversationId: params.conversationId,
       tool: toolName,
       args: cleanArgs,
       timeoutMs,
@@ -1003,10 +1542,13 @@ export function onDeviceStateChange(listener: (userId: string) => void): () => v
 
 export function getDeviceControlSettings(): DeviceControlSiteSettings {
   const s = getSiteSettings();
+  const limits = getDeviceTransferLimits();
   return {
     enabled: s.deviceControlEnabled,
     toolTimeoutMs: s.deviceToolTimeoutMs,
     allowedTools: s.deviceAllowedTools,
+    maxTransferUploadBytes: limits.maxTransferUploadBytes,
+    maxTransferDownloadBytes: limits.maxTransferDownloadBytes,
   };
 }
 
@@ -1020,6 +1562,9 @@ export function cancelDeviceCallsForConversation(
     { code: 'cancelled', message: 'Turn cancelled' },
     reason
   );
+  cancelTransferTokensForPredicate(
+    (info) => info.userId === userId && info.conversationId === conversationId
+  );
 }
 
 export function cancelAllDeviceCallsOnShutdown(): void {
@@ -1028,6 +1573,7 @@ export function cancelAllDeviceCallsOnShutdown(): void {
     { code: 'device_offline', message: 'Server shutting down' },
     'server_shutdown'
   );
+  cancelTransferTokensForPredicate(() => true);
 }
 
 export function _resetDeviceBridgeForTests(): void {
@@ -1037,6 +1583,7 @@ export function _resetDeviceBridgeForTests(): void {
       error: { code: 'device_offline', message: 'Test reset' },
     });
   }
+  _resetDeviceTransfersForTests();
   for (const userMap of userDevices.values()) {
     for (const device of userMap.values()) {
       if (device.offlineTimer) {
