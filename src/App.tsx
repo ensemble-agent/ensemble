@@ -117,6 +117,18 @@ import { convertAudioBlobToWav } from './lib/audio';
 import { LiveVoiceClient, type LiveVoiceClientState } from './lib/live-voice-client';
 import { notifySaved } from './lib/toast';
 import { speakTextWithMode, stopSpeaking } from './lib/tts';
+import {
+  clearDraftsAfterSend,
+  createEmptyDraftsMap,
+  createSendLock,
+  readStoredDrafts,
+  shouldAttachCreatedConversation,
+  shouldSuppressDraftWriteDuringSend,
+  updateStoredDraft,
+  writeStoredDrafts,
+  type InFlightSendState,
+  type StoredDraftsMap,
+} from './lib/drafts';
 
 interface PendingComposerAttachment {
   localId: string;
@@ -128,51 +140,6 @@ interface PendingComposerAttachment {
   previewUrl?: string;
   file?: File;
   attachment?: ChatAttachment;
-}
-
-interface StoredNewChatDraft {
-  text: string;
-  projectId: string | null;
-  updatedAt: number;
-}
-
-interface StoredDraftsMap {
-  byConversation: Record<string, { text: string; updatedAt: number }>;
-  newChat: StoredNewChatDraft | null;
-}
-
-function readStoredDrafts(userId: string): StoredDraftsMap {
-  if (typeof window === 'undefined') return { byConversation: {}, newChat: null };
-  try {
-    const raw = window.localStorage.getItem(`ensemble.drafts.${userId}`);
-    if (!raw) return { byConversation: {}, newChat: null };
-    const parsed = JSON.parse(raw) as Partial<StoredDraftsMap>;
-    return {
-      byConversation:
-        parsed.byConversation && typeof parsed.byConversation === 'object'
-          ? parsed.byConversation
-          : {},
-      newChat:
-        parsed.newChat && typeof parsed.newChat.text === 'string'
-          ? {
-              text: parsed.newChat.text,
-              projectId: parsed.newChat.projectId ?? null,
-              updatedAt: Number(parsed.newChat.updatedAt || Date.now()),
-            }
-          : null,
-    };
-  } catch {
-    return { byConversation: {}, newChat: null };
-  }
-}
-
-function writeStoredDrafts(userId: string, data: StoredDraftsMap): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(`ensemble.drafts.${userId}`, JSON.stringify(data));
-  } catch {
-    // ignore storage quota errors
-  }
 }
 
 interface SpeechRecognitionInstance {
@@ -390,10 +357,8 @@ export function App() {
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('ask');
 
   const [input, setInput] = useState('');
-  const [storedDrafts, setStoredDrafts] = useState<StoredDraftsMap>({
-    byConversation: {},
-    newChat: null,
-  });
+  const [isSendingPrompt, setIsSendingPrompt] = useState(false);
+  const [storedDrafts, setStoredDrafts] = useState<StoredDraftsMap>(createEmptyDraftsMap);
   const [contextUsage, setContextUsage] = useState<ConversationContextUsage | null>(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [transcribingVoice, setTranscribingVoice] = useState(false);
@@ -428,6 +393,9 @@ export function App() {
   const voiceBaseInputRef = useRef<string>('');
   const openSeqRef = useRef<number>(0);
   const creatingNewChatRef = useRef<boolean>(false);
+  const sendLockRef = useRef(createSendLock());
+  const inFlightSendRef = useRef<InFlightSendState | null>(null);
+  const composerTextRef = useRef<string>('');
   const progressClearTimerRef = useRef<number | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement>(null);
   const shouldAutoScrollRef = useRef<boolean>(true);
@@ -447,9 +415,21 @@ export function App() {
   activeIdRef.current = activeId;
   userIdRef.current = user?.id ?? null;
   conversationsRef.current = conversations;
-  storedDraftsRef.current = storedDrafts;
   draftsEnabledRef.current = draftsEnabled;
   draftProjectIdRef.current = draftProjectId;
+
+  const setComposerText = useCallback((nextText: string) => {
+    composerTextRef.current = nextText;
+    setInput(nextText);
+  }, []);
+
+  const commitStoredDrafts = useCallback((uid: string | null, next: StoredDraftsMap) => {
+    storedDraftsRef.current = next;
+    setStoredDrafts(next);
+    if (uid) {
+      writeStoredDrafts(uid, next);
+    }
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -689,7 +669,7 @@ export function App() {
         const restoredDraft = draftsEnabledRef.current
           ? (storedDraftsRef.current.byConversation[convId]?.text ?? '')
           : '';
-        setInput(restoredDraft);
+        setComposerText(restoredDraft);
         const knownTarget = conversationsRef.current.find((c) => c.id === convId);
         const expectMessages = !knownTarget || (knownTarget.messageCount ?? 0) > 0;
         if (knownTarget) {
@@ -741,7 +721,7 @@ export function App() {
       setPermissionPolicy(detail.conversation.permissionPolicy);
       setThinkingLevel(detail.conversation.thinkingLevel ?? null);
     },
-    [sendWs, syncForwardsWithNotification]
+    [sendWs, setComposerText, syncForwardsWithNotification]
   );
 
   useEffect(() => {
@@ -771,8 +751,8 @@ export function App() {
       setCustomMcpEnabled(mcpRes.customMcpEnabled);
       const fallbackModel = modelList[0]?.id || 'model-ensemble-sandbox-pro';
       const loadedDrafts = readStoredDrafts(user.id);
-      setStoredDrafts(loadedDrafts);
       storedDraftsRef.current = loadedDrafts;
+      setStoredDrafts(loadedDrafts);
 
       let savedId: string | null = null;
       try {
@@ -792,7 +772,7 @@ export function App() {
         const restoredNew =
           draftsEnabledRef.current && loadedDrafts.newChat?.text ? loadedDrafts.newChat : null;
         setDraftProjectId(restoredNew?.projectId ?? null);
-        setInput(restoredNew?.text ?? '');
+        setComposerText(restoredNew?.text ?? '');
         setDraftMcpServerIds(null);
         setSelectedModelId(fallbackModel);
         setPermissionPolicy(modelList[0]?.defaultPermissionPolicy ?? 'ask');
@@ -1468,53 +1448,52 @@ export function App() {
   const persistDraftForTarget = useCallback(
     (convId: string, nextText: string, projectId: string | null) => {
       const uid = userIdRef.current;
-      if (!uid || !draftsEnabledRef.current) return;
-      setStoredDrafts((prev) => {
-        const nextByConv = { ...prev.byConversation };
-        let nextNewChat = prev.newChat;
-        if (convId) {
-          if (nextText.trim().length > 0) {
-            nextByConv[convId] = { text: nextText, updatedAt: Date.now() };
-          } else {
-            delete nextByConv[convId];
-          }
-        } else {
-          if (nextText.trim().length > 0) {
-            nextNewChat = { text: nextText, projectId, updatedAt: Date.now() };
-          } else {
-            nextNewChat = null;
-          }
+      if (!uid) return;
+      const isClearing = nextText.trim().length === 0;
+      if (!isClearing) {
+        if (!draftsEnabledRef.current) return;
+        if (shouldSuppressDraftWriteDuringSend(inFlightSendRef.current, convId, nextText)) {
+          return;
         }
-        const updated: StoredDraftsMap = { byConversation: nextByConv, newChat: nextNewChat };
-        storedDraftsRef.current = updated;
-        writeStoredDrafts(uid, updated);
-        return updated;
-      });
+      }
+      const prev = storedDraftsRef.current;
+      const updated = updateStoredDraft(prev, convId, nextText, projectId);
+      if (updated === prev) return;
+      commitStoredDrafts(uid, updated);
     },
-    []
+    [commitStoredDrafts]
+  );
+
+  const clearDraftsForSend = useCallback(
+    (targetConvId: string, fromNewChat: boolean, sentTextToMatch?: string) => {
+      const uid = userIdRef.current;
+      const prev = storedDraftsRef.current;
+      const updated = clearDraftsAfterSend(prev, targetConvId, fromNewChat, sentTextToMatch);
+      if (updated === prev) return;
+      commitStoredDrafts(uid, updated);
+    },
+    [commitStoredDrafts]
   );
 
   const setComposerInput = useCallback(
     (nextText: string) => {
-      setInput(nextText);
+      setComposerText(nextText);
       persistDraftForTarget(activeIdRef.current, nextText, draftProjectIdRef.current);
     },
-    [persistDraftForTarget]
+    [persistDraftForTarget, setComposerText]
   );
 
   const discardNewChatDraft = useCallback(() => {
     const uid = userIdRef.current;
     if (!uid) return;
-    setStoredDrafts((prev) => {
-      const updated: StoredDraftsMap = { ...prev, newChat: null };
-      storedDraftsRef.current = updated;
-      writeStoredDrafts(uid, updated);
-      return updated;
-    });
-    if (!activeIdRef.current) {
-      setInput('');
+    const prev = storedDraftsRef.current;
+    if (prev.newChat !== null) {
+      commitStoredDrafts(uid, { ...prev, newChat: null });
     }
-  }, []);
+    if (!activeIdRef.current) {
+      setComposerText('');
+    }
+  }, [commitStoredDrafts, setComposerText]);
 
   const handleToggleVoice = useCallback(async () => {
     if (transcribingVoice) return;
@@ -1807,10 +1786,10 @@ export function App() {
       const savedNew = draftsEnabledRef.current ? storedDraftsRef.current.newChat : null;
       if (opts?.restoreDraft && savedNew) {
         setDraftProjectId(savedNew.projectId ?? null);
-        setInput(savedNew.text);
+        setComposerText(savedNew.text);
       } else {
         setDraftProjectId(projectId ?? null);
-        setInput('');
+        setComposerText('');
       }
       setDraftMcpServerIds(null);
       clearPendingAttachments();
@@ -1839,7 +1818,7 @@ export function App() {
       }
       textareaRef.current?.focus();
     },
-    []
+    [setComposerText]
   );
 
   const handleCreateProject = useCallback(async (name: string) => {
@@ -1970,121 +1949,186 @@ export function App() {
     [customPrompts]
   );
 
-  const sendPrompt = async (text: string, deliveryMode: 'steer' | 'queue' = 'steer') => {
-    const trimmed = expandCustomPromptText(text);
+  const sendPrompt = async (
+    text: string,
+    deliveryMode: 'steer' | 'queue' = 'steer',
+    opts?: { fromComposer?: boolean }
+  ) => {
+    const effectiveRawText = opts?.fromComposer ? composerTextRef.current : text;
+    const trimmed = expandCustomPromptText(effectiveRawText);
     const readyItems = pendingAttachments.filter((p) => p.status === 'ready' && p.attachment);
     const stagedItems = pendingAttachments.filter((p) => p.status === 'staged' && p.file);
     const uploadingNow = pendingAttachments.some((p) => p.status === 'uploading');
     if (uploadingNow) return;
     if (!trimmed && readyItems.length === 0 && stagedItems.length === 0) return;
-    if (isRecordingVoice) {
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // ignore
-      }
-      setIsRecordingVoice(false);
-    }
+    if (!sendLockRef.current.tryAcquire()) return;
+    setIsSendingPrompt(true);
 
+    const fromNewChat = !activeIdRef.current;
+    const shouldClearComposer = Boolean(opts?.fromComposer) || fromNewChat;
+    const initialDraftProjectId = draftProjectIdRef.current;
+    const sendOpenSeq = openSeqRef.current;
     let targetConvId = activeIdRef.current;
-    if (!targetConvId) {
-      if (creatingNewChatRef.current) return;
-      creatingNewChatRef.current = true;
-      setInput('');
+    let attachedToView = true;
+    inFlightSendRef.current = shouldClearComposer
+      ? {
+          fromNewChat,
+          targetConvId,
+          sentText: effectiveRawText,
+        }
+      : null;
+
+    try {
+      if (isRecordingVoice) {
+        try {
+          recognitionRef.current?.stop();
+        } catch {
+          // ignore
+        }
+        setIsRecordingVoice(false);
+      }
+      if (shouldClearComposer) {
+        voiceBaseInputRef.current = '';
+        setComposerText('');
+        if (textareaRef.current) textareaRef.current.style.height = 'auto';
+        clearDraftsForSend(targetConvId, fromNewChat);
+      }
       setPromptPickerOpen(false);
       setMcpPickerOpen(false);
       setMobileToolsOpen(false);
       setMobileHeaderMenuOpen(false);
       setPermissionPolicy(modelMap.get(selectedModelId)?.defaultPermissionPolicy ?? 'ask');
-      if (textareaRef.current) textareaRef.current.style.height = 'auto';
-      try {
-        const created = await createConversation({
-          modelEntryId: selectedModelId || models[0]?.id,
-          permissionPolicy,
-          thinkingLevel,
-          projectId: draftProjectId ?? null,
-          mcpServerIds: draftMcpServerIds,
-          reuseEmpty: false,
-        });
-        targetConvId = created.id;
-        activeIdRef.current = created.id;
-        setActiveId(created.id);
-        setDraftProjectId(null);
-        setDraftMcpServerIds(null);
-        persistDraftForTarget('', '', null);
-        if (userIdRef.current) {
-          try {
-            window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, created.id);
-          } catch {
-            // ignore storage errors
+
+      if (!targetConvId) {
+        if (creatingNewChatRef.current) return;
+        creatingNewChatRef.current = true;
+        try {
+          const created = await createConversation({
+            modelEntryId: selectedModelId || models[0]?.id,
+            permissionPolicy,
+            thinkingLevel,
+            projectId: initialDraftProjectId ?? null,
+            mcpServerIds: draftMcpServerIds,
+            reuseEmpty: false,
+          });
+          targetConvId = created.id;
+          attachedToView = shouldAttachCreatedConversation({
+            startOpenSeq: sendOpenSeq,
+            currentOpenSeq: openSeqRef.current,
+            currentActiveId: activeIdRef.current,
+          });
+          setConversations((prev) => {
+            const next = prev.some((c) => c.id === created.id)
+              ? prev.map((c) => (c.id === created.id ? created : c))
+              : [created, ...prev];
+            return [...next].sort(
+              (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
+            );
+          });
+          if (attachedToView) {
+            activeIdRef.current = created.id;
+            if (inFlightSendRef.current) {
+              inFlightSendRef.current.targetConvId = created.id;
+            }
+            setActiveId(created.id);
+            setDraftProjectId(null);
+            setDraftMcpServerIds(null);
+            if (shouldClearComposer) {
+              clearDraftsForSend(created.id, true, effectiveRawText);
+              if (
+                composerTextRef.current.trim().length > 0 &&
+                composerTextRef.current.trim() !== effectiveRawText.trim()
+              ) {
+                persistDraftForTarget(created.id, composerTextRef.current, null);
+              }
+            }
+            if (userIdRef.current) {
+              try {
+                window.localStorage.setItem(
+                  `ensemble.activeConversation.${userIdRef.current}`,
+                  created.id
+                );
+              } catch {
+                // ignore storage errors
+              }
+            }
+            sendWs({ type: 'subscribe', conversationId: created.id });
+          } else {
+            inFlightSendRef.current = null;
           }
+        } catch (err) {
+          inFlightSendRef.current = null;
+          const stillOnOriginView = shouldAttachCreatedConversation({
+            startOpenSeq: sendOpenSeq,
+            currentOpenSeq: openSeqRef.current,
+            currentActiveId: activeIdRef.current,
+          });
+          if (stillOnOriginView && shouldClearComposer && composerTextRef.current === '') {
+            setComposerText(effectiveRawText);
+            persistDraftForTarget('', effectiveRawText, initialDraftProjectId);
+          }
+          throw err;
+        } finally {
+          creatingNewChatRef.current = false;
         }
-        setConversations((prev) => {
-          const next = prev.some((c) => c.id === created.id)
-            ? prev.map((c) => (c.id === created.id ? created : c))
-            : [created, ...prev];
-          return [...next].sort(
-            (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
-          );
-        });
-        sendWs({ type: 'subscribe', conversationId: created.id });
-      } catch (err) {
-        setInput(text);
-        throw err;
-      } finally {
-        creatingNewChatRef.current = false;
       }
-    } else {
-      setInput('');
-      persistDraftForTarget(targetConvId, '', null);
-      setPromptPickerOpen(false);
-      setMcpPickerOpen(false);
-      setMobileToolsOpen(false);
-      setMobileHeaderMenuOpen(false);
-      setPermissionPolicy(modelMap.get(selectedModelId)?.defaultPermissionPolicy ?? 'ask');
-      if (textareaRef.current) textareaRef.current.style.height = 'auto';
-    }
 
-    const uploadedStaged: ChatAttachment[] = [];
-    if (stagedItems.length > 0) {
-      setPendingAttachments((prev) =>
-        prev.map((p) => (p.status === 'staged' ? { ...p, status: 'uploading' } : p))
-      );
-      try {
-        for (const item of stagedItems) {
-          if (!item.file) continue;
-          const { attachment } = await uploadConversationAttachment(targetConvId, item.file);
-          uploadedStaged.push(attachment);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Attachment upload failed';
-        notifySaved(msg, 'info');
-        setInput(text);
+      const uploadedStaged: ChatAttachment[] = [];
+      if (stagedItems.length > 0) {
         setPendingAttachments((prev) =>
-          prev.map((p) => (p.status === 'uploading' ? { ...p, status: 'staged' } : p))
+          prev.map((p) => (p.status === 'staged' ? { ...p, status: 'uploading' } : p))
         );
-        return;
+        try {
+          for (const item of stagedItems) {
+            if (!item.file) continue;
+            const { attachment } = await uploadConversationAttachment(targetConvId, item.file);
+            uploadedStaged.push(attachment);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Attachment upload failed';
+          notifySaved(msg, 'info');
+          inFlightSendRef.current = null;
+          const stillViewingTarget =
+            attachedToView && activeIdRef.current === targetConvId;
+          if (stillViewingTarget && shouldClearComposer && composerTextRef.current === '') {
+            setComposerText(effectiveRawText);
+            persistDraftForTarget(targetConvId, effectiveRawText, null);
+          }
+          setPendingAttachments((prev) =>
+            prev.map((p) => (p.status === 'uploading' ? { ...p, status: 'staged' } : p))
+          );
+          return;
+        }
       }
+
+      const finalAttachments: ChatAttachment[] = [
+        ...readyItems.map((p) => p.attachment!),
+        ...uploadedStaged,
+      ];
+      clearPendingAttachments();
+      if (shouldClearComposer && attachedToView) {
+        clearDraftsForSend(targetConvId, fromNewChat, effectiveRawText);
+      }
+
+      if (attachedToView && activeIdRef.current === targetConvId) {
+        shouldAutoScrollRef.current = true;
+        setShowScrollToBottom(false);
+      }
+      sendWs({
+        type: 'send_prompt',
+        conversationId: targetConvId,
+        content: trimmed,
+        attachments: finalAttachments.length > 0 ? finalAttachments : undefined,
+        modelEntryId: selectedModelId,
+        permissionPolicy,
+        thinkingLevel: thinkingLevel ?? undefined,
+        deliveryMode,
+      });
+    } finally {
+      inFlightSendRef.current = null;
+      sendLockRef.current.release();
+      setIsSendingPrompt(false);
     }
-
-    const finalAttachments: ChatAttachment[] = [
-      ...readyItems.map((p) => p.attachment!),
-      ...uploadedStaged,
-    ];
-    clearPendingAttachments();
-
-    shouldAutoScrollRef.current = true;
-    setShowScrollToBottom(false);
-    sendWs({
-      type: 'send_prompt',
-      conversationId: targetConvId,
-      content: trimmed,
-      attachments: finalAttachments.length > 0 ? finalAttachments : undefined,
-      modelEntryId: selectedModelId,
-      permissionPolicy,
-      thinkingLevel: thinkingLevel ?? undefined,
-      deliveryMode,
-    });
   };
 
   const isOnscreenKeyboardInput = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
@@ -2960,14 +3004,18 @@ export function App() {
               if (e.ctrlKey || e.metaKey) {
                 if (isOnscreenKeyboardInput(e)) return;
                 e.preventDefault();
-                sendPrompt(input, e.ctrlKey && isStreaming ? 'queue' : 'steer');
+                if (e.repeat) return;
+                void sendPrompt(input, e.ctrlKey && isStreaming ? 'queue' : 'steer', {
+                  fromComposer: true,
+                });
                 return;
               }
               if (isOnscreenKeyboardInput(e)) {
                 return;
               }
               e.preventDefault();
-              sendPrompt(input, 'steer');
+              if (e.repeat) return;
+              void sendPrompt(input, 'steer', { fromComposer: true });
             }
           }}
           placeholder={
@@ -3201,7 +3249,7 @@ export function App() {
                 (input.trim().length > 0 ||
                   pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged')) && (
                 <SteerQueueButton
-                  onTrigger={(mode) => sendPrompt(input, mode)}
+                  onTrigger={(mode) => void sendPrompt(input, mode, { fromComposer: true })}
                 />
               )}
             </AnimatePresence>
@@ -3267,11 +3315,14 @@ export function App() {
                 type="button"
                 whileTap={{ scale: 0.92 }}
                 disabled={
+                  isSendingPrompt ||
                   pendingAttachments.some((p) => p.status === 'uploading') ||
                   (!input.trim() &&
                     !pendingAttachments.some((p) => p.status === 'ready' || p.status === 'staged'))
                 }
-                onClick={(e) => sendPrompt(input, e.ctrlKey ? 'queue' : 'steer')}
+                onClick={(e) =>
+                  void sendPrompt(input, e.ctrlKey ? 'queue' : 'steer', { fromComposer: true })
+                }
                 aria-label="Send message"
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
               >
@@ -3354,8 +3405,9 @@ export function App() {
           setActiveProjectId(null);
           setMessages([]);
           setContextUsage(null);
-          setStoredDrafts({ byConversation: {}, newChat: null });
-          setInput('');
+          storedDraftsRef.current = createEmptyDraftsMap();
+          setStoredDrafts(createEmptyDraftsMap());
+          setComposerText('');
           setArtifacts([]);
           setActiveArtifactId(null);
           setMainTab('chat');
@@ -3843,8 +3895,9 @@ export function App() {
                             <button
                               key={chip.label}
                               type="button"
-                              onClick={() => sendPrompt(chip.prompt)}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
+                              disabled={isSendingPrompt}
+                              onClick={() => void sendPrompt(chip.prompt)}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] disabled:cursor-not-allowed disabled:opacity-50 sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
                             >
                               <Icon className="h-3.5 w-3.5 shrink-0" />
                               <span>{chip.label}</span>

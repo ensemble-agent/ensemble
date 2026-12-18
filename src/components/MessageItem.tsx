@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, animate, motion, useMotionValue } from 'framer-motion';
 import {
   Activity,
@@ -45,6 +45,7 @@ import {
   togglePauseSpeaking,
 } from '../lib/tts';
 import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
+import { computeEditTextareaMetrics } from './messageEdit';
 import { artifactIcon } from './ArtifactViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelIcon } from './ModelIcon';
@@ -863,6 +864,100 @@ function InlineSpeechPlayerBar({
   );
 }
 
+function UserMessageEditor({
+  draft,
+  onChange,
+  onCancel,
+  onSubmit,
+}: {
+  draft: string;
+  onChange: (value: string) => void;
+  onCancel: () => void;
+  onSubmit: () => void;
+}) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const resizeTextarea = () => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : undefined;
+    const { height, overflowY } = computeEditTextareaMetrics(el.scrollHeight, viewportHeight);
+    el.style.height = `${height}px`;
+    el.style.overflowY = overflowY;
+  };
+
+  useLayoutEffect(() => {
+    resizeTextarea();
+  }, [draft]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (el) {
+      el.focus();
+      const end = el.value.length;
+      el.setSelectionRange(end, end);
+    }
+    const onResize = () => resizeTextarea();
+    window.addEventListener('resize', onResize);
+    let lastWidth = el?.clientWidth ?? 0;
+    const observer =
+      el && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            const nextWidth = entries[0]?.contentRect.width ?? el.clientWidth;
+            if (Math.abs(nextWidth - lastWidth) > 0.5) {
+              lastWidth = nextWidth;
+              resizeTextarea();
+            }
+          })
+        : null;
+    if (el && observer) {
+      observer.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      observer?.disconnect();
+    };
+  }, []);
+
+  return (
+    <motion.div
+      key="user-edit-box"
+      initial={{ opacity: 0, scale: 0.985 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0, scale: 0.985 }}
+      transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+      className="flex w-full flex-col rounded-3xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] p-3.5 sm:p-4"
+    >
+      <textarea
+        ref={textareaRef}
+        value={draft}
+        onChange={(e) => onChange(e.target.value)}
+        aria-label="Edit message"
+        rows={3}
+        className="max-h-[min(50dvh,360px)] w-full min-w-0 resize-none bg-transparent text-[15.5px] leading-[1.6] text-[var(--cgpt-text)] outline-none"
+      />
+      <div className="mt-2.5 flex shrink-0 justify-end gap-2">
+        <button
+          type="button"
+          onClick={onCancel}
+          className="rounded-full border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={!draft.trim()}
+          onClick={onSubmit}
+          className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Send
+        </button>
+      </div>
+    </motion.div>
+  );
+}
+
 export function MessageItem({
   message,
   modelIcon = 'spark',
@@ -909,46 +1004,24 @@ export function MessageItem({
         transition={{ type: 'spring', stiffness: 420, damping: 36 }}
         className="group flex justify-end"
       >
-        <div className="min-w-0 max-w-[90%] space-y-1 sm:max-w-[75%]">
+        <div className="w-full min-w-0 space-y-1">
           <AnimatePresence mode="wait" initial={false}>
             {editing ? (
-              <motion.div
+              <UserMessageEditor
                 key="user-edit-box"
-                initial={{ opacity: 0, scale: 0.98 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.98 }}
-                transition={{ type: 'spring', stiffness: 440, damping: 34 }}
-                className="rounded-3xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] p-3.5"
-              >
-                <textarea
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  rows={3}
-                  className="w-full min-w-0 resize-none bg-transparent text-[15px] text-[var(--cgpt-text)] outline-none sm:min-w-[280px]"
-                />
-                <div className="mt-2.5 flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditing(false);
-                      setDraft(message.content);
-                    }}
-                    className="rounded-full border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditing(false);
-                      if (draft.trim() && onEditUserMessage) onEditUserMessage(draft.trim());
-                    }}
-                    className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-bg)] hover:opacity-85"
-                  >
-                    Send
-                  </button>
-                </div>
-              </motion.div>
+                draft={draft}
+                onChange={setDraft}
+                onCancel={() => {
+                  setEditing(false);
+                  setDraft(message.content);
+                }}
+                onSubmit={() => {
+                  const trimmed = draft.trim();
+                  if (!trimmed) return;
+                  setEditing(false);
+                  if (onEditUserMessage) onEditUserMessage(trimmed);
+                }}
+              />
             ) : (
               <motion.div
                 key="user-bubble"
@@ -956,7 +1029,7 @@ export function MessageItem({
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 transition={{ duration: 0.14 }}
-                className="flex flex-col items-end gap-2"
+                className="ml-auto flex max-w-[90%] flex-col items-end gap-2 sm:max-w-[75%]"
               >
                 {message.attachments && message.attachments.length > 0 && (
                   <div className="flex max-w-full flex-wrap justify-end gap-2">
