@@ -5537,3 +5537,319 @@ test('Antigravity sandbox args enforce minimal userns seccomp, fail-closed prefl
     /\/sys\/firmware masking check failed/i
   );
 });
+
+test('Stop during setup cancels cleanly without error events and next message succeeds', async () => {
+  const user = createUser({
+    username: `cancel_owner_${Date.now()}`,
+    email: `cancel_owner_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+  const otherUser = createUser({
+    username: `cancel_other_${Date.now()}`,
+    email: `cancel_other_${Date.now()}@example.com`,
+    passwordHash: hashPassword('pass1234'),
+    role: 'user',
+  });
+
+  const scriptDir = mkdtempSync(join(tmpdir(), 'ensemble-mock-cancel-setup-'));
+  const agentScript = join(scriptDir, 'agent.mjs');
+  const modeFile = join(scriptDir, 'mode.txt');
+  const spawnLogFile = join(scriptDir, 'spawns.log');
+  writeFileSync(modeFile, 'hang-init', 'utf8');
+  writeFileSync(
+    agentScript,
+    `
+import { appendFileSync, readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const mode = readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+appendFileSync(${JSON.stringify(spawnLogFile)}, process.pid + ':' + mode + '\\n', 'utf8');
+
+const rl = createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    if (mode === 'hang-init') return;
+    return send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  }
+  if (msg.method === 'session/new') {
+    if (mode === 'hang-session-new') return;
+    return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_cancel_ok' } });
+  }
+  if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess_cancel_ok',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered OK' } },
+      },
+    });
+    return send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+    'utf8'
+  );
+
+  const provId = `prov_cancel_${Date.now()}`;
+  const modelId = `mdl_cancel_${Date.now()}`;
+  const convId = `conv_cancel_${Date.now()}`;
+  const provider = upsertProvider({
+    id: provId,
+    name: 'Mock Cancel Setup ACP',
+    kind: 'acp',
+    command: process.execPath,
+    args: [agentScript],
+    enabled: true,
+  });
+  const modelEntry = upsertModelEntry({
+    id: modelId,
+    providerId: provId,
+    rawModelId: 'mock-cancel-model',
+    displayName: 'Mock Cancel Model',
+    enabled: true,
+  });
+  createConversation({ id: convId, userId: user.id, title: 'Cancel Setup', modelEntryId: modelId });
+
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  const events = [];
+  const userEvents = [];
+  const manager = new AcpManager(
+    (cId, msg) => events.push({ cId, msg }),
+    null,
+    (uId, msg) => userEvents.push({ uId, msg })
+  );
+
+  const waitFor = async (predicate, label, timeoutMs = 4000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (predicate()) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error(`Timed out waiting for: ${label}`);
+  };
+
+  const makeAssistantMsg = (suffix) => {
+    const msg = {
+      id: `msg_cancel_${suffix}_${Date.now()}`,
+      conversationId: convId,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      modelEntryId: modelId,
+      modelDisplayName: 'Mock Cancel Model',
+      isStreaming: true,
+      createdAt: Date.now(),
+    };
+    saveMessage(msg);
+    return msg;
+  };
+
+  try {
+    // 1. Cancel during ACP initialize
+    events.length = 0;
+    userEvents.length = 0;
+    writeFileSync(modeFile, 'hang-init', 'utf8');
+    const msg1 = makeAssistantMsg('init');
+    const run1 = manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider,
+      modelEntry,
+      permissionPolicy: 'auto-all',
+      promptText: 'First attempt',
+      assistantMessage: msg1,
+    });
+
+    await waitFor(
+      () =>
+        events.some((e) => e.msg.type === 'session_state' && e.msg.state.status === 'connecting') &&
+        existsSync(spawnLogFile),
+      'session connecting during initialize'
+    );
+
+    // Tenant isolation sanity check: non-owner cannot access this conversation to cancel it.
+    assert.equal(getUserConversation(convId, otherUser.id), null);
+    assert.equal(manager.isConversationRunning(convId), true);
+
+    await manager.cancelTurn(convId);
+    await run1;
+
+    assert.equal(
+      events.some((e) => e.msg.type === 'container_progress' && e.msg.progress.step === 'error'),
+      false,
+      'must not emit error progress on cancel during initialize'
+    );
+    assert.equal(
+      events.some((e) => e.msg.type === 'session_state' && e.msg.state.status === 'error'),
+      false,
+      'must not emit error session_state on cancel during initialize'
+    );
+    assert.equal(
+      events.some((e) => e.msg.type === 'container_progress' && e.msg.progress.step === 'stopped'),
+      true,
+      'must emit stopped progress on cancel during initialize'
+    );
+    const idleState1 = events.findLast((e) => e.msg.type === 'session_state');
+    assert.equal(idleState1?.msg.state.status, 'idle');
+    assert.equal(idleState1?.msg.state.progress, null);
+    assert.equal(idleState1?.msg.state.notice, null);
+    assert.equal(idleState1?.msg.state.error, null);
+    const complete1 = events.findLast((e) => e.msg.type === 'turn_complete');
+    assert.equal(complete1?.msg.stopReason, 'cancelled');
+    assert.equal(complete1?.msg.error, undefined);
+    assert.equal(
+      userEvents.findLast((e) => e.msg.type === 'conversation_running' && e.msg.conversationId === convId)?.msg.running,
+      false
+    );
+    assert.equal(manager.getRuntimeState(convId), null);
+    assert.equal(manager.isConversationRunning(convId), false);
+    const saved1 = listUserMessages(convId, user.id).find((m) => m.id === msg1.id);
+    assert.equal(msg1.isStreaming, false);
+    assert.equal(saved1?.stopReason, 'cancelled');
+    assert.equal(saved1?.error, undefined);
+
+    // 2. Cancel during session/new
+    events.length = 0;
+    userEvents.length = 0;
+    writeFileSync(modeFile, 'hang-session-new', 'utf8');
+    const msg2 = makeAssistantMsg('sessnew');
+    const run2 = manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider,
+      modelEntry,
+      permissionPolicy: 'auto-all',
+      promptText: 'Second attempt',
+      assistantMessage: msg2,
+    });
+
+    await waitFor(
+      () => readFileSync(spawnLogFile, 'utf8').includes('hang-session-new'),
+      'second ACP spawn during session/new'
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    await manager.cancelTurn(convId);
+    await run2;
+
+    assert.equal(
+      events.some((e) => e.msg.type === 'session_state' && e.msg.state.status === 'error'),
+      false,
+      'must not emit error session_state on cancel during session/new'
+    );
+    assert.equal(
+      events.some((e) => e.msg.type === 'container_progress' && e.msg.progress.step === 'stopped'),
+      true,
+      'must emit stopped progress on cancel during session/new'
+    );
+    const complete2 = events.findLast((e) => e.msg.type === 'turn_complete');
+    assert.equal(complete2?.msg.stopReason, 'cancelled');
+    assert.equal(complete2?.msg.error, undefined);
+    assert.equal(manager.getRuntimeState(convId), null);
+
+    // 3. Cancel during ensureChatContainer (before any ACP process spawns)
+    events.length = 0;
+    const spawnsBeforeContainerCancel = readFileSync(spawnLogFile, 'utf8').trim().split('\n').length;
+    const origEnsureChatContainer = manager.ensureChatContainer.bind(manager);
+    let containerAbortObserved = false;
+    manager.ensureChatContainer = async (p) => {
+      updateConversation(p.conversationId, p.userId, { containerStatus: 'starting' });
+      manager.emitProgress(p.conversationId, {
+        step: 'container',
+        progress: 55,
+        label: 'Spinning up isolated Docker container...',
+      });
+      await new Promise((_, reject) => {
+        const signal = p.setupContext?.signal;
+        if (signal?.aborted) {
+          containerAbortObserved = true;
+          reject(new Error('aborted'));
+          return;
+        }
+        signal?.addEventListener(
+          'abort',
+          () => {
+            containerAbortObserved = true;
+            reject(new Error('aborted'));
+          },
+          { once: true }
+        );
+      });
+    };
+    const msg3 = makeAssistantMsg('container');
+    const run3 = manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider,
+      modelEntry,
+      permissionPolicy: 'auto-all',
+      promptText: 'Third attempt',
+      assistantMessage: msg3,
+    });
+    await waitFor(
+      () => events.some((e) => e.msg.type === 'container_progress' && e.msg.progress.step === 'container'),
+      'container progress emitted'
+    );
+    await manager.cancelTurn(convId);
+    await run3;
+    manager.ensureChatContainer = origEnsureChatContainer;
+
+    assert.equal(containerAbortObserved, true, 'setupContext.signal must abort ensureChatContainer');
+    assert.equal(
+      readFileSync(spawnLogFile, 'utf8').trim().split('\n').length,
+      spawnsBeforeContainerCancel,
+      'must not spawn ACP process when cancelled during container setup'
+    );
+    assert.equal(
+      events.some((e) => e.msg.type === 'container_progress' && e.msg.progress.step === 'stopped'),
+      true
+    );
+    assert.equal(
+      events.some((e) => e.msg.type === 'session_state' && e.msg.state.status === 'error'),
+      false
+    );
+    const complete3 = events.findLast((e) => e.msg.type === 'turn_complete');
+    assert.equal(complete3?.msg.stopReason, 'cancelled');
+    assert.equal(complete3?.msg.error, undefined);
+    assert.equal(getUserConversation(convId, user.id)?.containerStatus, 'none');
+    assert.equal(manager.getRuntimeState(convId), null);
+
+    // 4. Next message in the same chat starts setup cleanly and succeeds
+    events.length = 0;
+    writeFileSync(modeFile, 'normal', 'utf8');
+    const msg4 = makeAssistantMsg('recovered');
+    await manager.runPrompt({
+      conversationId: convId,
+      userId: user.id,
+      provider,
+      modelEntry,
+      permissionPolicy: 'auto-all',
+      promptText: 'Fourth attempt',
+      assistantMessage: msg4,
+    });
+
+    const saved4 = listUserMessages(convId, user.id).find((m) => m.id === msg4.id);
+    assert.equal(msg4.isStreaming, false);
+    assert.equal(saved4?.content, 'Recovered OK');
+    assert.equal(saved4?.stopReason, 'end_turn');
+    assert.equal(saved4?.error, undefined);
+  } finally {
+    await manager.closeActiveAcpProcess(convId);
+    if (prevDisableDocker === undefined) delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    else process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    deleteModelEntry(modelId);
+    deleteProvider(provId);
+    deleteUserConversation(convId, user.id);
+    db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(user.id, otherUser.id);
+    rmSync(scriptDir, { recursive: true, force: true });
+  }
+});

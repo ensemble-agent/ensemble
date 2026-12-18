@@ -31,6 +31,7 @@ import type {
   AgentToolsConfig,
   ChatAttachment,
   ChatMessage,
+  ContainerLifecycleStatus,
   ContainerProgress,
   ManagedContainerInfo,
   MessageBlock,
@@ -997,10 +998,43 @@ async function ensureSandboxNetwork(): Promise<string> {
   }
 }
 
-function execDocker(args: string[], timeout = 15_000): Promise<string> {
+class SetupCancelledError extends Error {
+  constructor(message = 'Setup cancelled by user.') {
+    super(message);
+    this.name = 'SetupCancelledError';
+  }
+}
+
+interface ActiveSetupContext {
+  signal: AbortSignal;
+  isCancelled: () => boolean;
+  onContainerCreated?: (containerName: string) => void;
+  onContainerStarted?: (containerName: string) => void;
+}
+
+interface ActivePromptRun {
+  id: symbol;
+  controller: AbortController;
+  cancelled: boolean;
+  inSetup: boolean;
+  prevContainerStatus: ContainerLifecycleStatus;
+  prevContainerName: string | null;
+  containerCreatedByRun: string | null;
+  containerStartedByRun: string | null;
+}
+
+function execDocker(args: string[], timeout = 15_000, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) {
+    return Promise.reject(new SetupCancelledError());
+  }
   return new Promise((resolvePromise, reject) => {
-    execFile('docker', args, { encoding: 'utf8', timeout }, (err, stdout, stderr) => {
+    execFile('docker', args, { encoding: 'utf8', timeout, signal }, (err, stdout, stderr) => {
       if (err) {
+        const errObj = err as NodeJS.ErrnoException;
+        if (signal?.aborted || errObj.name === 'AbortError' || errObj.code === 'ABORT_ERR') {
+          reject(new SetupCancelledError());
+          return;
+        }
         reject(new Error(stderr?.trim() || err.message));
         return;
       }
@@ -1068,6 +1102,7 @@ export class AcpManager {
   private externalBusyChecker: ((conversationId: string) => boolean) | null = null;
   private activeProgress = new Map<string, ContainerProgress>();
   private activePromptRuns = new Set<string>();
+  private activeRuns = new Map<string, ActivePromptRun>();
   private lastRunningState = new Map<string, boolean>();
   private commandProbesInFlight = new Map<string, Promise<AcpCommandInfo[]>>();
   private emptyCommandProbeTimestamps = new Map<string, number>();
@@ -1212,7 +1247,7 @@ export class AcpManager {
   }
 
   private emitProgress(conversationId: string, progress: ContainerProgress): void {
-    if (progress.step === 'ready' || progress.step === 'error') {
+    if (progress.step === 'ready' || progress.step === 'stopped' || progress.step === 'error') {
       this.activeProgress.delete(conversationId);
     } else {
       this.activeProgress.set(conversationId, progress);
@@ -1221,7 +1256,10 @@ export class AcpManager {
     if (session) {
       session.state = {
         ...session.state,
-        progress: progress.step === 'ready' || progress.step === 'error' ? null : progress,
+        progress:
+          progress.step === 'ready' || progress.step === 'stopped' || progress.step === 'error'
+            ? null
+            : progress,
       };
     }
     this.broadcast(conversationId, {
@@ -1508,12 +1546,22 @@ export class AcpManager {
     provider: ProviderConfig;
     account: ProviderAccount | null;
     standalone?: boolean;
+    setupContext?: ActiveSetupContext;
   }): Promise<{ containerName: string | null; workspaceHostDir: string; containerCwd: string; dockerMode: boolean }> {
+    const setupCtx = params.setupContext;
+    const signal = setupCtx?.signal;
+    const isCancelled = () => Boolean(setupCtx?.isCancelled() || signal?.aborted);
+    const assertNotCancelled = () => {
+      if (isCancelled()) throw new SetupCancelledError();
+    };
+
+    assertNotCancelled();
     const workspaceHostDir = getUserWorkspaceDir(params.userId, params.conversationId);
     this.touchConversationActivity(params.conversationId);
     const dockerOk = isDockerAvailable();
 
     if (!dockerOk) {
+      assertNotCancelled();
       if (!params.standalone) {
         this.emitProgress(params.conversationId, {
           step: 'workspace',
@@ -1538,6 +1586,7 @@ export class AcpManager {
     const memory = params.provider.containerMemory || settings.defaultContainerMemory || '512m';
     const cpus = params.provider.containerCpus || settings.defaultContainerCpus || '1';
     const sandboxNetwork = await ensureSandboxNetwork();
+    assertNotCancelled();
     const accountLabel = params.account?.authSubdir || 'none';
     const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
     const usernsSandbox = providerRequiresUsernsSandbox(params.provider);
@@ -1550,6 +1599,7 @@ export class AcpManager {
     const sockDir = this.ipcHandler
       ? await ensureConversationSocketServer(params.conversationId, params.userId, this.ipcHandler)
       : null;
+    assertNotCancelled();
 
     // Inspect existing container BEFORE emitting mounting progress so already-running containers never get stuck
     let stateStr = '';
@@ -1563,37 +1613,50 @@ export class AcpManager {
           '{{.State.Running}}\t{{index .Config.Labels "ensemble.sec_v2"}}\t{{index .Config.Labels "ensemble.account"}}',
           containerName,
         ],
-        4000
+        4000,
+        signal
       );
       const [running = '', sec = '', acc = ''] = inspectOut.split('\t');
       stateStr = running;
       secLabel = sec;
       prevAccountLabel = acc;
-    } catch {
+    } catch (err) {
+      if (isCancelled() || err instanceof SetupCancelledError) {
+        throw new SetupCancelledError();
+      }
       stateStr = '';
     }
+    assertNotCancelled();
 
     if (stateStr && (secLabel !== expectedSecLabel || (accountLabel !== 'none' && prevAccountLabel !== accountLabel))) {
       await this.removeContainerByName(containerName);
       stateStr = '';
     }
+    assertNotCancelled();
 
     const verifyContainerSocketMount = async (): Promise<boolean> => {
       if (!sockDir) return true;
       try {
-        await execDocker(['exec', containerName, 'test', '-S', `${CONTAINER_IPC_DIR}/gateway.sock`], 4000);
+        await execDocker(['exec', containerName, 'test', '-S', `${CONTAINER_IPC_DIR}/gateway.sock`], 4000, signal);
         return true;
-      } catch {
+      } catch (err) {
+        if (isCancelled() || err instanceof SetupCancelledError) {
+          throw new SetupCancelledError();
+        }
         return false;
       }
     };
 
     if (stateStr === 'true') {
       if (await verifyContainerSocketMount()) {
+        assertNotCancelled();
         if (usernsSandbox) {
           try {
             await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage);
           } catch (err) {
+            if (isCancelled() || err instanceof SetupCancelledError) {
+              throw new SetupCancelledError();
+            }
             if (params.standalone) {
               this.emitProgress(params.conversationId, {
                 step: 'error',
@@ -1603,6 +1666,7 @@ export class AcpManager {
             }
             throw err;
           }
+          assertNotCancelled();
         }
         if (conv?.containerStatus !== 'ready' || conv?.containerName !== containerName) {
           updateConversation(params.conversationId, params.userId, {
@@ -1621,10 +1685,12 @@ export class AcpManager {
         }
         return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
       }
+      assertNotCancelled();
       await this.removeContainerByName(containerName);
       stateStr = '';
     }
 
+    assertNotCancelled();
     this.emitProgress(params.conversationId, {
       step: 'workspace',
       progress: 25,
@@ -1639,16 +1705,21 @@ export class AcpManager {
 
     try {
       if (stateStr === 'false') {
+        assertNotCancelled();
         this.emitProgress(params.conversationId, {
           step: 'container',
           progress: 60,
           label: 'Resuming your chat container...',
         });
         updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
-        await execDocker(['start', containerName], 15_000);
+        setupCtx?.onContainerStarted?.(containerName);
+        await execDocker(['start', containerName], 15_000, signal);
+        assertNotCancelled();
         if (await verifyContainerSocketMount()) {
+          assertNotCancelled();
           if (usernsSandbox) {
             await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage, true);
+            assertNotCancelled();
           }
           updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
           if (params.standalone) {
@@ -1660,9 +1731,11 @@ export class AcpManager {
           }
           return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
         }
+        assertNotCancelled();
         await this.removeContainerByName(containerName);
       }
 
+      assertNotCancelled();
       this.emitProgress(params.conversationId, {
         step: 'container',
         progress: 55,
@@ -1772,9 +1845,13 @@ export class AcpManager {
       dockerArgs.push(image, 'sleep', 'infinity');
     }
 
-      await execDocker(dockerArgs, 25_000);
+      assertNotCancelled();
+      setupCtx?.onContainerCreated?.(containerName);
+      await execDocker(dockerArgs, 25_000, signal);
+      assertNotCancelled();
       if (usernsSandbox) {
         await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage, true);
+        assertNotCancelled();
       }
       updateConversation(params.conversationId, params.userId, {
         containerName,
@@ -1790,6 +1867,9 @@ export class AcpManager {
 
       return { containerName, workspaceHostDir, containerCwd, dockerMode: true };
     } catch (err) {
+      if (isCancelled() || err instanceof SetupCancelledError) {
+        throw new SetupCancelledError();
+      }
       if (params.standalone) {
         this.emitProgress(params.conversationId, {
           step: 'error',
@@ -1812,7 +1892,14 @@ export class AcpManager {
     permissionPolicy: PermissionPolicy;
     thinkingLevel?: ThinkingLevel | null;
     skipSessionLoad?: boolean;
+    setupContext?: ActiveSetupContext;
   }): Promise<LiveAcpSession> {
+    const setupCtx = params.setupContext;
+    const isCancelled = () => Boolean(setupCtx?.isCancelled() || setupCtx?.signal.aborted);
+    const assertNotCancelled = () => {
+      if (isCancelled()) throw new SetupCancelledError();
+    };
+    assertNotCancelled();
     const requestedAgentId = params.agent?.id ?? null;
     const existing = this.sessions.get(params.conversationId);
     if (
@@ -1883,7 +1970,9 @@ export class AcpManager {
       userId: params.userId,
       provider: params.provider,
       account: params.account,
+      setupContext: setupCtx,
     });
+    assertNotCancelled();
 
     this.emitProgress(params.conversationId, {
       step: 'harness',
@@ -2128,6 +2217,9 @@ export class AcpManager {
     });
 
     child.on('error', (err) => {
+      if (this.sessions.get(params.conversationId) !== liveSession || isCancelled()) {
+        return;
+      }
       const msg = (err as NodeJS.ErrnoException).code === 'ENOENT'
         ? `ACP binary "${spawnCommand}" not found. Install this agent from the Admin -> ACP Registry tab.`
         : err.message;
@@ -2377,6 +2469,7 @@ export class AcpManager {
           plan: {},
         } as never,
       });
+      assertNotCancelled();
       liveSession.promptCapabilities = initRes.agentCapabilities?.promptCapabilities as
         | LiveAcpSession['promptCapabilities']
         | undefined;
@@ -2464,17 +2557,22 @@ export class AcpManager {
             configOptions: (loadRes as { configOptions?: SessionConfigOption[] | null }).configOptions,
           };
           liveSession.historyNeedsReplay = false;
-        } catch {
+        } catch (err) {
+          if (isCancelled() || err instanceof SetupCancelledError) {
+            throw new SetupCancelledError();
+          }
           // Fall back to creating a fresh ACP session and replaying SQLite conversation history
           sessionRes = null;
         }
       }
 
       if (!sessionRes) {
+        assertNotCancelled();
         const createdSession = await connection.agent.request(AGENT_METHODS.session_new, {
           cwd: containerCwd,
           mcpServers: mcpServers as never,
         });
+        assertNotCancelled();
         sessionRes = {
           sessionId: createdSession.sessionId,
           modes: createdSession.modes,
@@ -2564,6 +2662,7 @@ export class AcpManager {
         this.ingestScannedConfigOptions(params.provider, sessionRes.configOptions);
       }
 
+      assertNotCancelled();
       if (params.account) markAccountUsed(params.account);
 
       this.emitProgress(params.conversationId, {
@@ -2593,6 +2692,12 @@ export class AcpManager {
       this.emitState(liveSession);
       return liveSession;
     } catch (err) {
+      if (isCancelled() || err instanceof SetupCancelledError) {
+        if (this.sessions.get(params.conversationId) === liveSession) {
+          await this.closeActiveAcpProcess(params.conversationId);
+        }
+        throw new SetupCancelledError();
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const stderrHint = liveSession.stderrBuffer.trim();
       const detailed = stderrHint ? `${msg} — ${stderrHint.slice(-240)}` : msg;
@@ -2608,7 +2713,9 @@ export class AcpManager {
         error: detailed,
       };
       this.emitState(liveSession);
-      await this.closeActiveAcpProcess(params.conversationId);
+      if (this.sessions.get(params.conversationId) === liveSession) {
+        await this.closeActiveAcpProcess(params.conversationId);
+      }
       throw new Error(detailed);
     }
   }
@@ -3364,6 +3471,28 @@ export class AcpManager {
         listProviderAccounts(params.provider.id, true).filter((a) => a.status === 'active').length + 1
       )
     );
+    const convBeforeRun = getConversationInternal(params.conversationId);
+    const run: ActivePromptRun = {
+      id: Symbol('prompt-run'),
+      controller: new AbortController(),
+      cancelled: false,
+      inSetup: true,
+      prevContainerStatus: convBeforeRun?.containerStatus ?? 'none',
+      prevContainerName: convBeforeRun?.containerName ?? null,
+      containerCreatedByRun: null,
+      containerStartedByRun: null,
+    };
+    const setupContext: ActiveSetupContext = {
+      signal: run.controller.signal,
+      isCancelled: () => run.cancelled,
+      onContainerCreated: (containerName) => {
+        run.containerCreatedByRun = containerName;
+      },
+      onContainerStarted: (containerName) => {
+        run.containerStartedByRun = containerName;
+      },
+    };
+    this.activeRuns.set(params.conversationId, run);
     this.activePromptRuns.add(params.conversationId);
     this.touchConversationActivity(params.conversationId);
     this.syncRunningStatus(params.conversationId, params.userId);
@@ -3371,6 +3500,8 @@ export class AcpManager {
     try {
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         try {
+          if (run.cancelled) throw new SetupCancelledError();
+          run.inSetup = true;
           const syncedSkills = syncUserSkillsToWorkspace({
             userId: params.userId,
             userRole: params.userRole ?? 'user',
@@ -3395,6 +3526,7 @@ export class AcpManager {
               chownRecursiveBestEffort(wsAgentDir, SANDBOX_UID, SANDBOX_GID, 0o775);
             }
           }
+          if (run.cancelled) throw new SetupCancelledError();
           const session = await this.ensureSession({
             conversationId: params.conversationId,
             userId: params.userId,
@@ -3406,8 +3538,11 @@ export class AcpManager {
             permissionPolicy: params.permissionPolicy,
             thinkingLevel: params.thinkingLevel,
             skipSessionLoad,
+            setupContext,
           });
+          if (run.cancelled) throw new SetupCancelledError();
           skipSessionLoad = false;
+          run.inSetup = false;
 
           session.activeTurn = {
             messageId: params.assistantMessage.id,
@@ -3653,46 +3788,139 @@ export class AcpManager {
           return;
         } catch (err) {
           const activeSession = this.sessions.get(params.conversationId);
+          const wasCancelled =
+            run.cancelled ||
+            err instanceof SetupCancelledError ||
+            Boolean(activeSession?.activeTurn?.cancelled);
           const errMsg = err instanceof Error ? err.message : String(err);
-          const combinedRateLimitText = [
-            errMsg,
-            activeSession?.stderrBuffer ?? '',
-            params.assistantMessage.content,
-          ]
-            .filter(Boolean)
-            .join('\n');
-          if (account && isRateLimitError(combinedRateLimitText)) {
-            const nextAcc = await this.rotateAccountForRateLimit({
-              conversationId: params.conversationId,
-              userId: params.userId,
-              provider: params.provider,
-              modelEntry: params.modelEntry,
-              failedAccount: account,
-              errorText: combinedRateLimitText,
-              assistantMessage: params.assistantMessage,
-            });
-            if (nextAcc) {
-              account = nextAcc;
-              skipSessionLoad = true;
-              continue;
+          if (!wasCancelled) {
+            const combinedRateLimitText = [
+              errMsg,
+              activeSession?.stderrBuffer ?? '',
+              params.assistantMessage.content,
+            ]
+              .filter(Boolean)
+              .join('\n');
+            if (account && isRateLimitError(combinedRateLimitText)) {
+              const nextAcc = await this.rotateAccountForRateLimit({
+                conversationId: params.conversationId,
+                userId: params.userId,
+                provider: params.provider,
+                modelEntry: params.modelEntry,
+                failedAccount: account,
+                errorText: combinedRateLimitText,
+                assistantMessage: params.assistantMessage,
+              });
+              if (run.cancelled) {
+                // Stop arrived during account rotation wait; finalize cleanly below.
+              } else if (nextAcc) {
+                account = nextAcc;
+                skipSessionLoad = true;
+                continue;
+              }
             }
           }
 
-          const wasCancelled = Boolean(activeSession?.activeTurn?.cancelled);
+          const effectiveCancelled = wasCancelled || run.cancelled;
           if (activeSession?.activeTurn?.saveTimer) {
             clearTimeout(activeSession.activeTurn.saveTimer);
             activeSession.activeTurn.saveTimer = null;
           }
-          if (activeSession) {
+
+          if (effectiveCancelled) {
+            const hadActiveProgress = this.activeProgress.has(params.conversationId);
+            const isCurrentRun = this.activeRuns.get(params.conversationId) === run;
+
+            if (isCurrentRun && run.inSetup) {
+              if (activeSession && !activeSession.activeTurn) {
+                await this.closeActiveAcpProcess(params.conversationId);
+              } else {
+                revokeConversationGateways(params.conversationId);
+                closeConversationMcpTransports(params.conversationId);
+                clearConversationMcpToolHistory(params.conversationId);
+              }
+
+              if (run.containerCreatedByRun) {
+                if (isDockerAvailable()) {
+                  await this.removeContainerByName(run.containerCreatedByRun).catch(() => {});
+                }
+                updateConversation(params.conversationId, params.userId, {
+                  containerName: null,
+                  containerStatus: 'none',
+                });
+              } else if (run.containerStartedByRun) {
+                if (isDockerAvailable()) {
+                  await this.stopContainerByName(run.containerStartedByRun).catch(() => {});
+                }
+                updateConversation(params.conversationId, params.userId, {
+                  containerStatus: 'stopped',
+                });
+              } else {
+                const convAfter = getConversationInternal(params.conversationId);
+                if (
+                  convAfter &&
+                  (convAfter.containerStatus === 'provisioning' ||
+                    convAfter.containerStatus === 'starting' ||
+                    convAfter.containerStatus === 'initializing')
+                ) {
+                  const restoredStatus =
+                    run.prevContainerStatus === 'provisioning' ||
+                    run.prevContainerStatus === 'starting' ||
+                    run.prevContainerStatus === 'initializing'
+                      ? convAfter.containerName
+                        ? 'stopped'
+                        : 'none'
+                      : run.prevContainerStatus;
+                  updateConversation(params.conversationId, params.userId, {
+                    containerStatus: restoredStatus,
+                    ...(restoredStatus === 'none' && !run.prevContainerName ? { containerName: null } : {}),
+                  });
+                }
+              }
+            }
+
+            if (isCurrentRun && (run.inSetup || hadActiveProgress)) {
+              this.emitProgress(params.conversationId, {
+                step: 'stopped',
+                progress: 0,
+                label: 'Stopped',
+              });
+            }
+
+            const remainingSession = this.sessions.get(params.conversationId);
+            if (remainingSession) {
+              remainingSession.activeTurn = null;
+              remainingSession.state = {
+                ...remainingSession.state,
+                status: 'ready',
+                progress: null,
+                notice: null,
+                error: null,
+              };
+              this.emitState(remainingSession);
+            } else if (isCurrentRun) {
+              const convAfter = getConversationInternal(params.conversationId);
+              this.broadcast(params.conversationId, {
+                type: 'session_state',
+                state: {
+                  conversationId: params.conversationId,
+                  status: 'idle',
+                  containerStatus: convAfter?.containerStatus ?? 'none',
+                  containerName: convAfter?.containerName ?? null,
+                  progress: null,
+                  notice: null,
+                  error: null,
+                },
+              });
+            }
+          } else if (activeSession) {
             activeSession.activeTurn = null;
-            activeSession.state = wasCancelled
-              ? { ...activeSession.state, status: 'ready', error: null }
-              : { ...activeSession.state, status: 'error', error: errMsg };
+            activeSession.state = { ...activeSession.state, status: 'error', error: errMsg };
             this.emitState(activeSession);
           }
 
-          params.assistantMessage.stopReason = wasCancelled ? 'cancelled' : undefined;
-          params.assistantMessage.error = wasCancelled ? undefined : errMsg;
+          params.assistantMessage.stopReason = effectiveCancelled ? 'cancelled' : undefined;
+          params.assistantMessage.error = effectiveCancelled ? undefined : errMsg;
           params.assistantMessage.isStreaming = false;
           saveMessage(params.assistantMessage);
 
@@ -3707,21 +3935,37 @@ export class AcpManager {
         }
       }
     } finally {
-      this.activePromptRuns.delete(params.conversationId);
+      if (this.activeRuns.get(params.conversationId) === run) {
+        this.activeRuns.delete(params.conversationId);
+        this.activePromptRuns.delete(params.conversationId);
+      }
       this.touchConversationActivity(params.conversationId);
       this.syncRunningStatus(params.conversationId, params.userId);
     }
   }
 
   async cancelTurn(conversationId: string): Promise<void> {
-    const session = this.sessions.get(conversationId);
-    if (!session) return;
-    if (session.activeTurn) session.activeTurn.cancelled = true;
-    cancelDeviceCallsForConversation(session.userId, conversationId, 'turn_cancelled');
-    for (const perm of session.pendingPermissions.values()) {
-      perm.resolve({ outcome: { outcome: 'cancelled' } });
+    const run = this.activeRuns.get(conversationId);
+    if (run) {
+      run.cancelled = true;
+      run.controller.abort(new SetupCancelledError());
     }
-    session.pendingPermissions.clear();
+    const session = this.sessions.get(conversationId);
+    if (session) {
+      if (session.activeTurn) session.activeTurn.cancelled = true;
+      cancelDeviceCallsForConversation(session.userId, conversationId, 'turn_cancelled');
+      for (const perm of session.pendingPermissions.values()) {
+        perm.resolve({ outcome: { outcome: 'cancelled' } });
+      }
+      session.pendingPermissions.clear();
+    }
+    if (run && (!session || !session.activeTurn || !session.acpSessionId)) {
+      if (session) {
+        await this.closeActiveAcpProcess(conversationId);
+      }
+      return;
+    }
+    if (!session) return;
     try {
       await session.connection.agent.notify(AGENT_METHODS.session_cancel, {
         sessionId: session.acpSessionId,
