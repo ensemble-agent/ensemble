@@ -1,10 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import {
-  chmodSync,
   chownSync,
   closeSync,
+  constants as fsConstants,
   createReadStream,
   createWriteStream,
+  fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -818,6 +820,8 @@ async function streamTarManifestToResponse(
       }
       if (entry.size > 0) {
         const rs = createReadStream(entry.absPath);
+        // Keep an error listener attached through destroy() so teardown can never emit unhandled 'error'
+        rs.on('error', () => {});
         let written = 0;
         try {
           for await (const chunk of rs) {
@@ -959,6 +963,76 @@ function mergeDirectoryAtomic(
   };
 
   walkMerge(stagingDir, targetDir);
+}
+
+export function applyDeferredDirModesSafe(
+  realRoot: string,
+  destinationHostPath: string,
+  deferredDirModes: Array<{ relPath: string; mode: number }>
+): void {
+  let realDest: string;
+  try {
+    const destStat = lstatOrNull(destinationHostPath);
+    if (!destStat || !destStat.isDirectory() || destStat.isSymbolicLink()) return;
+    realDest = realpathSync(destinationHostPath);
+    if (!isPathInsideRoot(realRoot, realDest)) return;
+  } catch {
+    return;
+  }
+
+  const openFlags =
+    (fsConstants.O_RDONLY ?? 0) |
+    (fsConstants.O_DIRECTORY ?? 0) |
+    (fsConstants.O_NOFOLLOW ?? 0);
+
+  for (const dirEntry of deferredDirModes) {
+    const segments = dirEntry.relPath.split('/').filter((s) => s.length > 0 && s !== '.');
+    if (segments.length === 0 || segments.some((s) => s === '..')) continue;
+
+    // Verify every intermediate component and the leaf are real directories (never symlinks)
+    let cur = realDest;
+    let safe = true;
+    for (const seg of segments) {
+      cur = resolve(cur, seg);
+      if (!isPathInsideRoot(realDest, cur) || !isPathInsideRoot(realRoot, cur)) {
+        safe = false;
+        break;
+      }
+      const st = lstatOrNull(cur);
+      if (!st || !st.isDirectory() || st.isSymbolicLink()) {
+        safe = false;
+        break;
+      }
+    }
+    if (!safe) continue;
+
+    let fd: number | null = null;
+    try {
+      const realFinal = realpathSync(cur);
+      if (
+        realFinal !== cur ||
+        !isPathInsideRoot(realDest, realFinal) ||
+        !isPathInsideRoot(realRoot, realFinal)
+      ) {
+        continue;
+      }
+      fd = openSync(cur, openFlags);
+      const fst = fstatSync(fd);
+      if (fst.isDirectory()) {
+        fchmodSync(fd, dirEntry.mode);
+      }
+    } catch {
+      // ignore chmod errors on unsupported filesystems or concurrent removal/swap
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
 }
 
 interface TarExtractResult {
@@ -1219,6 +1293,11 @@ export async function extractTarStreamToWorkspace(opts: {
       const fail = (err: Error) => {
         if (settled) return;
         settled = true;
+        try {
+          stream.pause();
+        } catch {
+          // ignore
+        }
         cleanup();
         rejectStream(err);
       };
@@ -1314,6 +1393,9 @@ export async function extractTarStreamToWorkspace(opts: {
         stream.off('error', onError);
         stream.off('close', onClose);
         signal.removeEventListener('abort', onAbort);
+        if (stream.listenerCount('error') === 0) {
+          stream.on('error', () => {});
+        }
       };
 
       signal.addEventListener('abort', onAbort, { once: true });
@@ -1368,20 +1450,7 @@ export async function extractTarStreamToWorkspace(opts: {
     // Apply deferred directory modes deepest-first after commit so extraction, merge, and cleanup
     // never hit EACCES on non-root users for 0555 POSIX dirs or 0644 legacy dirs.
     deferredDirModes.sort((a, b) => b.relPath.length - a.relPath.length);
-    for (const dirEntry of deferredDirModes) {
-      const finalDirPath = resolve(destinationHostPath, dirEntry.relPath);
-      if (!isPathInsideRoot(destinationHostPath, finalDirPath) || !isPathInsideRoot(realRoot, finalDirPath)) {
-        continue;
-      }
-      try {
-        const st = lstatOrNull(finalDirPath);
-        if (st && st.isDirectory() && !st.isSymbolicLink()) {
-          chmodSync(finalDirPath, dirEntry.mode);
-        }
-      } catch {
-        // ignore chmod errors on unsupported filesystems
-      }
-    }
+    applyDeferredDirModesSafe(realRoot, destinationHostPath, deferredDirModes);
 
     return { bytes: rawBytes, unpackedBytes, files, skipped };
   } finally {
@@ -1451,6 +1520,9 @@ async function writeFileStreamToWorkspace(opts: {
   try {
     tempFd = openSync(tempPath, 'w', 0o644);
     ws = createWriteStream(tempPath, { fd: tempFd, autoClose: true });
+    // Always keep a swallow listener attached so in-flight fs.write callbacks after destroy()
+    // can never raise an uncaught ERR_STREAM_DESTROYED event.
+    ws.on('error', () => {});
   } catch (err) {
     if (tempFd !== null) {
       try {
@@ -1469,17 +1541,36 @@ async function writeFileStreamToWorkspace(opts: {
   }
 
   const closeAndUnlink = async () => {
-    if (!wsClosed && !ws.closed) {
-      wsClosed = true;
-      await new Promise<void>((resolveClose) => {
-        ws.once('close', () => resolveClose());
-        ws.destroy();
-      });
-    }
     try {
-      unlinkSync(tempPath);
-    } catch {
-      // ignore if already removed or moved
+      if (!wsClosed && !ws.closed) {
+        wsClosed = true;
+        await new Promise<void>((resolveClose) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(safetyTimer);
+            ws.off('close', finish);
+            ws.off('error', finish);
+            resolveClose();
+          };
+          const safetyTimer = setTimeout(finish, 250);
+          safetyTimer.unref?.();
+          ws.once('close', finish);
+          ws.once('error', finish);
+          try {
+            ws.destroy();
+          } catch {
+            finish();
+          }
+        });
+      }
+    } finally {
+      try {
+        unlinkSync(tempPath);
+      } catch {
+        // ignore if already removed or moved
+      }
     }
   };
 
@@ -1489,6 +1580,11 @@ async function writeFileStreamToWorkspace(opts: {
       const fail = (err: Error) => {
         if (settled) return;
         settled = true;
+        try {
+          stream.pause();
+        } catch {
+          // ignore
+        }
         cleanup();
         rejectWrite(err);
       };
@@ -1552,6 +1648,9 @@ async function writeFileStreamToWorkspace(opts: {
         stream.off('close', onClose);
         ws.off('error', onWsError);
         signal.removeEventListener('abort', onAbort);
+        if (stream.listenerCount('error') === 0) {
+          stream.on('error', () => {});
+        }
       };
 
       signal.addEventListener('abort', onAbort, { once: true });
@@ -1733,6 +1832,14 @@ export function _expireTransferTokenForTests(token: string): void {
 }
 
 function sendImmediateError(req: Request, res: Response, status: number, payload: Record<string, unknown>): void {
+  try {
+    req.pause();
+  } catch {
+    // ignore
+  }
+  if (req.listenerCount('error') === 0) {
+    req.on('error', () => {});
+  }
   if (res.headersSent) {
     if (!res.writableEnded) res.end();
     return;
@@ -1741,7 +1848,11 @@ function sendImmediateError(req: Request, res: Response, status: number, payload
   res.setHeader('Cache-Control', 'no-store');
   res.status(status).json(payload);
   res.once('finish', () => {
-    req.destroy();
+    try {
+      req.destroy();
+    } catch {
+      // ignore
+    }
   });
 }
 
@@ -1820,6 +1931,8 @@ export async function handleDeviceTransferHttp(req: Request, res: Response): Pro
           }
           if (record.contentLength > 0) {
             const rs = createReadStream(record.hostPath);
+            // Keep an error listener attached through destroy() so teardown can never emit unhandled 'error'
+            rs.on('error', () => {});
             try {
               for await (const chunk of rs) {
                 const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -1845,6 +1958,9 @@ export async function handleDeviceTransferHttp(req: Request, res: Response): Pro
         if (!res.headersSent) {
           sendImmediateError(req, res, transferErr.httpStatus, { error: transferErr.message });
         } else {
+          if (res.listenerCount('error') === 0) {
+            res.on('error', () => {});
+          }
           res.destroy();
         }
       }

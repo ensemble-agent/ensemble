@@ -44,6 +44,7 @@ const {
 const {
   _expireTransferTokenForTests,
   _resetDeviceTransfersForTests,
+  applyDeferredDirModesSafe,
   createDownloadTransferToken,
   createUploadTransferToken,
   extractTarStreamToWorkspace,
@@ -1103,5 +1104,95 @@ test('regression #66: deferred dir chmod handles legacy 0644 dirs and read-only 
     } catch {
       // ignore
     }
+  }
+});
+
+test('regression #72: 20 sequential chunked PUT file 413 uploads with 2ms delay never throw ERR_STREAM_DESTROYED or leak temp files', async () => {
+  const uncaughtErrors = [];
+  const onUncaught = (err) => {
+    uncaughtErrors.push(err);
+  };
+  process.on('uncaughtException', onUncaught);
+
+  try {
+    for (let i = 0; i < 20; i++) {
+      const nestedDir = join(wsDir1, `nested-${i}`);
+      const destFile = join(nestedDir, `over-${i}.bin`);
+      const ul = createUploadTransferToken({
+        userId: user1.id,
+        deviceId: 'dev-1',
+        conversationId: conv1.id,
+        workspaceRoot: wsDir1,
+        destinationHostPath: destFile,
+        isRoot: false,
+        overwrite: false,
+        maxBytes: 1024,
+      });
+
+      const status = await new Promise((resolveStatus, rejectStatus) => {
+        const req = http.request(
+          `${baseUrl}${ul.url}`,
+          {
+            method: 'PUT',
+            headers: {
+              'X-Ensemble-Transfer-Kind': 'file',
+              'Transfer-Encoding': 'chunked',
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolveStatus(res.statusCode));
+          }
+        );
+        req.on('error', (err) => {
+          if (err.code === 'ECONNRESET' || err.code === 'EPIPE') return;
+          rejectStatus(err);
+        });
+        req.write(Buffer.alloc(512, 0x41));
+        setTimeout(() => {
+          if (!req.destroyed) {
+            req.write(Buffer.alloc(1024, 0x42));
+            req.end();
+          }
+        }, 2);
+      });
+
+      assert.equal(status, 413, `iteration ${i} should return 413`);
+      assert.equal(existsSync(destFile), false, `iteration ${i} should not leave destination file`);
+      assert.equal(existsSync(nestedDir), false, `iteration ${i} should clean up created parent dir`);
+    }
+
+    // Wait briefly so any late libuv fs.write callbacks settle before asserting zero uncaught errors
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(uncaughtErrors, []);
+    assert.deepEqual(readdirSync(wsDir1), []);
+  } finally {
+    process.off('uncaughtException', onUncaught);
+  }
+});
+
+test('regression #73: applyDeferredDirModesSafe refuses intermediate and leaf symlink escapes', () => {
+  const outsideRoot = mkdtempSync(join(tmpdir(), 'ensemble-chmod-outside-'));
+  const outsideTarget = join(outsideRoot, 'target');
+  mkdirSync(outsideTarget, { mode: 0o755 });
+  const dstDir = join(wsDir1, 'chmod-dst');
+  mkdirSync(dstDir, { recursive: true });
+  symlinkSync(outsideRoot, join(dstDir, 'mid-link'));
+  symlinkSync(outsideTarget, join(dstDir, 'leaf-link'));
+
+  try {
+    applyDeferredDirModesSafe(wsDir1, dstDir, [
+      { relPath: 'mid-link/target', mode: 0o555 },
+      { relPath: 'leaf-link', mode: 0o555 },
+      { relPath: '../escape', mode: 0o555 },
+    ]);
+    assert.equal(lstatSync(outsideTarget).mode & 0o777, 0o755);
+  } finally {
+    try {
+      chmodSync(outsideTarget, 0o755);
+    } catch {
+      // ignore
+    }
+    rmSync(outsideRoot, { recursive: true, force: true });
   }
 });
