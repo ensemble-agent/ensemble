@@ -26,6 +26,15 @@ export interface ModelDeviceTool {
   inputSchema: Record<string, unknown>;
 }
 
+export interface AttachedDeviceInfo {
+  deviceId: string;
+  name: string;
+  platform: DevicePlatform;
+  online: boolean;
+  capabilities: Partial<Record<DeviceCapability, boolean>>;
+  tools: string[];
+}
+
 export interface CallDeviceToolOptions {
   userId: string;
   conversationId: string;
@@ -63,6 +72,17 @@ interface PendingDeviceRequest {
 }
 
 const ATTACHMENT_GRACE_MS = 10 * 60 * 1000;
+const MAX_DEVICE_LABEL_LENGTH = 64;
+const KNOWN_DEVICE_TOOL_NAMES = new Set<string>(DEVICE_TOOL_NAMES);
+
+function sanitizeDeviceLabel(raw: string, maxLen = MAX_DEVICE_LABEL_LENGTH): string {
+  return raw
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+    .trim();
+}
 
 const VALID_PLATFORMS = new Set<DevicePlatform>(['linux', 'windows', 'macos', 'android']);
 const VALID_APPROVAL_MODES = new Set<DeviceApprovalMode>([
@@ -208,6 +228,7 @@ function parseTools(raw: unknown): DeviceToolDescriptor[] | null {
     if (!isPlainObject(item)) return null;
     const name = typeof item.name === 'string' ? item.name.trim() : '';
     if (!name) return null;
+    if (!KNOWN_DEVICE_TOOL_NAMES.has(name)) continue;
     if (typeof item.description !== 'string') return null;
     if (!isPlainObject(item.inputSchema)) return null;
     if (!VALID_CAPABILITIES.has(item.capability as DeviceCapability)) return null;
@@ -292,13 +313,16 @@ function handleDeviceRegister(
     return;
   }
 
-  const name = typeof msg.name === 'string' ? msg.name.trim() : '';
+  const rawName = typeof msg.name === 'string' ? msg.name : '';
+  const name = sanitizeDeviceLabel(rawName, MAX_DEVICE_LABEL_LENGTH);
+  const deviceId = sanitizeDeviceLabel(rawDeviceId, MAX_DEVICE_LABEL_LENGTH);
   const platform = msg.platform as DevicePlatform;
   const approvalMode = msg.approvalMode as DeviceApprovalMode;
   const tools = parseTools(msg.tools);
 
   if (
     !rawDeviceId ||
+    rawDeviceId !== deviceId ||
     !name ||
     !VALID_PLATFORMS.has(platform) ||
     !VALID_APPROVAL_MODES.has(approvalMode) ||
@@ -552,6 +576,29 @@ export function getAttachedDevices(userId: string, conversationId: string): Devi
   return getAttachedOnlineDeviceEntries(userId, conversationId).map(toDeviceSummary);
 }
 
+export function getAttachedDeviceDetails(
+  userId: string,
+  conversationId: string
+): AttachedDeviceInfo[] {
+  const settings = getDeviceControlSettings();
+  if (!settings.enabled) return [];
+  const allowedSet = settings.allowedTools === null ? null : new Set(settings.allowedTools);
+  return getAttachedOnlineDeviceEntries(userId, conversationId).map((d) => ({
+    deviceId: sanitizeDeviceLabel(d.deviceId, MAX_DEVICE_LABEL_LENGTH),
+    name: sanitizeDeviceLabel(d.name, MAX_DEVICE_LABEL_LENGTH),
+    platform: d.platform,
+    online: d.online,
+    capabilities: { ...d.capabilities },
+    tools: d.tools
+      .filter(
+        (t) =>
+          KNOWN_DEVICE_TOOL_NAMES.has(t.name) &&
+          (!allowedSet || allowedSet.has(t.name))
+      )
+      .map((t) => t.name),
+  }));
+}
+
 export function listUserDevices(userId: string): DeviceSummary[] {
   const userMap = userDevices.get(userId);
   if (!userMap) return [];
@@ -585,7 +632,7 @@ export function getDeviceToolsForConversation(
     {
       name: 'device_list',
       description:
-        'List remote user devices currently attached and online for this conversation, including their supported tools and input schemas.',
+        "List the user's own remote devices (computers, laptops, phones) currently attached and online for this conversation, including their supported tools and input schemas. Use device tools — not the server sandbox shell — to inspect or act on the user's own machine.",
       inputSchema: {
         type: 'object',
         properties: {},
@@ -595,7 +642,7 @@ export function getDeviceToolsForConversation(
     {
       name: 'device_call',
       description:
-        'Call a tool on a remote user device attached to this conversation. If no device is attached yet, the user must attach one using "Share this device". Call device_list first to see attached devices and their supported tools and input schemas.',
+        'Call a tool on one of the user\'s own remote devices attached to this conversation (not on the Ensemble server sandbox). If no device is attached yet, the user must attach one using "Share this device". Call device_list first to see attached devices and their supported tools and input schemas.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -662,7 +709,7 @@ export function getDeviceToolsForConversation(
 
       byToolName.set(desc.name, {
         name: `device_${desc.name}`,
-        description: desc.description,
+        description: `${desc.description} (Operates on the user's own attached remote device, not the server sandbox.)`,
         inputSchema,
       });
     }
