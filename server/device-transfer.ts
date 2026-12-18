@@ -203,6 +203,21 @@ function cleanupCreatedDirs(createdDirs: string[]): void {
   }
 }
 
+function lstatSafeForScope(targetPath: string, requestedPath: string) {
+  try {
+    return lstatOrNull(targetPath);
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
+      throw new DeviceTransferError(
+        'outside_scope',
+        `Symbolic link loop detected in path "${requestedPath}".`,
+        403
+      );
+    }
+    throw err;
+  }
+}
+
 function verifyExistingAncestorInsideRoot(
   targetPath: string,
   realRoot: string,
@@ -211,12 +226,19 @@ function verifyExistingAncestorInsideRoot(
 ): void {
   let probe = resolve(targetPath);
   for (;;) {
-    const st = lstatOrNull(probe);
+    const st = lstatSafeForScope(probe, requestedPath);
     if (st) {
       let resolvedAncestor: string;
       try {
         resolvedAncestor = realpathSync(probe);
-      } catch {
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
+          throw new DeviceTransferError(
+            'outside_scope',
+            `Symbolic link loop detected in path "${requestedPath}".`,
+            403
+          );
+        }
         // Ancestor itself is a dangling symlink; resolve its chain iteratively
         resolvedAncestor = resolveSymlinkChainInsideRoot(probe, realRoot, requestedPath, seen);
       }
@@ -250,13 +272,25 @@ function resolveSymlinkChainInsideRoot(
         403
       );
     }
-    const st = lstatOrNull(current);
+    const st = lstatSafeForScope(current, requestedPath);
     if (!st) {
       verifyExistingAncestorInsideRoot(dirname(current), realRoot, requestedPath, seen);
       return current;
     }
     if (!st.isSymbolicLink()) {
-      const realTarget = realpathSync(current);
+      let realTarget: string;
+      try {
+        realTarget = realpathSync(current);
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
+          throw new DeviceTransferError(
+            'outside_scope',
+            `Symbolic link loop detected in path "${requestedPath}".`,
+            403
+          );
+        }
+        throw err;
+      }
       if (!isPathInsideRoot(realRoot, realTarget)) {
         throw new DeviceTransferError(
           'outside_scope',
@@ -391,7 +425,7 @@ export function resolveWorkspaceTransferPath(
         403
       );
     }
-    const st = lstatOrNull(candidate);
+    const st = lstatSafeForScope(candidate, requestedPath);
     if (st && st.isSymbolicLink()) {
       cur = resolveSymlinkChainInsideRoot(candidate, realRoot, requestedPath);
     } else {
@@ -988,6 +1022,9 @@ export async function extractTarStreamToWorkspace(opts: {
   let unpackedBytes = 0;
   let files = 0;
   let skipped = 0;
+  // Defer final directory chmod until after extraction and commit (deepest-first)
+  // so non-root users never hit EACCES creating children inside read-only or 0644 dirs.
+  const deferredDirModes: Array<{ relPath: string; mode: number }> = [];
 
   let headerBuf: Buffer = Buffer.alloc(0);
   let state: 'header' | 'data' | 'pad' | 'eof' = 'header';
@@ -1120,12 +1157,14 @@ export async function extractTarStreamToWorkspace(opts: {
     }
 
     if (effectiveTypeFlag === '5') {
-      mkdirSync(stagedPath, { recursive: true });
-      try {
-        chmodSync(stagedPath, (mode & 0o777) || 0o755);
-      } catch {
-        // ignore chmod errors
+      mkdirSync(stagedPath, { recursive: true, mode: 0o755 });
+      let targetMode = (mode & 0o777) || 0o755;
+      // Legacy type '0' directory entries promoted from trailing '/' often carry 0644 (no +x);
+      // default them to 0755 so the extracted directory stays searchable/usable.
+      if (typeFlag === '0' && (targetMode & 0o100) === 0) {
+        targetMode = 0o755;
       }
+      deferredDirModes.push({ relPath: validatedRel, mode: targetMode });
       state = 'header';
       return;
     }
@@ -1325,6 +1364,25 @@ export async function extractTarStreamToWorkspace(opts: {
     }
 
     committed = true;
+
+    // Apply deferred directory modes deepest-first after commit so extraction, merge, and cleanup
+    // never hit EACCES on non-root users for 0555 POSIX dirs or 0644 legacy dirs.
+    deferredDirModes.sort((a, b) => b.relPath.length - a.relPath.length);
+    for (const dirEntry of deferredDirModes) {
+      const finalDirPath = resolve(destinationHostPath, dirEntry.relPath);
+      if (!isPathInsideRoot(destinationHostPath, finalDirPath) || !isPathInsideRoot(realRoot, finalDirPath)) {
+        continue;
+      }
+      try {
+        const st = lstatOrNull(finalDirPath);
+        if (st && st.isDirectory() && !st.isSymbolicLink()) {
+          chmodSync(finalDirPath, dirEntry.mode);
+        }
+      } catch {
+        // ignore chmod errors on unsupported filesystems
+      }
+    }
+
     return { bytes: rawBytes, unpackedBytes, files, skipped };
   } finally {
     closeCurrentFd();
@@ -1365,6 +1423,13 @@ async function writeFileStreamToWorkspace(opts: {
       409
     );
   }
+  if (existing && existing.isSymbolicLink()) {
+    throw new DeviceTransferError(
+      'outside_scope',
+      'Cannot overwrite a symbolic link destination.',
+      400
+    );
+  }
   if (existing && existing.isDirectory()) {
     throw new DeviceTransferError(
       'invalid_args',
@@ -1382,17 +1447,34 @@ async function writeFileStreamToWorkspace(opts: {
   let rawBytes = 0;
   let wsClosed = false;
   let ws: ReturnType<typeof createWriteStream>;
+  let tempFd: number | null = null;
   try {
-    ws = createWriteStream(tempPath, { mode: 0o644 });
+    tempFd = openSync(tempPath, 'w', 0o644);
+    ws = createWriteStream(tempPath, { fd: tempFd, autoClose: true });
   } catch (err) {
+    if (tempFd !== null) {
+      try {
+        closeSync(tempFd);
+      } catch {
+        // ignore
+      }
+      try {
+        unlinkSync(tempPath);
+      } catch {
+        // ignore
+      }
+    }
     cleanupCreatedDirs(createdParentDirs);
     throw err;
   }
 
-  const closeAndUnlink = () => {
-    if (!wsClosed) {
+  const closeAndUnlink = async () => {
+    if (!wsClosed && !ws.closed) {
       wsClosed = true;
-      ws.destroy();
+      await new Promise<void>((resolveClose) => {
+        ws.once('close', () => resolveClose());
+        ws.destroy();
+      });
     }
     try {
       unlinkSync(tempPath);
@@ -1507,7 +1589,7 @@ async function writeFileStreamToWorkspace(opts: {
     renameSync(tempPath, destinationHostPath);
     return { bytes: rawBytes };
   } catch (err) {
-    closeAndUnlink();
+    await closeAndUnlink();
     cleanupCreatedDirs(createdParentDirs);
     throw err;
   }

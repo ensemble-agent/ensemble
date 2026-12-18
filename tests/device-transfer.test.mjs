@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import express from 'express';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -933,6 +934,14 @@ test('regression #63: resolveWorkspaceTransferPath follows multi-hop dangling sy
     () => resolveWorkspaceTransferPath(user1.id, conv1.id, 'loop_a'),
     (err) => err.code === 'outside_scope'
   );
+
+  // Mutual symlink loop traversed through a child path must map ELOOP -> outside_scope (#67)
+  symlinkSync('mloop_b/c', join(wsDir1, 'mloop_a'));
+  symlinkSync('mloop_a', join(wsDir1, 'mloop_b'));
+  assert.throws(
+    () => resolveWorkspaceTransferPath(user1.id, conv1.id, 'mloop_a'),
+    (err) => err.code === 'outside_scope'
+  );
 });
 
 test('regression #64: failed uploads clean created parent dirs, reject malformed PAX size, reject ./C:/, handle legacy dir/', async () => {
@@ -1043,4 +1052,56 @@ test('regression #64: failed uploads clean created parent dirs, reject malformed
       }),
     (err) => err.code === 'invalid_args'
   );
+});
+
+test('regression #66: deferred dir chmod handles legacy 0644 dirs and read-only 0555 POSIX dirs', async () => {
+  // Legacy type '0' directory entry with mode 0o644 (lacks +x) promoted to 0o755
+  const legacy0644Tar = buildRawTar([
+    { name: 'legacy-0644/', type: '0', data: '', mode: 0o644 },
+    { name: 'legacy-0644/item.txt', type: '0', data: 'ok-legacy', mode: 0o644 },
+  ]);
+  const legacyDest = join(wsDir1, 'reg66-legacy');
+  const legacyRes = await extractTarStreamToWorkspace({
+    stream: Readable.from([legacy0644Tar]),
+    workspaceRoot: wsDir1,
+    destinationHostPath: legacyDest,
+    isRoot: false,
+    overwrite: false,
+    maxBytes: 1024 * 1024,
+    signal: new AbortController().signal,
+  });
+  assert.equal(legacyRes.files, 1);
+  assert.equal(readFileSync(join(legacyDest, 'legacy-0644', 'item.txt'), 'utf8'), 'ok-legacy');
+  assert.equal(lstatSync(join(legacyDest, 'legacy-0644')).mode & 0o777, 0o755);
+
+  // POSIX type '5' read-only directory (0o555) with child file succeeds and applies 0o555 deepest-first
+  const roTar = buildRawTar([
+    { name: 'ro-outer/', type: '5', data: '', mode: 0o555 },
+    { name: 'ro-outer/ro-inner/', type: '5', data: '', mode: 0o555 },
+    { name: 'ro-outer/ro-inner/file.txt', type: '0', data: 'ok-ro', mode: 0o444 },
+  ]);
+  const roDest = join(wsDir1, 'reg66-ro');
+  try {
+    const roRes = await extractTarStreamToWorkspace({
+      stream: Readable.from([roTar]),
+      workspaceRoot: wsDir1,
+      destinationHostPath: roDest,
+      isRoot: false,
+      overwrite: false,
+      maxBytes: 1024 * 1024,
+      signal: new AbortController().signal,
+    });
+    assert.equal(roRes.files, 1);
+    assert.equal(readFileSync(join(roDest, 'ro-outer', 'ro-inner', 'file.txt'), 'utf8'), 'ok-ro');
+    assert.equal(lstatSync(join(roDest, 'ro-outer', 'ro-inner')).mode & 0o777, 0o555);
+    assert.equal(lstatSync(join(roDest, 'ro-outer')).mode & 0o777, 0o555);
+  } finally {
+    // Restore writable bits so test cleanup succeeds even when running as non-root
+    try {
+      chmodSync(join(roDest, 'ro-outer'), 0o755);
+      chmodSync(join(roDest, 'ro-outer', 'ro-inner'), 0o755);
+    } catch {
+      // ignore
+    }
+  }
 });
