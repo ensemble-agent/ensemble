@@ -685,3 +685,162 @@ test('always exposes device_list and device_call when enabled even with nothing 
   assert.equal(res.ok, true);
   assert.deepEqual(chunks, [{ stream: 'stdout', chunk: '/home\n' }]);
 });
+
+test('disabled capability returns capability_disabled on typed and device_call paths while unsupported/absent capability returns not_supported', async () => {
+  const ws = createFakeWs();
+  registerDevice(ws, user1.id, {
+    name: 'E2E Linux Box',
+    capabilities: {
+      shell: false,
+      files: true,
+      input: false,
+      uiTree: false,
+      apps: true,
+      info: true,
+      // screen intentionally omitted (unsupported/absent on headless box)
+    },
+    tools: [sampleTools[1]], // only device_info advertised; shell_exec omitted because shell=false
+  });
+  handleDeviceWsMessage(
+    ws,
+    { userId: user1.id },
+    { type: 'device_attach', deviceId: 'dev-1', conversationId: conv1.id }
+  );
+
+  const sentBefore = ws.sent.length;
+
+  // Typed device_shell_exec with capabilities.shell = false -> capability_disabled
+  const typedDisabled = await callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_shell_exec',
+    args: { command: 'echo should-not-run' },
+  });
+  assert.equal(typedDisabled.ok, false);
+  assert.equal(typedDisabled.error?.code, 'capability_disabled');
+  assert.match(typedDisabled.error?.message || '', /shell/);
+  assert.match(typedDisabled.error?.message || '', /Remote Control settings/i);
+
+  // device_call { tool: 'shell_exec' } with capabilities.shell = false -> capability_disabled
+  const genericDisabled = await callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_call',
+    args: { tool: 'shell_exec', args: { command: 'echo should-not-run' } },
+  });
+  assert.equal(genericDisabled.ok, false);
+  assert.equal(genericDisabled.error?.code, 'capability_disabled');
+  assert.match(genericDisabled.error?.message || '', /shell/);
+  assert.match(genericDisabled.error?.message || '', /Remote Control settings/i);
+
+  // Absent capability (screen omitted) -> not_supported on both paths
+  const typedAbsent = await callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_screen_capture',
+    args: {},
+  });
+  assert.equal(typedAbsent.ok, false);
+  assert.equal(typedAbsent.error?.code, 'not_supported');
+
+  const genericAbsent = await callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_call',
+    args: { tool: 'screen_capture', args: {} },
+  });
+  assert.equal(genericAbsent.ok, false);
+  assert.equal(genericAbsent.error?.code, 'not_supported');
+
+  // Capability enabled (apps: true) but tool unsupported on platform (app_install omitted) -> not_supported
+  const typedPlatformUnsupported = await callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_app_install',
+    args: { path: '/tmp/app.apk' },
+  });
+  assert.equal(typedPlatformUnsupported.ok, false);
+  assert.equal(typedPlatformUnsupported.error?.code, 'not_supported');
+
+  const genericPlatformUnsupported = await callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_call',
+    args: { tool: 'app_install', args: { path: '/tmp/app.apk' } },
+  });
+  assert.equal(genericPlatformUnsupported.ok, false);
+  assert.equal(genericPlatformUnsupported.error?.code, 'not_supported');
+
+  // No device_tool_call messages were sent to the socket
+  assert.equal(ws.sent.length, sentBefore);
+
+  // Admin allowedTools policy still takes precedence and returns not_supported
+  updateSiteSettings({ deviceAllowedTools: ['device_info'] });
+  const adminBlocked = await callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_shell_exec',
+    args: { command: 'echo blocked' },
+  });
+  assert.equal(adminBlocked.ok, false);
+  assert.equal(adminBlocked.error?.code, 'not_supported');
+  updateSiteSettings({ deviceAllowedTools: null });
+
+  // Exhaustively verify all DEVICE_TOOL_NAMES map to their spec capability
+  const expectedCapabilityByTool = {
+    device_info: 'info',
+    shell_exec: 'shell',
+    fs_list: 'files',
+    fs_read: 'files',
+    fs_write: 'files',
+    fs_delete: 'files',
+    fs_download: 'files',
+    screen_capture: 'screen',
+    input_click: 'input',
+    input_type: 'input',
+    input_key: 'input',
+    input_scroll: 'input',
+    input_drag: 'input',
+    ui_tree: 'uiTree',
+    ui_action: 'uiTree',
+    app_launch: 'apps',
+    app_install: 'apps',
+  };
+  assert.deepEqual(Object.keys(expectedCapabilityByTool).sort(), [...DEVICE_TOOL_NAMES].sort());
+
+  registerDevice(ws, user1.id, {
+    name: 'All Disabled Box',
+    capabilities: {
+      info: false,
+      shell: false,
+      files: false,
+      screen: false,
+      input: false,
+      uiTree: false,
+      apps: false,
+    },
+    tools: [],
+  });
+
+  for (const [toolName, expectedCap] of Object.entries(expectedCapabilityByTool)) {
+    const typedRes = await callDeviceTool({
+      userId: user1.id,
+      conversationId: conv1.id,
+      tool: `device_${toolName}`,
+      args: {},
+    });
+    assert.equal(typedRes.ok, false, `expected ${toolName} typed call to fail`);
+    assert.equal(typedRes.error?.code, 'capability_disabled', `expected capability_disabled for device_${toolName}`);
+    assert.match(typedRes.error?.message || '', new RegExp(`"${expectedCap}"`));
+
+    const callRes = await callDeviceTool({
+      userId: user1.id,
+      conversationId: conv1.id,
+      tool: 'device_call',
+      args: { tool: toolName, args: {} },
+    });
+    assert.equal(callRes.ok, false, `expected ${toolName} device_call to fail`);
+    assert.equal(callRes.error?.code, 'capability_disabled', `expected capability_disabled for device_call ${toolName}`);
+    assert.match(callRes.error?.message || '', new RegExp(`"${expectedCap}"`));
+  }
+});
