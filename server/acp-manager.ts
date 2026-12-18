@@ -133,6 +133,459 @@ const ACP_UID = 10001;
 export const SANDBOX_UID = 10002;
 export const SANDBOX_GID = 10002;
 
+export function providerRequiresUsernsSandbox(
+  provider: Pick<ProviderConfig, 'id' | 'registryAgentId' | 'command'>
+): boolean {
+  const regId = (provider.registryAgentId || '').trim().toLowerCase();
+  const id = (provider.id || '').trim().toLowerCase();
+  const cmd = (provider.command || '').trim().toLowerCase();
+  return (
+    regId === 'antigravity-acp' ||
+    id === 'antigravity-acp' ||
+    id === 'reg-antigravity-acp' ||
+    cmd === 'agy' ||
+    cmd.endsWith('/agy') ||
+    cmd === 'antigravity' ||
+    cmd.endsWith('/antigravity')
+  );
+}
+
+export function getUsernsSeccompProfilePath(): string | null {
+  const candidate = resolve(defaultProjectRoot, 'docker/seccomp-acp-sandbox.json');
+  return existsSync(candidate) ? candidate : null;
+}
+
+export function getContainerSecurityLabel(usernsSandbox: boolean): string {
+  return usernsSandbox ? 'v3-userns' : 'v3';
+}
+
+const PODMAN_PROC_UNMASK_OPT =
+  'unmask=/proc/acpi:/proc/asound:/proc/interrupts:/proc/kcore:/proc/keys:/proc/latency_stats:/proc/scsi:/proc/timer_list:/proc/sysrq-trigger:/proc/bus:/proc/fs:/proc/irq:/proc/sys';
+
+export type ContainerRuntime = 'docker' | 'podman' | 'unknown';
+
+let cachedContainerRuntime: 'docker' | 'podman' | null = null;
+
+export function resetDetectedContainerRuntimeCacheForTest(): void {
+  cachedContainerRuntime = null;
+}
+
+export function parseContainerRuntimeInspection(input: {
+  versionJson?: string | null;
+  infoJson?: string | null;
+  versionText?: string | null;
+}): { runtime: ContainerRuntime; reason?: string } {
+  let versionObj: Record<string, unknown> | null = null;
+  let infoObj: Record<string, unknown> | null = null;
+
+  const vRaw = (input.versionJson || '').trim();
+  if (vRaw) {
+    try {
+      const parsed = JSON.parse(vRaw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { runtime: 'unknown', reason: 'docker version --format json did not return an object' };
+      }
+      versionObj = parsed as Record<string, unknown>;
+    } catch {
+      return { runtime: 'unknown', reason: 'Invalid JSON from docker version --format' };
+    }
+  }
+
+  const iRaw = (input.infoJson || '').trim();
+  if (iRaw) {
+    try {
+      const parsed = JSON.parse(iRaw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { runtime: 'unknown', reason: 'docker info --format json did not return an object' };
+      }
+      infoObj = parsed as Record<string, unknown>;
+    } catch {
+      return { runtime: 'unknown', reason: 'Invalid JSON from docker info --format' };
+    }
+  }
+
+  let serverRuntime: 'docker' | 'podman' | 'unrecognized' | null = null;
+  const server = versionObj?.Server;
+  if (server && typeof server === 'object' && !Array.isArray(server)) {
+    const srv = server as Record<string, unknown>;
+    const platform = srv.Platform as Record<string, unknown> | undefined;
+    const platformName = typeof platform?.Name === 'string' ? platform.Name : '';
+    const components = Array.isArray(srv.Components) ? srv.Components : [];
+    const compStrings = components.flatMap((c) => {
+      if (!c || typeof c !== 'object') return [];
+      const rec = c as Record<string, unknown>;
+      const details = rec.Details as Record<string, unknown> | undefined;
+      return [
+        typeof rec.Name === 'string' ? rec.Name : '',
+        typeof details?.Module === 'string' ? details.Module : '',
+      ];
+    });
+    const combinedServer = [platformName, ...compStrings].join(' ');
+    if (/podman/i.test(combinedServer)) {
+      serverRuntime = 'podman';
+    } else if (
+      /docker/i.test(platformName) ||
+      components.some(
+        (c) =>
+          c &&
+          typeof c === 'object' &&
+          ((c as Record<string, unknown>).Name === 'Engine' ||
+            /moby|docker/i.test(
+              String(((c as Record<string, unknown>).Details as Record<string, unknown> | undefined)?.Module || '')
+            ))
+      )
+    ) {
+      serverRuntime = 'docker';
+    } else {
+      serverRuntime = 'unrecognized';
+    }
+  }
+
+  let infoRuntime: 'docker' | 'podman' | 'unrecognized' | null = null;
+  if (infoObj) {
+    const host = infoObj.host as Record<string, unknown> | undefined;
+    const store = infoObj.store as Record<string, unknown> | undefined;
+    const infoName = typeof infoObj.Name === 'string' ? infoObj.Name : '';
+    const hasPodmanInfo = Boolean(
+      (host &&
+        typeof host === 'object' &&
+        (typeof host.buildahVersion === 'string' ||
+          (host.conmon && typeof host.conmon === 'object') ||
+          typeof host.ociRuntime === 'string' ||
+          (host.ociRuntime && typeof host.ociRuntime === 'object'))) ||
+        (store &&
+          typeof store === 'object' &&
+          (store.containerStore || typeof store.graphDriverName === 'string')) ||
+        /^podman$/i.test(infoName)
+    );
+    const hasDockerInfo = Boolean(
+      !hasPodmanInfo &&
+        typeof infoObj.Driver === 'string' &&
+        typeof infoObj.ID === 'string' &&
+        infoObj.Plugins &&
+        typeof infoObj.Plugins === 'object'
+    );
+    if (hasPodmanInfo) {
+      infoRuntime = 'podman';
+    } else if (hasDockerInfo) {
+      infoRuntime = 'docker';
+    } else {
+      infoRuntime = 'unrecognized';
+    }
+  }
+
+  if (serverRuntime === 'unrecognized' || infoRuntime === 'unrecognized') {
+    return { runtime: 'unknown', reason: 'Unrecognized container engine version/info payload' };
+  }
+  if (serverRuntime && infoRuntime && serverRuntime !== infoRuntime) {
+    return {
+      runtime: 'unknown',
+      reason: `Conflicting runtime signals between version (${serverRuntime}) and info (${infoRuntime})`,
+    };
+  }
+  if (serverRuntime || infoRuntime) {
+    return { runtime: (serverRuntime ?? infoRuntime)! };
+  }
+
+  // Note: plain `docker version` text alone without JSON daemon/info is insufficient to confirm
+  // daemon connectivity or remote DOCKER_HOST engine, so fail closed if JSON info is missing.
+  const vText = (input.versionText || '').trim();
+  if (/podman engine/i.test(vText)) {
+    return {
+      runtime: 'unknown',
+      reason: 'Podman CLI detected without structured info JSON; cannot verify engine configuration',
+    };
+  }
+  return { runtime: 'unknown', reason: 'No Docker or Podman engine metadata available' };
+}
+
+export function detectContainerRuntimeFromCli(
+  runDockerSync: (args: string[]) => string | null
+): ContainerRuntime {
+  const versionJson = runDockerSync(['version', '--format', '{{json .}}']);
+  const infoJson = runDockerSync(['info', '--format', '{{json .}}']);
+  const versionText = !versionJson && !infoJson ? runDockerSync(['version']) : null;
+  return parseContainerRuntimeInspection({ versionJson, infoJson, versionText }).runtime;
+}
+
+export function detectContainerRuntime(): ContainerRuntime {
+  if (process.env.ENSEMBLE_DISABLE_DOCKER === '1') return 'docker';
+  if (cachedContainerRuntime) return cachedContainerRuntime;
+  const runtime = detectContainerRuntimeFromCli((args) => {
+    try {
+      return execFileSync('docker', args, {
+        encoding: 'utf8',
+        timeout: 3000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      return null;
+    }
+  });
+  if (runtime === 'docker' || runtime === 'podman') {
+    cachedContainerRuntime = runtime;
+  }
+  return runtime;
+}
+
+export function buildContainerSecurityArgs(options: {
+  usernsSandbox: boolean;
+  pidsLimit: number;
+  seccompProfilePath?: string | null;
+  containerRuntime?: ContainerRuntime;
+}): string[] {
+  const args = [
+    '--init',
+    '--security-opt',
+    'label=disable',
+    '--security-opt',
+    'no-new-privileges:true',
+  ];
+  if (options.usernsSandbox) {
+    const seccompPath = options.seccompProfilePath ?? getUsernsSeccompProfilePath();
+    if (!seccompPath) {
+      throw new Error(
+        'Missing user-namespace seccomp profile at docker/seccomp-acp-sandbox.json required for Antigravity sandbox.'
+      );
+    }
+    args.push('--security-opt', `seccomp=${seccompPath}`);
+    const runtime = options.containerRuntime ?? detectContainerRuntime();
+    if (runtime !== 'docker' && runtime !== 'podman') {
+      throw new Error(
+        'Unable to verify container engine runtime (Docker vs Podman) for Antigravity user-namespace sandbox. Refusing to apply systempaths=unconfined without verified engine runtime.'
+      );
+    }
+    // Linux mnt_already_visible() denies mount("proc", ...) in a child userns with EPERM
+    // whenever any /proc/* submount is masked/read-only in the parent mount namespace.
+    // Docker CLI rejects per-path unmask= flags, so Docker requires systempaths=unconfined
+    // (Podman hosts use the narrower colon-separated unmask=/proc/... option below).
+    //
+    // What systempaths=unconfined unmasks on Docker:
+    //   - /sys/firmware (re-masked immediately below via --tmpfs /sys/firmware:ro,nosuid,nodev,noexec
+    //     so memmap ranges and EFI pointers are hidden as an empty read-only directory)
+    //   - /sys/devices/virtual/powercap (when present on host; cannot be blindly tmpfs-mounted on
+    //     hosts lacking powercap because /sys is read-only)
+    //   - /proc/scsi, /proc/acpi (accepted read-only host-hardware-inventory exposure: remasking
+    //     /proc/* re-triggers mnt_already_visible() EPERM on sbox's procfs mount)
+    //   - /proc/asound, /proc/interrupts, /proc/keys (own empty keyring only), /proc/latency_stats
+    //   - /proc/kcore, /proc/timer_list, /proc/sysrq-trigger, /proc/bus, /proc/fs, /proc/irq, /proc/sys
+    // What remains denied for uid 10001:10002 (--cap-drop=ALL, no-new-privileges:true, --read-only):
+    //   - /proc/kcore, /proc/timer_list, /proc/sysrq-trigger (EACCES)
+    //   - All host /proc/sys/* writes (core_pattern, drop_caches -> EACCES; ns_last_pid -> EPERM
+    //     outside sbox and only affects the child's own PID namespace inside sbox)
+    //   - /sys/firmware (empty read-only tmpfs)
+    // See docs/container-hardening.md for full details.
+    args.push(
+      '--security-opt',
+      runtime === 'podman' ? PODMAN_PROC_UNMASK_OPT : 'systempaths=unconfined'
+    );
+    args.push('--tmpfs', '/sys/firmware:ro,nosuid,nodev,noexec');
+  }
+  args.push('--cap-drop=ALL', '--pids-limit', String(options.pidsLimit), '--read-only');
+  return args;
+}
+
+export function buildAcpHardenedEnvArgs(options: {
+  usernsSandbox: boolean;
+  targetCmd: string;
+  secretKeys?: string[];
+}): string[] {
+  const args = ['--user', `${ACP_UID}:${SANDBOX_GID}`, '-e', 'ENSEMBLE_SCRUB_MARKER=1'];
+  if (['npx', 'uvx', 'sh', 'bash', 'env'].includes(options.targetCmd)) {
+    args.push('-e', 'ENSEMBLE_ACP_LAUNCH=1');
+  }
+  // Antigravity's built-in exebox/sbox invokes Go raw SYS_clone(CLONE_NEWUSER) directly from
+  // the ACP process and writes /proc/<child>/setgroups and uid_map; PR_SET_DUMPABLE=0 on the
+  // spawning Go process makes those procfs files root-owned (EACCES). Never enable
+  // AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX: fail loudly if sbox is unavailable instead.
+  if (!options.usernsSandbox) {
+    args.push('-e', 'LD_PRELOAD=/usr/local/lib/libensemble_nodump.so');
+  }
+  if (options.secretKeys && options.secretKeys.length > 0) {
+    args.push('-e', `ENSEMBLE_SECRET_KEYS=${options.secretKeys.join(',')}`);
+  }
+  return args;
+}
+
+export function buildAcpSpawnArgs(options: {
+  usernsSandbox: boolean;
+  dockerMode: boolean;
+  useHardenedSessionImage: boolean;
+  baseArgs: string[];
+}): string[] {
+  const args = [...options.baseArgs];
+  if (
+    options.usernsSandbox &&
+    options.dockerMode &&
+    options.useHardenedSessionImage &&
+    args.includes('acp') &&
+    !args.includes('--sandbox')
+  ) {
+    args.push('--sandbox');
+  }
+  return args;
+}
+
+export function buildProbeTmpfsArgs(usernsSandbox: boolean): string[] {
+  return [
+    '--tmpfs',
+    usernsSandbox ? '/tmp:rw,exec,nosuid,nodev,size=512m' : '/tmp:rw,nosuid,nodev,size=512m',
+  ];
+}
+
+const FIRMWARE_MASKED_GUARD_SH =
+  'if [ -d /sys/firmware ] && [ -r /sys/firmware ] && [ -n "$(ls -A /sys/firmware 2>/dev/null)" ]; then echo "/sys/firmware is not masked/empty: $(ls -A /sys/firmware)" >&2; exit 7; fi';
+
+export function buildDisposableProbeTargetArgs(options: {
+  usernsSandbox: boolean;
+  useHardenedSessionImage: boolean;
+  cmd: string;
+  args: string[];
+}): { envTargetCmd: string; containerTargetArgs: string[] } {
+  const effectiveArgs = buildAcpSpawnArgs({
+    usernsSandbox: options.usernsSandbox,
+    dockerMode: true,
+    useHardenedSessionImage: options.useHardenedSessionImage,
+    baseArgs: options.args,
+  });
+  if (options.usernsSandbox) {
+    const guarded = ['/bin/sh', '-c', `${FIRMWARE_MASKED_GUARD_SH}; exec "$@"`, '_', options.cmd, ...effectiveArgs];
+    return {
+      envTargetCmd: 'sh',
+      containerTargetArgs: options.useHardenedSessionImage
+        ? ['/usr/local/bin/acp-exec', ...guarded]
+        : guarded,
+    };
+  }
+  return {
+    envTargetCmd: options.cmd,
+    containerTargetArgs: options.useHardenedSessionImage
+      ? ['/usr/local/bin/acp-exec', options.cmd, ...effectiveArgs]
+      : [options.cmd, ...effectiveArgs],
+  };
+}
+
+export async function verifyFirmwareMaskedInContainer(
+  containerName: string,
+  execDockerFn: (args: string[], timeout?: number) => Promise<string> = execDocker
+): Promise<void> {
+  try {
+    await execDockerFn(['exec', containerName, '/bin/sh', '-c', FIRMWARE_MASKED_GUARD_SH], 6000);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Antigravity container /sys/firmware masking check failed (${detail}). Refusing to start Antigravity with exposed host firmware metadata.`
+    );
+  }
+}
+
+const USERNS_SANDBOX_PREFLIGHT_SCRIPT = `
+import ctypes, os, shutil, sys
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+parent_pid = os.getpid()
+try:
+    fw_entries = os.listdir("/sys/firmware")
+    if fw_entries:
+        sys.stderr.write(f"/sys/firmware is not masked/empty: {fw_entries}\\n")
+        sys.exit(7)
+except (PermissionError, FileNotFoundError):
+    pass
+probe_dir = f"/tmp/.ensemble-userns-probe-{parent_pid}"
+proc_dir = os.path.join(probe_dir, "proc")
+os.makedirs(proc_dir, exist_ok=True)
+p2c_r, p2c_w = os.pipe()
+c2p_r, c2p_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(p2c_w); os.close(c2p_r)
+    if libc.unshare(0x10000000 | 0x00020000 | 0x20000000 | 0x40000000 | 0x04000000) != 0:
+        err = ctypes.get_errno()
+        sys.stderr.write(f"unshare(CLONE_NEWUSER) failed: {os.strerror(err)}\\n")
+        os._exit(2)
+    os.write(c2p_w, b"1")
+    os.read(p2c_r, 1)
+    pid2 = os.fork()
+    if pid2 == 0:
+        if libc.mount(b"proc", proc_dir.encode(), b"proc", 0xe, b"") != 0:
+            err = ctypes.get_errno()
+            sys.stderr.write(f"mount(proc) in userns failed: {os.strerror(err)}\\n")
+            os._exit(3)
+        libc.umount2(proc_dir.encode(), 2)
+        if libc.sethostname(b"sbox-probe", 10) != 0:
+            err = ctypes.get_errno()
+            sys.stderr.write(f"sethostname in userns failed: {os.strerror(err)}\\n")
+            os._exit(6)
+        for target in ("/proc/1/environ", f"/proc/{parent_pid}/environ"):
+            try:
+                open(target, "rb").read()
+                sys.stderr.write(f"child userns unexpectedly read {target}\\n")
+                os._exit(4)
+            except PermissionError:
+                pass
+        try:
+            fw_child = os.listdir("/sys/firmware")
+            if fw_child:
+                sys.stderr.write(f"child userns unexpectedly saw /sys/firmware entries: {fw_child}\\n")
+                os._exit(7)
+        except (PermissionError, FileNotFoundError):
+            pass
+        os._exit(0)
+    _, st2 = os.waitpid(pid2, 0)
+    os._exit(os.waitstatus_to_exitcode(st2))
+os.close(p2c_r); os.close(c2p_w)
+ready = os.read(c2p_r, 1)
+if ready != b"1":
+    _, st = os.waitpid(pid, 0)
+    shutil.rmtree(probe_dir, ignore_errors=True)
+    sys.exit(os.waitstatus_to_exitcode(st) or 2)
+uid, gid = os.getuid(), os.getgid()
+try:
+    with open(f"/proc/{pid}/setgroups", "wb") as f: f.write(b"deny")
+    with open(f"/proc/{pid}/uid_map", "wb") as f: f.write(f"0 {uid} 1\\n".encode())
+    with open(f"/proc/{pid}/gid_map", "wb") as f: f.write(f"0 {gid} 1\\n".encode())
+except OSError as e:
+    sys.stderr.write(f"uid_map setup failed: {e}\\n")
+    os.write(p2c_w, b"0")
+    os.waitpid(pid, 0)
+    shutil.rmtree(probe_dir, ignore_errors=True)
+    sys.exit(5)
+os.write(p2c_w, b"1")
+_, st = os.waitpid(pid, 0)
+shutil.rmtree(probe_dir, ignore_errors=True)
+sys.exit(os.waitstatus_to_exitcode(st))
+`.trim();
+
+/**
+ * Verifies inside a running Antigravity session container that /sys/firmware is empty/unreadable,
+ * unprivileged user namespaces and private procfs mounting work as uid 10001:10002, and parent
+ * /proc/1/environ and /proc/<parent>/environ are unreadable from the child userns.
+ * Fails loudly rather than permitting unsandboxed execution.
+ */
+export async function verifyUsernsSandboxInContainer(
+  containerName: string,
+  execDockerFn: (args: string[], timeout?: number) => Promise<string> = execDocker
+): Promise<void> {
+  try {
+    await execDockerFn(
+      [
+        'exec',
+        '--user',
+        `${ACP_UID}:${SANDBOX_GID}`,
+        containerName,
+        'python3',
+        '-c',
+        USERNS_SANDBOX_PREFLIGHT_SCRIPT,
+      ],
+      6000
+    );
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Antigravity terminal sandbox (unprivileged user namespaces / sbox) is unavailable in this container environment (${detail}). Refusing to start Antigravity unsandboxed without nodump isolation.`
+    );
+  }
+}
+
 export function isHardenedEnsembleSessionImage(image: string): boolean {
   const normalized = image.trim().toLowerCase();
   const baseRef = normalized.split('@')[0];
@@ -618,6 +1071,7 @@ export class AcpManager {
   private lastRunningState = new Map<string, boolean>();
   private commandProbesInFlight = new Map<string, Promise<AcpCommandInfo[]>>();
   private emptyCommandProbeTimestamps = new Map<string, number>();
+  private verifiedUsernsContainers = new Set<string>();
 
   constructor(
     broadcast: BroadcastFn,
@@ -866,8 +1320,28 @@ export class AcpManager {
     }
   }
 
+  private async ensureVerifiedUsernsSandbox(
+    containerName: string,
+    useHardenedSessionImage: boolean,
+    forceRecheck = false
+  ): Promise<void> {
+    if (!forceRecheck && this.verifiedUsernsContainers.has(containerName)) return;
+    try {
+      if (useHardenedSessionImage) {
+        await verifyUsernsSandboxInContainer(containerName);
+      } else {
+        await verifyFirmwareMaskedInContainer(containerName);
+      }
+      this.verifiedUsernsContainers.add(containerName);
+    } catch (err) {
+      await this.removeContainerByName(containerName).catch(() => {});
+      throw err;
+    }
+  }
+
   async removeContainerByName(containerName: string): Promise<boolean> {
     if (!containerName.startsWith('ensemble-chat-')) return false;
+    this.verifiedUsernsContainers.delete(containerName);
     try {
       await execDocker(['rm', '-f', containerName], 10_000);
       return true;
@@ -1066,6 +1540,8 @@ export class AcpManager {
     const sandboxNetwork = await ensureSandboxNetwork();
     const accountLabel = params.account?.authSubdir || 'none';
     const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
+    const usernsSandbox = providerRequiresUsernsSandbox(params.provider);
+    const expectedSecLabel = getContainerSecurityLabel(usernsSandbox);
 
     // Ensure workspace is owned by sandbox user (10002:10002) with group write so acp (10001:10002) can collaborate
     chownRecursiveBestEffort(workspaceHostDir, SANDBOX_UID, SANDBOX_GID, 0o775);
@@ -1097,7 +1573,7 @@ export class AcpManager {
       stateStr = '';
     }
 
-    if (stateStr && (secLabel !== 'v3' || (accountLabel !== 'none' && prevAccountLabel !== accountLabel))) {
+    if (stateStr && (secLabel !== expectedSecLabel || (accountLabel !== 'none' && prevAccountLabel !== accountLabel))) {
       await this.removeContainerByName(containerName);
       stateStr = '';
     }
@@ -1114,6 +1590,20 @@ export class AcpManager {
 
     if (stateStr === 'true') {
       if (await verifyContainerSocketMount()) {
+        if (usernsSandbox) {
+          try {
+            await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage);
+          } catch (err) {
+            if (params.standalone) {
+              this.emitProgress(params.conversationId, {
+                step: 'error',
+                progress: 100,
+                label: err instanceof Error ? err.message : String(err),
+              });
+            }
+            throw err;
+          }
+        }
         if (conv?.containerStatus !== 'ready' || conv?.containerName !== containerName) {
           updateConversation(params.conversationId, params.userId, {
             containerName,
@@ -1157,6 +1647,9 @@ export class AcpManager {
         updateConversation(params.conversationId, params.userId, { containerStatus: 'starting' });
         await execDocker(['start', containerName], 15_000);
         if (await verifyContainerSocketMount()) {
+          if (usernsSandbox) {
+            await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage, true);
+          }
           updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
           if (params.standalone) {
             this.emitProgress(params.conversationId, {
@@ -1191,15 +1684,7 @@ export class AcpManager {
     const dockerArgs: string[] = [
       'run',
       '-d',
-      '--init',
-      '--security-opt',
-      'label=disable',
-      '--security-opt',
-      'no-new-privileges:true',
-      '--cap-drop=ALL',
-      '--pids-limit',
-      '256',
-      '--read-only',
+      ...buildContainerSecurityArgs({ usernsSandbox, pidsLimit: 256 }),
       '--tmpfs',
       '/tmp:rw,exec,nosuid,nodev,size=512m',
       '--tmpfs',
@@ -1219,7 +1704,7 @@ export class AcpManager {
       '--label',
       'ensemble.managed=true',
       '--label',
-      'ensemble.sec_v2=v3',
+      `ensemble.sec_v2=${expectedSecLabel}`,
       '--label',
       `ensemble.account=${accountLabel}`,
       '--label',
@@ -1288,6 +1773,9 @@ export class AcpManager {
     }
 
       await execDocker(dockerArgs, 25_000);
+      if (usernsSandbox) {
+        await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage, true);
+      }
       updateConversation(params.conversationId, params.userId, {
         containerName,
         containerStatus: params.standalone ? 'ready' : 'initializing',
@@ -1512,6 +2000,13 @@ export class AcpManager {
     const image =
       params.provider.containerImage || getSiteSettings().defaultContainerImage || DEFAULT_SESSION_IMAGE;
     const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
+    const usernsSandbox = providerRequiresUsernsSandbox(params.provider);
+    const effectiveTargetArgs = buildAcpSpawnArgs({
+      usernsSandbox,
+      dockerMode: Boolean(dockerMode && containerName),
+      useHardenedSessionImage,
+      baseArgs: targetArgs,
+    });
 
     let spawnCommand: string;
     let spawnArgs: string[];
@@ -1521,23 +2016,21 @@ export class AcpManager {
     if (dockerMode && containerName) {
       const execArgs = ['exec', '-i', '-w', containerCwd];
       if (useHardenedSessionImage) {
-        execArgs.push('--user', `${ACP_UID}:${SANDBOX_GID}`);
-        execArgs.push('-e', 'ENSEMBLE_SCRUB_MARKER=1');
-        if (['npx', 'uvx', 'sh', 'bash', 'env'].includes(targetCmd)) {
-          execArgs.push('-e', 'ENSEMBLE_ACP_LAUNCH=1');
-        }
-        execArgs.push('-e', 'LD_PRELOAD=/usr/local/lib/libensemble_nodump.so');
-        if (accountCreds && accountCreds.secretKeys.length > 0) {
-          execArgs.push('-e', `ENSEMBLE_SECRET_KEYS=${accountCreds.secretKeys.join(',')}`);
-        }
+        execArgs.push(
+          ...buildAcpHardenedEnvArgs({
+            usernsSandbox,
+            targetCmd,
+            secretKeys: accountCreds?.secretKeys,
+          })
+        );
       }
       for (const [k, v] of Object.entries(accountEnv)) {
         execArgs.push('-e', `${k}=${v}`);
       }
       if (useHardenedSessionImage) {
-        execArgs.push(containerName, '/usr/local/bin/acp-exec', targetCmd, ...targetArgs);
+        execArgs.push(containerName, '/usr/local/bin/acp-exec', targetCmd, ...effectiveTargetArgs);
       } else {
-        execArgs.push(containerName, targetCmd, ...targetArgs);
+        execArgs.push(containerName, targetCmd, ...effectiveTargetArgs);
       }
       spawnCommand = 'docker';
       spawnArgs = execArgs;
@@ -3553,22 +4046,14 @@ export class AcpManager {
     if (dockerOk) {
       const sandboxNetwork = await ensureSandboxNetwork();
       const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
+      const usernsSandbox = providerRequiresUsernsSandbox(provider);
       spawnCmd = 'docker';
       const dArgs = [
         'run',
         '--rm',
         '-i',
-        '--init',
-        '--security-opt',
-        'label=disable',
-        '--security-opt',
-        'no-new-privileges:true',
-        '--cap-drop=ALL',
-        '--pids-limit',
-        '128',
-        '--read-only',
-        '--tmpfs',
-        '/tmp:rw,nosuid,nodev,size=512m',
+        ...buildContainerSecurityArgs({ usernsSandbox, pidsLimit: 128 }),
+        ...buildProbeTmpfsArgs(usernsSandbox),
         '--tmpfs',
         '/var/tmp:rw,nosuid,nodev,size=32m',
         '--tmpfs',
@@ -3584,13 +4069,19 @@ export class AcpManager {
         '--cpus',
         '0.5',
       ];
+      const { envTargetCmd, containerTargetArgs } = buildDisposableProbeTargetArgs({
+        usernsSandbox,
+        useHardenedSessionImage,
+        cmd,
+        args,
+      });
       if (useHardenedSessionImage) {
-        dArgs.push('--user', `${ACP_UID}:${SANDBOX_GID}`);
-        dArgs.push('-e', 'ENSEMBLE_SCRUB_MARKER=1');
-        if (['npx', 'uvx', 'sh', 'bash', 'env'].includes(cmd)) {
-          dArgs.push('-e', 'ENSEMBLE_ACP_LAUNCH=1');
-        }
-        dArgs.push('-e', 'LD_PRELOAD=/usr/local/lib/libensemble_nodump.so');
+        dArgs.push(
+          ...buildAcpHardenedEnvArgs({
+            usernsSandbox,
+            targetCmd: envTargetCmd,
+          })
+        );
       }
       if (account?.authSubdir) {
         const creds = getAccountCredentialEnvForContainer(account);
@@ -3620,11 +4111,7 @@ export class AcpManager {
         const safeId = provider.registryAgentId.replace(/[^a-zA-Z0-9._-]/g, '');
         dArgs.push('-v', `${toHostWorkspacePath(provider.installedToolDir)}:/opt/acp-tools/${safeId}:ro`);
       }
-      if (useHardenedSessionImage) {
-        dArgs.push(image, '/usr/local/bin/acp-exec', cmd, ...args);
-      } else {
-        dArgs.push(image, cmd, ...args);
-      }
+      dArgs.push(image, ...containerTargetArgs);
       spawnArgs = dArgs;
       spawnEnv = { ...process.env };
     }
