@@ -39,7 +39,11 @@ import {
   SquareTerminal,
   X,
 } from 'lucide-react';
-import { derivePermissionPolicyForMode, isAgentPermissionModeList } from '../shared/acp-modes';
+import {
+  derivePermissionPolicyForMode,
+  isAgentPermissionModeList,
+  shouldShowPermissionPolicyControl,
+} from '../shared/acp-modes';
 import { clampPermissionPolicy, isPermissionPolicyAllowed } from '../shared/permissions';
 import type {
   AcpCommandInfo,
@@ -1375,6 +1379,15 @@ export function App() {
       ).filter((opt) => isPermissionPolicyAllowed(opt.value, maxAllowedPermissionPolicy)),
     [maxAllowedPermissionPolicy]
   );
+  const clampedPermissionPolicy = clampPermissionPolicy(
+    permissionPolicy,
+    maxAllowedPermissionPolicy
+  );
+  const showToolPermissionsSelect = shouldShowPermissionPolicyControl(
+    runtimeState?.modes?.availableModes,
+    runtimeState?.modes?.currentModeId,
+    clampedPermissionPolicy
+  );
 
   const activeArtifact = useMemo(
     () => (activeArtifactId ? artifacts.find((a) => a.id === activeArtifactId) ?? null : null),
@@ -1844,17 +1857,25 @@ export function App() {
         ? thinkingLevel
         : model.defaultThinkingLevel ?? supported[0] ?? null;
     setThinkingLevel(nextThinking);
+    const previousPolicy =
+      (activeId ? conversations.find((c) => c.id === activeId)?.permissionPolicy : undefined) ??
+      permissionPolicy;
     const nextPolicy =
       model.defaultPermissionPolicy ??
       clampPermissionPolicy(permissionPolicy, model.maxPermissionPolicy);
     setPermissionPolicy(nextPolicy);
     if (activeId) {
-      const updated = await patchConversation(activeId, {
-        modelEntryId: model.id,
-        thinkingLevel: nextThinking,
-        permissionPolicy: nextPolicy,
-      });
-      setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      try {
+        const updated = await patchConversation(activeId, {
+          modelEntryId: model.id,
+          thinkingLevel: nextThinking,
+          permissionPolicy: nextPolicy,
+        });
+        setPermissionPolicy(updated.permissionPolicy);
+        setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      } catch {
+        setPermissionPolicy(previousPolicy);
+      }
     }
   };
 
@@ -1867,10 +1888,19 @@ export function App() {
   };
 
   const handleChangePermissionPolicy = async (policy: PermissionPolicy) => {
+    const previousPolicy =
+      (activeId ? conversations.find((c) => c.id === activeId)?.permissionPolicy : undefined) ??
+      permissionPolicy;
     const clamped = clampPermissionPolicy(policy, maxAllowedPermissionPolicy);
     setPermissionPolicy(clamped);
     if (activeId) {
-      await patchConversation(activeId, { permissionPolicy: clamped });
+      try {
+        const updated = await patchConversation(activeId, { permissionPolicy: clamped });
+        setPermissionPolicy(updated.permissionPolicy);
+        setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      } catch {
+        setPermissionPolicy(previousPolicy);
+      }
     }
   };
 
@@ -2645,7 +2675,7 @@ export function App() {
                 )}
               </div>
 
-              {!isAgentPermissionModeList(runtimeState?.modes?.availableModes) && (
+              {showToolPermissionsSelect && (
                 <div>
                   <div className="mb-1 px-1 text-[10.5px] font-medium text-[var(--cgpt-text-muted)]">
                     Tool Permissions
@@ -2656,7 +2686,7 @@ export function App() {
                     placement="top"
                     ariaLabel="Permission Policy"
                     icon={<Shield className="h-3.5 w-3.5" />}
-                    value={clampPermissionPolicy(permissionPolicy, maxAllowedPermissionPolicy)}
+                    value={clampedPermissionPolicy}
                     onChange={handleChangePermissionPolicy}
                     options={permissionOptions}
                   />
@@ -2664,9 +2694,9 @@ export function App() {
               )}
 
               {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (() => {
-                const usesAgentPermissionModes = isAgentPermissionModeList(
-                  runtimeState.modes.availableModes
-                );
+                const usesAgentPermissionModes =
+                  isAgentPermissionModeList(runtimeState.modes.availableModes) &&
+                  !showToolPermissionsSelect;
                 const allowedModes = runtimeState.modes.availableModes.filter((m) => {
                   const implied = derivePermissionPolicyForMode(m.id, 'ask');
                   return !implied || isPermissionPolicyAllowed(implied, maxAllowedPermissionPolicy);
@@ -2945,15 +2975,18 @@ export function App() {
             >
               <Shield className="h-3 w-3 shrink-0" />
               <span className="truncate">
-                {runtimeState?.modes && runtimeState.modes.availableModes.length > 0
-                  ? runtimeState.modes.availableModes.find(
-                      (m) => m.id === runtimeState.modes?.currentModeId
-                    )?.name ?? permissionPolicy
-                  : permissionOptions.find(
-                      (o) =>
-                        o.value ===
-                        clampPermissionPolicy(permissionPolicy, maxAllowedPermissionPolicy)
-                    )?.label ?? 'Ask'}
+                {(() => {
+                  const permLabel =
+                    permissionOptions.find((o) => o.value === clampedPermissionPolicy)?.label ??
+                    'Ask';
+                  const modeName = runtimeState?.modes?.availableModes.find(
+                    (m) => m.id === runtimeState.modes?.currentModeId
+                  )?.name;
+                  if (modeName) {
+                    return showToolPermissionsSelect ? `${permLabel} · ${modeName}` : modeName;
+                  }
+                  return permLabel;
+                })()}
               </span>
             </button>
           </div>
@@ -2972,13 +3005,13 @@ export function App() {
                 <Paperclip className="h-4 w-4" />
               </motion.button>
             )}
-            {!isAgentPermissionModeList(runtimeState?.modes?.availableModes) && (
+            {showToolPermissionsSelect && (
               <ThemedSelect<PermissionPolicy>
                 variant="pill"
                 placement="top"
                 ariaLabel="Permission Policy"
                 icon={<Shield className="h-3.5 w-3.5" />}
-                value={clampPermissionPolicy(permissionPolicy, maxAllowedPermissionPolicy)}
+                value={clampedPermissionPolicy}
                 onChange={handleChangePermissionPolicy}
                 menuWidthClass="min-w-[230px]"
                 options={permissionOptions}
@@ -3029,9 +3062,9 @@ export function App() {
             )}
 
             {runtimeState?.modes && runtimeState.modes.availableModes.length > 0 && (() => {
-              const usesAgentPermissionModes = isAgentPermissionModeList(
-                runtimeState.modes.availableModes
-              );
+              const usesAgentPermissionModes =
+                isAgentPermissionModeList(runtimeState.modes.availableModes) &&
+                !showToolPermissionsSelect;
               const allowedModes = runtimeState.modes.availableModes.filter((m) => {
                 const implied = derivePermissionPolicyForMode(m.id, 'ask');
                 return !implied || isPermissionPolicyAllowed(implied, maxAllowedPermissionPolicy);
