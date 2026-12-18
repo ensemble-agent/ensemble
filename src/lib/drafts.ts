@@ -132,7 +132,7 @@ export function updateStoredDraft(
 /**
  * Clears any stored draft associated with a send target.
  * Always removes `newChat` when sending from a new chat (or when targetConvId is empty).
- * If `preserveDifferentText` is provided and the stored draft for `targetConvId` differs
+ * If `sentTextToMatch` is provided and the stored draft for `targetConvId` differs
  * from the sent text (e.g. the user started typing a brand-new follow-up during an async
  * createConversation/upload), that newer draft is preserved.
  */
@@ -194,6 +194,21 @@ export function shouldSuppressDraftWriteDuringSend(
   }
 
   return false;
+}
+
+export interface CreatedConversationAttachState {
+  startOpenSeq: number;
+  currentOpenSeq: number;
+  currentActiveId: string;
+}
+
+/**
+ * Returns true only if the user is still on the exact new-chat view that initiated
+ * `createConversation`, so late responses never hijack focus or copy another chat's
+ * draft into the newly created conversation.
+ */
+export function shouldAttachCreatedConversation(state: CreatedConversationAttachState): boolean {
+  return state.currentOpenSeq === state.startOpenSeq && state.currentActiveId === '';
 }
 
 export interface SendLock {

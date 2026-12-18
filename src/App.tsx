@@ -122,6 +122,7 @@ import {
   createEmptyDraftsMap,
   createSendLock,
   readStoredDrafts,
+  shouldAttachCreatedConversation,
   shouldSuppressDraftWriteDuringSend,
   updateStoredDraft,
   writeStoredDrafts,
@@ -1917,12 +1918,16 @@ export function App() {
     const fromNewChat = !activeIdRef.current;
     const shouldClearComposer = Boolean(opts?.fromComposer) || fromNewChat;
     const initialDraftProjectId = draftProjectIdRef.current;
+    const sendOpenSeq = openSeqRef.current;
     let targetConvId = activeIdRef.current;
-    inFlightSendRef.current = {
-      fromNewChat,
-      targetConvId,
-      sentText: effectiveRawText,
-    };
+    let attachedToView = true;
+    inFlightSendRef.current = shouldClearComposer
+      ? {
+          fromNewChat,
+          targetConvId,
+          sentText: effectiveRawText,
+        }
+      : null;
 
     try {
       if (isRecordingVoice) {
@@ -1937,8 +1942,8 @@ export function App() {
         voiceBaseInputRef.current = '';
         setComposerText('');
         if (textareaRef.current) textareaRef.current.style.height = 'auto';
+        clearDraftsForSend(targetConvId, fromNewChat);
       }
-      clearDraftsForSend(targetConvId, fromNewChat);
       setPromptPickerOpen(false);
       setMcpPickerOpen(false);
       setMobileToolsOpen(false);
@@ -1953,36 +1958,16 @@ export function App() {
             modelEntryId: selectedModelId || models[0]?.id,
             permissionPolicy,
             thinkingLevel,
-            projectId: draftProjectId ?? null,
+            projectId: initialDraftProjectId ?? null,
             mcpServerIds: draftMcpServerIds,
             reuseEmpty: false,
           });
           targetConvId = created.id;
-          activeIdRef.current = created.id;
-          if (inFlightSendRef.current) {
-            inFlightSendRef.current.targetConvId = created.id;
-          }
-          setActiveId(created.id);
-          setDraftProjectId(null);
-          setDraftMcpServerIds(null);
-          clearDraftsForSend(created.id, true, effectiveRawText);
-          if (
-            shouldClearComposer &&
-            composerTextRef.current.trim().length > 0 &&
-            composerTextRef.current.trim() !== effectiveRawText.trim()
-          ) {
-            persistDraftForTarget(created.id, composerTextRef.current, null);
-          }
-          if (userIdRef.current) {
-            try {
-              window.localStorage.setItem(
-                `ensemble.activeConversation.${userIdRef.current}`,
-                created.id
-              );
-            } catch {
-              // ignore storage errors
-            }
-          }
+          attachedToView = shouldAttachCreatedConversation({
+            startOpenSeq: sendOpenSeq,
+            currentOpenSeq: openSeqRef.current,
+            currentActiveId: activeIdRef.current,
+          });
           setConversations((prev) => {
             const next = prev.some((c) => c.id === created.id)
               ? prev.map((c) => (c.id === created.id ? created : c))
@@ -1991,10 +1976,45 @@ export function App() {
               (a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt
             );
           });
-          sendWs({ type: 'subscribe', conversationId: created.id });
+          if (attachedToView) {
+            activeIdRef.current = created.id;
+            if (inFlightSendRef.current) {
+              inFlightSendRef.current.targetConvId = created.id;
+            }
+            setActiveId(created.id);
+            setDraftProjectId(null);
+            setDraftMcpServerIds(null);
+            if (shouldClearComposer) {
+              clearDraftsForSend(created.id, true, effectiveRawText);
+              if (
+                composerTextRef.current.trim().length > 0 &&
+                composerTextRef.current.trim() !== effectiveRawText.trim()
+              ) {
+                persistDraftForTarget(created.id, composerTextRef.current, null);
+              }
+            }
+            if (userIdRef.current) {
+              try {
+                window.localStorage.setItem(
+                  `ensemble.activeConversation.${userIdRef.current}`,
+                  created.id
+                );
+              } catch {
+                // ignore storage errors
+              }
+            }
+            sendWs({ type: 'subscribe', conversationId: created.id });
+          } else {
+            inFlightSendRef.current = null;
+          }
         } catch (err) {
           inFlightSendRef.current = null;
-          if (shouldClearComposer && composerTextRef.current === '') {
+          const stillOnOriginView = shouldAttachCreatedConversation({
+            startOpenSeq: sendOpenSeq,
+            currentOpenSeq: openSeqRef.current,
+            currentActiveId: activeIdRef.current,
+          });
+          if (stillOnOriginView && shouldClearComposer && composerTextRef.current === '') {
             setComposerText(effectiveRawText);
             persistDraftForTarget('', effectiveRawText, initialDraftProjectId);
           }
@@ -2019,7 +2039,9 @@ export function App() {
           const msg = err instanceof Error ? err.message : 'Attachment upload failed';
           notifySaved(msg, 'info');
           inFlightSendRef.current = null;
-          if (shouldClearComposer && composerTextRef.current === '') {
+          const stillViewingTarget =
+            attachedToView && activeIdRef.current === targetConvId;
+          if (stillViewingTarget && shouldClearComposer && composerTextRef.current === '') {
             setComposerText(effectiveRawText);
             persistDraftForTarget(targetConvId, effectiveRawText, null);
           }
@@ -2035,10 +2057,14 @@ export function App() {
         ...uploadedStaged,
       ];
       clearPendingAttachments();
-      clearDraftsForSend(targetConvId, fromNewChat, effectiveRawText);
+      if (shouldClearComposer && attachedToView) {
+        clearDraftsForSend(targetConvId, fromNewChat, effectiveRawText);
+      }
 
-      shouldAutoScrollRef.current = true;
-      setShowScrollToBottom(false);
+      if (attachedToView && activeIdRef.current === targetConvId) {
+        shouldAutoScrollRef.current = true;
+        setShowScrollToBottom(false);
+      }
       sendWs({
         type: 'send_prompt',
         conversationId: targetConvId,

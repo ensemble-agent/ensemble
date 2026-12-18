@@ -900,7 +900,24 @@ function UserMessageEditor({
     }
     const onResize = () => resizeTextarea();
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    let lastWidth = el?.clientWidth ?? 0;
+    const observer =
+      el && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            const nextWidth = entries[0]?.contentRect.width ?? el.clientWidth;
+            if (Math.abs(nextWidth - lastWidth) > 0.5) {
+              lastWidth = nextWidth;
+              resizeTextarea();
+            }
+          })
+        : null;
+    if (el && observer) {
+      observer.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      observer?.disconnect();
+    };
   }, []);
 
   return (

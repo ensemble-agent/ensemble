@@ -7,6 +7,7 @@ import {
   createSendLock,
   draftsStorageKey,
   readStoredDrafts,
+  shouldAttachCreatedConversation,
   shouldSuppressDraftWriteDuringSend,
   updateStoredDraft,
   writeStoredDrafts,
@@ -174,4 +175,134 @@ test('first send in a new chat submits once and leaves no stale draft across tra
   assert.equal(composerText, '');
   assert.equal(storage.getItem(draftsStorageKey(uid)), null);
   assert.deepEqual(readStoredDrafts(uid, storage), createEmptyDraftsMap());
+});
+
+test('editing or regenerating a message leaves the unsent composer draft intact (#56)', () => {
+  const storage = createMemoryStorage();
+  const uid = 'user-edit';
+  const convId = 'conv_bxttryh6';
+  let composerText = 'UNSENT DRAFT IN CONV';
+  let drafts = updateStoredDraft(createEmptyDraftsMap(), convId, composerText, null, 10);
+  writeStoredDrafts(uid, drafts, storage);
+
+  const sendNonComposerPrompt = ({ shouldClearComposer, fromNewChat }) => {
+    const inFlight = shouldClearComposer
+      ? { fromNewChat, targetConvId: convId, sentText: 'Edited prompt v3' }
+      : null;
+    if (shouldClearComposer) {
+      composerText = '';
+      drafts = clearDraftsAfterSend(drafts, convId, fromNewChat);
+      writeStoredDrafts(uid, drafts, storage);
+    }
+    // Typing the same text as an edit must not be suppressed when composer wasn't sent.
+    assert.equal(shouldSuppressDraftWriteDuringSend(inFlight, convId, 'Edited prompt v3'), false);
+    if (shouldClearComposer) {
+      drafts = clearDraftsAfterSend(drafts, convId, fromNewChat, 'Edited prompt v3');
+      writeStoredDrafts(uid, drafts, storage);
+    }
+  };
+
+  sendNonComposerPrompt({ shouldClearComposer: false, fromNewChat: false });
+
+  assert.equal(composerText, 'UNSENT DRAFT IN CONV');
+  assert.equal(drafts.byConversation[convId]?.text, 'UNSENT DRAFT IN CONV');
+  assert.equal(readStoredDrafts(uid, storage).byConversation[convId]?.text, 'UNSENT DRAFT IN CONV');
+});
+
+test('shouldAttachCreatedConversation only attaches when still on the originating new-chat view (#57)', () => {
+  assert.equal(
+    shouldAttachCreatedConversation({ startOpenSeq: 3, currentOpenSeq: 3, currentActiveId: '' }),
+    true
+  );
+  assert.equal(
+    shouldAttachCreatedConversation({ startOpenSeq: 3, currentOpenSeq: 4, currentActiveId: 'conv_B' }),
+    false
+  );
+  assert.equal(
+    shouldAttachCreatedConversation({ startOpenSeq: 3, currentOpenSeq: 4, currentActiveId: '' }),
+    false
+  );
+});
+
+test('switching chats during new-chat creation does not copy chat B draft into new chat A (#57)', async () => {
+  const storage = createMemoryStorage();
+  const uid = 'user-switch';
+  const lock = createSendLock();
+  let openSeq = 1;
+  let activeId = '';
+  let composerText = 'First prompt for A';
+  let inFlight = null;
+  let drafts = createEmptyDraftsMap();
+  drafts = updateStoredDraft(drafts, '', composerText, null, 1);
+  drafts = updateStoredDraft(drafts, 'conv_B', 'EXISTING CHAT B DRAFT', null, 2);
+  writeStoredDrafts(uid, drafts, storage);
+
+  let resolveCreate;
+  const createConversation = () =>
+    new Promise((resolve) => {
+      resolveCreate = resolve;
+    });
+
+  const wsSent = [];
+  const startNewChatSend = async () => {
+    const text = composerText;
+    if (!lock.tryAcquire()) return;
+    const sendOpenSeq = openSeq;
+    const fromNewChat = !activeId;
+    let targetConvId = activeId;
+    let attachedToView = true;
+    inFlight = { fromNewChat, targetConvId, sentText: text };
+    try {
+      composerText = '';
+      drafts = clearDraftsAfterSend(drafts, targetConvId, fromNewChat);
+      writeStoredDrafts(uid, drafts, storage);
+
+      const created = await createConversation();
+      targetConvId = created.id;
+      attachedToView = shouldAttachCreatedConversation({
+        startOpenSeq: sendOpenSeq,
+        currentOpenSeq: openSeq,
+        currentActiveId: activeId,
+      });
+      if (attachedToView) {
+        activeId = created.id;
+        inFlight.targetConvId = created.id;
+        drafts = clearDraftsAfterSend(drafts, created.id, true, text);
+        if (composerText.trim().length > 0 && composerText.trim() !== text.trim()) {
+          drafts = updateStoredDraft(drafts, created.id, composerText, null);
+        }
+        writeStoredDrafts(uid, drafts, storage);
+      } else {
+        inFlight = null;
+      }
+
+      if (attachedToView) {
+        drafts = clearDraftsAfterSend(drafts, targetConvId, fromNewChat, text);
+        writeStoredDrafts(uid, drafts, storage);
+      }
+      wsSent.push({ conversationId: targetConvId, content: text });
+    } finally {
+      inFlight = null;
+      lock.release();
+    }
+  };
+
+  const sendPromise = startNewChatSend();
+
+  // Switch to conversation B while A is still creating.
+  openSeq += 1;
+  activeId = 'conv_B';
+  composerText = drafts.byConversation.conv_B.text;
+
+  resolveCreate({ id: 'conv_A' });
+  await sendPromise;
+
+  assert.equal(activeId, 'conv_B');
+  assert.equal(composerText, 'EXISTING CHAT B DRAFT');
+  assert.deepEqual(wsSent, [{ conversationId: 'conv_A', content: 'First prompt for A' }]);
+
+  const persisted = readStoredDrafts(uid, storage);
+  assert.equal(persisted.newChat, null);
+  assert.equal(persisted.byConversation.conv_A, undefined);
+  assert.equal(persisted.byConversation.conv_B?.text, 'EXISTING CHAT B DRAFT');
 });
