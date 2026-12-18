@@ -59,6 +59,8 @@ import { MCP_BRIDGE_CONTAINER_DIR, MCP_BRIDGE_HOST_DIR, ensureMcpBridgeScript } 
 import { clearConversationMcpToolHistory, consumeMcpToolExecution } from './mcp-tool-history.js';
 import {
   buildAgentContextAddon,
+  buildDeviceContextAddon,
+  buildDeviceDetachedNote,
   buildProjectContextAddon,
   buildSkillsContextAddon,
   syncAgentFilesToWorkspace,
@@ -193,6 +195,7 @@ interface LiveAcpSession {
   acpSessionId: string;
   historyNeedsReplay: boolean;
   workspaceGuidanceSent: boolean;
+  hadAttachedDevices: boolean;
   state: SessionRuntimeState;
   activeTurn: ActiveTurn | null;
   pendingPermissions: Map<string, PendingPermission>;
@@ -1586,6 +1589,7 @@ export class AcpManager {
       acpSessionId: '',
       historyNeedsReplay: false,
       workspaceGuidanceSent: false,
+      hadAttachedDevices: false,
       state: connectingState,
       activeTurn: null,
       pendingPermissions: new Map(),
@@ -2962,12 +2966,25 @@ export class AcpManager {
               : '';
           session.workspaceGuidanceSent = true;
 
+          const rawDeviceContext = buildDeviceContextAddon({
+            userId: params.userId,
+            conversationId: params.conversationId,
+          });
+          let deviceContext = rawDeviceContext;
+          if (rawDeviceContext) {
+            session.hadAttachedDevices = true;
+          } else if (session.hadAttachedDevices) {
+            session.hadAttachedDevices = false;
+            deviceContext = buildDeviceDetachedNote();
+          }
+
           const combinedSystem = [
             params.modelEntry.systemPrompt?.trim() || '',
             workspaceGuidance,
             agentContext,
             skillsContext,
             projectContext,
+            deviceContext,
           ]
             .filter(Boolean)
             .join('\n\n');
@@ -3022,7 +3039,13 @@ export class AcpManager {
               ensemble: {
                 model: params.modelEntry.rawModelId,
                 systemPrompt:
-                  [params.modelEntry.systemPrompt?.trim() || '', agentContext, skillsContext, projectContext]
+                  [
+                    params.modelEntry.systemPrompt?.trim() || '',
+                    agentContext,
+                    skillsContext,
+                    projectContext,
+                    deviceContext,
+                  ]
                     .filter(Boolean)
                     .join('\n\n') || undefined,
                 temperature: params.modelEntry.temperature ?? undefined,

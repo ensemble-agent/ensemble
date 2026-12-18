@@ -14,6 +14,7 @@ import type { DeviceToolResult } from '../shared/device-protocol.js';
 import {
   callDeviceTool,
   cancelDeviceCallsForConversation,
+  getAttachedDeviceDetails,
   getDeviceControlSettings,
   getDeviceToolsForConversation,
   type ModelDeviceTool,
@@ -21,6 +22,7 @@ import {
 import { getConversationInternal, listUserMessages, saveMessage } from './db.js';
 import {
   buildAgentContextAddon,
+  buildDeviceContextAddon,
   buildProjectContextAddon,
   buildSkillsContextAddon,
   syncAgentFilesToWorkspace,
@@ -80,7 +82,8 @@ function buildApiSystemPrompt(
   agent?: AgentConfig | null,
   userId?: string,
   userRole: UserRole = 'user',
-  projectId?: string | null
+  projectId?: string | null,
+  deviceAddon?: string
 ): string {
   const agentAddon = agent
     ? buildAgentContextAddon({ agent, workspaceCwd: '/workspace' })
@@ -92,7 +95,14 @@ function buildApiSystemPrompt(
     userId && projectId
       ? buildProjectContextAddon({ userId, projectId, workspaceCwd: '/workspace' })
       : '';
-  return [WORKSPACE_VISIBILITY_GUIDANCE, modelSystemPrompt?.trim() || '', agentAddon, skillsAddon, projectAddon]
+  return [
+    WORKSPACE_VISIBILITY_GUIDANCE,
+    modelSystemPrompt?.trim() || '',
+    agentAddon,
+    skillsAddon,
+    projectAddon,
+    deviceAddon?.trim() || '',
+  ]
     .filter(Boolean)
     .join('\n\n');
 }
@@ -102,6 +112,7 @@ type UserBroadcastFn = (userId: string, msg: WsServerMessage) => void;
 
 export interface DeviceApiDeps {
   getDeviceToolsForConversation: typeof getDeviceToolsForConversation;
+  getAttachedDeviceDetails: typeof getAttachedDeviceDetails;
   callDeviceTool: typeof callDeviceTool;
   getDeviceControlSettings: typeof getDeviceControlSettings;
   cancelDeviceCallsForConversation: typeof cancelDeviceCallsForConversation;
@@ -539,6 +550,8 @@ export async function runDirectApiTurn(params: {
   const deviceDeps: DeviceApiDeps = {
     getDeviceToolsForConversation:
       params.deviceDeps?.getDeviceToolsForConversation ?? getDeviceToolsForConversation,
+    getAttachedDeviceDetails:
+      params.deviceDeps?.getAttachedDeviceDetails ?? getAttachedDeviceDetails,
     callDeviceTool: params.deviceDeps?.callDeviceTool ?? callDeviceTool,
     getDeviceControlSettings:
       params.deviceDeps?.getDeviceControlSettings ?? getDeviceControlSettings,
@@ -643,13 +656,31 @@ export async function runDirectApiTurn(params: {
       const apiKey = account?.apiKey ?? '';
       const isOpenCodeEndpoint = /^https:\/\/([^/]+\.)?opencode\.ai(\/|$)/i.test(baseUrl);
       const convRecord = getConversationInternal(conversationId);
-      const systemPromptText = buildApiSystemPrompt(
-        modelEntry.systemPrompt,
-        agent,
-        userId,
-        userRole,
-        convRecord?.projectId ?? null
-      );
+      const buildRoundContext = () => {
+        const deviceSettings = deviceDeps.getDeviceControlSettings();
+        const attachedDevices = deviceSettings.enabled
+          ? deviceDeps.getAttachedDeviceDetails(userId, conversationId)
+          : [];
+        const deviceAddon = buildDeviceContextAddon({
+          userId,
+          conversationId,
+          attachedDevices,
+          deviceControlEnabled: deviceSettings.enabled,
+        });
+        const deviceTools = deviceSettings.enabled
+          ? deviceDeps.getDeviceToolsForConversation(userId, conversationId)
+          : [];
+        const systemPromptText = buildApiSystemPrompt(
+          modelEntry.systemPrompt,
+          agent,
+          userId,
+          userRole,
+          convRecord?.projectId ?? null,
+          deviceAddon
+        );
+        return { deviceTools, systemPromptText };
+      };
+      const initialContext = buildRoundContext();
 
       if (provider.kind === 'anthropic') {
         const budgetByLevel: Record<string, number> = {
@@ -692,9 +723,8 @@ export async function runDirectApiTurn(params: {
           return { role: m.role, content: m.content };
         });
         for (let round = 0; round < 8; round++) {
-          const deviceTools = deviceDeps.getDeviceControlSettings().enabled
-            ? deviceDeps.getDeviceToolsForConversation(userId, conversationId)
-            : [];
+          const { deviceTools, systemPromptText } =
+            round === 0 ? initialContext : buildRoundContext();
           const combinedAnthropicTools = [
             ...mcpTools.map((t) => ({
               name: t.fullName,
@@ -823,7 +853,7 @@ export async function runDirectApiTurn(params: {
         const isFilePartGateway =
           baseUrl.includes('openrouter.ai') || baseUrl.includes('api.openai.com');
         const apiMessages: Array<Record<string, unknown>> = [
-          { role: 'system', content: systemPromptText },
+          { role: 'system', content: initialContext.systemPromptText },
           ...history.map((m) => {
             if (m.role === 'user' && m.binaries && m.binaries.length > 0) {
               const parts: Array<Record<string, unknown>> = [];
@@ -859,9 +889,9 @@ export async function runDirectApiTurn(params: {
             : undefined;
 
         for (let round = 0; round < 8; round++) {
-          const deviceTools = deviceDeps.getDeviceControlSettings().enabled
-            ? deviceDeps.getDeviceToolsForConversation(userId, conversationId)
-            : [];
+          const { deviceTools, systemPromptText } =
+            round === 0 ? initialContext : buildRoundContext();
+          apiMessages[0] = { role: 'system', content: systemPromptText };
           const combinedOpenAiTools = [
             ...mcpTools.map((t) => ({
               type: 'function',

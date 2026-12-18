@@ -9,6 +9,9 @@ import {
 } from './device-bridge.js';
 import { recordMcpToolExecution } from './mcp-tool-history.js';
 
+export const DEVICE_MCP_INSTRUCTIONS =
+  "This MCP server operates on the USER'S own remote devices (computers, laptops, phones) attached to this conversation — NOT the Ensemble server sandbox. Use device_list, device_call, or device_* tools when acting on the user's own machine or device.";
+
 export interface DeviceMcpDeps {
   getDeviceToolsForConversation: typeof getDeviceToolsForConversation;
   callDeviceTool: typeof callDeviceTool;
@@ -140,6 +143,7 @@ export async function handleDeviceMcpHttp(
         protocolVersion: '2025-03-26',
         capabilities: { tools: {} },
         serverInfo: { name: 'ensemble-device', version: '0.1.0' },
+        instructions: DEVICE_MCP_INSTRUCTIONS,
       })
     );
     return;
