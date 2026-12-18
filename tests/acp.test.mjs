@@ -6018,6 +6018,10 @@ rl.on('line', (line) => {
     assert.equal(reconcileCalls.length, 1);
 
     // 5d. Container belongs to another conversation -> skipped (never stopped)
+    updateConversation(convId, user.id, {
+      containerName: 'ensemble-chat-other-conv',
+      containerStatus: 'stopped',
+    });
     reconcileCalls.length = 0;
     assert.equal(
       await manager.reconcileAbortedContainer({
@@ -6034,7 +6038,29 @@ rl.on('line', (line) => {
     );
     assert.equal(reconcileCalls.length, 1);
 
+    // 5d-2. action 'stop' with mismatched DB containerName -> skipped without inspecting
+    updateConversation(convId, user.id, {
+      containerName: 'ensemble-chat-different',
+      containerStatus: 'stopped',
+    });
+    assert.equal(
+      await manager.reconcileAbortedContainer({
+        conversationId: convId,
+        userId: user.id,
+        containerName: 'ensemble-chat-old',
+        action: 'stop',
+        execDockerFn: async () => {
+          throw new Error('should not inspect');
+        },
+      }),
+      'skipped'
+    );
+
     // 5e. Aborted docker start finished asynchronously -> stopped
+    updateConversation(convId, user.id, {
+      containerName: 'ensemble-chat-async-start',
+      containerStatus: 'stopped',
+    });
     reconcileCalls.length = 0;
     assert.equal(
       await manager.reconcileAbortedContainer({
@@ -6051,6 +6077,147 @@ rl.on('line', (line) => {
       'stopped'
     );
     assert.deepEqual(reconcileCalls[1], ['stop', '-t', '3', 'ensemble-chat-async-start']);
+
+    // 5e-2. #68 regression: concurrent standalone adoption during inspect for both 'remove' and 'stop'
+    updateConversation(convId, user.id, { containerName: null, containerStatus: 'none' });
+    reconcileCalls.length = 0;
+    assert.equal(
+      await manager.reconcileAbortedContainer({
+        conversationId: convId,
+        userId: user.id,
+        containerName: 'ensemble-chat-race-remove',
+        action: 'remove',
+        execDockerFn: async (args) => {
+          reconcileCalls.push(args);
+          // Simulate standalone ensureChatContainer adopting the container while inspect is in flight
+          updateConversation(convId, user.id, {
+            containerName: 'ensemble-chat-race-remove',
+            containerStatus: 'ready',
+          });
+          return `true\t${convId}\t${user.id}`;
+        },
+      }),
+      'skipped'
+    );
+    assert.equal(reconcileCalls.length, 1, 'must not call rm -f after concurrent adoption');
+
+    updateConversation(convId, user.id, {
+      containerName: 'ensemble-chat-race-stop',
+      containerStatus: 'stopped',
+    });
+    reconcileCalls.length = 0;
+    assert.equal(
+      await manager.reconcileAbortedContainer({
+        conversationId: convId,
+        userId: user.id,
+        containerName: 'ensemble-chat-race-stop',
+        action: 'stop',
+        execDockerFn: async (args) => {
+          reconcileCalls.push(args);
+          // Simulate standalone ensureChatContainer adopting the container while inspect is in flight
+          updateConversation(convId, user.id, {
+            containerName: 'ensemble-chat-race-stop',
+            containerStatus: 'ready',
+          });
+          return `true\t${convId}\t${user.id}`;
+        },
+      }),
+      'skipped'
+    );
+    assert.equal(reconcileCalls.length, 1, 'must not call stop after concurrent adoption');
+
+    // 5e-3. #68 regression: standalone ensureChatContainer clears pending reconciliations
+    updateConversation(convId, user.id, { containerName: null, containerStatus: 'none' });
+    manager.scheduleAbortedContainerReconciliation({
+      conversationId: convId,
+      userId: user.id,
+      containerName: 'ensemble-chat-pending-clear',
+      action: 'remove',
+      delaysMs: [60_000],
+    });
+    assert.equal(manager.pendingContainerReconciliations.has(convId), true);
+    await manager.ensureChatContainer({
+      conversationId: convId,
+      userId: user.id,
+      provider,
+      account: null,
+      standalone: true,
+    });
+    assert.equal(
+      manager.pendingContainerReconciliations.has(convId),
+      false,
+      'standalone ensureChatContainer must cancel pending reconciliations'
+    );
+
+    // 5e-4. Non-blocking straggler reaper removes unowned running container when DB says 'none'
+    updateConversation(convId, user.id, { containerName: null, containerStatus: 'none' });
+    const reaperCalls = [];
+    assert.equal(
+      await manager.reapStragglerContainerIfUnowned({
+        containerName: 'ensemble-chat-straggler',
+        labelConvId: convId,
+        labelUserId: otherUser.id,
+        execDockerFn: async (args) => {
+          reaperCalls.push(args);
+          return '';
+        },
+      }),
+      false,
+      'straggler reaper must skip mismatched user label'
+    );
+    assert.equal(reaperCalls.length, 0);
+    assert.equal(
+      await manager.reapStragglerContainerIfUnowned({
+        containerName: 'ensemble-chat-straggler',
+        labelConvId: convId,
+        labelUserId: user.id,
+        execDockerFn: async (args) => {
+          reaperCalls.push(args);
+          return '';
+        },
+      }),
+      true,
+      'straggler reaper must remove running container when DB is none/null and labels match'
+    );
+    assert.deepEqual(reaperCalls, [['rm', '-f', 'ensemble-chat-straggler']]);
+    manager.activePromptRuns.add(convId);
+    reaperCalls.length = 0;
+    try {
+      assert.equal(
+        await manager.reapStragglerContainerIfUnowned({
+          containerName: 'ensemble-chat-straggler',
+          labelConvId: convId,
+          labelUserId: user.id,
+          execDockerFn: async (args) => {
+            reaperCalls.push(args);
+            return '';
+          },
+        }),
+        false,
+        'straggler reaper must skip busy conversation'
+      );
+      assert.equal(reaperCalls.length, 0);
+    } finally {
+      manager.activePromptRuns.delete(convId);
+    }
+    updateConversation(convId, user.id, {
+      containerName: 'ensemble-chat-owned',
+      containerStatus: 'ready',
+    });
+    assert.equal(
+      await manager.reapStragglerContainerIfUnowned({
+        containerName: 'ensemble-chat-owned',
+        labelConvId: convId,
+        labelUserId: user.id,
+        execDockerFn: async (args) => {
+          reaperCalls.push(args);
+          return '';
+        },
+      }),
+      false,
+      'straggler reaper must skip non-none DB status'
+    );
+    assert.equal(reaperCalls.length, 0);
 
     // 5f. Conversation already has a new containerName -> skipped
     updateConversation(convId, user.id, {

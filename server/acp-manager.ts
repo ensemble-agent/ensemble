@@ -1211,6 +1211,32 @@ export class AcpManager {
     this.pendingContainerReconciliations.delete(conversationId);
   }
 
+  private shouldSkipReconcile(params: {
+    conversationId: string;
+    containerName: string;
+    action: 'remove' | 'stop';
+  }): boolean {
+    if (this.activeRuns.has(params.conversationId) || this.sessions.has(params.conversationId)) {
+      return true;
+    }
+    const conv = getConversationInternal(params.conversationId);
+    if (params.action === 'remove' && conv?.containerName) {
+      return true;
+    }
+    if (
+      params.action === 'stop' &&
+      (!conv ||
+        conv.containerName !== params.containerName ||
+        conv.containerStatus === 'provisioning' ||
+        conv.containerStatus === 'starting' ||
+        conv.containerStatus === 'initializing' ||
+        conv.containerStatus === 'ready')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   async reconcileAbortedContainer(params: {
     conversationId: string;
     userId: string;
@@ -1219,20 +1245,7 @@ export class AcpManager {
     execDockerFn?: (args: string[], timeout?: number, signal?: AbortSignal) => Promise<string>;
   }): Promise<'removed' | 'stopped' | 'missing' | 'skipped'> {
     if (!params.containerName.startsWith('ensemble-chat-')) return 'skipped';
-    if (this.activeRuns.has(params.conversationId) || this.sessions.has(params.conversationId)) {
-      return 'skipped';
-    }
-    const conv = getConversationInternal(params.conversationId);
-    if (params.action === 'remove' && conv?.containerName) {
-      return 'skipped';
-    }
-    if (
-      params.action === 'stop' &&
-      (conv?.containerStatus === 'provisioning' ||
-        conv?.containerStatus === 'starting' ||
-        conv?.containerStatus === 'initializing' ||
-        conv?.containerStatus === 'ready')
-    ) {
+    if (this.shouldSkipReconcile(params)) {
       return 'skipped';
     }
     const dockerFn = params.execDockerFn ?? execDocker;
@@ -1256,8 +1269,9 @@ export class AcpManager {
     if (labelConvId !== params.conversationId || labelUserId !== params.userId) {
       return 'skipped';
     }
-    // Re-check after async inspect so we never race with a newer run/session starting on this chat.
-    if (this.activeRuns.has(params.conversationId) || this.sessions.has(params.conversationId)) {
+    // Re-check run/session AND DB state after async inspect so we never clobber a container
+    // adopted by a concurrent prompt run or standalone ensureChatContainer() call.
+    if (this.shouldSkipReconcile(params)) {
       return 'skipped';
     }
     if (params.action === 'remove') {
@@ -1560,6 +1574,34 @@ export class AcpManager {
     return run;
   }
 
+  async reapStragglerContainerIfUnowned(params: {
+    containerName: string;
+    labelConvId: string;
+    labelUserId: string;
+    execDockerFn?: (args: string[], timeout?: number, signal?: AbortSignal) => Promise<string>;
+  }): Promise<boolean> {
+    if (!params.containerName.startsWith('ensemble-chat-') || !params.labelConvId) return false;
+    const conv = getConversationInternal(params.labelConvId);
+    if (!conv) return false;
+    if (params.labelUserId !== conv.userId) return false;
+    if (conv.containerStatus !== 'none' || conv.containerName) return false;
+    if (
+      this.isConversationBusy(conv.id) ||
+      this.activeRuns.has(conv.id) ||
+      this.sessions.has(conv.id)
+    ) {
+      return false;
+    }
+    const dockerFn = params.execDockerFn ?? execDocker;
+    this.verifiedUsernsContainers.delete(params.containerName);
+    try {
+      await dockerFn(['rm', '-f', params.containerName], 10_000);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async performReapExpiredContainers(nowOverride?: number): Promise<number> {
     pruneExpiredPortForwards();
     const now = nowOverride ?? Date.now();
@@ -1591,7 +1633,7 @@ export class AcpManager {
           .filter(Boolean);
 
         for (const line of lines) {
-          const [name = '', state = '', labelConvId = ''] = line.split('\t');
+          const [name = '', state = '', labelConvId = '', labelUserId = ''] = line.split('\t');
           if (!name.startsWith('ensemble-chat-')) continue;
           const conv =
             (labelConvId ? getConversationInternal(labelConvId) : null) ||
@@ -1611,6 +1653,20 @@ export class AcpManager {
           seenConvIds.add(conv.id);
 
           if (state === 'running') {
+            if (conv.containerStatus === 'none') {
+              // Remove straggler containers created asynchronously after an aborted setup instead
+              // of re-adopting them as 'ready', while preserving strict label/owner/activity checks.
+              if (
+                await this.reapStragglerContainerIfUnowned({
+                  containerName: name,
+                  labelConvId,
+                  labelUserId,
+                })
+              ) {
+                affected++;
+              }
+              continue;
+            }
             if (this.isConversationBusy(conv.id)) {
               this.touchConversationActivity(conv.id, now);
               continue;
@@ -1717,6 +1773,7 @@ export class AcpManager {
     };
 
     assertNotCancelled();
+    this.clearContainerReconciliations(params.conversationId);
     const workspaceHostDir = getUserWorkspaceDir(params.userId, params.conversationId);
     this.touchConversationActivity(params.conversationId);
     const dockerOk = isDockerAvailable();
