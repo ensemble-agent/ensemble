@@ -482,11 +482,16 @@ export function buildDisposableProbeTargetArgs(options: {
 
 export async function verifyFirmwareMaskedInContainer(
   containerName: string,
-  execDockerFn: (args: string[], timeout?: number) => Promise<string> = execDocker
+  execDockerFn: (args: string[], timeout?: number, signal?: AbortSignal) => Promise<string> = execDocker,
+  signal?: AbortSignal
 ): Promise<void> {
+  if (signal?.aborted) throw new SetupCancelledError();
   try {
-    await execDockerFn(['exec', containerName, '/bin/sh', '-c', FIRMWARE_MASKED_GUARD_SH], 6000);
+    await execDockerFn(['exec', containerName, '/bin/sh', '-c', FIRMWARE_MASKED_GUARD_SH], 6000, signal);
   } catch (err) {
+    if (signal?.aborted || err instanceof SetupCancelledError) {
+      throw new SetupCancelledError();
+    }
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
       `Antigravity container /sys/firmware masking check failed (${detail}). Refusing to start Antigravity with exposed host firmware metadata.`
@@ -578,8 +583,10 @@ sys.exit(os.waitstatus_to_exitcode(st))
  */
 export async function verifyUsernsSandboxInContainer(
   containerName: string,
-  execDockerFn: (args: string[], timeout?: number) => Promise<string> = execDocker
+  execDockerFn: (args: string[], timeout?: number, signal?: AbortSignal) => Promise<string> = execDocker,
+  signal?: AbortSignal
 ): Promise<void> {
+  if (signal?.aborted) throw new SetupCancelledError();
   try {
     await execDockerFn(
       [
@@ -591,9 +598,13 @@ export async function verifyUsernsSandboxInContainer(
         '-c',
         USERNS_SANDBOX_PREFLIGHT_SCRIPT,
       ],
-      6000
+      6000,
+      signal
     );
   } catch (err) {
+    if (signal?.aborted || err instanceof SetupCancelledError) {
+      throw new SetupCancelledError();
+    }
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
       `Antigravity terminal sandbox (unprivileged user namespaces / sbox) is unavailable in this container environment (${detail}). Refusing to start Antigravity unsandboxed without nodump isolation.`
@@ -976,14 +987,18 @@ export function chownRecursiveBestEffort(targetDir: string, uid: number, gid: nu
 }
 
 let sandboxNetworkReady = false;
-async function ensureSandboxNetwork(): Promise<string> {
+async function ensureSandboxNetwork(signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) throw new SetupCancelledError();
   const netName = process.env.ENSEMBLE_SANDBOX_NETWORK || 'ensemble_sandbox';
   if (sandboxNetworkReady) return netName;
   try {
-    await execDocker(['network', 'inspect', netName], 4000);
+    await execDocker(['network', 'inspect', netName], 4000, signal);
     sandboxNetworkReady = true;
     return netName;
-  } catch {
+  } catch (err) {
+    if (signal?.aborted || err instanceof SetupCancelledError) {
+      throw new SetupCancelledError();
+    }
     try {
       await execDocker(
         [
@@ -995,17 +1010,24 @@ async function ensureSandboxNetwork(): Promise<string> {
           'com.docker.network.bridge.enable_icc=false',
           netName,
         ],
-        8000
+        8000,
+        signal
       );
       sandboxNetworkReady = true;
       return netName;
-    } catch {
+    } catch (createErr) {
+      if (signal?.aborted || createErr instanceof SetupCancelledError) {
+        throw new SetupCancelledError();
+      }
       // Fallback if another worker created it concurrently
       try {
-        await execDocker(['network', 'inspect', netName], 4000);
+        await execDocker(['network', 'inspect', netName], 4000, signal);
         sandboxNetworkReady = true;
         return netName;
-      } catch {
+      } catch (inspectErr) {
+        if (signal?.aborted || inspectErr instanceof SetupCancelledError) {
+          throw new SetupCancelledError();
+        }
         return process.env.ENSEMBLE_DOCKER_NETWORK || 'ensemble_default';
       }
     }
@@ -1024,6 +1046,7 @@ interface ActiveSetupContext {
   isCancelled: () => boolean;
   onContainerCreated?: (containerName: string) => void;
   onContainerStarted?: (containerName: string) => void;
+  onContainerRemoved?: (containerName: string) => void;
 }
 
 interface ActivePromptRun {
@@ -1117,6 +1140,7 @@ export class AcpManager {
   private activeProgress = new Map<string, ContainerProgress>();
   private activePromptRuns = new Set<string>();
   private activeRuns = new Map<string, ActivePromptRun>();
+  private pendingContainerReconciliations = new Map<string, NodeJS.Timeout[]>();
   private lastRunningState = new Map<string, boolean>();
   private commandProbesInFlight = new Map<string, Promise<AcpCommandInfo[]>>();
   private emptyCommandProbeTimestamps = new Map<string, number>();
@@ -1174,6 +1198,124 @@ export class AcpManager {
       clearInterval(this.reaperTimer);
       this.reaperTimer = null;
     }
+    for (const timers of this.pendingContainerReconciliations.values()) {
+      for (const timer of timers) clearTimeout(timer);
+    }
+    this.pendingContainerReconciliations.clear();
+  }
+
+  private clearContainerReconciliations(conversationId: string): void {
+    const timers = this.pendingContainerReconciliations.get(conversationId);
+    if (!timers) return;
+    for (const timer of timers) clearTimeout(timer);
+    this.pendingContainerReconciliations.delete(conversationId);
+  }
+
+  async reconcileAbortedContainer(params: {
+    conversationId: string;
+    userId: string;
+    containerName: string;
+    action: 'remove' | 'stop';
+    execDockerFn?: (args: string[], timeout?: number, signal?: AbortSignal) => Promise<string>;
+  }): Promise<'removed' | 'stopped' | 'missing' | 'skipped'> {
+    if (!params.containerName.startsWith('ensemble-chat-')) return 'skipped';
+    if (this.activeRuns.has(params.conversationId) || this.sessions.has(params.conversationId)) {
+      return 'skipped';
+    }
+    const conv = getConversationInternal(params.conversationId);
+    if (params.action === 'remove' && conv?.containerName) {
+      return 'skipped';
+    }
+    if (
+      params.action === 'stop' &&
+      (conv?.containerStatus === 'provisioning' ||
+        conv?.containerStatus === 'starting' ||
+        conv?.containerStatus === 'initializing' ||
+        conv?.containerStatus === 'ready')
+    ) {
+      return 'skipped';
+    }
+    const dockerFn = params.execDockerFn ?? execDocker;
+    let running = '';
+    let labelConvId = '';
+    let labelUserId = '';
+    try {
+      const inspectOut = await dockerFn(
+        [
+          'inspect',
+          '-f',
+          '{{.State.Running}}\t{{index .Config.Labels "ensemble.conversation"}}\t{{index .Config.Labels "ensemble.user"}}',
+          params.containerName,
+        ],
+        4000
+      );
+      [running = '', labelConvId = '', labelUserId = ''] = inspectOut.split('\t');
+    } catch {
+      return 'missing';
+    }
+    if (labelConvId !== params.conversationId || labelUserId !== params.userId) {
+      return 'skipped';
+    }
+    // Re-check after async inspect so we never race with a newer run/session starting on this chat.
+    if (this.activeRuns.has(params.conversationId) || this.sessions.has(params.conversationId)) {
+      return 'skipped';
+    }
+    if (params.action === 'remove') {
+      this.verifiedUsernsContainers.delete(params.containerName);
+      try {
+        await dockerFn(['rm', '-f', params.containerName], 10_000);
+        return 'removed';
+      } catch {
+        return 'missing';
+      }
+    }
+    if (running !== 'true') return 'missing';
+    try {
+      await dockerFn(['stop', '-t', '3', params.containerName], 10_000);
+      return 'stopped';
+    } catch {
+      return 'missing';
+    }
+  }
+
+  private scheduleAbortedContainerReconciliation(params: {
+    conversationId: string;
+    userId: string;
+    containerName: string;
+    action: 'remove' | 'stop';
+    delaysMs?: number[];
+  }): void {
+    this.clearContainerReconciliations(params.conversationId);
+    const delays = params.delaysMs ?? [750, 2500];
+    const timers: NodeJS.Timeout[] = [];
+    for (const delay of delays) {
+      const timer = setTimeout(() => {
+        const list = this.pendingContainerReconciliations.get(params.conversationId);
+        if (list) {
+          const next = list.filter((t) => t !== timer);
+          if (next.length > 0) this.pendingContainerReconciliations.set(params.conversationId, next);
+          else this.pendingContainerReconciliations.delete(params.conversationId);
+        }
+        if (this.activeRuns.has(params.conversationId) || this.sessions.has(params.conversationId)) {
+          this.clearContainerReconciliations(params.conversationId);
+          return;
+        }
+        if (!isDockerAvailable()) return;
+        void this.reconcileAbortedContainer({
+          conversationId: params.conversationId,
+          userId: params.userId,
+          containerName: params.containerName,
+          action: params.action,
+        }).then((outcome) => {
+          if (outcome === 'removed' || outcome === 'skipped') {
+            this.clearContainerReconciliations(params.conversationId);
+          }
+        }).catch(() => {});
+      }, delay);
+      timer.unref?.();
+      timers.push(timer);
+    }
+    this.pendingContainerReconciliations.set(params.conversationId, timers);
   }
 
   getRuntimeState(conversationId: string): SessionRuntimeState | null {
@@ -1375,17 +1517,22 @@ export class AcpManager {
   private async ensureVerifiedUsernsSandbox(
     containerName: string,
     useHardenedSessionImage: boolean,
-    forceRecheck = false
+    forceRecheck = false,
+    signal?: AbortSignal
   ): Promise<void> {
+    if (signal?.aborted) throw new SetupCancelledError();
     if (!forceRecheck && this.verifiedUsernsContainers.has(containerName)) return;
     try {
       if (useHardenedSessionImage) {
-        await verifyUsernsSandboxInContainer(containerName);
+        await verifyUsernsSandboxInContainer(containerName, execDocker, signal);
       } else {
-        await verifyFirmwareMaskedInContainer(containerName);
+        await verifyFirmwareMaskedInContainer(containerName, execDocker, signal);
       }
       this.verifiedUsernsContainers.add(containerName);
     } catch (err) {
+      if (signal?.aborted || err instanceof SetupCancelledError) {
+        throw new SetupCancelledError();
+      }
       await this.removeContainerByName(containerName).catch(() => {});
       throw err;
     }
@@ -1599,7 +1746,7 @@ export class AcpManager {
     const image = params.provider.containerImage || settings.defaultContainerImage || DEFAULT_SESSION_IMAGE;
     const memory = params.provider.containerMemory || settings.defaultContainerMemory || '512m';
     const cpus = params.provider.containerCpus || settings.defaultContainerCpus || '1';
-    const sandboxNetwork = await ensureSandboxNetwork();
+    const sandboxNetwork = await ensureSandboxNetwork(signal);
     assertNotCancelled();
     const accountLabel = params.account?.authSubdir || 'none';
     const useHardenedSessionImage = isHardenedEnsembleSessionImage(image);
@@ -1644,6 +1791,11 @@ export class AcpManager {
 
     if (stateStr && (secLabel !== expectedSecLabel || (accountLabel !== 'none' && prevAccountLabel !== accountLabel))) {
       await this.removeContainerByName(containerName);
+      updateConversation(params.conversationId, params.userId, {
+        containerName: null,
+        containerStatus: 'none',
+      });
+      setupCtx?.onContainerRemoved?.(containerName);
       stateStr = '';
     }
     assertNotCancelled();
@@ -1666,7 +1818,7 @@ export class AcpManager {
         assertNotCancelled();
         if (usernsSandbox) {
           try {
-            await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage);
+            await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage, false, signal);
           } catch (err) {
             if (isCancelled() || err instanceof SetupCancelledError) {
               throw new SetupCancelledError();
@@ -1701,6 +1853,11 @@ export class AcpManager {
       }
       assertNotCancelled();
       await this.removeContainerByName(containerName);
+      updateConversation(params.conversationId, params.userId, {
+        containerName: null,
+        containerStatus: 'none',
+      });
+      setupCtx?.onContainerRemoved?.(containerName);
       stateStr = '';
     }
 
@@ -1732,7 +1889,7 @@ export class AcpManager {
         if (await verifyContainerSocketMount()) {
           assertNotCancelled();
           if (usernsSandbox) {
-            await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage, true);
+            await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage, true, signal);
             assertNotCancelled();
           }
           updateConversation(params.conversationId, params.userId, { containerStatus: 'ready' });
@@ -1747,6 +1904,11 @@ export class AcpManager {
         }
         assertNotCancelled();
         await this.removeContainerByName(containerName);
+        updateConversation(params.conversationId, params.userId, {
+          containerName: null,
+          containerStatus: 'none',
+        });
+        setupCtx?.onContainerRemoved?.(containerName);
       }
 
       assertNotCancelled();
@@ -1864,7 +2026,7 @@ export class AcpManager {
       await execDocker(dockerArgs, 25_000, signal);
       assertNotCancelled();
       if (usernsSandbox) {
-        await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage, true);
+        await this.ensureVerifiedUsernsSandbox(containerName, useHardenedSessionImage, true, signal);
         assertNotCancelled();
       }
       updateConversation(params.conversationId, params.userId, {
@@ -3505,7 +3667,24 @@ export class AcpManager {
       onContainerStarted: (containerName) => {
         run.containerStartedByRun = containerName;
       },
+      onContainerRemoved: (containerName) => {
+        if (run.containerStartedByRun === containerName) {
+          run.containerStartedByRun = null;
+        }
+        if (run.containerCreatedByRun === containerName) {
+          run.containerCreatedByRun = null;
+        }
+        if (run.prevContainerName === containerName) {
+          run.prevContainerName = null;
+          run.prevContainerStatus = 'none';
+        }
+        updateConversation(params.conversationId, params.userId, {
+          containerName: null,
+          containerStatus: 'none',
+        });
+      },
     };
+    this.clearContainerReconciliations(params.conversationId);
     this.activeRuns.set(params.conversationId, run);
     this.activePromptRuns.add(params.conversationId);
     this.touchConversationActivity(params.conversationId);
@@ -3845,6 +4024,8 @@ export class AcpManager {
             const hadActiveProgress = this.activeProgress.has(params.conversationId);
             const isCurrentRun = this.activeRuns.get(params.conversationId) === run;
 
+            let reconcileAfterFinally: { containerName: string; action: 'remove' | 'stop' } | null = null;
+
             if (isCurrentRun && run.inSetup) {
               if (activeSession && !activeSession.activeTurn) {
                 await this.closeActiveAcpProcess(params.conversationId);
@@ -3855,20 +4036,24 @@ export class AcpManager {
               }
 
               if (run.containerCreatedByRun) {
-                if (isDockerAvailable()) {
-                  await this.removeContainerByName(run.containerCreatedByRun).catch(() => {});
-                }
+                const targetName = run.containerCreatedByRun;
                 updateConversation(params.conversationId, params.userId, {
                   containerName: null,
                   containerStatus: 'none',
                 });
-              } else if (run.containerStartedByRun) {
                 if (isDockerAvailable()) {
-                  await this.stopContainerByName(run.containerStartedByRun).catch(() => {});
+                  await this.removeContainerByName(targetName).catch(() => {});
+                  reconcileAfterFinally = { containerName: targetName, action: 'remove' };
                 }
+              } else if (run.containerStartedByRun) {
+                const targetName = run.containerStartedByRun;
                 updateConversation(params.conversationId, params.userId, {
                   containerStatus: 'stopped',
                 });
+                if (isDockerAvailable()) {
+                  await this.stopContainerByName(targetName).catch(() => {});
+                  reconcileAfterFinally = { containerName: targetName, action: 'stop' };
+                }
               } else {
                 const convAfter = getConversationInternal(params.conversationId);
                 if (
@@ -3891,6 +4076,15 @@ export class AcpManager {
                   });
                 }
               }
+            }
+
+            if (reconcileAfterFinally) {
+              this.scheduleAbortedContainerReconciliation({
+                conversationId: params.conversationId,
+                userId: params.userId,
+                containerName: reconcileAfterFinally.containerName,
+                action: reconcileAfterFinally.action,
+              });
             }
 
             if (isCurrentRun && (run.inSetup || hadActiveProgress)) {
@@ -4074,6 +4268,7 @@ export class AcpManager {
 
   /** Stops the chat's container and schedules removal after admin retention TTL (default 6h). */
   async endChatSession(conversationId: string, userId: string): Promise<void> {
+    this.clearContainerReconciliations(conversationId);
     await this.closeActiveAcpProcess(conversationId);
     await closeConversationSocketServer(conversationId);
     const conv = getConversationInternal(conversationId);
@@ -4115,6 +4310,7 @@ export class AcpManager {
 
   /** Immediately removes container when deleting a conversation permanently. */
   async destroyConversationContainer(conversationId: string): Promise<void> {
+    this.clearContainerReconciliations(conversationId);
     await this.closeActiveAcpProcess(conversationId);
     await closeConversationSocketServer(conversationId);
     const conv = getConversationInternal(conversationId);
