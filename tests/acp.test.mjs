@@ -7387,3 +7387,196 @@ test('Docker failure during AppArmor disable reports failure, retries via reaper
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
   }
 });
+
+test('Ensemble harness loads prompt-send images, reads images via read_file, and preserves permissionPolicy across mode switches', async () => {
+  const prevPort = process.env.PORT;
+  const prevDisableDocker = process.env.ENSEMBLE_DISABLE_DOCKER;
+  process.env.ENSEMBLE_DISABLE_DOCKER = '1';
+
+  const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const user = createUser({
+    username: `imgperm_${suffix}`,
+    email: `imgperm_${suffix}@example.com`,
+    passwordHash: hashPassword('testpass123'),
+    role: 'admin',
+  });
+  const convId = `conv_imgperm_${suffix}`.slice(0, 40);
+  const conv = createConversation({
+    id: convId,
+    userId: user.id,
+    title: 'Image & Permission Test',
+    permissionPolicy: 'auto-all',
+  });
+  const modelId = `model_imgperm_${suffix}`;
+  const provider = getProvider('ensemble-sandbox');
+  assert.ok(provider);
+  const accId = `acc_imgperm_${suffix}`;
+  const receivedRequests = [];
+  const mockServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const bodyText = Buffer.concat(chunks).toString('utf8');
+      const parsed = JSON.parse(bodyText);
+      receivedRequests.push({ url: req.url, body: parsed });
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      if (receivedRequests.length === 1) {
+        const tc = {
+          index: 0,
+          id: 'tc_read_img_1',
+          type: 'function',
+          function: {
+            name: 'read_file',
+            arguments: JSON.stringify({ path: '/workspace/uploads/second.png' }),
+          },
+        };
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [tc] } }] })}\n\n`);
+      } else {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Both images inspected!' } }] })}\n\n`);
+      }
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+  await new Promise((resolveListen) => mockServer.listen(0, '127.0.0.1', resolveListen));
+  const addr = mockServer.address();
+  const mockBaseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+  const { handleGatewayHttp } = await import('../dist/server/secret-gateway.js');
+  const gwSrv = http.createServer((req, res) => {
+    void handleGatewayHttp(req, res);
+  });
+  await new Promise((resolveListen) => gwSrv.listen(0, '127.0.0.1', resolveListen));
+  const gwAddr = gwSrv.address();
+  process.env.PORT = String(gwAddr.port);
+
+  const acc = upsertProviderAccount({
+    id: accId,
+    providerId: 'ensemble-sandbox',
+    label: 'Mock OpenAI Account',
+    apiFormat: 'openai-compatible',
+    baseUrl: mockBaseUrl,
+    apiKey: 'mock-key',
+    priority: 100,
+    enabled: true,
+    authState: 'not_required',
+  });
+  const modelEntry = upsertModelEntry({
+    id: modelId,
+    rawModelId: 'gpt-4o-mock',
+    displayName: 'GPT-4o Mock',
+    providerId: 'ensemble-sandbox',
+    accountId: acc.id,
+    enabled: true,
+  });
+
+  // Valid 1x1 transparent PNG
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  const wsDir = getUserWorkspaceDir(user.id, conv.id);
+  const uploadsDir = join(wsDir, 'uploads');
+  mkdirSync(uploadsDir, { recursive: true });
+  writeFileSync(join(uploadsDir, 'first.png'), pngBytes);
+  writeFileSync(join(uploadsDir, 'second.png'), pngBytes);
+
+  const emittedStates = [];
+  const manager = new AcpManager((_cid, msg) => {
+    if (msg.type === 'session_state') {
+      emittedStates.push(msg.state);
+    }
+  });
+
+  try {
+    const assistantMsg = {
+      id: `msg_a_${suffix}`,
+      conversationId: conv.id,
+      userId: user.id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      permissions: [],
+      trace: [],
+      isStreaming: true,
+      createdAt: Date.now(),
+    };
+    await manager.runPrompt({
+      conversationId: conv.id,
+      userId: user.id,
+      userRole: 'admin',
+      provider,
+      modelEntry,
+      account: acc,
+      permissionPolicy: 'auto-all',
+      thinkingLevel: 'off',
+      promptText: 'Compare first.png and read second.png',
+      attachments: [
+        {
+          id: 'att_first',
+          name: 'first.png',
+          workspacePath: 'uploads/first.png',
+          mimeType: 'image/png',
+          size: pngBytes.byteLength,
+          category: 'image',
+          attachedToContext: true,
+        },
+      ],
+      assistantMessage: assistantMsg,
+    });
+
+    assert.equal(receivedRequests.length, 2, 'mock gateway should receive prompt round + post-tool round');
+
+    // Verify prompt-send image arrived in round 1 (deduplicated even though sent via both ACP block and _meta)
+    const round1User = receivedRequests[0].body.messages.find((m) => m.role === 'user');
+    assert.ok(Array.isArray(round1User?.content), 'round 1 user content should be multipart array');
+    const round1Images = round1User.content.filter((p) => p.type === 'image_url');
+    assert.equal(round1Images.length, 1, 'round 1 must include exactly 1 deduplicated prompt image');
+    assert.ok(
+      round1Images[0].image_url.url.startsWith('data:image/png;base64,'),
+      'round 1 image must be PNG data URL'
+    );
+
+    // Verify read_file tool image arrived in round 2 as follow-up user image_url message
+    const round2Messages = receivedRequests[1].body.messages;
+    const toolIdx = round2Messages.findIndex((m) => m.role === 'tool');
+    assert.ok(toolIdx >= 0, 'round 2 must contain tool result message');
+    assert.match(round2Messages[toolIdx].content, /Loaded image .*\/uploads\/second\.png \(image\/png, 70 B\) into visual context\./);
+    const postToolUser = round2Messages[toolIdx + 1];
+    assert.equal(postToolUser?.role, 'user', 'tool image must follow in a user message for OpenAI compat');
+    const round2ToolImages = postToolUser.content.filter((p) => p.type === 'image_url');
+    assert.equal(round2ToolImages.length, 1, 'round 2 must include the image read by read_file');
+    assert.ok(round2ToolImages[0].image_url.url.includes(pngBytes.toString('base64')));
+
+    // Verify live permission policy sync across setMode('ask') on ensemble-sandbox
+    const session = manager.sessions.get(conv.id);
+    assert.ok(session, 'live session should exist');
+    assert.equal(session.permissionPolicy, 'auto-all');
+    manager.updateSessionPermissionPolicy(conv.id, 'ask');
+    assert.equal(session.permissionPolicy, 'ask');
+    assert.equal(session.state.permissionPolicy, 'ask');
+    await manager.setMode(conv.id, 'ask');
+    assert.equal(session.permissionPolicy, 'ask', 'mode=ask must not overwrite permissionPolicy');
+    assert.equal(session.state.permissionPolicy, 'ask');
+    assert.equal(session.state.modes?.currentModeId, 'ask');
+    assert.equal(emittedStates[emittedStates.length - 1]?.permissionPolicy, 'ask');
+  } finally {
+    await manager.closeAll().catch(() => {});
+    gwSrv.close();
+    mockServer.close();
+    deleteUserConversation(conv.id, user.id);
+    deleteModelEntry(modelId);
+    deleteProviderAccount(accId);
+    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    if (prevPort === undefined) delete process.env.PORT;
+    else process.env.PORT = prevPort;
+    if (prevDisableDocker === undefined) {
+      delete process.env.ENSEMBLE_DISABLE_DOCKER;
+    } else {
+      process.env.ENSEMBLE_DISABLE_DOCKER = prevDisableDocker;
+    }
+  }
+});

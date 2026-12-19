@@ -8,6 +8,7 @@ const tempDataDir = mkdtempSync(join(tmpdir(), 'ensemble-db-test-'));
 process.env.ENSEMBLE_DATA_DIR = tempDataDir;
 
 const {
+  attachMessageBranchMeta,
   bulkUpdateModels,
   consumeOneTimeShare,
   createConversation,
@@ -20,19 +21,24 @@ const {
   deleteProviderAccount,
   deleteUserConversation,
   deleteUserMessagesFrom,
+  ensureConversationBranchLinks,
+  getActiveLeafIdForNewTurn,
   getConversationByShareToken,
   getModelEntry,
   getProviderAccount,
   getSiteSettings,
   getUserConversation,
+  getUserMessage,
   listUserConversations,
   listUserMessages,
   listUserModels,
   listUserModelsAndAgents,
   resolveModelOrAgentForUser,
   saveMessage,
+  setConversationActiveLeaf,
   setConversationShare,
   setUserModelPermission,
+  switchConversationMessageBranch,
   updateConversation,
   updateSiteSettings,
   upsertAgent,
@@ -478,4 +484,178 @@ test('Per-provider, per-model, per-agent, and per-user permission defaults and c
   deleteAgent(ag.id);
   deleteProvider(pid);
   db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+});
+
+test('Non-destructive message branching preserves prompt versions, attachments, and downstream history', () => {
+  const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const u1 = createUser({
+    username: `br1_${suffix}`,
+    email: `br1_${suffix}@example.com`,
+    passwordHash: hashPassword('secret1234'),
+    role: 'user',
+  });
+  const u2 = createUser({
+    username: `br2_${suffix}`,
+    email: `br2_${suffix}@example.com`,
+    passwordHash: hashPassword('secret1234'),
+    role: 'user',
+  });
+  const conv = createConversation({
+    id: `conv_br_${suffix}`,
+    userId: u1.id,
+    title: 'Branching Chat',
+  });
+
+  const att1 = {
+    id: 'att_1',
+    name: 'shot1.png',
+    workspacePath: 'uploads/shot1.png',
+    mimeType: 'image/png',
+    size: 120,
+    category: 'image',
+    attachedToContext: true,
+  };
+  const att2 = {
+    id: 'att_2',
+    name: 'notes.txt',
+    workspacePath: 'uploads/notes.txt',
+    mimeType: 'text/plain',
+    size: 42,
+    category: 'text',
+    attachedToContext: true,
+  };
+
+  // Seed a legacy linear conversation (no parent_id links yet)
+  const base = Date.now();
+  const u1m1 = saveMessage({
+    id: `u1_${suffix}`,
+    conversationId: conv.id,
+    userId: u1.id,
+    role: 'user',
+    content: 'First prompt v1',
+    attachments: [att1],
+    createdAt: base,
+  });
+  const a1m1 = saveMessage({
+    id: `a1_${suffix}`,
+    conversationId: conv.id,
+    userId: u1.id,
+    role: 'assistant',
+    content: 'First answer v1',
+    createdAt: base + 1,
+  });
+  const u2m1 = saveMessage({
+    id: `u2_${suffix}`,
+    conversationId: conv.id,
+    userId: u1.id,
+    role: 'user',
+    content: 'Second prompt v1',
+    attachments: [att1, att2],
+    createdAt: base + 2,
+  });
+  const a2m1 = saveMessage({
+    id: `a2_${suffix}`,
+    conversationId: conv.id,
+    userId: u1.id,
+    role: 'assistant',
+    content: 'Second answer v1',
+    createdAt: base + 3,
+  });
+
+  const legacy = listUserMessages(conv.id, u1.id);
+  assert.deepEqual(legacy.map((m) => m.id), [u1m1.id, a1m1.id, u2m1.id, a2m1.id]);
+  assert.equal(legacy[0].versionCount, 1);
+
+  // Edit root message U1 -> backfill legacy chain, clear active view to null, create U1b + A1b
+  ensureConversationBranchLinks(conv.id, u1.id);
+  assert.equal(getUserMessage(conv.id, u2.id, u1m1.id), null, 'tenant isolation on getUserMessage');
+  assert.equal(switchConversationMessageBranch(conv.id, u2.id, u1m1.id), null, 'tenant isolation on switch');
+
+  setConversationActiveLeaf(conv.id, u1.id, null);
+  assert.equal(listUserMessages(conv.id, u1.id).length, 0, 'history cleared while on empty root branch');
+  assert.equal(getActiveLeafIdForNewTurn(conv.id, u1.id), null);
+
+  const u1m2 = saveMessage({
+    id: `u1b_${suffix}`,
+    conversationId: conv.id,
+    userId: u1.id,
+    role: 'user',
+    content: 'First prompt v2',
+    attachments: [att2],
+    parentId: null,
+    createdAt: base + 10,
+  });
+  setConversationActiveLeaf(conv.id, u1.id, u1m2.id);
+  const u1m2Meta = attachMessageBranchMeta(conv.id, u1.id, u1m2);
+  assert.equal(u1m2Meta.versionIndex, 1);
+  assert.equal(u1m2Meta.versionCount, 2);
+  assert.deepEqual(u1m2Meta.siblingIds, [u1m1.id, u1m2.id]);
+
+  const a1m2 = saveMessage({
+    id: `a1b_${suffix}`,
+    conversationId: conv.id,
+    userId: u1.id,
+    role: 'assistant',
+    content: 'First answer v2',
+    parentId: u1m2.id,
+    createdAt: base + 11,
+  });
+  setConversationActiveLeaf(conv.id, u1.id, a1m2.id);
+  const branch2 = listUserMessages(conv.id, u1.id);
+  assert.deepEqual(branch2.map((m) => m.id), [u1m2.id, a1m2.id]);
+  assert.deepEqual(branch2[0].attachments, [att2]);
+
+  // Switch back to U1 v1 -> full original history U1 -> A1 -> U2 -> A2 and attachments return!
+  const restored = switchConversationMessageBranch(conv.id, u1.id, u1m1.id);
+  assert.ok(restored);
+  assert.deepEqual(restored.map((m) => m.id), [u1m1.id, a1m1.id, u2m1.id, a2m1.id]);
+  assert.equal(restored[0].versionIndex, 0);
+  assert.equal(restored[0].versionCount, 2);
+  assert.deepEqual(restored[0].attachments, [att1]);
+
+  // Edit older/inner message U2 -> U2b (dropping att2)
+  setConversationActiveLeaf(conv.id, u1.id, a1m1.id);
+  assert.deepEqual(
+    listUserMessages(conv.id, u1.id).map((m) => m.id),
+    [u1m1.id, a1m1.id]
+  );
+  const u2m2 = saveMessage({
+    id: `u2b_${suffix}`,
+    conversationId: conv.id,
+    userId: u1.id,
+    role: 'user',
+    content: 'Second prompt v2',
+    attachments: [att1],
+    parentId: a1m1.id,
+    createdAt: base + 20,
+  });
+  const a2m2 = saveMessage({
+    id: `a2b_${suffix}`,
+    conversationId: conv.id,
+    userId: u1.id,
+    role: 'assistant',
+    content: 'Second answer v2',
+    parentId: u2m2.id,
+    createdAt: base + 21,
+  });
+  setConversationActiveLeaf(conv.id, u1.id, a2m2.id);
+
+  // Switch U1 -> U1b -> U1 and verify selectedChildId remembers U2b branch
+  assert.deepEqual(
+    switchConversationMessageBranch(conv.id, u1.id, u1m2.id)?.map((m) => m.id),
+    [u1m2.id, a1m2.id]
+  );
+  const backToU1 = switchConversationMessageBranch(conv.id, u1.id, u1m1.id);
+  assert.deepEqual(backToU1?.map((m) => m.id), [u1m1.id, a1m1.id, u2m2.id, a2m2.id]);
+  assert.equal(backToU1?.[2].versionIndex, 1);
+  assert.equal(backToU1?.[2].versionCount, 2);
+  assert.deepEqual(backToU1?.[2].attachments, [att1]);
+
+  // Switch U2b -> U2 restores original U2 -> A2 with both attachments
+  const backToU2v1 = switchConversationMessageBranch(conv.id, u1.id, u2m1.id);
+  assert.deepEqual(backToU2v1?.map((m) => m.id), [u1m1.id, a1m1.id, u2m1.id, a2m1.id]);
+  assert.deepEqual(backToU2v1?.[2].attachments, [att1, att2]);
+
+  deleteUserConversation(conv.id, u1.id);
+  db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(u1.id, u2.id);
 });

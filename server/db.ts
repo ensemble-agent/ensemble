@@ -366,6 +366,9 @@ ensureColumn('site_settings', 'device_allowed_tools', 'TEXT');
 ensureColumn('site_settings', 'device_max_transfer_upload_bytes', 'INTEGER NOT NULL DEFAULT 20971520');
 ensureColumn('site_settings', 'device_max_transfer_download_bytes', 'INTEGER NOT NULL DEFAULT 20971520');
 ensureColumn('messages', 'attachments_json', 'TEXT');
+ensureColumn('messages', 'parent_id', 'TEXT');
+ensureColumn('messages', 'selected_child_id', 'TEXT');
+ensureColumn('conversations', 'active_leaf_id', 'TEXT');
 ensureColumn('conversations', 'project_id', 'TEXT');
 ensureColumn('conversations', 'mcp_server_ids_json', 'TEXT');
 ensureColumn('conversations', 'share_token', 'TEXT');
@@ -2114,6 +2117,7 @@ function mapConversation(r: Record<string, unknown>): Conversation {
     lastCompactedAt: r.last_compacted_at ? Number(r.last_compacted_at) : null,
     containerName: r.container_name ? String(r.container_name) : null,
     containerStatus: (r.container_status as ContainerLifecycleStatus) || 'none',
+    activeLeafId: r.active_leaf_id ? String(r.active_leaf_id) : null,
     endedAt: r.ended_at ? Number(r.ended_at) : null,
     removeAfterAt: r.remove_after_at ? Number(r.remove_after_at) : null,
     pinned: Boolean(r.pinned),
@@ -2431,23 +2435,253 @@ function mapMessage(r: Record<string, unknown>): ChatMessage {
     modelDisplayName: r.model_display_name ? String(r.model_display_name) : undefined,
     stopReason: r.stop_reason ? String(r.stop_reason) : undefined,
     error: r.error ? String(r.error) : undefined,
+    parentId: r.parent_id === undefined || r.parent_id === null ? null : String(r.parent_id),
+    selectedChildId:
+      r.selected_child_id === undefined || r.selected_child_id === null
+        ? null
+        : String(r.selected_child_id),
     createdAt: Number(r.created_at),
   };
 }
 
-export function listUserMessages(conversationId: string, userId: string): ChatMessage[] {
+function getAllConversationMessagesRaw(conversationId: string, userId: string): ChatMessage[] {
   const rows = db
-    .prepare('SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC')
+    .prepare(
+      'SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC, rowid ASC'
+    )
     .all(conversationId, userId) as Array<Record<string, unknown>>;
   return rows.map(mapMessage);
+}
+
+function hasAnyBranchLinks(all: ChatMessage[]): boolean {
+  return all.some((m) => m.parentId !== null && m.parentId !== undefined);
+}
+
+function buildActiveBranchPath(
+  all: ChatMessage[],
+  activeLeafId: string | null | undefined
+): ChatMessage[] {
+  if (all.length === 0) return [];
+
+  // Legacy conversations (no parent_id links yet) behave as a single linear thread.
+  if (!hasAnyBranchLinks(all)) {
+    if (activeLeafId === null) {
+      return [];
+    }
+    if (activeLeafId) {
+      const idx = all.findIndex((m) => m.id === activeLeafId);
+      const slice = idx >= 0 ? all.slice(0, idx + 1) : all;
+      return slice.map((m) => ({
+        ...m,
+        versionIndex: 0,
+        versionCount: 1,
+        siblingIds: [m.id],
+      }));
+    }
+    return all.map((m) => ({
+      ...m,
+      versionIndex: 0,
+      versionCount: 1,
+      siblingIds: [m.id],
+    }));
+  }
+
+  const byId = new Map(all.map((m) => [m.id, m]));
+  const childrenByParent = new Map<string, ChatMessage[]>();
+  const ROOT_KEY = '__root__';
+  for (const m of all) {
+    const key = m.parentId && byId.has(m.parentId) ? m.parentId : ROOT_KEY;
+    const list = childrenByParent.get(key) ?? [];
+    list.push(m);
+    childrenByParent.set(key, list);
+  }
+
+  let leaf: ChatMessage | undefined;
+  if (activeLeafId === null) {
+    // Explicit null leaf (e.g. while replacing the root message before the new version is inserted).
+    return [];
+  }
+  if (activeLeafId && byId.has(activeLeafId)) {
+    leaf = byId.get(activeLeafId);
+  } else {
+    // Follow selectedChildId down from the latest root if activeLeafId is missing/stale.
+    const roots = childrenByParent.get(ROOT_KEY) ?? [];
+    let cur = roots[roots.length - 1];
+    while (cur) {
+      const children = childrenByParent.get(cur.id) ?? [];
+      if (children.length === 0) break;
+      cur =
+        (cur.selectedChildId && children.find((c) => c.id === cur!.selectedChildId)) ||
+        children[children.length - 1];
+    }
+    leaf = cur ?? all[all.length - 1];
+  }
+
+  const pathReversed: ChatMessage[] = [];
+  const visited = new Set<string>();
+  let cursor: ChatMessage | undefined = leaf;
+  while (cursor && !visited.has(cursor.id)) {
+    visited.add(cursor.id);
+    pathReversed.push(cursor);
+    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+  }
+  const path = pathReversed.reverse();
+
+  return path.map((m) => {
+    const key = m.parentId && byId.has(m.parentId) ? m.parentId : ROOT_KEY;
+    const siblings = (childrenByParent.get(key) ?? []).filter((s) => s.role === m.role);
+    const siblingIds = siblings.map((s) => s.id);
+    const idx = siblingIds.indexOf(m.id);
+    return {
+      ...m,
+      versionIndex: idx >= 0 ? idx : 0,
+      versionCount: Math.max(1, siblingIds.length),
+      siblingIds: siblingIds.length > 0 ? siblingIds : [m.id],
+    };
+  });
+}
+
+export function ensureConversationBranchLinks(conversationId: string, userId: string): void {
+  const all = getAllConversationMessagesRaw(conversationId, userId);
+  if (all.length === 0) return;
+  if (hasAnyBranchLinks(all)) return;
+
+  const updateParent = db.prepare(
+    'UPDATE messages SET parent_id = ?, selected_child_id = ? WHERE id = ? AND conversation_id = ? AND user_id = ?'
+  );
+  const updateLeaf = db.prepare(
+    'UPDATE conversations SET active_leaf_id = ? WHERE id = ? AND user_id = ?'
+  );
+  db.exec('BEGIN');
+  try {
+    for (let i = 0; i < all.length; i += 1) {
+      const parentId = i === 0 ? null : all[i - 1].id;
+      const selectedChildId = i + 1 < all.length ? all[i + 1].id : null;
+      updateParent.run(parentId, selectedChildId, all[i].id, conversationId, userId);
+    }
+    updateLeaf.run(all[all.length - 1].id, conversationId, userId);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function getUserMessage(conversationId: string, userId: string, messageId: string): ChatMessage | null {
+  const row = db
+    .prepare('SELECT * FROM messages WHERE id = ? AND conversation_id = ? AND user_id = ? LIMIT 1')
+    .get(messageId, conversationId, userId) as Record<string, unknown> | undefined;
+  return row ? mapMessage(row) : null;
+}
+
+export function setConversationActiveLeaf(
+  conversationId: string,
+  userId: string,
+  activeLeafId: string | null
+): void {
+  db.prepare('UPDATE conversations SET active_leaf_id = ? WHERE id = ? AND user_id = ?').run(
+    activeLeafId,
+    conversationId,
+    userId
+  );
+}
+
+export function getActiveLeafIdForNewTurn(conversationId: string, userId: string): string | null {
+  const convRow = db
+    .prepare('SELECT active_leaf_id FROM conversations WHERE id = ? AND user_id = ? LIMIT 1')
+    .get(conversationId, userId) as { active_leaf_id?: string | null } | undefined;
+  if (!convRow) return null;
+  if (convRow.active_leaf_id !== undefined && convRow.active_leaf_id !== null) {
+    return convRow.active_leaf_id;
+  }
+  const all = getAllConversationMessagesRaw(conversationId, userId);
+  if (all.length === 0) return null;
+  // If branch links exist and active_leaf_id is explicitly NULL, we're inserting a new root sibling.
+  if (hasAnyBranchLinks(all)) return null;
+  return all[all.length - 1].id;
+}
+
+export function switchConversationMessageBranch(
+  conversationId: string,
+  userId: string,
+  messageId: string
+): ChatMessage[] | null {
+  ensureConversationBranchLinks(conversationId, userId);
+  const all = getAllConversationMessagesRaw(conversationId, userId);
+  const byId = new Map(all.map((m) => [m.id, m]));
+  const target = byId.get(messageId);
+  if (!target) return null;
+
+  // Remember this choice on the parent so future switches back restore this branch.
+  if (target.parentId && byId.has(target.parentId)) {
+    db.prepare(
+      'UPDATE messages SET selected_child_id = ? WHERE id = ? AND conversation_id = ? AND user_id = ?'
+    ).run(target.id, target.parentId, conversationId, userId);
+  }
+
+  const childrenByParent = new Map<string, ChatMessage[]>();
+  for (const m of all) {
+    if (!m.parentId) continue;
+    const list = childrenByParent.get(m.parentId) ?? [];
+    list.push(m);
+    childrenByParent.set(m.parentId, list);
+  }
+
+  // Walk down from the selected message to the remembered (or latest) leaf.
+  let leaf: ChatMessage = target;
+  const visited = new Set<string>([target.id]);
+  while (true) {
+    const children = childrenByParent.get(leaf.id) ?? [];
+    if (children.length === 0) break;
+    const next =
+      (leaf.selectedChildId && children.find((c) => c.id === leaf.selectedChildId)) ||
+      children[children.length - 1];
+    if (!next || visited.has(next.id)) break;
+    visited.add(next.id);
+    leaf = next;
+  }
+
+  setConversationActiveLeaf(conversationId, userId, leaf.id);
+  return listUserMessages(conversationId, userId);
+}
+
+export function attachMessageBranchMeta(
+  conversationId: string,
+  userId: string,
+  message: ChatMessage
+): ChatMessage {
+  const path = listUserMessages(conversationId, userId);
+  const found = path.find((m) => m.id === message.id);
+  if (!found) return message;
+  return {
+    ...message,
+    parentId: found.parentId,
+    selectedChildId: found.selectedChildId,
+    versionIndex: found.versionIndex,
+    versionCount: found.versionCount,
+    siblingIds: found.siblingIds,
+  };
+}
+
+export function listUserMessages(conversationId: string, userId: string): ChatMessage[] {
+  const convRow = db
+    .prepare('SELECT active_leaf_id FROM conversations WHERE id = ? AND user_id = ? LIMIT 1')
+    .get(conversationId, userId) as { active_leaf_id?: string | null } | undefined;
+  const all = getAllConversationMessagesRaw(conversationId, userId);
+  const activeLeafId =
+    convRow && 'active_leaf_id' in convRow ? (convRow.active_leaf_id ?? undefined) : undefined;
+  // Distinguish explicit SQL NULL (when branches exist) from uninitialized legacy chats.
+  const effectiveLeaf =
+    convRow?.active_leaf_id === null && hasAnyBranchLinks(all) ? null : activeLeafId;
+  return buildActiveBranchPath(all, effectiveLeaf);
 }
 
 export function saveMessage(msg: ChatMessage): ChatMessage {
   db.prepare(
     `INSERT INTO messages (
       id, conversation_id, user_id, role, content, attachments_json, thought, blocks_json, tool_calls_json, plan_json,
-      permissions_json, trace_json, model_entry_id, model_display_name, stop_reason, error, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      permissions_json, trace_json, model_entry_id, model_display_name, stop_reason, error, parent_id, selected_child_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       content = excluded.content,
       attachments_json = excluded.attachments_json,
@@ -2460,7 +2694,9 @@ export function saveMessage(msg: ChatMessage): ChatMessage {
       model_entry_id = excluded.model_entry_id,
       model_display_name = excluded.model_display_name,
       stop_reason = excluded.stop_reason,
-      error = excluded.error`
+      error = excluded.error,
+      parent_id = COALESCE(excluded.parent_id, messages.parent_id),
+      selected_child_id = COALESCE(excluded.selected_child_id, messages.selected_child_id)`
   ).run(
     msg.id,
     msg.conversationId,
@@ -2478,8 +2714,15 @@ export function saveMessage(msg: ChatMessage): ChatMessage {
     msg.modelDisplayName ?? null,
     msg.stopReason ?? null,
     msg.error ?? null,
+    msg.parentId ?? null,
+    msg.selectedChildId ?? null,
     msg.createdAt
   );
+  if (msg.parentId) {
+    db.prepare(
+      'UPDATE messages SET selected_child_id = ? WHERE id = ? AND conversation_id = ? AND user_id = ?'
+    ).run(msg.id, msg.parentId, msg.conversationId, msg.userId);
+  }
   return msg;
 }
 
@@ -2489,6 +2732,12 @@ export function deleteUserMessagesFrom(conversationId: string, userId: string, c
     userId,
     createdAtInclusive
   );
+  const remaining = getAllConversationMessagesRaw(conversationId, userId);
+  const nextLeaf =
+    hasAnyBranchLinks(remaining) && remaining.length > 0
+      ? remaining[remaining.length - 1].id
+      : null;
+  setConversationActiveLeaf(conversationId, userId, nextLeaf);
 }
 
 // ---- Port Forwards ----

@@ -6,6 +6,7 @@ import {
   Brain,
   Check,
   CheckCircle2,
+  ChevronLeft,
   ChevronRight,
   Copy,
   Database,
@@ -14,6 +15,7 @@ import {
   FileText,
   Film,
   Loader2,
+  Paperclip,
   Pause,
   Pencil,
   Play,
@@ -25,6 +27,7 @@ import {
   VolumeX,
   Workflow,
   Wrench,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -45,6 +48,7 @@ import {
   togglePauseSpeaking,
 } from '../lib/tts';
 import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
+import { uploadConversationAttachment } from '../lib/api';
 import { computeEditTextareaMetrics } from './messageEdit';
 import { artifactIcon } from './ArtifactViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -58,6 +62,8 @@ interface MessageItemProps {
   activeArtifactId?: string | null;
   tasksEnabled?: boolean;
   ttsEnabled?: boolean;
+  fileUploadsEnabled?: boolean;
+  isStreamingConversation?: boolean;
   isSpeaking?: boolean;
   isSpeakLoading?: boolean;
   onToggleSpeak?: (text: string) => void;
@@ -65,7 +71,8 @@ interface MessageItemProps {
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
   onCopy: (text: string) => Promise<boolean> | boolean | void;
   onRegenerate?: () => void;
-  onEditUserMessage?: (newText: string) => void;
+  onEditUserMessage?: (newText: string, attachments: ChatAttachment[]) => void;
+  onSwitchMessageVersion?: (targetMessageId: string) => void;
   onResolvePermission?: (requestId: string, optionId?: string, cancelled?: boolean) => void;
   /** Animate the message in. False for history loaded on conversation open. */
   animateIn?: boolean;
@@ -865,17 +872,30 @@ function InlineSpeechPlayerBar({
 }
 
 function UserMessageEditor({
+  conversationId,
   draft,
+  attachments,
+  fileUploadsEnabled = false,
   onChange,
+  onChangeAttachments,
   onCancel,
   onSubmit,
 }: {
+  conversationId: string;
   draft: string;
+  attachments: ChatAttachment[];
+  fileUploadsEnabled?: boolean;
   onChange: (value: string) => void;
+  onChangeAttachments: (next: ChatAttachment[]) => void;
   onCancel: () => void;
   onSubmit: () => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
 
   const resizeTextarea = () => {
     const el = textareaRef.current;
@@ -920,6 +940,32 @@ function UserMessageEditor({
     };
   }, []);
 
+  const handleUploadFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0 || !fileUploadsEnabled) return;
+    setUploadError(null);
+    setUploadingCount((c) => c + files.length);
+    for (const file of files) {
+      try {
+        const res = await uploadConversationAttachment(conversationId, file);
+        onChangeAttachments([...attachmentsRef.current, res.attachment]);
+      } catch (err) {
+        setUploadError(err instanceof Error ? err.message : 'Failed to upload attachment');
+      } finally {
+        setUploadingCount((c) => Math.max(0, c - 1));
+      }
+    }
+  };
+
+  const formatAttSize = (bytes: number) =>
+    bytes < 1024
+      ? `${bytes} B`
+      : bytes < 1024 * 1024
+        ? `${(bytes / 1024).toFixed(1)} KB`
+        : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+
+  const canSubmit = uploadingCount === 0 && (draft.trim().length > 0 || attachments.length > 0);
+
   return (
     <motion.div
       key="user-edit-box"
@@ -929,30 +975,132 @@ function UserMessageEditor({
       transition={{ type: 'spring', stiffness: 440, damping: 34 }}
       className="flex w-full flex-col rounded-3xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] p-3.5 sm:p-4"
     >
+      {attachments.length > 0 && (
+        <div className="mb-2.5 flex flex-wrap gap-2">
+          {attachments.map((att) => {
+            const downloadUrl = `/api/conversations/${encodeURIComponent(
+              conversationId
+            )}/files/download?path=${encodeURIComponent(att.workspacePath)}`;
+            const CategoryIcon =
+              att.category === 'database'
+                ? Database
+                : att.category === 'text'
+                  ? FileCode2
+                  : att.category === 'doc'
+                    ? FileText
+                    : att.category === 'video'
+                      ? Film
+                      : FileIcon;
+            return (
+              <div
+                key={att.id}
+                className="group/edit-att relative flex max-w-[220px] items-center gap-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2 py-1.5 pr-6"
+              >
+                {att.category === 'image' ? (
+                  <img
+                    src={downloadUrl}
+                    alt={att.name}
+                    className="h-8 w-8 shrink-0 rounded-lg object-cover"
+                  />
+                ) : (
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)]">
+                    <CategoryIcon className="h-4 w-4" />
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="truncate text-[11.5px] font-medium text-[var(--cgpt-text)]">
+                    {att.name}
+                  </div>
+                  <div className="text-[10px] text-[var(--cgpt-text-muted)]">
+                    {formatAttSize(att.size)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onChangeAttachments(attachments.filter((a) => a.id !== att.id))}
+                  aria-label={`Remove ${att.name}`}
+                  title={`Remove ${att.name}`}
+                  className="absolute right-1 top-1 flex h-4.5 w-4.5 items-center justify-center rounded-full bg-[var(--cgpt-surface)] text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {uploadError && (
+        <div className="mb-2 rounded-lg bg-rose-500/10 px-2.5 py-1.5 text-[11.5px] text-rose-400">
+          {uploadError}
+        </div>
+      )}
       <textarea
         ref={textareaRef}
         value={draft}
         onChange={(e) => onChange(e.target.value)}
+        onPaste={(e) => {
+          if (!fileUploadsEnabled) return;
+          const files = e.clipboardData?.files;
+          if (files && files.length > 0) {
+            e.preventDefault();
+            void handleUploadFiles(files);
+          }
+        }}
         aria-label="Edit message"
         rows={3}
         className="max-h-[min(50dvh,360px)] w-full min-w-0 resize-none bg-transparent text-[15.5px] leading-[1.6] text-[var(--cgpt-text)] outline-none"
       />
-      <div className="mt-2.5 flex shrink-0 justify-end gap-2">
-        <button
-          type="button"
-          onClick={onCancel}
-          className="rounded-full border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          disabled={!draft.trim()}
-          onClick={onSubmit}
-          className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          Send
-        </button>
+      <div className="mt-2.5 flex shrink-0 items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          {fileUploadsEnabled && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    void handleUploadFiles(e.target.files);
+                  }
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={uploadingCount > 0}
+                aria-label="Add attachment"
+                title="Add image or file attachment"
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-2.5 text-xs font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)] disabled:opacity-50"
+              >
+                {uploadingCount > 0 ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Paperclip className="h-3.5 w-3.5" />
+                )}
+                <span>{uploadingCount > 0 ? 'Uploading...' : 'Attach'}</span>
+              </button>
+            </>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="rounded-full border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={!canSubmit}
+            onClick={onSubmit}
+            className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Send
+          </button>
+        </div>
       </div>
     </motion.div>
   );
@@ -965,6 +1113,8 @@ export function MessageItem({
   activeArtifactId = null,
   tasksEnabled = true,
   ttsEnabled = true,
+  fileUploadsEnabled = false,
+  isStreamingConversation = false,
   isSpeaking = false,
   isSpeakLoading = false,
   onToggleSpeak,
@@ -973,6 +1123,7 @@ export function MessageItem({
   onCopy,
   onRegenerate,
   onEditUserMessage,
+  onSwitchMessageVersion,
   onResolvePermission,
   animateIn = true,
 }: MessageItemProps) {
@@ -980,6 +1131,14 @@ export function MessageItem({
   const [traceOpen, setTraceOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
+  const [draftAttachments, setDraftAttachments] = useState<ChatAttachment[]>(
+    message.attachments ?? []
+  );
+
+  const versionCount = message.versionCount ?? 1;
+  const versionIndex = message.versionIndex ?? 0;
+  const siblingIds = message.siblingIds ?? [message.id];
+  const hasMultipleVersions = versionCount > 1 && siblingIds.length > 1;
 
   const copyableContent =
     message.content ||
@@ -1009,17 +1168,22 @@ export function MessageItem({
             {editing ? (
               <UserMessageEditor
                 key="user-edit-box"
+                conversationId={message.conversationId}
                 draft={draft}
+                attachments={draftAttachments}
+                fileUploadsEnabled={fileUploadsEnabled}
                 onChange={setDraft}
+                onChangeAttachments={setDraftAttachments}
                 onCancel={() => {
                   setEditing(false);
                   setDraft(message.content);
+                  setDraftAttachments(message.attachments ?? []);
                 }}
                 onSubmit={() => {
                   const trimmed = draft.trim();
-                  if (!trimmed) return;
+                  if (!trimmed && draftAttachments.length === 0) return;
                   setEditing(false);
-                  if (onEditUserMessage) onEditUserMessage(trimmed);
+                  if (onEditUserMessage) onEditUserMessage(trimmed, draftAttachments);
                 }}
               />
             ) : (
@@ -1144,28 +1308,64 @@ export function MessageItem({
           </AnimatePresence>
 
           {!editing && (
-            <div className="flex justify-end gap-0.5 opacity-80 transition-opacity duration-150 sm:opacity-0 sm:group-hover:opacity-100">
-              <button
-                type="button"
-                onClick={handleCopy}
-                title="Copy"
-                className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
-              >
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              </button>
-              {onEditUserMessage && (
+            <div className="flex items-center justify-end gap-1">
+              {hasMultipleVersions && onSwitchMessageVersion && (
+                <div className="flex items-center gap-0.5 rounded-lg px-1 py-0.5 text-[11.5px] font-medium text-[var(--cgpt-text-secondary)]">
+                  <button
+                    type="button"
+                    disabled={versionIndex <= 0 || isStreamingConversation}
+                    onClick={() => {
+                      const prevId = siblingIds[versionIndex - 1];
+                      if (prevId) onSwitchMessageVersion(prevId);
+                    }}
+                    aria-label="Previous prompt version"
+                    title="Previous version"
+                    className="rounded-md p-1 transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="min-w-[28px] text-center tabular-nums">
+                    {versionIndex + 1}/{versionCount}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={versionIndex >= siblingIds.length - 1 || isStreamingConversation}
+                    onClick={() => {
+                      const nextId = siblingIds[versionIndex + 1];
+                      if (nextId) onSwitchMessageVersion(nextId);
+                    }}
+                    aria-label="Next prompt version"
+                    title="Next version"
+                    className="rounded-md p-1 transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+              <div className="flex justify-end gap-0.5 opacity-80 transition-opacity duration-150 sm:opacity-0 sm:group-hover:opacity-100">
                 <button
                   type="button"
-                  onClick={() => {
-                    setDraft(message.content);
-                    setEditing(true);
-                  }}
-                  title="Edit message"
+                  onClick={handleCopy}
+                  title="Copy"
                   className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
                 >
-                  <Pencil className="h-3.5 w-3.5" />
+                  {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                 </button>
-              )}
+                {onEditUserMessage && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraft(message.content);
+                      setDraftAttachments(message.attachments ?? []);
+                      setEditing(true);
+                    }}
+                    title="Edit message"
+                    className="rounded-lg p-1.5 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </div>

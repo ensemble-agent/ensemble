@@ -57,8 +57,12 @@ import {
   getSiteSettings,
   getSkillById,
   getUserByEmailOrUsername,
+  attachMessageBranchMeta,
+  ensureConversationBranchLinks,
+  getActiveLeafIdForNewTurn,
   getUserById,
   getUserConversation,
+  getUserMessage,
   getUserProject,
   getUserWorkspaceDir,
   hasAppFlag,
@@ -88,11 +92,13 @@ import {
   resolveModelOrAgentForUser,
   saveAgentFile,
   saveMessage,
+  setConversationActiveLeaf,
   setConversationShare,
   setUserHiddenModelIds,
   setUserModelHidden,
   setUserModelPermission,
   setUserSkillEnabled,
+  switchConversationMessageBranch,
   uninstallMarketplaceMcpServer,
   updateConversation,
   updatePortForward,
@@ -932,6 +938,9 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
   if (mcpChanged) {
     clearRuntimeContextUsage(convId);
   }
+  if (nextPermissionPolicy !== undefined) {
+    acpManager.updateSessionPermissionPolicy(convId, updated.permissionPolicy);
+  }
   if (updated) {
     broadcast(updated.id, { type: 'conversation_updated', conversation: updated });
     const usage = computeConversationContextUsage({
@@ -1167,6 +1176,139 @@ app.post('/api/conversations/:id/truncate', requireAuth, async (req: AuthedReque
   broadcast(conv.id, { type: 'context_usage', conversationId: conv.id, usage });
   res.json({ ok: true, messages: listUserMessages(conv.id, req.user!.id) });
 });
+
+app.post(
+  '/api/conversations/:id/messages/:messageId/edit',
+  requireAuth,
+  async (req: AuthedRequest, res) => {
+    const convId = String(req.params.id);
+    const messageId = String(req.params.messageId);
+    const conv = getUserConversation(convId, req.user!.id);
+    if (!conv) {
+      res.status(404).json({ error: 'Conversation not found' });
+      return;
+    }
+
+    ensureConversationBranchLinks(conv.id, req.user!.id);
+    const target = getUserMessage(conv.id, req.user!.id, messageId);
+    if (!target || target.role !== 'user') {
+      res.status(404).json({ error: 'User message not found' });
+      return;
+    }
+
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    const hasExplicitAttachments = Array.isArray(req.body?.attachments);
+    const rawAttachments = hasExplicitAttachments ? req.body.attachments : target.attachments;
+    const sanitizedAttachments = sanitizeSubmittedAttachments(
+      req.user!.id,
+      conv.id,
+      rawAttachments
+    );
+    if (!content && (!sanitizedAttachments || sanitizedAttachments.length === 0)) {
+      res.status(400).json({ error: 'Edited message must include text or at least one attachment.' });
+      return;
+    }
+
+    const requestedModelId =
+      typeof req.body?.modelEntryId === 'string' && req.body.modelEntryId.trim()
+        ? req.body.modelEntryId.trim()
+        : conv.modelEntryId;
+    const resolved = resolveModelOrAgentForUser(requestedModelId, req.user!.id, req.user!.role);
+    if (!resolved) {
+      res.status(403).json({ error: 'Selected model is not accessible to your account.' });
+      return;
+    }
+
+    const explicitPolicy = normalizePermissionPolicy(req.body?.permissionPolicy);
+    const effectivePolicy = clampPermissionPolicy(
+      explicitPolicy ?? conv.permissionPolicy,
+      resolved.maxPermissionPolicy
+    );
+    const effectiveThinking =
+      req.body?.thinkingLevel !== undefined ? req.body.thinkingLevel : conv.thinkingLevel ?? null;
+
+    await promptQueue.stop(conv.id);
+    promptQueue.clearConversation(conv.id);
+    cancelApiTurn(conv.id);
+
+    const parentMessageId = target.parentId ?? null;
+    setConversationActiveLeaf(conv.id, req.user!.id, parentMessageId);
+    clearRuntimeContextUsage(conv.id);
+    await acpManager.resetConversationSession(conv.id, req.user!.id);
+
+    const remainingMessages = listUserMessages(conv.id, req.user!.id);
+    broadcast(conv.id, {
+      type: 'messages_replaced',
+      conversationId: conv.id,
+      messages: remainingMessages,
+    });
+    const usage = computeConversationContextUsage({
+      conversationId: conv.id,
+      userId: req.user!.id,
+      userRole: req.user!.role,
+    });
+    broadcast(conv.id, { type: 'context_usage', conversationId: conv.id, usage });
+
+    const submission = await promptQueue.submit(
+      {
+        conversationId: conv.id,
+        userId: req.user!.id,
+        content,
+        attachments: sanitizedAttachments,
+        modelEntryId: requestedModelId,
+        permissionPolicy: effectivePolicy,
+        thinkingLevel: effectiveThinking,
+        parentMessageId,
+      },
+      'steer'
+    );
+
+    res.json({
+      ok: true,
+      parentMessageId,
+      action: submission.action,
+      item: submission.item,
+      messages: remainingMessages,
+    });
+  }
+);
+
+app.post(
+  '/api/conversations/:id/messages/:messageId/switch',
+  requireAuth,
+  async (req: AuthedRequest, res) => {
+    const convId = String(req.params.id);
+    const messageId = String(req.params.messageId);
+    const conv = getUserConversation(convId, req.user!.id);
+    if (!conv) {
+      res.status(404).json({ error: 'Conversation not found' });
+      return;
+    }
+    if (isConversationRunning(conv.id)) {
+      res.status(409).json({ error: 'Cannot switch prompt versions while a response is streaming.' });
+      return;
+    }
+    const messages = switchConversationMessageBranch(conv.id, req.user!.id, messageId);
+    if (!messages) {
+      res.status(404).json({ error: 'Message not found' });
+      return;
+    }
+    clearRuntimeContextUsage(conv.id);
+    await acpManager.resetConversationSession(conv.id, req.user!.id);
+    broadcast(conv.id, {
+      type: 'messages_replaced',
+      conversationId: conv.id,
+      messages,
+    });
+    const usage = computeConversationContextUsage({
+      conversationId: conv.id,
+      userId: req.user!.id,
+      userRole: req.user!.role,
+    });
+    broadcast(conv.id, { type: 'context_usage', conversationId: conv.id, usage });
+    res.json({ ok: true, messages, usage });
+  }
+);
 
 // ---- User Port Forwarding ----
 app.get('/api/conversations/:id/ports/scan', requireAuth, async (req: AuthedRequest, res) => {
@@ -3781,6 +3923,10 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
     broadcast(conv.id, { type: 'conversation_updated', conversation: updatedConv });
   }
 
+  const parentMessageId =
+    item.parentMessageId !== undefined
+      ? item.parentMessageId
+      : getActiveLeafIdForNewTurn(conv.id, item.userId);
   const now = Date.now();
   const userMsg: ChatMessage = {
     id: `msg_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
@@ -3791,10 +3937,13 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
     attachments: item.attachments && item.attachments.length > 0 ? item.attachments : undefined,
     modelEntryId: selectedEntryId,
     modelDisplayName: modelEntry.displayName,
+    parentId: parentMessageId,
     createdAt: now,
   };
   saveMessage(userMsg);
-  broadcast(conv.id, { type: 'message_created', message: userMsg });
+  setConversationActiveLeaf(conv.id, item.userId, userMsg.id);
+  const userMsgWithBranch = attachMessageBranchMeta(conv.id, item.userId, userMsg);
+  broadcast(conv.id, { type: 'message_created', message: userMsgWithBranch });
 
   const assistantMsg: ChatMessage = {
     id: `msg_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
@@ -3810,9 +3959,11 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
     modelEntryId: selectedEntryId,
     modelDisplayName: modelEntry.displayName,
     isStreaming: true,
+    parentId: userMsg.id,
     createdAt: now + 1,
   };
   saveMessage(assistantMsg);
+  setConversationActiveLeaf(conv.id, item.userId, assistantMsg.id);
   broadcast(conv.id, { type: 'message_created', message: assistantMsg });
 
   const triggerTitleGeneration = () => {

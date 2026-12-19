@@ -8,10 +8,11 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   AGENT_METHODS,
   CLIENT_METHODS,
@@ -3161,6 +3162,70 @@ export class AcpManager {
         this.addTrace(liveSession, 'agent->client', 'fs/read_text_file', `Read ${reqParams.path}`);
         return { content: sliced };
       })
+      .onRequest(
+        '_ensemble/read_image',
+        (raw) => (raw && typeof raw === 'object' ? (raw as { sessionId?: string; path?: string }) : {}),
+        async ({ params: reqParams }) => {
+        if (liveSession.agentTools?.workspaceRead === false) {
+          throw new Error('Workspace file read tool is disabled for this agent.');
+        }
+        const rawPath = typeof reqParams?.path === 'string' ? reqParams.path.trim() : '';
+        if (!rawPath) {
+          throw new Error('Image path is required.');
+        }
+        const hostTarget = mapContainerPathToHost(
+          liveSession.containerCwd,
+          liveSession.workspaceHostDir,
+          rawPath,
+          liveSession.projectMount
+        );
+        const st = statSync(hostTarget);
+        if (!st.isFile()) {
+          throw new Error(`Path is not a file: ${rawPath}`);
+        }
+        const maxImageBytes = 12 * 1024 * 1024;
+        if (st.size > maxImageBytes) {
+          throw new Error(`Image exceeds maximum inline size (${Math.round(st.size / (1024 * 1024))} MB > 12 MB).`);
+        }
+        const buf = readFileSync(hostTarget);
+        const sniffImageMime = (data: Buffer, filePath: string): string | null => {
+          if (data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) {
+            return 'image/png';
+          }
+          if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+            return 'image/jpeg';
+          }
+          if (data.length >= 6 && data.subarray(0, 6).toString('ascii').match(/^GIF8[79]a$/)) {
+            return 'image/gif';
+          }
+          if (
+            data.length >= 12 &&
+            data.subarray(0, 4).toString('ascii') === 'RIFF' &&
+            data.subarray(8, 12).toString('ascii') === 'WEBP'
+          ) {
+            return 'image/webp';
+          }
+          const lower = filePath.toLowerCase();
+          if (lower.endsWith('.png')) return 'image/png';
+          if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+          if (lower.endsWith('.gif')) return 'image/gif';
+          if (lower.endsWith('.webp')) return 'image/webp';
+          return null;
+        };
+        const mimeType = sniffImageMime(buf, hostTarget);
+        if (!mimeType) {
+          throw new Error(`Unsupported or unrecognized image format: ${rawPath}`);
+        }
+        const name = basename(hostTarget);
+        this.addTrace(liveSession, 'agent->client', '_ensemble/read_image', `Read image ${rawPath} (${mimeType}, ${st.size} bytes)`);
+        return {
+          name,
+          path: rawPath,
+          mimeType,
+          size: buf.byteLength,
+          base64Data: buf.toString('base64'),
+        };
+      })
       .onRequest(CLIENT_METHODS.fs_write_text_file, async ({ params: reqParams }) => {
         if (liveSession.agentTools?.workspaceWrite === false) {
           throw new Error('Workspace file write tool is disabled for this agent.');
@@ -4547,29 +4612,28 @@ export class AcpManager {
             : userTurnText;
 
           const promptBlocks: Array<Record<string, unknown>> = [{ type: 'text', text: finalPrompt }];
-          if (!isSandbox) {
-            for (const b of preparedAttachments.binaries) {
-              if (b.category === 'image' && b.base64Data && session.promptCapabilities?.image) {
-                promptBlocks.push({
-                  type: 'image',
+          for (const b of preparedAttachments.binaries) {
+            if (b.category === 'image' && b.base64Data && session.promptCapabilities?.image) {
+              promptBlocks.push({
+                type: 'image',
+                mimeType: b.mimeType,
+                data: b.base64Data,
+              });
+            } else if (
+              !isSandbox &&
+              b.category === 'doc' &&
+              b.mimeType === 'application/pdf' &&
+              b.base64Data &&
+              session.promptCapabilities?.embeddedContext
+            ) {
+              promptBlocks.push({
+                type: 'resource',
+                resource: {
+                  uri: `file://${b.containerPath}`,
                   mimeType: b.mimeType,
-                  data: b.base64Data,
-                });
-              } else if (
-                b.category === 'doc' &&
-                b.mimeType === 'application/pdf' &&
-                b.base64Data &&
-                session.promptCapabilities?.embeddedContext
-              ) {
-                promptBlocks.push({
-                  type: 'resource',
-                  resource: {
-                    uri: `file://${b.containerPath}`,
-                    mimeType: b.mimeType,
-                    blob: b.base64Data,
-                  },
-                });
-              }
+                  blob: b.base64Data,
+                },
+              });
             }
           }
 
@@ -4873,6 +4937,16 @@ export class AcpManager {
       });
     } catch {
       // ignore
+    }
+  }
+
+  updateSessionPermissionPolicy(conversationId: string, permissionPolicy: PermissionPolicy): void {
+    const session = this.sessions.get(conversationId);
+    if (!session) return;
+    session.permissionPolicy = permissionPolicy;
+    if (session.state.permissionPolicy !== permissionPolicy) {
+      session.state = { ...session.state, permissionPolicy };
+      this.emitState(session);
     }
   }
 

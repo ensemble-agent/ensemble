@@ -2,6 +2,7 @@ import type { ChatAttachment, PermissionPolicy, QueuedPromptItem, ThinkingLevel 
 
 export interface QueuedPromptRequest extends QueuedPromptItem {
   userId: string;
+  parentMessageId?: string | null;
 }
 
 interface ConversationQueueState {
@@ -70,6 +71,7 @@ export class PromptQueueCoordinator {
       modelEntryId: string;
       permissionPolicy?: PermissionPolicy;
       thinkingLevel?: ThinkingLevel | null;
+      parentMessageId?: string | null;
     },
     deliveryMode: 'steer' | 'queue' = 'steer'
   ): Promise<{ action: 'started' | 'steered' | 'queued'; item: QueuedPromptItem }> {
@@ -84,6 +86,7 @@ export class PromptQueueCoordinator {
       modelEntryId: params.modelEntryId,
       permissionPolicy: params.permissionPolicy,
       thinkingLevel: params.thinkingLevel,
+      parentMessageId: params.parentMessageId,
       createdAt: now,
     };
 
