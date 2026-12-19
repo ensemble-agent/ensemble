@@ -553,6 +553,38 @@ export async function truncateConversationMessages(
   return data.messages;
 }
 
+export async function editConversationMessage(
+  conversationId: string,
+  messageId: string,
+  payload: {
+    content: string;
+    attachments?: ChatAttachment[];
+    modelEntryId?: string;
+    permissionPolicy?: PermissionPolicy;
+    thinkingLevel?: ThinkingLevel | null;
+  }
+): Promise<{ ok: boolean; messages: ChatMessage[]; parentMessageId: string | null }> {
+  return apiFetch<{ ok: boolean; messages: ChatMessage[]; parentMessageId: string | null }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/edit`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function switchConversationMessageVersion(
+  conversationId: string,
+  messageId: string
+): Promise<{ ok: boolean; messages: ChatMessage[]; usage?: ConversationContextUsage }> {
+  return apiFetch<{ ok: boolean; messages: ChatMessage[]; usage?: ConversationContextUsage }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/switch`,
+    {
+      method: 'POST',
+    }
+  );
+}
+
 // ---- Port Forwarding ----
 export async function scanConversationPorts(conversationId: string): Promise<DetectedContainerPort[]> {
   const data = await apiFetch<{ ports: DetectedContainerPort[] }>(

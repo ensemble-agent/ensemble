@@ -89,8 +89,10 @@ import {
   patchConversation,
   removeConversation,
   saveProject,
+  switchConversationMessageVersion,
   transcribeAudioBlob,
   truncateConversationMessages,
+  editConversationMessage,
   uploadConversationAttachment,
 } from './lib/api';
 import { Sidebar } from './components/Sidebar';
@@ -1034,6 +1036,17 @@ export function App() {
               });
             }
           }
+          return;
+        }
+
+        if (msg.type === 'messages_replaced') {
+          if (msg.conversationId !== activeIdRef.current) return;
+          setMessages(msg.messages);
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === msg.conversationId ? { ...c, messageCount: msg.messages.length } : c
+            )
+          );
           return;
         }
 
@@ -1997,7 +2010,6 @@ export function App() {
       setMcpPickerOpen(false);
       setMobileToolsOpen(false);
       setMobileHeaderMenuOpen(false);
-      setPermissionPolicy(modelMap.get(selectedModelId)?.defaultPermissionPolicy ?? 'ask');
 
       if (!targetConvId) {
         if (creatingNewChatRef.current) return;
@@ -2159,22 +2171,63 @@ export function App() {
     const idx = messages.findIndex((m) => m.id === assistantMessage.id);
     const prevUser = [...messages.slice(0, idx)].reverse().find((m) => m.role === 'user');
     if (!prevUser) return;
-    const remaining = await truncateConversationMessages(activeId, prevUser.createdAt);
-    setMessages(remaining);
-    setConversations((prev) =>
-      prev.map((c) => (c.id === activeId ? { ...c, messageCount: remaining.length } : c))
-    );
-    sendPrompt(prevUser.content);
+    try {
+      const res = await editConversationMessage(activeId, prevUser.id, {
+        content: prevUser.content,
+        attachments: prevUser.attachments ?? [],
+        modelEntryId: selectedModelId || undefined,
+        permissionPolicy,
+        thinkingLevel,
+      });
+      setMessages(res.messages);
+      setConversations((prev) =>
+        prev.map((c) => (c.id === activeId ? { ...c, messageCount: res.messages.length } : c))
+      );
+    } catch {
+      const remaining = await truncateConversationMessages(activeId, prevUser.createdAt);
+      setMessages(remaining);
+      setConversations((prev) =>
+        prev.map((c) => (c.id === activeId ? { ...c, messageCount: remaining.length } : c))
+      );
+      await sendPrompt(prevUser.content);
+    }
   };
 
-  const handleEditUserMessage = async (userMessage: ChatMessage, newText: string) => {
+  const handleEditUserMessage = async (
+    userMessage: ChatMessage,
+    newText: string,
+    attachments: ChatAttachment[]
+  ) => {
     if (!activeId || isStreaming) return;
-    const remaining = await truncateConversationMessages(activeId, userMessage.createdAt);
-    setMessages(remaining);
-    setConversations((prev) =>
-      prev.map((c) => (c.id === activeId ? { ...c, messageCount: remaining.length } : c))
-    );
-    sendPrompt(newText);
+    try {
+      const res = await editConversationMessage(activeId, userMessage.id, {
+        content: newText,
+        attachments,
+        modelEntryId: selectedModelId || undefined,
+        permissionPolicy,
+        thinkingLevel,
+      });
+      setMessages(res.messages);
+      setConversations((prev) =>
+        prev.map((c) => (c.id === activeId ? { ...c, messageCount: res.messages.length } : c))
+      );
+    } catch (err) {
+      notifySaved(err instanceof Error ? err.message : 'Failed to edit message', 'info');
+    }
+  };
+
+  const handleSwitchMessageVersion = async (targetMessageId: string) => {
+    if (!activeId || isStreaming) return;
+    try {
+      const res = await switchConversationMessageVersion(activeId, targetMessageId);
+      setMessages(res.messages);
+      if (res.usage) setContextUsage(res.usage);
+      setConversations((prev) =>
+        prev.map((c) => (c.id === activeId ? { ...c, messageCount: res.messages.length } : c))
+      );
+    } catch (err) {
+      notifySaved(err instanceof Error ? err.message : 'Failed to switch prompt version', 'info');
+    }
   };
 
   useEffect(() => {
@@ -3950,6 +4003,8 @@ export function App() {
                         activeArtifactId={activeArtifactId}
                         tasksEnabled={tasksEnabled}
                         ttsEnabled={ttsEnabled}
+                        fileUploadsEnabled={fileUploadsEnabled}
+                        isStreamingConversation={isStreaming}
                         isSpeaking={speakingMessageId === msg.id}
                         isSpeakLoading={loadingSpeakMessageId === msg.id}
                         onToggleSpeak={
@@ -3967,7 +4022,13 @@ export function App() {
                         }
                         onEditUserMessage={
                           msg.role === 'user'
-                            ? (newText) => handleEditUserMessage(msg, newText)
+                            ? (newText, nextAttachments) =>
+                                void handleEditUserMessage(msg, newText, nextAttachments)
+                            : undefined
+                        }
+                        onSwitchMessageVersion={
+                          msg.role === 'user'
+                            ? (targetId) => void handleSwitchMessageVersion(targetId)
                             : undefined
                         }
                         onResolvePermission={(requestId, optionId, cancelled) => {

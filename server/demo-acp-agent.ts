@@ -240,13 +240,14 @@ function getWorkspaceTools(session: DemoSession): ToolDefinition[] {
     ? [
         {
           name: 'read_file',
-          description: 'Read a text file inside the /workspace directory.',
+          description:
+            'Read a text or image file (png, jpg, jpeg, gif, webp) inside the /workspace directory. Images are loaded directly into your visual context.',
           parameters: {
             type: 'object',
             properties: {
-              path: { type: 'string', description: 'Path to file (e.g. /workspace/index.html)' },
-              line: { type: 'integer', description: 'Optional 1-based start line' },
-              limit: { type: 'integer', description: 'Optional max lines to read' },
+              path: { type: 'string', description: 'Path to file (e.g. /workspace/index.html or /workspace/uploads/shot.png)' },
+              line: { type: 'integer', description: 'Optional 1-based start line (text files only)' },
+              limit: { type: 'integer', description: 'Optional max lines to read (text files only)' },
             },
             required: ['path'],
           },
@@ -346,6 +347,23 @@ async function requestPermissionForTool(
   );
 }
 
+function isImageFilePath(filePath: string): boolean {
+  const lower = filePath.toLowerCase().split(/[?#]/)[0];
+  return (
+    lower.endsWith('.png') ||
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.gif') ||
+    lower.endsWith('.webp')
+  );
+}
+
+function formatImageSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 async function executeHarnessTool(
   clientConn: {
     request: (method: string, params: never) => Promise<unknown>;
@@ -355,12 +373,15 @@ async function executeHarnessTool(
   toolCallId: string,
   name: string,
   rawArgs: Record<string, unknown>
-): Promise<{ output: string; ok: boolean }> {
+): Promise<{ output: string; ok: boolean; attachments?: HarnessAttachment[] }> {
   const sendUpdate = (update: SessionUpdate) =>
     clientConn.notify(CLIENT_METHODS.session_update, { sessionId: session.id, update } as never);
 
   const normalizePath = (p: unknown): string => {
     const s = typeof p === 'string' && p.trim() ? p.trim() : session.cwd;
+    if (session.cwd !== '/workspace' && (s === '/workspace' || s.startsWith('/workspace/'))) {
+      return `${session.cwd.replace(/\/$/, '')}${s.slice('/workspace'.length)}`;
+    }
     return s.startsWith('/') ? s : `${session.cwd.replace(/\/$/, '')}/${s}`;
   };
 
@@ -369,14 +390,16 @@ async function executeHarnessTool(
       return { ok: false, output: 'Workspace read tool is disabled for this agent.' };
     }
     const targetPath = normalizePath(rawArgs.path);
+    const isImage = isImageFilePath(targetPath);
+    const toolMethodName = isImage ? 'fs/read_image' : 'fs/read_text_file';
     await sendUpdate({
       sessionUpdate: 'tool_call',
       toolCallId,
       title: `Read ${targetPath}`,
-      name: 'fs/read_text_file',
+      name: toolMethodName,
       kind: 'read',
       status: 'in_progress',
-      locations: [{ path: targetPath, line: Number(rawArgs.line) || 1 }],
+      locations: [{ path: targetPath, line: isImage ? 1 : Number(rawArgs.line) || 1 }],
       rawInput: rawArgs,
     });
     const allowed = await requestPermissionForTool(
@@ -384,13 +407,50 @@ async function executeHarnessTool(
       session,
       toolCallId,
       `Read ${targetPath}`,
-      'fs/read_text_file',
+      toolMethodName,
       'read',
       rawArgs
     );
     if (!allowed) {
       await sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed', rawOutput: { cancelled: true } });
       return { ok: false, output: 'Permission declined by user.' };
+    }
+    if (isImage) {
+      try {
+        const res = (await clientConn.request('_ensemble/read_image' as never, {
+          sessionId: session.id,
+          path: targetPath,
+        } as never)) as {
+          name: string;
+          path: string;
+          mimeType: string;
+          size: number;
+          base64Data: string;
+        };
+        await sendUpdate({
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          status: 'completed',
+          rawOutput: { kind: 'image', mimeType: res.mimeType, bytes: res.size },
+        });
+        return {
+          ok: true,
+          output: `Loaded image ${targetPath} (${res.mimeType}, ${formatImageSize(res.size)}) into visual context.`,
+          attachments: [
+            {
+              name: res.name || targetPath.split('/').pop() || 'image',
+              mimeType: res.mimeType,
+              category: 'image',
+              containerPath: targetPath,
+              base64Data: res.base64Data,
+            },
+          ],
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed', rawOutput: { error: msg } });
+        return { ok: false, output: `Error reading image: ${msg}` };
+      }
     }
     try {
       const res = (await clientConn.request(CLIENT_METHODS.fs_read_text_file, {
@@ -689,7 +749,20 @@ async function callModelRound(params: {
           content: contentBlocks.length > 0 ? contentBlocks : m.content || '',
         });
       } else if (m.role === 'tool') {
-        const block = { type: 'tool_result', tool_use_id: m.toolCallId, content: m.content };
+        const toolImageBlocks: Array<Record<string, unknown>> = [];
+        for (const att of m.attachments ?? []) {
+          if (att.base64Data && att.category === 'image') {
+            toolImageBlocks.push({
+              type: 'image',
+              source: { type: 'base64', media_type: att.mimeType || 'image/png', data: att.base64Data },
+            });
+          }
+        }
+        const toolContent =
+          toolImageBlocks.length > 0
+            ? [{ type: 'text', text: m.content }, ...toolImageBlocks]
+            : m.content;
+        const block = { type: 'tool_result', tool_use_id: m.toolCallId, content: toolContent };
         const prev = anthropicMessages[anthropicMessages.length - 1];
         if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
           (prev.content as Array<unknown>).push(block);
@@ -761,7 +834,26 @@ async function callModelRound(params: {
       max: 24576,
     };
     const contents: Array<Record<string, unknown>> = [];
+    const pendingGeminiToolImages: HarnessAttachment[] = [];
+    const flushGeminiToolImages = () => {
+      if (pendingGeminiToolImages.length === 0) return;
+      const parts: Array<Record<string, unknown>> = [
+        {
+          text: `Image(s) loaded by tool call(s): ${pendingGeminiToolImages
+            .map((a) => a.containerPath || a.name)
+            .join(', ')}`,
+        },
+      ];
+      for (const att of pendingGeminiToolImages) {
+        parts.push({ inlineData: { mimeType: att.mimeType || 'image/png', data: att.base64Data } });
+      }
+      contents.push({ role: 'user', parts });
+      pendingGeminiToolImages.length = 0;
+    };
     for (const m of history) {
+      if (m.role !== 'tool') {
+        flushGeminiToolImages();
+      }
       if (m.role === 'user') {
         const parts: Array<Record<string, unknown>> = [];
         for (const att of m.attachments ?? []) {
@@ -799,8 +891,14 @@ async function callModelRound(params: {
             },
           ],
         });
+        for (const att of m.attachments ?? []) {
+          if (att.base64Data && att.category === 'image') {
+            pendingGeminiToolImages.push(att);
+          }
+        }
       }
     }
+    flushGeminiToolImages();
 
     const res = await fetch(
       `${base}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`,
@@ -867,7 +965,30 @@ async function callModelRound(params: {
   }
   const isFilePartGateway =
     base.includes('openrouter.ai') || base.includes('api.openai.com');
+  const pendingOpenaiToolImages: HarnessAttachment[] = [];
+  const flushOpenaiToolImages = () => {
+    if (pendingOpenaiToolImages.length === 0) return;
+    const parts: Array<Record<string, unknown>> = [
+      {
+        type: 'text',
+        text: `Image(s) loaded by tool call(s): ${pendingOpenaiToolImages
+          .map((a) => a.containerPath || a.name)
+          .join(', ')}`,
+      },
+    ];
+    for (const att of pendingOpenaiToolImages) {
+      parts.push({
+        type: 'image_url',
+        image_url: { url: `data:${att.mimeType || 'image/png'};base64,${att.base64Data}` },
+      });
+    }
+    openaiMessages.push({ role: 'user', content: parts });
+    pendingOpenaiToolImages.length = 0;
+  };
   for (const m of history) {
+    if (m.role !== 'tool') {
+      flushOpenaiToolImages();
+    }
     if (m.role === 'user') {
       if (m.attachments && m.attachments.length > 0) {
         const parts: Array<Record<string, unknown>> = [];
@@ -915,8 +1036,14 @@ async function callModelRound(params: {
         tool_call_id: m.toolCallId,
         content: m.content,
       });
+      for (const att of m.attachments ?? []) {
+        if (att.base64Data && att.category === 'image') {
+          pendingOpenaiToolImages.push(att);
+        }
+      }
     }
   }
+  flushOpenaiToolImages();
 
   const reasoningEffort =
     thoughtLevel && thoughtLevel !== 'off'
@@ -992,7 +1119,7 @@ const app = agent({ name: 'Ensemble Harness' })
       },
       agentCapabilities: {
         loadSession: false,
-        promptCapabilities: { embeddedContext: true },
+        promptCapabilities: { image: true, embeddedContext: true },
         mcpCapabilities: { http: true },
       },
       authMethods: [
@@ -1193,18 +1320,40 @@ const app = agent({ name: 'Ensemble Harness' })
     if (gatewayUrl && !isBuiltInDemoModel) {
       const ctrl = new AbortController();
       session.abortController = ctrl;
-      const metaAttachments = Array.isArray(metaEnsemble?.attachments)
-        ? metaEnsemble.attachments.filter((a) => Boolean(a && a.base64Data))
-        : undefined;
+      const collectedAttachments: HarnessAttachment[] = [];
+      const seenAttachmentKeys = new Set<string>();
+      const pushUniqueAttachment = (att: HarnessAttachment) => {
+        if (!att.base64Data) return;
+        const key = `${att.category}:${att.mimeType || ''}:${att.base64Data.length}:${att.base64Data.slice(0, 64)}:${att.base64Data.slice(-64)}`;
+        if (seenAttachmentKeys.has(key)) return;
+        seenAttachmentKeys.add(key);
+        collectedAttachments.push(att);
+      };
+      if (Array.isArray(metaEnsemble?.attachments)) {
+        for (const a of metaEnsemble.attachments) {
+          if (a && a.base64Data) pushUniqueAttachment(a);
+        }
+      }
+      for (const block of params.prompt) {
+        const b = block as { type?: string; data?: string; mimeType?: string };
+        if (b.type === 'image' && typeof b.data === 'string' && b.data.length > 0) {
+          pushUniqueAttachment({
+            name: 'image',
+            mimeType: typeof b.mimeType === 'string' && b.mimeType ? b.mimeType : 'image/png',
+            category: 'image',
+            base64Data: b.data,
+          });
+        }
+      }
       session.history.push({
         role: 'user',
         content: rawUserText,
-        attachments: metaAttachments && metaAttachments.length > 0 ? metaAttachments : undefined,
+        attachments: collectedAttachments.length > 0 ? collectedAttachments : undefined,
       });
 
       const hasArtifactTool = session.mcpTools.some((t) => t.name === 'present_artifact');
       const baseSystem = [
-        `You are Ensemble, an AI coding and research assistant running inside an isolated per-chat workspace at ${session.cwd}. The only files the user can access are inside ${session.cwd} (/workspace) — if you create or generate any file or image outside /workspace (such as in /tmp), move or copy it into /workspace before linking or embedding it. When you expose a running port via the Ensemble MCP server, share the full \`url\` returned by \`expose_port\` with the user (for example: "The website is running on <url>"). You can install packages unprivileged via apt, pip, and npm.${
+        `You are Ensemble, an AI coding and research assistant running inside an isolated per-chat workspace at ${session.cwd}. The only files the user can access are inside ${session.cwd} (/workspace) — if you create or generate any file or image outside /workspace (such as in /tmp), move or copy it into /workspace before linking or embedding it. You can inspect image files (png, jpg, jpeg, gif, webp) inside /workspace by calling read_file on them. When you expose a running port via the Ensemble MCP server, share the full \`url\` returned by \`expose_port\` with the user (for example: "The website is running on <url>"). You can install packages unprivileged via apt, pip, and npm.${
           hasArtifactTool
             ? ' When creating standalone HTML apps, interactive React components (.jsx/.tsx), SVG graphics, Mermaid diagrams, Markdown reports, CSV data tables, or code files that are best viewed side-by-side, first write the file inside /workspace with write_file (or pass content to present_artifact) to display it directly in the Artifact viewer.'
             : ''
@@ -1267,6 +1416,7 @@ const app = agent({ name: 'Ensemble Harness' })
               toolCallId: tc.id,
               toolName: tc.name,
               content: toolRes.output,
+              attachments: toolRes.attachments,
             });
           }
         }

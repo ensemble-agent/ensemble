@@ -693,6 +693,11 @@ export interface ChatMessage {
   stopReason?: string;
   error?: string;
   isStreaming?: boolean;
+  parentId?: string | null;
+  selectedChildId?: string | null;
+  versionIndex?: number;
+  versionCount?: number;
+  siblingIds?: string[];
   createdAt: number;
 }
 
@@ -724,6 +729,7 @@ export interface Conversation {
   lastCompactedAt?: number | null;
   containerName?: string | null;
   containerStatus: ContainerLifecycleStatus;
+  activeLeafId?: string | null;
   endedAt?: number | null;
   removeAfterAt?: number | null;
   pinned?: boolean;
@@ -875,6 +881,7 @@ export type WsServerMessage =
   | { type: 'conversation_running'; conversationId: string; running: boolean }
   | { type: 'queue_updated'; conversationId: string; queue: QueuedPromptItem[] }
   | { type: 'message_snapshot'; message: ChatMessage; replace?: boolean }
+  | { type: 'messages_replaced'; conversationId: string; messages: ChatMessage[] }
   | { type: 'pong' }
   | { type: 'forwards_updated'; conversationId: string; forwards: PortForward[] }
   | { type: 'context_usage'; conversationId: string; usage: ConversationContextUsage }
