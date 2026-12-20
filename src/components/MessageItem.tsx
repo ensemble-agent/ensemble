@@ -49,6 +49,7 @@ import {
 } from '../lib/tts';
 import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
 import { uploadConversationAttachment } from '../lib/api';
+import { extractClipboardFiles } from '../lib/clipboard';
 import { computeEditTextareaMetrics } from './messageEdit';
 import { artifactIcon } from './ArtifactViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -74,6 +75,8 @@ interface MessageItemProps {
   onEditUserMessage?: (newText: string, attachments: ChatAttachment[]) => void;
   onSwitchMessageVersion?: (targetMessageId: string) => void;
   onResolvePermission?: (requestId: string, optionId?: string, cancelled?: boolean) => void;
+  /** Increment to programmatically open inline editing on a user message. */
+  editRequestToken?: number;
   /** Animate the message in. False for history loaded on conversation open. */
   animateIn?: boolean;
 }
@@ -1040,8 +1043,8 @@ function UserMessageEditor({
         onChange={(e) => onChange(e.target.value)}
         onPaste={(e) => {
           if (!fileUploadsEnabled) return;
-          const files = e.clipboardData?.files;
-          if (files && files.length > 0) {
+          const files = extractClipboardFiles(e.clipboardData);
+          if (files.length > 0) {
             e.preventDefault();
             void handleUploadFiles(files);
           }
@@ -1125,6 +1128,7 @@ export function MessageItem({
   onEditUserMessage,
   onSwitchMessageVersion,
   onResolvePermission,
+  editRequestToken,
   animateIn = true,
 }: MessageItemProps) {
   const [copied, setCopied] = useState(false);
@@ -1134,6 +1138,21 @@ export function MessageItem({
   const [draftAttachments, setDraftAttachments] = useState<ChatAttachment[]>(
     message.attachments ?? []
   );
+  const lastEditRequestRef = useRef<number | undefined>(editRequestToken);
+
+  useEffect(() => {
+    if (
+      editRequestToken !== undefined &&
+      editRequestToken !== lastEditRequestRef.current &&
+      message.role === 'user' &&
+      onEditUserMessage
+    ) {
+      lastEditRequestRef.current = editRequestToken;
+      setDraft(message.content);
+      setDraftAttachments(message.attachments ?? []);
+      setEditing(true);
+    }
+  }, [editRequestToken, message.role, message.content, message.attachments, onEditUserMessage]);
 
   const versionCount = message.versionCount ?? 1;
   const versionIndex = message.versionIndex ?? 0;

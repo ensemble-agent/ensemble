@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AnimatePresence, LayoutGroup, motion } from 'framer-motion';
+import { AnimatePresence, LayoutGroup, animate, motion, useMotionValue } from 'framer-motion';
 import { Brain, Check, ChevronDown, Eye, Plus, Search, X } from 'lucide-react';
 import {
   groupModelsByProvider,
@@ -74,6 +74,81 @@ export function ModelPicker({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const bodyMeasureRef = useRef<HTMLDivElement>(null);
   const mobilePillRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const mobileSheetY = useMotionValue(0);
+  const sheetDragRef = useRef<{
+    active: boolean;
+    fromHandle: boolean;
+    startY: number;
+    startTime: number;
+    lastY: number;
+    scrollEl: HTMLElement | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (open) mobileSheetY.set(0);
+  }, [open, mobileSheetY]);
+
+  const beginSheetTouch = (e: React.TouchEvent, fromHandle: boolean) => {
+    if (e.touches.length !== 1) return;
+    const target = e.target as HTMLElement | null;
+    const scrollEl = !fromHandle
+      ? (target?.closest('[class*="overflow-y-auto"]') as HTMLElement | null)
+      : null;
+    sheetDragRef.current = {
+      active: fromHandle,
+      fromHandle,
+      startY: e.touches[0].clientY,
+      startTime: performance.now(),
+      lastY: e.touches[0].clientY,
+      scrollEl,
+    };
+  };
+
+  const moveSheetTouch = (e: React.TouchEvent) => {
+    const drag = sheetDragRef.current;
+    if (!drag || e.touches.length !== 1) return;
+    const y = e.touches[0].clientY;
+    const dy = y - drag.startY;
+    drag.lastY = y;
+
+    if (!drag.active) {
+      if (dy > 8 && (!drag.scrollEl || drag.scrollEl.scrollTop <= 0)) {
+        drag.active = true;
+        drag.startY = y;
+        drag.startTime = performance.now();
+      } else {
+        return;
+      }
+    }
+
+    const offset = y - drag.startY;
+    if (drag.fromHandle) {
+      mobileSheetY.set(Math.max(-140, Math.min(260, offset)));
+    } else {
+      mobileSheetY.set(Math.max(0, Math.min(260, offset)));
+    }
+  };
+
+  const endSheetTouch = () => {
+    const drag = sheetDragRef.current;
+    sheetDragRef.current = null;
+    if (!drag || !drag.active) return;
+
+    const offset = mobileSheetY.get();
+    const dt = Math.max(16, performance.now() - drag.startTime);
+    const velocity = (drag.lastY - drag.startY) / dt; // px/ms
+
+    const shouldClose =
+      offset > 72 ||
+      velocity > 0.45 ||
+      (drag.fromHandle && (offset < -60 || velocity < -0.45));
+
+    if (shouldClose) {
+      setOpen(false);
+    } else {
+      animate(mobileSheetY, 0, { type: 'spring', stiffness: 460, damping: 36 });
+    }
+  };
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -605,7 +680,7 @@ export function ModelPicker({
         )}
       </AnimatePresence>
 
-      {/* Mobile bottom sheet portaled to body so header/ancestor layout never clips fixed positioning */}
+      {/* Mobile top-anchored sheet portaled to body directly beneath the top header trigger */}
       {typeof document !== 'undefined' &&
         createPortal(
           <AnimatePresence>
@@ -622,16 +697,41 @@ export function ModelPicker({
                 <motion.div
                   ref={mobileSheetRef}
                   key="model-picker-sheet"
-                  initial={{ opacity: 0, y: 24 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: 24 }}
-                  transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                  className="fixed inset-x-0 bottom-0 z-[55] flex max-h-[82dvh] origin-bottom flex-col overflow-hidden rounded-t-3xl border border-b-0 border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] pb-[env(safe-area-inset-bottom)] shadow-2xl shadow-black/35"
+                  initial={{ opacity: 0, y: -14, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -12, scale: 0.98 }}
+                  style={{ y: mobileSheetY }}
+                  transition={{ type: 'spring', stiffness: 450, damping: 36 }}
+                  onTouchStart={(e) => beginSheetTouch(e, false)}
+                  onTouchMove={moveSheetTouch}
+                  onTouchEnd={endSheetTouch}
+                  onTouchCancel={endSheetTouch}
+                  className="fixed inset-x-2 top-[calc(env(safe-area-inset-top)+3.5rem)] z-[55] flex max-h-[calc(100dvh-env(safe-area-inset-top)-4.5rem)] origin-top flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] shadow-2xl shadow-black/35"
                 >
-                  <div className="flex shrink-0 justify-center pt-2 pb-1">
-                    <div className="h-1 w-9 rounded-full bg-[var(--cgpt-border)]" />
-                  </div>
                   {pickerContent}
+                  <div
+                    role="separator"
+                    aria-label="Drag to close model selector"
+                    onTouchStart={(e) => {
+                      e.stopPropagation();
+                      beginSheetTouch(e, true);
+                    }}
+                    onTouchMove={(e) => {
+                      e.stopPropagation();
+                      moveSheetTouch(e);
+                    }}
+                    onTouchEnd={(e) => {
+                      e.stopPropagation();
+                      endSheetTouch();
+                    }}
+                    onTouchCancel={(e) => {
+                      e.stopPropagation();
+                      endSheetTouch();
+                    }}
+                    className="flex shrink-0 touch-none items-center justify-center py-2.5"
+                  >
+                    <div className="h-1 w-10 rounded-full bg-[var(--cgpt-border)]" />
+                  </div>
                 </motion.div>
               </>
             )}

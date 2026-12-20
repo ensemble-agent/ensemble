@@ -114,7 +114,12 @@ import { TaskProgressCard } from './components/TaskProgressCard';
 import { ContextRingPopover } from './components/ContextRingPopover';
 import { TopToast } from './components/TopToast';
 import { LiveCallBanner } from './components/LiveCallBanner';
-import { copyToClipboard } from './lib/clipboard';
+import { copyToClipboard, extractClipboardFiles } from './lib/clipboard';
+import {
+  cycleConversationId,
+  isEditableElement,
+  matchGlobalShortcut,
+} from './lib/shortcuts';
 import { convertAudioBlobToWav } from './lib/audio';
 import { LiveVoiceClient, type LiveVoiceClientState } from './lib/live-voice-client';
 import { notifySaved } from './lib/toast';
@@ -375,6 +380,8 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<UserSettingsTab>('general');
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
   const [shareConvId, setShareConvId] = useState<string | null>(null);
+  const [searchFocusToken, setSearchFocusToken] = useState(0);
+  const [editRequest, setEditRequest] = useState<{ messageId: string; token: number } | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
   const [portNotification, setPortNotification] = useState<PortForward | null>(null);
   const [copiedToastId, setCopiedToastId] = useState<string | null>(null);
@@ -1890,6 +1897,115 @@ export function App() {
     );
   };
 
+  // Global clipboard paste: attach images or files even when the composer is not focused
+  useEffect(() => {
+    if (!user || !fileUploadsEnabled) return;
+    const onPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (mainTab !== 'chat') return;
+      if (settingsOpen || adminOpen || shareConvId || pendingDeleteConv || activeArtifactId) {
+        return;
+      }
+      if (isEditableElement(e.target)) return;
+      const files = extractClipboardFiles(e.clipboardData);
+      if (files.length === 0) return;
+      e.preventDefault();
+      void handleFilesSelected(files);
+      textareaRef.current?.focus();
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [
+    user,
+    fileUploadsEnabled,
+    mainTab,
+    settingsOpen,
+    adminOpen,
+    shareConvId,
+    pendingDeleteConv,
+    activeArtifactId,
+    handleFilesSelected,
+  ]);
+
+  // Global keyboard shortcuts for navigation
+  useEffect(() => {
+    if (!user) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const hasModalOpen = Boolean(
+        settingsOpen || adminOpen || shareConvId || pendingDeleteConv || activeArtifactId
+      );
+      const action = matchGlobalShortcut(e, {
+        inEditable: isEditableElement(e.target),
+        hasModalOpen,
+      });
+      if (!action) return;
+
+      e.preventDefault();
+      switch (action) {
+        case 'new_chat':
+          setMainTab('chat');
+          void handleNewChat(null);
+          requestAnimationFrame(() => textareaRef.current?.focus());
+          break;
+        case 'focus_search':
+          setSidebarOpen(true);
+          setSearchFocusToken((t) => t + 1);
+          break;
+        case 'toggle_sidebar':
+          setSidebarOpen((v) => !v);
+          break;
+        case 'prev_chat':
+        case 'next_chat': {
+          const targetId = cycleConversationId(
+            conversations,
+            activeId,
+            action === 'prev_chat' ? -1 : 1
+          );
+          if (targetId) {
+            setMainTab('chat');
+            void openConversation(targetId);
+          }
+          break;
+        }
+        case 'edit_last_prompt': {
+          if (mainTab !== 'chat' || isStreaming) break;
+          const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
+          if (lastUserMsg) {
+            setEditRequest((prev) => ({
+              messageId: lastUserMsg.id,
+              token: (prev?.token ?? 0) + 1,
+            }));
+          }
+          break;
+        }
+        case 'open_settings':
+          setSettingsTab('general');
+          setSettingsOpen(true);
+          break;
+        case 'focus_composer':
+          setMainTab('chat');
+          requestAnimationFrame(() => textareaRef.current?.focus());
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    user,
+    settingsOpen,
+    adminOpen,
+    shareConvId,
+    pendingDeleteConv,
+    activeArtifactId,
+    mainTab,
+    isStreaming,
+    conversations,
+    activeId,
+    messages,
+    handleNewChat,
+    openConversation,
+  ]);
+
   const handleSelectModel = async (model: UserModelOption) => {
     setSelectedModelId(model.id);
     const supported = model.thinkingLevels ?? [];
@@ -3020,8 +3136,8 @@ export function App() {
           rows={1}
           onPaste={(e) => {
             if (!fileUploadsEnabled) return;
-            const files = e.clipboardData?.files;
-            if (files && files.length > 0) {
+            const files = extractClipboardFiles(e.clipboardData);
+            if (files.length > 0) {
               e.preventDefault();
               void handleFilesSelected(files);
             }
@@ -3069,6 +3185,32 @@ export function App() {
               e.preventDefault();
               if (e.repeat) return;
               void sendPrompt(input, 'steer', { fromComposer: true });
+              return;
+            }
+            if (
+              e.key === 'ArrowUp' &&
+              !e.shiftKey &&
+              !e.altKey &&
+              !e.ctrlKey &&
+              !e.metaKey &&
+              !e.nativeEvent.isComposing &&
+              input.length === 0 &&
+              e.currentTarget.selectionStart === 0 &&
+              e.currentTarget.selectionEnd === 0 &&
+              slashSuggestions.length === 0 &&
+              !promptPickerOpen &&
+              !mcpPickerOpen &&
+              !mobileToolsOpen &&
+              !isStreaming
+            ) {
+              const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
+              if (lastUserMsg) {
+                e.preventDefault();
+                setEditRequest((prev) => ({
+                  messageId: lastUserMsg.id,
+                  token: (prev?.token ?? 0) + 1,
+                }));
+              }
             }
           }}
           placeholder={
@@ -3392,6 +3534,7 @@ export function App() {
     <div className="flex h-dvh w-full overflow-hidden bg-[var(--cgpt-bg)] text-[var(--cgpt-text)]">
       <Sidebar
         open={sidebarOpen}
+        searchFocusToken={searchFocusToken}
         user={user}
         models={models}
         conversations={conversations}
@@ -4025,6 +4168,9 @@ export function App() {
                             ? (newText, nextAttachments) =>
                                 void handleEditUserMessage(msg, newText, nextAttachments)
                             : undefined
+                        }
+                        editRequestToken={
+                          editRequest?.messageId === msg.id ? editRequest.token : undefined
                         }
                         onSwitchMessageVersion={
                           msg.role === 'user'
