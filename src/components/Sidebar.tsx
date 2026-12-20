@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion, useMotionValue, useTransform } from 'framer-motion';
 import {
   ChevronRight,
   ChevronUp,
@@ -34,6 +34,7 @@ import { ModelIcon } from './ModelIcon';
 
 interface SidebarProps {
   open: boolean;
+  searchFocusToken?: number;
   user: UserPublic;
   models: UserModelOption[];
   conversations: Conversation[];
@@ -127,6 +128,7 @@ function saveSidebarWidth(value: number): void {
 
 export function Sidebar({
   open,
+  searchFocusToken = 0,
   user,
   models,
   conversations,
@@ -166,8 +168,12 @@ export function Sidebar({
   const [expandedProjectIds, setExpandedProjectIds] = useState<Set<string>>(new Set());
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const touchSwipeRef = useRef<{ x: number; y: number } | null>(null);
   const wheelSwipeTriggeredRef = useRef(0);
+  const rawDrawerX = useMotionValue(0);
+  const clampedDrawerX = useTransform(rawDrawerX, (v) => Math.min(0, v));
+  const lastSearchFocusRef = useRef(searchFocusToken);
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
@@ -255,6 +261,21 @@ export function Sidebar({
       window.removeEventListener('keydown', onKey);
     };
   }, [accountMenuOpen]);
+
+  useEffect(() => {
+    if (searchFocusToken === lastSearchFocusRef.current) return;
+    lastSearchFocusRef.current = searchFocusToken;
+    setSearchOpen(true);
+    const id = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [searchFocusToken]);
+
+  useEffect(() => {
+    if (open) rawDrawerX.set(0);
+  }, [open, rawDrawerX]);
 
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 767px)');
@@ -472,11 +493,11 @@ export function Sidebar({
               onNewChat();
               if (isMobile) onClose();
             }}
-            className="flex items-center gap-2 rounded-lg px-1.5 py-1 text-left transition hover:bg-[var(--cgpt-surface-hover)]"
+            className="flex shrink-0 items-center gap-2 rounded-lg px-1.5 py-1 text-left transition hover:bg-[var(--cgpt-surface-hover)]"
             title="Ensemble"
           >
-            <ModelIcon iconKey="ensemble" className="h-5 w-5" />
-            <span className="text-[14px] font-semibold tracking-tight text-[var(--cgpt-text)]">
+            <ModelIcon iconKey="ensemble" className="h-5 w-5 shrink-0" />
+            <span className="whitespace-nowrap text-[14px] font-semibold tracking-tight text-[var(--cgpt-text)]">
               Ensemble
             </span>
           </button>
@@ -552,9 +573,17 @@ export function Sidebar({
             <div className="flex items-center gap-2 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-2 text-[13.5px]">
               <Search className="h-3.5 w-3.5 text-[var(--cgpt-text-muted)]" />
               <input
+                ref={searchInputRef}
                 autoFocus
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setQuery('');
+                    setSearchOpen(false);
+                  }
+                }}
                 placeholder="Search chats..."
                 className="w-full bg-transparent text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
               />
@@ -880,19 +909,29 @@ export function Sidebar({
               initial={{ x: '-100%' }}
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
+              style={{ x: clampedDrawerX }}
               drag="x"
               dragDirectionLock
-              dragConstraints={{ left: -300, right: 0 }}
-              dragElastic={{ left: 0.08, right: 0 }}
+              dragConstraints={{ left: -280, right: 0 }}
+              dragElastic={{ left: 0.06, right: 0 }}
+              onDrag={(_e, info) => {
+                if (rawDrawerX.get() > 0) {
+                  rawDrawerX.set(0);
+                } else if (info.offset.x > 0) {
+                  rawDrawerX.set(0);
+                }
+              }}
               onDragEnd={(_e, info) => {
                 if (info.offset.x < -55 || info.velocity.x < -220) {
                   onClose();
+                } else {
+                  rawDrawerX.set(0);
                 }
               }}
               onTouchStart={handleSwipeTouchStart}
               onTouchEnd={handleSwipeTouchEnd}
               onWheel={handleSidebarWheel}
-              transition={{ type: 'spring', stiffness: 400, damping: 38 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 42 }}
               className="touch-pan-y fixed inset-y-0 left-0 z-50 flex w-[280px] max-w-[82vw] flex-col bg-[var(--cgpt-sidebar)] shadow-2xl dark:border-r dark:border-white/[0.06]"
             >
               {sidebarContent}

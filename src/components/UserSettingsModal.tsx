@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AnimatePresence, LayoutGroup, motion } from 'framer-motion';
+import { AnimatePresence, LayoutGroup, animate, motion, useMotionValue } from 'framer-motion';
 import {
   BookOpen,
   Bot,
@@ -81,6 +81,7 @@ import {
 } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { notifySaved } from '../lib/toast';
+import { KEYBOARD_SHORTCUTS } from '../lib/shortcuts';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ModelIcon } from './ModelIcon';
 import { ThemedSelect } from './ThemedSelect';
@@ -240,6 +241,78 @@ export function UserSettingsModal({
     label: string;
     run: () => Promise<void>;
   } | null>(null);
+
+  // Mobile swipe-down-to-dismiss state
+  const modalY = useMotionValue(0);
+  const swipeCloseRef = useRef<{
+    active: boolean;
+    fromHeader: boolean;
+    startY: number;
+    startTime: number;
+    lastY: number;
+    scrollEl: HTMLElement | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (open) modalY.set(0);
+  }, [open, modalY]);
+
+  const isMobileViewport = () =>
+    typeof window !== 'undefined' && window.innerWidth < 640;
+
+  const beginModalTouch = (e: React.TouchEvent, fromHeader: boolean) => {
+    if (!isMobileViewport() || e.touches.length !== 1) return;
+    const target = e.target as HTMLElement | null;
+    if (fromHeader && target?.closest('button, a, input')) return;
+    const scrollEl = !fromHeader
+      ? (target?.closest('[class*="overflow-y-auto"]') as HTMLElement | null)
+      : null;
+    swipeCloseRef.current = {
+      active: fromHeader,
+      fromHeader,
+      startY: e.touches[0].clientY,
+      startTime: performance.now(),
+      lastY: e.touches[0].clientY,
+      scrollEl,
+    };
+  };
+
+  const moveModalTouch = (e: React.TouchEvent) => {
+    const drag = swipeCloseRef.current;
+    if (!drag || e.touches.length !== 1) return;
+    const y = e.touches[0].clientY;
+    const dy = y - drag.startY;
+    drag.lastY = y;
+
+    if (!drag.active) {
+      if (dy > 10 && (!drag.scrollEl || drag.scrollEl.scrollTop <= 0)) {
+        drag.active = true;
+        drag.startY = y;
+        drag.startTime = performance.now();
+      } else {
+        return;
+      }
+    }
+
+    const offset = y - drag.startY;
+    modalY.set(Math.max(0, Math.min(340, offset)));
+  };
+
+  const endModalTouch = () => {
+    const drag = swipeCloseRef.current;
+    swipeCloseRef.current = null;
+    if (!drag || !drag.active) return;
+
+    const offset = modalY.get();
+    const dt = Math.max(16, performance.now() - drag.startTime);
+    const velocity = (drag.lastY - drag.startY) / dt; // px/ms
+
+    if (offset > 80 || velocity > 0.45) {
+      onClose();
+    } else {
+      animate(modalY, 0, { type: 'spring', stiffness: 460, damping: 36 });
+    }
+  };
 
   // Close on Escape unless a nested confirmation dialog is active
   useEffect(() => {
@@ -487,12 +560,58 @@ export function UserSettingsModal({
             initial={{ opacity: 0, scale: 0.98, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.98, y: 8 }}
+            style={{ y: modalY }}
             transition={{ type: 'spring', stiffness: 420, damping: 34, mass: 0.9 }}
             onClick={(e) => e.stopPropagation()}
+            onTouchStart={(e) => beginModalTouch(e, false)}
+            onTouchMove={moveModalTouch}
+            onTouchEnd={endModalTouch}
+            onTouchCancel={endModalTouch}
             className="flex h-full w-full flex-col overflow-hidden rounded-none border-0 bg-[var(--cgpt-bg)] pt-[env(safe-area-inset-top)] text-[var(--cgpt-text)] shadow-2xl sm:h-auto sm:max-h-[90dvh] sm:max-w-2xl sm:rounded-2xl sm:border sm:border-[var(--cgpt-border)] sm:pt-0"
           >
+            {/* Mobile grab indicator */}
+            <div
+              onTouchStart={(e) => {
+                e.stopPropagation();
+                beginModalTouch(e, true);
+              }}
+              onTouchMove={(e) => {
+                e.stopPropagation();
+                moveModalTouch(e);
+              }}
+              onTouchEnd={(e) => {
+                e.stopPropagation();
+                endModalTouch();
+              }}
+              onTouchCancel={(e) => {
+                e.stopPropagation();
+                endModalTouch();
+              }}
+              className="flex shrink-0 touch-none justify-center pt-2 pb-0.5 sm:hidden"
+            >
+              <div className="h-1 w-10 rounded-full bg-[var(--cgpt-border)]" />
+            </div>
+
             {/* Header */}
-            <div className="flex shrink-0 items-center justify-between border-b border-[var(--cgpt-border)] px-5 py-3.5">
+            <div
+              onTouchStart={(e) => {
+                e.stopPropagation();
+                beginModalTouch(e, true);
+              }}
+              onTouchMove={(e) => {
+                e.stopPropagation();
+                moveModalTouch(e);
+              }}
+              onTouchEnd={(e) => {
+                e.stopPropagation();
+                endModalTouch();
+              }}
+              onTouchCancel={(e) => {
+                e.stopPropagation();
+                endModalTouch();
+              }}
+              className="flex shrink-0 items-center justify-between border-b border-[var(--cgpt-border)] px-5 py-3.5"
+            >
               <div className="flex items-center gap-2">
                 <Settings className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
                 <h2 className="text-[15px] font-semibold">Settings</h2>
@@ -509,7 +628,7 @@ export function UserSettingsModal({
 
             {/* Segmented Tab Bar */}
             <LayoutGroup id="userSettingsTabsGroup">
-              <div className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-4 py-2">
+              <div className="flex shrink-0 flex-nowrap gap-1 overflow-x-auto border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:px-4">
                 {tabs.map((t) => {
                   const Icon = t.icon;
                   const active = tab === t.id;
@@ -518,7 +637,7 @@ export function UserSettingsModal({
                       key={t.id}
                       type="button"
                       onClick={() => setTab(t.id)}
-                      className={`relative inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors ${
+                      className={`relative inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
                         active
                           ? 'text-[var(--cgpt-bg)]'
                           : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
@@ -620,6 +739,34 @@ export function UserSettingsModal({
                             },
                           ]}
                         />
+                      </div>
+
+                      <div className={`${ADMIN_CARD} space-y-2.5`}>
+                        <div className="font-medium text-[var(--cgpt-text)]">
+                          Keyboard Shortcuts
+                        </div>
+                        <div className="divide-y divide-[var(--cgpt-border)]/70">
+                          {KEYBOARD_SHORTCUTS.map((shortcut) => (
+                            <div
+                              key={shortcut.id}
+                              className="flex items-center justify-between gap-3 py-1.5"
+                            >
+                              <span className="text-[11.5px] text-[var(--cgpt-text-secondary)]">
+                                {shortcut.label}
+                              </span>
+                              <span className="flex shrink-0 items-center gap-1">
+                                {shortcut.keys.map((keyLabel) => (
+                                  <kbd
+                                    key={keyLabel}
+                                    className="rounded-md border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--cgpt-text)]"
+                                  >
+                                    {keyLabel}
+                                  </kbd>
+                                ))}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
                       </div>
                     </>
                   )}
