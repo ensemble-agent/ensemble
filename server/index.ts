@@ -148,6 +148,11 @@ import {
 import { derivePermissionPolicyForMode } from '../shared/acp-modes.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
 import { handleEnsembleMcpHttp, inferArtifactTypeAndLanguage } from './ensemble-mcp.js';
+import {
+  prependReferencedChatsToPrompt,
+  sanitizeReferencedChatIds,
+  type ReferencedChatContext,
+} from '../shared/chat-references.js';
 import { handleDeviceMcpHttp } from './device-mcp.js';
 import { handleDeviceTransferHttp } from './device-transfer.js';
 import {
@@ -275,9 +280,24 @@ internalIpcApp.all('/api/gateway/:token/:upstream/*splat', (req, res) => {
 });
 internalIpcApp.use(express.json({ limit: '4mb' }));
 internalIpcApp.all('/api/mcp/ensemble', (req, res) => {
-  void handleEnsembleMcpHttp(req, res, broadcast, (convId, artifactId) =>
-    acpManager.attachArtifactToActiveTurn(convId, artifactId)
-  );
+  void handleEnsembleMcpHttp(req, res, broadcast, {
+    onArtifactPresented: (convId, artifactId) =>
+      acpManager.attachArtifactToActiveTurn(convId, artifactId),
+    broadcastUser,
+    onSubmitChatPrompt: async (input) => {
+      await promptQueue.submit(
+        {
+          conversationId: input.conversationId,
+          userId: input.userId,
+          content: input.content,
+          modelEntryId: input.modelEntryId,
+          permissionPolicy: input.permissionPolicy,
+          thinkingLevel: input.thinkingLevel,
+        },
+        input.deliveryMode
+      );
+    },
+  });
 });
 internalIpcApp.all('/api/mcp/device', (req, res) => {
   void handleDeviceMcpHttp(req, res);
@@ -454,6 +474,7 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     fileUploadsEnabled: settings.fileUploadsEnabled,
     chatSharingEnabled: settings.chatSharingEnabled,
     allowPublicChatSharing: settings.allowPublicChatSharing,
+    chatCollaborationEnabled: settings.chatCollaborationEnabled,
   });
 });
 
@@ -2189,6 +2210,7 @@ app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
     fileUploadsEnabled: settings.fileUploadsEnabled,
     chatSharingEnabled: settings.chatSharingEnabled,
     allowPublicChatSharing: settings.allowPublicChatSharing,
+    chatCollaborationEnabled: settings.chatCollaborationEnabled,
   });
 });
 
@@ -3700,9 +3722,24 @@ app.delete('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => 
 
 // ---- Built-in Scoped Ensemble MCP Endpoint (HTTP Streamable JSON-RPC) ----
 app.all('/api/mcp/ensemble', (req, res) => {
-  void handleEnsembleMcpHttp(req, res, broadcast, (convId, artifactId) =>
-    acpManager.attachArtifactToActiveTurn(convId, artifactId)
-  );
+  void handleEnsembleMcpHttp(req, res, broadcast, {
+    onArtifactPresented: (convId, artifactId) =>
+      acpManager.attachArtifactToActiveTurn(convId, artifactId),
+    broadcastUser,
+    onSubmitChatPrompt: async (input) => {
+      await promptQueue.submit(
+        {
+          conversationId: input.conversationId,
+          userId: input.userId,
+          content: input.content,
+          modelEntryId: input.modelEntryId,
+          permissionPolicy: input.permissionPolicy,
+          thinkingLevel: input.thinkingLevel,
+        },
+        input.deliveryMode
+      );
+    },
+  });
 });
 
 app.all('/api/mcp/device', (req, res) => {
@@ -4288,6 +4325,36 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
         return;
       }
 
+      let promptContent = msg.content || '';
+      const siteSettings = getSiteSettings();
+      if (siteSettings.chatCollaborationEnabled && Array.isArray(msg.referencedConversationIds)) {
+        const refIds = sanitizeReferencedChatIds(msg.referencedConversationIds, conv.id);
+        if (refIds.length > 0) {
+          const allUserModels = listUserModelsAndAgents(clientState.userId, clientState.role, true);
+          const modelNames = new Map(allUserModels.map((m) => [m.id, m.displayName]));
+          const refContexts: ReferencedChatContext[] = [];
+          for (const refId of refIds) {
+            const refConv = getUserConversation(refId, clientState.userId);
+            if (!refConv) continue; // Strict tenant isolation
+            const refMsgs = listUserMessages(refConv.id, clientState.userId);
+            refContexts.push({
+              id: refConv.id,
+              title: refConv.title,
+              modelDisplayName: modelNames.get(refConv.modelEntryId),
+              totalMessages: refMsgs.length,
+              truncated: refMsgs.length > 20,
+              messages: refMsgs.slice(-20).map((m) => ({
+                role: m.role,
+                content: m.content || '',
+                createdAt: m.createdAt,
+                attachmentNames: (m.attachments ?? []).map((a) => a.name),
+              })),
+            });
+          }
+          promptContent = prependReferencedChatsToPrompt(promptContent, refContexts);
+        }
+      }
+
       const effectivePolicy = clampPermissionPolicy(
         explicitPolicy ?? conv.permissionPolicy ?? resolved.defaultPermissionPolicy,
         resolved.maxPermissionPolicy
@@ -4297,7 +4364,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
         {
           conversationId: conv.id,
           userId: clientState.userId,
-          content: msg.content || '',
+          content: promptContent,
           attachments,
           modelEntryId: resolved.agent ? resolved.agent.id : resolved.modelEntry.id,
           permissionPolicy: effectivePolicy,

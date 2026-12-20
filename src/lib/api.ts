@@ -98,6 +98,7 @@ export function fetchAuthStatus(): Promise<{
   fileUploadsEnabled?: boolean;
   chatSharingEnabled?: boolean;
   allowPublicChatSharing?: boolean;
+  chatCollaborationEnabled?: boolean;
 }> {
   return apiFetch('/api/auth/status');
 }

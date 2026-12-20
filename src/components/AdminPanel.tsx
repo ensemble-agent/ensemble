@@ -2277,7 +2277,15 @@ export function AdminPanel({
                                 handleSaveSettings({ ensembleMcpEnabled: checked })
                               }
                               label="Expose Ensemble MCP Server to ACP Sessions"
-                              description="Provide port forwarding and show_artifact tools to agents"
+                              description="Provide port forwarding, artifacts, and cross-chat tools to agents"
+                            />
+                            <AdminSwitch
+                              checked={settings.chatCollaborationEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ chatCollaborationEnabled: checked })
+                              }
+                              label="Enable Chat Reading & Cross-Chat Agent Tools"
+                              description="Let users attach chats for reference and let agents read, message, or create user chats"
                             />
                           </div>
                           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
