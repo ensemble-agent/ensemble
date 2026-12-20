@@ -6,6 +6,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Keyboard,
   Loader2,
   LogOut,
   Moon,
@@ -63,6 +64,7 @@ interface SidebarProps {
   onShareConversation?: (conv: Conversation) => void;
   onOpenAdmin: () => void;
   onOpenSettings: () => void;
+  onOpenShortcuts?: () => void;
   onLogout: () => void;
   onClose: () => void;
 }
@@ -157,6 +159,7 @@ export function Sidebar({
   onShareConversation,
   onOpenAdmin,
   onOpenSettings,
+  onOpenShortcuts,
   onLogout,
   onClose,
 }: SidebarProps) {
@@ -812,6 +815,20 @@ export function Sidebar({
                   <Settings className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
                   <span>Settings</span>
                 </button>
+                {onOpenShortcuts && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      onOpenShortcuts();
+                      if (isMobile) onClose();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    <Keyboard className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
+                    <span>Keyboard Shortcuts</span>
+                  </button>
+                )}
 
                 {user.role === 'admin' && (
                   <button

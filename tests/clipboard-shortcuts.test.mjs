@@ -106,6 +106,18 @@ test('matchGlobalShortcut maps navigation shortcuts and respects modals/editable
     'open_settings'
   );
   assert.equal(
+    matchGlobalShortcut({ ...base, ctrlKey: true, key: '/' }, { inEditable: true, hasModalOpen: false }),
+    'open_shortcuts'
+  );
+  assert.equal(
+    matchGlobalShortcut({ ...base, key: '?' }, { inEditable: false, hasModalOpen: false }),
+    'open_shortcuts'
+  );
+  assert.equal(
+    matchGlobalShortcut({ ...base, key: '?' }, { inEditable: true, hasModalOpen: false }),
+    null
+  );
+  assert.equal(
     matchGlobalShortcut({ ...base, shiftKey: true, key: 'Escape' }, { inEditable: true, hasModalOpen: false }),
     'focus_composer'
   );
