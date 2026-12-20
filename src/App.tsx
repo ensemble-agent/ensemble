@@ -367,6 +367,9 @@ export function App() {
   const [selectedModelId, setSelectedModelId] = useState<string>('model-ensemble-sandbox-pro');
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel | null>(null);
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('ask');
+  const [defaultPermissionPolicy, setDefaultPermissionPolicy] = useState<PermissionPolicy | null>(null);
+  const defaultPermissionPolicyRef = useRef<PermissionPolicy | null>(null);
+  defaultPermissionPolicyRef.current = defaultPermissionPolicy;
 
   const [input, setInput] = useState('');
   const [isSendingPrompt, setIsSendingPrompt] = useState(false);
@@ -386,6 +389,7 @@ export function App() {
   const [pendingDeleteConv, setPendingDeleteConv] = useState<Conversation | null>(null);
   const [shareConvId, setShareConvId] = useState<string | null>(null);
   const [searchFocusToken, setSearchFocusToken] = useState(0);
+  const [shortcutsFocusToken, setShortcutsFocusToken] = useState(0);
   const [editRequest, setEditRequest] = useState<{ messageId: string; token: number } | null>(null);
   const [pendingEndChat, setPendingEndChat] = useState(false);
   const [portNotification, setPortNotification] = useState<PortForward | null>(null);
@@ -1837,7 +1841,15 @@ export function App() {
       setReferencedChatIds([]);
       setMobileToolsOpen(false);
       setMobileHeaderMenuOpen(false);
-      setPermissionPolicy(modelMap.get(selectedModelId)?.defaultPermissionPolicy ?? 'ask');
+      const nextModel = modelMap.get(selectedModelId);
+      const resolvedDefault = clampPermissionPolicy(
+        nextModel?.userPermissionPolicy ??
+          defaultPermissionPolicyRef.current ??
+          nextModel?.defaultPermissionPolicy ??
+          'ask',
+        nextModel?.maxPermissionPolicy
+      );
+      setPermissionPolicy(resolvedDefault);
       if (userIdRef.current) {
         try {
           window.localStorage.setItem(`ensemble.activeConversation.${userIdRef.current}`, '__new__');
@@ -1991,6 +2003,11 @@ export function App() {
           setSettingsTab('general');
           setSettingsOpen(true);
           break;
+        case 'open_shortcuts':
+          setSettingsTab('general');
+          setSettingsOpen(true);
+          setShortcutsFocusToken((t) => t + 1);
+          break;
         case 'focus_composer':
           setMainTab('chat');
           requestAnimationFrame(() => textareaRef.current?.focus());
@@ -2026,9 +2043,13 @@ export function App() {
     const previousPolicy =
       (activeId ? conversations.find((c) => c.id === activeId)?.permissionPolicy : undefined) ??
       permissionPolicy;
-    const nextPolicy =
-      model.defaultPermissionPolicy ??
-      clampPermissionPolicy(permissionPolicy, model.maxPermissionPolicy);
+    const nextPolicy = clampPermissionPolicy(
+      model.userPermissionPolicy ??
+        defaultPermissionPolicyRef.current ??
+        model.defaultPermissionPolicy ??
+        permissionPolicy,
+      model.maxPermissionPolicy
+    );
     setPermissionPolicy(nextPolicy);
     if (activeId) {
       try {
@@ -2052,6 +2073,59 @@ export function App() {
       await patchConversation(activeId, { thinkingLevel: level });
     }
   };
+
+  const handleChangeDefaultPermissionPolicy = (policy: PermissionPolicy) => {
+    setDefaultPermissionPolicy(policy);
+    defaultPermissionPolicyRef.current = policy;
+    if (userIdRef.current) {
+      try {
+        window.localStorage.setItem(
+          `ensemble.defaultPermissionPolicy.${userIdRef.current}`,
+          policy
+        );
+      } catch {
+        // ignore storage errors
+      }
+    }
+    if (!activeId) {
+      const currentModel = modelMap.get(selectedModelId);
+      setPermissionPolicy(
+        clampPermissionPolicy(
+          currentModel?.userPermissionPolicy ?? policy,
+          currentModel?.maxPermissionPolicy
+        )
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (!user?.id) {
+      setDefaultPermissionPolicy(null);
+      return;
+    }
+    try {
+      const saved = window.localStorage.getItem(
+        `ensemble.defaultPermissionPolicy.${user.id}`
+      );
+      if (saved === 'ask' || saved === 'auto-read' || saved === 'auto-all') {
+        setDefaultPermissionPolicy(saved);
+        defaultPermissionPolicyRef.current = saved;
+        if (!activeIdRef.current) {
+          const currentModel = modelMap.get(selectedModelId);
+          setPermissionPolicy(
+            clampPermissionPolicy(
+              currentModel?.userPermissionPolicy ?? saved,
+              currentModel?.maxPermissionPolicy
+            )
+          );
+        }
+      } else {
+        setDefaultPermissionPolicy(null);
+      }
+    } catch {
+      setDefaultPermissionPolicy(null);
+    }
+  }, [user?.id, modelMap, selectedModelId]);
 
   const handleChangePermissionPolicy = async (policy: PermissionPolicy) => {
     const previousPolicy =
@@ -3782,6 +3856,11 @@ export function App() {
         onShareConversation={(conv) => setShareConvId(conv.id)}
         onOpenAdmin={() => setAdminOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenShortcuts={() => {
+          setSettingsTab('general');
+          setSettingsOpen(true);
+          setShortcutsFocusToken((t) => t + 1);
+        }}
         onLogout={async () => {
           stopLiveCall();
           stopSpeaking();
@@ -4510,11 +4589,12 @@ export function App() {
       <UserSettingsModal
         open={settingsOpen}
         initialTab={settingsTab}
+        shortcutsFocusToken={shortcutsFocusToken}
         user={user}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode((d) => !d)}
-        permissionPolicy={permissionPolicy}
-        onChangePermissionPolicy={handleChangePermissionPolicy}
+        permissionPolicy={defaultPermissionPolicy ?? permissionPolicy}
+        onChangePermissionPolicy={handleChangeDefaultPermissionPolicy}
         onModelsUpdated={refreshModels}
         onPromptsUpdated={refreshPrompts}
         onSkillsUpdated={refreshSkills}

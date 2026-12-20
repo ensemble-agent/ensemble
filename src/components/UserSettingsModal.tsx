@@ -109,6 +109,7 @@ export type UserSettingsTab =
 interface UserSettingsModalProps {
   open: boolean;
   initialTab?: UserSettingsTab;
+  shortcutsFocusToken?: number;
   user: UserPublic;
   darkMode: boolean;
   onToggleDarkMode: () => void;
@@ -168,6 +169,7 @@ function SmoothSettingsBody({ children }: { children: ReactNode }) {
 export function UserSettingsModal({
   open,
   initialTab = 'general',
+  shortcutsFocusToken = 0,
   user,
   darkMode,
   onToggleDarkMode,
@@ -241,6 +243,18 @@ export function UserSettingsModal({
     label: string;
     run: () => Promise<void>;
   } | null>(null);
+  const shortcutsCardRef = useRef<HTMLDivElement | null>(null);
+  const lastShortcutsFocusRef = useRef(shortcutsFocusToken);
+
+  useEffect(() => {
+    if (!open || shortcutsFocusToken === lastShortcutsFocusRef.current) return;
+    lastShortcutsFocusRef.current = shortcutsFocusToken;
+    setTab('general');
+    const timer = window.setTimeout(() => {
+      shortcutsCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 140);
+    return () => window.clearTimeout(timer);
+  }, [open, shortcutsFocusToken]);
 
   // Mobile swipe-down-to-dismiss state
   const modalY = useMotionValue(0);
@@ -714,8 +728,13 @@ export function UserSettingsModal({
                       </div>
 
                       <div className={`${ADMIN_CARD} space-y-2`}>
-                        <div className="font-medium text-[var(--cgpt-text)]">
-                          Tool Permission Policy
+                        <div>
+                          <div className="font-medium text-[var(--cgpt-text)]">
+                            Default Tool Permission Policy
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                            Default approval mode applied to new chats (per-model overrides take priority)
+                          </div>
                         </div>
                         <ThemedSelect<PermissionPolicy>
                           size="sm"
@@ -741,20 +760,30 @@ export function UserSettingsModal({
                         />
                       </div>
 
-                      <div className={`${ADMIN_CARD} space-y-2.5`}>
-                        <div className="font-medium text-[var(--cgpt-text)]">
-                          Keyboard Shortcuts
+                      <div ref={shortcutsCardRef} className={`${ADMIN_CARD} space-y-2.5`}>
+                        <div>
+                          <div className="font-medium text-[var(--cgpt-text)]">
+                            Keyboard Shortcuts
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                            Press Ctrl/Cmd+/ (or ? outside inputs) to jump here anytime
+                          </div>
                         </div>
                         <div className="divide-y divide-[var(--cgpt-border)]/70">
                           {KEYBOARD_SHORTCUTS.map((shortcut) => (
                             <div
                               key={shortcut.id}
-                              className="flex items-center justify-between gap-3 py-1.5"
+                              className="flex items-start justify-between gap-3 py-2"
                             >
-                              <span className="text-[11.5px] text-[var(--cgpt-text-secondary)]">
-                                {shortcut.label}
-                              </span>
-                              <span className="flex shrink-0 items-center gap-1">
+                              <div className="min-w-0">
+                                <div className="text-[12px] font-medium text-[var(--cgpt-text)]">
+                                  {shortcut.label}
+                                </div>
+                                <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                                  {shortcut.description}
+                                </div>
+                              </div>
+                              <span className="flex shrink-0 flex-wrap items-center justify-end gap-1 pt-0.5">
                                 {shortcut.keys.map((keyLabel) => (
                                   <kbd
                                     key={keyLabel}
