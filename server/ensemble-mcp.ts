@@ -1,10 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
 import type { Request, Response } from 'express';
-import type { ArtifactType, WsServerMessage } from '../shared/types.js';
+import { clampPermissionPolicy } from '../shared/permissions.js';
+import type { ArtifactType, PermissionPolicy, ThinkingLevel, WsServerMessage } from '../shared/types.js';
 import { verifyMcpSessionToken } from './auth.js';
 import {
   DATA_DIR,
+  createConversation,
   createPortForward,
   db,
   deletePortForward,
@@ -12,7 +15,11 @@ import {
   getSiteSettings,
   getUserById,
   getUserConversation,
+  getUserProject,
   listConversationArtifacts,
+  listUserConversations,
+  listUserMessages,
+  listUserModelsAndAgents,
   listUserPortForwards,
   resolveModelOrAgentForUser,
   upsertConversationArtifact,
@@ -83,6 +90,22 @@ function buildForwardPublicUrl(baseUrl: string, f: { id: string; publicAccess: b
 }
 
 type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
+type BroadcastUserFn = (userId: string, msg: WsServerMessage) => void;
+type SubmitChatPromptFn = (input: {
+  conversationId: string;
+  userId: string;
+  content: string;
+  modelEntryId: string;
+  permissionPolicy: PermissionPolicy;
+  thinkingLevel: ThinkingLevel | null;
+  deliveryMode: 'steer' | 'queue';
+}) => Promise<void>;
+
+export interface EnsembleMcpCallbacks {
+  onArtifactPresented?: (conversationId: string, artifactId: string) => string | null;
+  broadcastUser?: BroadcastUserFn;
+  onSubmitChatPrompt?: SubmitChatPromptFn;
+}
 
 export const MCP_BRIDGE_HOST_DIR = resolve(DATA_DIR, 'mcp');
 export const MCP_BRIDGE_CONTAINER_DIR = '/opt/ensemble-mcp';
@@ -215,6 +238,134 @@ const ARTIFACT_MCP_TOOLS = [
   },
 ];
 
+const CHAT_COLLAB_MCP_TOOLS = [
+  {
+    name: 'list_chats',
+    description:
+      'List the current user\'s Ensemble conversations (strictly scoped to this user), including IDs, titles, models, message counts, and updated timestamps.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Optional case-insensitive substring filter on conversation titles.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          description: 'Maximum number of chats to return (default 25, max 50).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_available_models',
+    description:
+      'List models and agents the current user is allowed to run (respecting admin visibility and access rules) so you can choose a valid modelEntryId when calling create_chat or send_chat_message.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read_chat',
+    description:
+      'Read messages and metadata from another conversation belonging to the current user (e.g. a chat referenced by the user or returned by list_chats).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversationId: {
+          type: 'string',
+          description: 'ID of the user\'s conversation to read.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          description: 'Maximum number of messages to return (default 30, max 100).',
+        },
+        beforePosition: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional 0-based exclusive message index for paging backwards through older messages.',
+        },
+        maxCharsPerMessage: {
+          type: 'integer',
+          minimum: 200,
+          maximum: 20000,
+          description: 'Maximum characters returned per message content (default 4000, max 20000).',
+        },
+      },
+      required: ['conversationId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'send_chat_message',
+    description:
+      'Send a message to another conversation belonging to the current user and start/queue a turn there. Cannot target the current conversation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversationId: {
+          type: 'string',
+          description: 'Target conversation ID belonging to the current user.',
+        },
+        content: {
+          type: 'string',
+          description: 'Prompt text to send to the target conversation.',
+        },
+        modelEntryId: {
+          type: 'string',
+          description: 'Optional modelEntryId override (must be allowed for the current user).',
+        },
+        deliveryMode: {
+          type: 'string',
+          enum: ['steer', 'queue'],
+          description: 'Whether to steer an active turn or queue behind it (default "queue").',
+        },
+      },
+      required: ['conversationId', 'content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'create_chat',
+    description:
+      'Create a new Ensemble conversation for the current user using a selected model/agent (see list_available_models), optionally sending an initial prompt right away.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Optional conversation title (defaults to "New chat").',
+        },
+        modelEntryId: {
+          type: 'string',
+          description: 'Model or agent entry ID to use (must be allowed for the current user; defaults to the current chat\'s model).',
+        },
+        thinkingLevel: {
+          type: 'string',
+          enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+          description: 'Optional thinking level override when supported by the chosen model.',
+        },
+        projectId: {
+          type: 'string',
+          description: 'Optional project folder ID belonging to the current user.',
+        },
+        message: {
+          type: 'string',
+          description: 'Optional initial prompt to submit immediately in the newly created chat.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
 export function ensureMcpBridgeScript(): string {
   mkdirSync(MCP_BRIDGE_HOST_DIR, { recursive: true });
   const scriptPath = resolve(MCP_BRIDGE_HOST_DIR, 'bridge.mjs');
@@ -283,8 +434,13 @@ export async function handleEnsembleMcpHttp(
   req: Request,
   res: Response,
   broadcast: BroadcastFn,
-  onArtifactPresented?: (conversationId: string, artifactId: string) => string | null
+  callbacksOrAttach?: ((conversationId: string, artifactId: string) => string | null) | EnsembleMcpCallbacks
 ): Promise<void> {
+  const callbacks: EnsembleMcpCallbacks =
+    typeof callbacksOrAttach === 'function'
+      ? { onArtifactPresented: callbacksOrAttach }
+      : callbacksOrAttach ?? {};
+  const onArtifactPresented = callbacks.onArtifactPresented;
   if (req.method === 'GET') {
     res.status(405).json({ error: 'Use POST JSON-RPC for Ensemble MCP endpoint' });
     return;
@@ -356,7 +512,8 @@ export async function handleEnsembleMcpHttp(
     const settings = getSiteSettings();
     const portTools = allowPorts ? MCP_TOOLS : [];
     const artTools = settings.artifactsEnabled && allowArtifacts ? ARTIFACT_MCP_TOOLS : [];
-    const tools = [...portTools, ...artTools];
+    const chatTools = settings.chatCollaborationEnabled ? CHAT_COLLAB_MCP_TOOLS : [];
+    const tools = [...portTools, ...artTools, ...chatTools];
     res.json(jsonRpcResult(id, { tools }));
     return;
   }
@@ -614,6 +771,271 @@ export async function handleEnsembleMcpHttp(
                     version: saved.version,
                   },
                   message: `Artifact "${saved.title}" (v${saved.version}) from ${saved.filePath} is now displayed to the user.`,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        });
+        return;
+      }
+
+      if (toolName === 'list_chats') {
+        if (!settings.chatCollaborationEnabled) {
+          throw new Error('Cross-chat tools are disabled by an administrator.');
+        }
+        const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+        const limit = Math.min(50, Math.max(1, Number(args.limit) || 25));
+        const userRole = userRecord?.role ?? 'user';
+        const models = listUserModelsAndAgents(scoped.userId, userRole, true);
+        const modelNames = new Map(models.map((m) => [m.id, m.displayName]));
+        const chats = listUserConversations(scoped.userId)
+          .filter((c) => !query || c.title.toLowerCase().includes(query))
+          .slice(0, limit)
+          .map((c) => ({
+            id: c.id,
+            title: c.title,
+            modelEntryId: c.modelEntryId,
+            modelDisplayName: modelNames.get(c.modelEntryId) ?? c.modelEntryId,
+            projectId: c.projectId ?? null,
+            pinned: Boolean(c.pinned),
+            messageCount: c.messageCount ?? 0,
+            updatedAt: c.updatedAt,
+            isCurrent: c.id === conv.id,
+          }));
+        sendToolCallResult({
+          content: [{ type: 'text', text: JSON.stringify({ chats }, null, 2) }],
+        });
+        return;
+      }
+
+      if (toolName === 'list_available_models') {
+        if (!settings.chatCollaborationEnabled) {
+          throw new Error('Cross-chat tools are disabled by an administrator.');
+        }
+        const userRole = userRecord?.role ?? 'user';
+        const models = listUserModelsAndAgents(scoped.userId, userRole, false).map((m) => ({
+          id: m.id,
+          displayName: m.displayName,
+          description: m.description ?? '',
+          thinkingLevels: m.thinkingLevels ?? [],
+          defaultThinkingLevel: m.defaultThinkingLevel ?? null,
+          isAgent: m.kind === 'agent',
+        }));
+        sendToolCallResult({
+          content: [{ type: 'text', text: JSON.stringify({ models }, null, 2) }],
+        });
+        return;
+      }
+
+      if (toolName === 'read_chat') {
+        if (!settings.chatCollaborationEnabled) {
+          throw new Error('Cross-chat tools are disabled by an administrator.');
+        }
+        const targetId = typeof args.conversationId === 'string' ? args.conversationId.trim() : '';
+        if (!targetId) throw new Error('conversationId is required.');
+        const targetConv = getUserConversation(targetId, scoped.userId);
+        if (!targetConv) {
+          throw new Error('Conversation not found for this user.');
+        }
+        const limit = Math.min(100, Math.max(1, Number(args.limit) || 30));
+        const maxChars = Math.min(20000, Math.max(200, Number(args.maxCharsPerMessage) || 4000));
+        const allMessages = listUserMessages(targetConv.id, scoped.userId);
+        const rawBefore =
+          typeof args.beforePosition === 'number' && Number.isFinite(args.beforePosition)
+            ? Math.floor(args.beforePosition)
+            : allMessages.length;
+        const end = Math.min(allMessages.length, Math.max(0, rawBefore));
+        const start = Math.max(0, end - limit);
+        const slice = allMessages.slice(start, end).map((m, idx) => {
+          const text = m.content || '';
+          const truncated = text.length > maxChars;
+          return {
+            position: start + idx,
+            id: m.id,
+            role: m.role,
+            content: truncated ? `${text.slice(0, maxChars)}\n… [truncated]` : text,
+            contentTruncated: truncated,
+            modelDisplayName: m.modelDisplayName ?? null,
+            attachments: (m.attachments ?? []).map((a) => ({
+              name: a.name,
+              category: a.category,
+              mimeType: a.mimeType,
+            })),
+            createdAt: m.createdAt,
+          };
+        });
+        sendToolCallResult({
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  conversation: {
+                    id: targetConv.id,
+                    title: targetConv.title,
+                    modelEntryId: targetConv.modelEntryId,
+                    projectId: targetConv.projectId ?? null,
+                    totalMessages: allMessages.length,
+                    updatedAt: targetConv.updatedAt,
+                  },
+                  hasEarlier: start > 0,
+                  earlierBeforePosition: start > 0 ? start : null,
+                  messages: slice,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        });
+        return;
+      }
+
+      if (toolName === 'send_chat_message') {
+        if (!settings.chatCollaborationEnabled) {
+          throw new Error('Cross-chat tools are disabled by an administrator.');
+        }
+        if (!callbacks.onSubmitChatPrompt) {
+          throw new Error('Cross-chat message submission is unavailable.');
+        }
+        const targetId = typeof args.conversationId === 'string' ? args.conversationId.trim() : '';
+        const content = typeof args.content === 'string' ? args.content.trim() : '';
+        if (!targetId) throw new Error('conversationId is required.');
+        if (!content) throw new Error('content is required.');
+        if (targetId === conv.id) {
+          throw new Error('Cannot send a cross-chat message to the current conversation.');
+        }
+        const targetConv = getUserConversation(targetId, scoped.userId);
+        if (!targetConv) {
+          throw new Error('Target conversation not found for this user.');
+        }
+        const userRole = userRecord?.role ?? 'user';
+        const requestedModel =
+          typeof args.modelEntryId === 'string' && args.modelEntryId.trim()
+            ? args.modelEntryId.trim()
+            : targetConv.modelEntryId;
+        const resolved = resolveModelOrAgentForUser(requestedModel, scoped.userId, userRole);
+        if (!resolved) {
+          throw new Error('Selected model is unavailable or restricted for this user.');
+        }
+        const effectivePolicy = clampPermissionPolicy(
+          targetConv.permissionPolicy ?? resolved.defaultPermissionPolicy,
+          resolved.maxPermissionPolicy
+        );
+        const deliveryMode = args.deliveryMode === 'steer' ? 'steer' : 'queue';
+        const attributedContent = `[Message from chat "${conv.title}" (${conv.id})]\n\n${content}`;
+        await callbacks.onSubmitChatPrompt({
+          conversationId: targetConv.id,
+          userId: scoped.userId,
+          content: attributedContent,
+          modelEntryId: resolved.agent ? resolved.agent.id : resolved.modelEntry.id,
+          permissionPolicy: effectivePolicy,
+          thinkingLevel: targetConv.thinkingLevel ?? resolved.modelEntry.defaultThinkingLevel ?? null,
+          deliveryMode,
+        });
+        callbacks.broadcastUser?.(scoped.userId, {
+          type: 'conversation_updated',
+          conversation: getUserConversation(targetConv.id, scoped.userId) ?? targetConv,
+        });
+        sendToolCallResult({
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  submitted: true,
+                  conversationId: targetConv.id,
+                  title: targetConv.title,
+                  deliveryMode,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        });
+        return;
+      }
+
+      if (toolName === 'create_chat') {
+        if (!settings.chatCollaborationEnabled) {
+          throw new Error('Cross-chat tools are disabled by an administrator.');
+        }
+        const userRole = userRecord?.role ?? 'user';
+        const requestedModel =
+          typeof args.modelEntryId === 'string' && args.modelEntryId.trim()
+            ? args.modelEntryId.trim()
+            : conv.modelEntryId;
+        const resolved = resolveModelOrAgentForUser(requestedModel, scoped.userId, userRole);
+        if (!resolved) {
+          throw new Error('Requested model is unavailable or restricted for this user.');
+        }
+        const projectId =
+          typeof args.projectId === 'string' && args.projectId.trim()
+            ? args.projectId.trim()
+            : null;
+        if (projectId && !getUserProject(projectId, scoped.userId)) {
+          throw new Error('Project not found for this user.');
+        }
+        const title =
+          typeof args.title === 'string' && args.title.trim()
+            ? args.title.trim().slice(0, 160)
+            : 'New chat';
+        const allowedThinking = resolved.modelEntry.thinkingLevels ?? [];
+        const requestedThinking =
+          typeof args.thinkingLevel === 'string' &&
+          allowedThinking.includes(args.thinkingLevel as ThinkingLevel)
+            ? (args.thinkingLevel as ThinkingLevel)
+            : resolved.modelEntry.defaultThinkingLevel ?? null;
+        const effectiveModelId = resolved.agent ? resolved.agent.id : resolved.modelEntry.id;
+        const effectivePolicy = clampPermissionPolicy(
+          resolved.defaultPermissionPolicy,
+          resolved.maxPermissionPolicy
+        );
+        const newId = `conv_${randomUUID().slice(0, 12)}`;
+        const created = createConversation({
+          id: newId,
+          userId: scoped.userId,
+          projectId,
+          title,
+          modelEntryId: effectiveModelId,
+          permissionPolicy: effectivePolicy,
+          thinkingLevel: requestedThinking,
+        });
+        callbacks.broadcastUser?.(scoped.userId, {
+          type: 'conversation_updated',
+          conversation: created,
+        });
+        const initialMessage =
+          typeof args.message === 'string' && args.message.trim() ? args.message.trim() : '';
+        let submitted = false;
+        if (initialMessage && callbacks.onSubmitChatPrompt) {
+          const attributedContent = `[Started by chat "${conv.title}" (${conv.id})]\n\n${initialMessage}`;
+          await callbacks.onSubmitChatPrompt({
+            conversationId: created.id,
+            userId: scoped.userId,
+            content: attributedContent,
+            modelEntryId: effectiveModelId,
+            permissionPolicy: effectivePolicy,
+            thinkingLevel: requestedThinking,
+            deliveryMode: 'queue',
+          });
+          submitted = true;
+        }
+        sendToolCallResult({
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  conversationId: created.id,
+                  title: created.title,
+                  modelEntryId: effectiveModelId,
+                  modelDisplayName: resolved.agent?.name ?? resolved.modelEntry.displayName,
+                  projectId,
+                  submitted,
                 },
                 null,
                 2

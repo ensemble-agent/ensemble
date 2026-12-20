@@ -357,6 +357,7 @@ ensureColumn('site_settings', 'drafts_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'blocked_port_forwards', "TEXT NOT NULL DEFAULT '18080, 22'");
 ensureColumn('site_settings', 'file_uploads_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'chat_sharing_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'chat_collaboration_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'allow_public_chat_sharing', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'allow_antigravity_apparmor_unconfined', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'container_idle_timeout_minutes', 'INTEGER NOT NULL DEFAULT 30');
@@ -1237,6 +1238,10 @@ export function getSiteSettings(): SiteSettings {
     fileUploadsEnabled: row.file_uploads_enabled === undefined ? true : Boolean(row.file_uploads_enabled),
     chatSharingEnabled:
       row.chat_sharing_enabled === undefined ? true : Boolean(row.chat_sharing_enabled),
+    chatCollaborationEnabled:
+      row.chat_collaboration_enabled === undefined
+        ? true
+        : Boolean(row.chat_collaboration_enabled),
     allowPublicChatSharing:
       row.allow_public_chat_sharing === undefined
         ? true
@@ -1409,6 +1414,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       blocked_port_forwards = ?,
       file_uploads_enabled = ?,
       chat_sharing_enabled = ?,
+      chat_collaboration_enabled = ?,
       allow_public_chat_sharing = ?,
       device_control_enabled = ?,
       device_tool_timeout_ms = ?,
@@ -1474,6 +1480,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     cleanBlockedPorts,
     next.fileUploadsEnabled === false ? 0 : 1,
     next.chatSharingEnabled === false ? 0 : 1,
+    next.chatCollaborationEnabled === false ? 0 : 1,
     next.allowPublicChatSharing === false ? 0 : 1,
     next.deviceControlEnabled === false ? 0 : 1,
     cleanDeviceTimeoutMs,

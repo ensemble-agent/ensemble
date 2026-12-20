@@ -130,6 +130,7 @@ export interface SiteSettings {
   fileUploadsEnabled: boolean;
   chatSharingEnabled: boolean;
   allowPublicChatSharing: boolean;
+  chatCollaborationEnabled: boolean;
   deviceControlEnabled: boolean;
   deviceToolTimeoutMs: number;
   deviceAllowedTools: string[] | null;
@@ -806,6 +807,7 @@ export type WsClientMessage =
       conversationId: string;
       content: string;
       attachments?: ChatAttachment[];
+      referencedConversationIds?: string[];
       modelEntryId: string;
       permissionPolicy?: PermissionPolicy;
       thinkingLevel?: ThinkingLevel;

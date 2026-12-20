@@ -654,13 +654,13 @@ function WorkSection({
   };
 
   return (
-    <div className="overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/25">
+    <div className="min-w-0 max-w-full overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/25">
       <button
         type="button"
         onClick={toggleExpanded}
         aria-expanded={expanded}
         title={expanded ? 'Collapse work' : 'Expand all work'}
-        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-[var(--cgpt-surface-hover)]/40"
+        className="flex w-full min-w-0 items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-[var(--cgpt-surface-hover)]/40"
       >
         <div className="flex min-w-0 items-center gap-2">
           <Workflow className="h-4 w-4 shrink-0 text-[var(--cgpt-text-secondary)]" />
