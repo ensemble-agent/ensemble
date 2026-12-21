@@ -412,7 +412,7 @@ export function Sidebar({
         <button
           type="button"
           onClick={() => onSelectConversation(conv.id)}
-          className="flex min-w-0 flex-1 items-start gap-2 py-0.5 text-left"
+          className="flex min-w-0 flex-1 items-start gap-2 py-0.5 text-left md:group-hover:pr-[4.5rem] md:group-focus-within:pr-[4.5rem]"
         >
           <ModelIcon
             iconKey={modelIconMap.get(conv.modelEntryId) ?? 'ensemble'}
@@ -443,10 +443,10 @@ export function Sidebar({
         </button>
 
         <div
-          className={`ml-1 flex shrink-0 items-center gap-0.5 transition-opacity ${
+          className={`ml-1 flex shrink-0 items-center gap-0.5 rounded-r-lg transition-opacity md:pointer-events-none md:absolute md:inset-y-0 md:right-0 md:ml-0 md:pr-1.5 md:pl-6 md:opacity-0 md:group-focus-within:pointer-events-auto md:group-focus-within:opacity-100 md:group-hover:pointer-events-auto md:group-hover:opacity-100 ${
             isActive
-              ? 'opacity-100'
-              : 'opacity-80 md:opacity-0 md:group-hover:opacity-100'
+              ? 'opacity-100 md:bg-gradient-to-l md:from-[var(--cgpt-surface)] md:via-[var(--cgpt-surface)] md:to-transparent'
+              : 'opacity-80 md:bg-gradient-to-l md:from-[var(--cgpt-surface-hover)] md:via-[var(--cgpt-surface-hover)] md:to-transparent'
           }`}
         >
           <button

@@ -331,8 +331,6 @@ export function App() {
   notificationSoundEnabledRef.current = notificationSoundEnabled;
   notificationsAdminRef.current = notificationsEnabledByAdmin;
   const [referencedChatIds, setReferencedChatIds] = useState<string[]>([]);
-  const [chatRefPickerOpen, setChatRefPickerOpen] = useState(false);
-  const [chatRefSearch, setChatRefSearch] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<PendingComposerAttachment[]>([]);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [composerChatDragOver, setComposerChatDragOver] = useState(false);
@@ -1948,8 +1946,6 @@ export function App() {
       setLoadingConvId(null);
       setPromptPickerOpen(false);
       setMcpPickerOpen(false);
-      setChatRefPickerOpen(false);
-      setChatRefSearch('');
       setReferencedChatIds([]);
       setMobileToolsOpen(false);
       setMobileHeaderMenuOpen(false);
@@ -2319,8 +2315,6 @@ export function App() {
       }
       setPromptPickerOpen(false);
       setMcpPickerOpen(false);
-      setChatRefPickerOpen(false);
-      setChatRefSearch('');
       setReferencedChatIds([]);
       setMobileToolsOpen(false);
       setMobileHeaderMenuOpen(false);
@@ -2441,8 +2435,7 @@ export function App() {
         : [];
       if (outgoingRefIds.length > 0) {
         setReferencedChatIds([]);
-        setChatRefPickerOpen(false);
-      }
+        }
 
       if (attachedToView && activeIdRef.current === targetConvId) {
         shouldAutoScrollRef.current = true;
@@ -3131,8 +3124,7 @@ export function App() {
                     onClick={() => {
                       setMobileToolsOpen(false);
                       setPromptPickerOpen(false);
-                      setChatRefPickerOpen(false);
-                      setMcpPickerOpen(true);
+                                      setMcpPickerOpen(true);
                     }}
                     className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium ${
                       chatMcpOverride !== null
@@ -3142,29 +3134,6 @@ export function App() {
                   >
                     <Plug className="h-3.5 w-3.5" />
                     <span>MCP ({effectiveChatMcpSet.size}/{userMcpServers.length})</span>
-                  </button>
-                )}
-                {chatCollaborationEnabled && conversations.some((c) => c.id !== activeId) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileToolsOpen(false);
-                      setPromptPickerOpen(false);
-                      setMcpPickerOpen(false);
-                      setChatRefSearch('');
-                      setChatRefPickerOpen(true);
-                    }}
-                    className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium ${
-                      referencedChatIds.length > 0
-                        ? 'border-sky-500/45 bg-sky-500/10 text-sky-400'
-                        : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)]'
-                    }`}
-                  >
-                    <MessagesSquare className="h-3.5 w-3.5" />
-                    <span>
-                      Reference chat
-                      {referencedChatIds.length > 0 ? ` (${referencedChatIds.length})` : ''}
-                    </span>
                   </button>
                 )}
               </div>
@@ -3320,98 +3289,6 @@ export function App() {
             e.target.value = '';
           }}
         />
-        <AnimatePresence initial={false}>
-          {chatRefPickerOpen && chatCollaborationEnabled && (
-            <motion.div
-              initial={{ opacity: 0, y: 6, scale: 0.98 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 4, scale: 0.98 }}
-              transition={{ type: 'spring', stiffness: 440, damping: 34 }}
-              className="absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] shadow-xl"
-            >
-              <div className="flex items-center justify-between border-b border-[var(--cgpt-border)] px-3 py-2">
-                <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--cgpt-text)]">
-                  <MessagesSquare className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
-                  Reference chats ({referencedChatIds.length}/5)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setChatRefPickerOpen(false)}
-                  aria-label="Close chat reference picker"
-                  className="rounded-md p-1 text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="border-b border-[var(--cgpt-border)] px-2.5 py-2">
-                <input
-                  autoFocus
-                  value={chatRefSearch}
-                  onChange={(e) => setChatRefSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      e.stopPropagation();
-                      setChatRefPickerOpen(false);
-                    }
-                  }}
-                  placeholder="Search your chats to attach..."
-                  className="w-full rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1.5 text-xs text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none focus:border-[var(--cgpt-text-muted)]"
-                />
-              </div>
-              <div className="max-h-56 space-y-0.5 overflow-y-auto p-1.5">
-                {conversations
-                  .filter((c) => c.id !== activeId)
-                  .filter((c) =>
-                    !chatRefSearch.trim()
-                      ? true
-                      : c.title.toLowerCase().includes(chatRefSearch.trim().toLowerCase())
-                  )
-                  .slice(0, 40)
-                  .map((convItem) => {
-                    const selected = referencedChatIds.includes(convItem.id);
-                    const disabled = !selected && referencedChatIds.length >= 5;
-                    return (
-                      <button
-                        key={convItem.id}
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => {
-                          setReferencedChatIds((prev) =>
-                            prev.includes(convItem.id)
-                              ? prev.filter((id) => id !== convItem.id)
-                              : prev.length >= 5
-                                ? prev
-                                : [...prev, convItem.id]
-                          );
-                        }}
-                        className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition ${
-                          selected
-                            ? 'bg-[var(--cgpt-surface-hover)] text-[var(--cgpt-text)]'
-                            : disabled
-                              ? 'cursor-not-allowed opacity-45'
-                              : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)]/60 hover:text-[var(--cgpt-text)]'
-                        }`}
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <ModelIcon
-                            iconKey={modelMap.get(convItem.modelEntryId)?.iconKey ?? 'ensemble'}
-                            className="h-3.5 w-3.5 shrink-0"
-                          />
-                          <span className="truncate font-medium">{convItem.title}</span>
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-[var(--cgpt-text-muted)]">
-                          {typeof convItem.messageCount === 'number' && convItem.messageCount > 0 && (
-                            <span>{convItem.messageCount} msgs</span>
-                          )}
-                          {selected && <Check className="h-3.5 w-3.5 text-[var(--cgpt-text)]" />}
-                        </span>
-                      </button>
-                    );
-                  })}
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
         <AnimatePresence initial={false}>
           {referencedChatIds.length > 0 && chatCollaborationEnabled && (
             <motion.div
@@ -3700,30 +3577,6 @@ export function App() {
                 className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
               >
                 <Paperclip className="h-4 w-4" />
-              </motion.button>
-            )}
-            {chatCollaborationEnabled && conversations.some((c) => c.id !== activeId) && (
-              <motion.button
-                type="button"
-                whileTap={{ scale: 0.92 }}
-                onClick={() => {
-                  setPromptPickerOpen(false);
-                  setMcpPickerOpen(false);
-                  setChatRefSearch('');
-                  setChatRefPickerOpen((v) => !v);
-                }}
-                aria-label="Reference another chat"
-                title="Attach another chat for the model to read or reference"
-                className={`inline-flex h-8 items-center gap-1 rounded-full px-2 text-xs font-medium transition ${
-                  chatRefPickerOpen || referencedChatIds.length > 0
-                    ? 'bg-[var(--cgpt-surface-hover)] text-[var(--cgpt-text)]'
-                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
-                }`}
-              >
-                <MessagesSquare className="h-4 w-4" />
-                {referencedChatIds.length > 0 && (
-                  <span className="font-mono text-[10.5px]">{referencedChatIds.length}</span>
-                )}
               </motion.button>
             )}
             {showToolPermissionsSelect && (
