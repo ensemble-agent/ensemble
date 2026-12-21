@@ -10,8 +10,8 @@ export interface ReferencedChatContext {
   title: string;
   modelDisplayName?: string;
   totalMessages: number;
-  messages: ReferencedChatMessageExcerpt[];
-  truncated: boolean;
+  messages?: ReferencedChatMessageExcerpt[];
+  truncated?: boolean;
 }
 
 export const MAX_REFERENCED_CHATS = 5;
@@ -43,25 +43,21 @@ function escapeXmlAttr(value: string): string {
     .replace(/>/g, '&gt;');
 }
 
-function truncateText(text: string, maxChars: number): { text: string; truncated: boolean } {
-  if (text.length <= maxChars) return { text, truncated: false };
-  return {
-    text: `${text.slice(0, Math.max(0, maxChars))}\n… [truncated]`,
-    truncated: true,
-  };
+export function stripReferencedChatsBlock(promptContent: string): string {
+  return promptContent
+    .replace(/^<referenced_chats>[\s\S]*?<\/referenced_chats>\s*/i, '')
+    .trim();
 }
 
 export function buildReferencedChatsContext(
   refs: ReferencedChatContext[],
-  opts?: { maxCharsPerChat?: number; maxMessagesPerChat?: number }
+  _opts?: { maxCharsPerChat?: number; maxMessagesPerChat?: number }
 ): string {
   if (refs.length === 0) return '';
-  const maxChars = Math.max(200, opts?.maxCharsPerChat ?? MAX_INLINE_CHARS_PER_CHAT);
-  const maxMessages = Math.max(1, opts?.maxMessagesPerChat ?? MAX_INLINE_MESSAGES_PER_CHAT);
 
   const sections: string[] = [
     '<referenced_chats>',
-    'The user attached the following prior Ensemble chat(s) for reference. Use `read_chat(conversationId)` for full history, `send_chat_message(conversationId, content)` to message another chat, or `create_chat(...)` to start a new chat.',
+    'The user linked the following prior Ensemble chat(s) for reference. Their message histories are NOT embedded in this prompt. Use the internal `ensemble` MCP tools to inspect them: call `read_chat(conversationId, limit, beforePosition, maxCharsPerMessage, includeToolCalls)` to read messages and tool calls (long messages/tool calls are truncated with hints to untruncate via `messageId`/`toolCallId`/`charOffset`/`untruncate=true`), `send_chat_message(conversationId, content)` to message another chat, or `create_chat(...)` to start a new chat.',
   ];
 
   for (const ref of refs) {
@@ -70,36 +66,9 @@ export function buildReferencedChatsContext(
     const modelAttr = ref.modelDisplayName
       ? ` model="${escapeXmlAttr(ref.modelDisplayName.slice(0, 120))}"`
       : '';
-    sections.push(`<chat id="${safeId}" title="${safeTitle}" totalMessages="${ref.totalMessages}"${modelAttr}>`);
-
-    const recent = ref.messages.slice(-maxMessages);
-    let remaining = maxChars;
-    let wasTruncated = ref.truncated || ref.messages.length > recent.length;
-    const lines: string[] = [];
-
-    for (let i = recent.length - 1; i >= 0; i--) {
-      if (remaining <= 0) {
-        wasTruncated = true;
-        break;
-      }
-      const msg = recent[i];
-      const header = `[${msg.role.toUpperCase()}]`;
-      const attSuffix =
-        msg.attachmentNames && msg.attachmentNames.length > 0
-          ? ` (attachments: ${msg.attachmentNames.join(', ')})`
-          : '';
-      const rawBody = `${header}${attSuffix}: ${(msg.content || '').trim() || '(no text)'}`;
-      const { text, truncated } = truncateText(rawBody, Math.min(remaining, 2500));
-      if (truncated) wasTruncated = true;
-      remaining -= text.length;
-      lines.unshift(text);
-    }
-
-    if (wasTruncated) {
-      sections.push(`(Showing recent excerpt; call read_chat with conversationId="${safeId}" for earlier messages.)`);
-    }
-    sections.push(lines.join('\n\n'));
-    sections.push('</chat>');
+    sections.push(
+      `<chat id="${safeId}" title="${safeTitle}" totalMessages="${ref.totalMessages}"${modelAttr} />`
+    );
   }
 
   sections.push('</referenced_chats>');

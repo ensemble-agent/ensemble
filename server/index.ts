@@ -152,6 +152,7 @@ import { handleEnsembleMcpHttp, inferArtifactTypeAndLanguage } from './ensemble-
 import {
   prependReferencedChatsToPrompt,
   sanitizeReferencedChatIds,
+  stripReferencedChatsBlock,
   type ReferencedChatContext,
 } from '../shared/chat-references.js';
 import { handleDeviceMcpHttp } from './device-mcp.js';
@@ -3982,8 +3983,9 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
     item.attachments && item.attachments.length > 0
       ? item.attachments.map((a) => a.name).join(', ').slice(0, 52)
       : '';
+  const strippedTitleSource = stripReferencedChatsBlock(item.content);
   const autoTitle = shouldUpdateTitle
-    ? item.content.trim().replace(/\s+/g, ' ').slice(0, 52) || fallbackAttachmentTitle || 'New chat'
+    ? strippedTitleSource.replace(/\s+/g, ' ').slice(0, 52) || fallbackAttachmentTitle || 'New chat'
     : conv.title;
 
   const updatedConv = updateConversation(conv.id, item.userId, {
@@ -4379,13 +4381,6 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
               title: refConv.title,
               modelDisplayName: modelNames.get(refConv.modelEntryId),
               totalMessages: refMsgs.length,
-              truncated: refMsgs.length > 20,
-              messages: refMsgs.slice(-20).map((m) => ({
-                role: m.role,
-                content: m.content || '',
-                createdAt: m.createdAt,
-                attachmentNames: (m.attachments ?? []).map((a) => a.name),
-              })),
             });
           }
           promptContent = prependReferencedChatsToPrompt(promptContent, refContexts);

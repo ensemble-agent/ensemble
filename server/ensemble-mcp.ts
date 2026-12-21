@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
 import type { Request, Response } from 'express';
 import { clampPermissionPolicy } from '../shared/permissions.js';
-import type { ArtifactType, PermissionPolicy, ThinkingLevel, WsServerMessage } from '../shared/types.js';
+import type { ArtifactType, ChatMessage, PermissionPolicy, ThinkingLevel, ToolCallItem, WsServerMessage } from '../shared/types.js';
 import { verifyMcpSessionToken } from './auth.js';
 import {
   DATA_DIR,
@@ -273,7 +273,7 @@ const CHAT_COLLAB_MCP_TOOLS = [
   {
     name: 'read_chat',
     description:
-      'Read messages and metadata from another conversation belonging to the current user (e.g. a chat referenced by the user or returned by list_chats).',
+      'Read messages (including tool calls made) and metadata from another conversation belonging to the current user (e.g. a chat linked by the user or returned by list_chats). Long messages and tool call payloads are truncated by default; pass messageId (or position) and/or toolCallId with untruncate=true or charOffset/charLength to read full untruncated content.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -285,7 +285,7 @@ const CHAT_COLLAB_MCP_TOOLS = [
           type: 'integer',
           minimum: 1,
           maximum: 100,
-          description: 'Maximum number of messages to return (default 30, max 100).',
+          description: 'Maximum number of messages to return when listing messages (default 30, max 100).',
         },
         beforePosition: {
           type: 'integer',
@@ -294,9 +294,47 @@ const CHAT_COLLAB_MCP_TOOLS = [
         },
         maxCharsPerMessage: {
           type: 'integer',
-          minimum: 200,
+          minimum: 100,
+          maximum: 50000,
+          description: 'Maximum characters returned per message content when truncated (default 2000, max 50000).',
+        },
+        includeToolCalls: {
+          type: 'boolean',
+          description: 'Whether to include tool calls made in each assistant message (default true).',
+        },
+        maxCharsPerToolCall: {
+          type: 'integer',
+          minimum: 100,
           maximum: 20000,
-          description: 'Maximum characters returned per message content (default 4000, max 20000).',
+          description: 'Maximum characters returned for each tool call input and output when truncated (default 800, max 20000).',
+        },
+        untruncate: {
+          type: 'boolean',
+          description: 'Set true to bypass normal truncation and return full message/tool-call content (up to safe ceiling, or slice with charOffset/charLength).',
+        },
+        messageId: {
+          type: 'string',
+          description: 'Optional specific message ID to inspect or untruncate (with optional toolCallId, charOffset, charLength).',
+        },
+        position: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional 0-based message index to inspect or untruncate (alternative to messageId).',
+        },
+        toolCallId: {
+          type: 'string',
+          description: 'Optional specific toolCallId to inspect its full untruncated input/output/content.',
+        },
+        charOffset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional 0-based character offset when paging/untruncating a single message or tool call payload (default 0).',
+        },
+        charLength: {
+          type: 'integer',
+          minimum: 100,
+          maximum: 100000,
+          description: 'Optional maximum characters to return starting at charOffset (default 20000, max 100000).',
         },
       },
       required: ['conversationId'],
@@ -420,6 +458,351 @@ rl.on('line', async (line) => {
     // ignore
   }
   return scriptPath;
+}
+
+function stringifyToolPayload(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function extractToolCallOutputText(tc: ToolCallItem): string {
+  const parts: string[] = [];
+  if (Array.isArray(tc.content)) {
+    for (const part of tc.content) {
+      if (!part) continue;
+      if (part.type === 'text' && part.text) {
+        parts.push(part.text);
+      } else if (part.type === 'diff') {
+        const diffPath = part.path ?? '';
+        const newLen = part.newText?.length ?? 0;
+        parts.push(`[diff ${diffPath}] (${newLen} chars)`);
+      } else if (part.type === 'terminal') {
+        parts.push(part.text || `[terminal ${part.terminalId ?? ''}]`);
+      } else if (part.type === 'image') {
+        parts.push(`[image ${part.mimeType ?? ''}]`);
+      }
+    }
+  }
+  if (parts.length > 0) return parts.join('\n');
+  return stringifyToolPayload(tc.rawOutput);
+}
+
+function sliceWithHint(params: {
+  text: string;
+  offset: number;
+  length: number;
+  hint: string;
+}): {
+  text: string;
+  totalChars: number;
+  truncated: boolean;
+  charOffset?: number;
+  nextCharOffset?: number | null;
+  untruncateHint?: string;
+} {
+  const totalChars = params.text.length;
+  const start = Math.max(0, Math.min(params.offset, totalChars));
+  const end = Math.min(totalChars, start + params.length);
+  const sliced = params.text.slice(start, end);
+  const truncated = end < totalChars;
+  if (!truncated && start === 0) {
+    return { text: sliced, totalChars, truncated: false };
+  }
+  return {
+    text: truncated ? `${sliced}\n… [truncated: showing chars ${start}–${end} of ${totalChars}]` : sliced,
+    totalChars,
+    truncated,
+    charOffset: start,
+    nextCharOffset: truncated ? end : null,
+    untruncateHint: truncated ? params.hint : undefined,
+  };
+}
+
+function serializeToolCallSummary(params: {
+  tc: ToolCallItem;
+  conversationId: string;
+  messageId: string;
+  maxChars: number;
+  untruncate: boolean;
+}) {
+  const { tc, conversationId, messageId, maxChars, untruncate } = params;
+  const effectiveMax = untruncate ? 40000 : maxChars;
+  const hint = `Call read_chat with conversationId="${conversationId}", messageId="${messageId}", toolCallId="${tc.toolCallId}", untruncate=true to read full tool call details.`;
+  const rawInputText = stringifyToolPayload(tc.rawInput);
+  const rawOutputText = extractToolCallOutputText(tc);
+  const inputSlice = rawInputText
+    ? sliceWithHint({ text: rawInputText, offset: 0, length: effectiveMax, hint })
+    : null;
+  const outputSlice = rawOutputText
+    ? sliceWithHint({ text: rawOutputText, offset: 0, length: effectiveMax, hint })
+    : null;
+
+  return {
+    toolCallId: tc.toolCallId,
+    name: tc.name ?? null,
+    title: tc.title,
+    kind: tc.kind ?? null,
+    status: tc.status,
+    locations: tc.locations ?? undefined,
+    input: inputSlice ? inputSlice.text : null,
+    inputTotalChars: inputSlice?.totalChars ?? 0,
+    inputTruncated: inputSlice?.truncated ?? false,
+    output: outputSlice ? outputSlice.text : null,
+    outputTotalChars: outputSlice?.totalChars ?? 0,
+    outputTruncated: outputSlice?.truncated ?? false,
+    untruncateHint:
+      inputSlice?.truncated || outputSlice?.truncated ? hint : undefined,
+  };
+}
+
+export function getEnsembleReadOnlyChatTools() {
+  return CHAT_COLLAB_MCP_TOOLS.filter((t) => t.name === 'list_chats' || t.name === 'read_chat');
+}
+
+export function executeEnsembleListChatsTool(params: {
+  userId: string;
+  currentConversationId: string;
+  args: Record<string, unknown>;
+}) {
+  const userRecord = getUserById(params.userId);
+  const query = typeof params.args.query === 'string' ? params.args.query.trim().toLowerCase() : '';
+  const limit = Math.min(50, Math.max(1, Number(params.args.limit) || 25));
+  const userRole = userRecord?.role ?? 'user';
+  const models = listUserModelsAndAgents(params.userId, userRole, true);
+  const modelNames = new Map(models.map((m) => [m.id, m.displayName]));
+  const chats = listUserConversations(params.userId)
+    .filter((c) => !query || c.title.toLowerCase().includes(query))
+    .slice(0, limit)
+    .map((c) => ({
+      id: c.id,
+      title: c.title,
+      modelEntryId: c.modelEntryId,
+      modelDisplayName: modelNames.get(c.modelEntryId) ?? c.modelEntryId,
+      projectId: c.projectId ?? null,
+      pinned: Boolean(c.pinned),
+      messageCount: c.messageCount ?? 0,
+      updatedAt: c.updatedAt,
+      isCurrent: c.id === params.currentConversationId,
+    }));
+  return { chats };
+}
+
+export function executeEnsembleReadChatTool(params: {
+  userId: string;
+  args: Record<string, unknown>;
+}) {
+  const { args } = params;
+  const targetId = typeof args.conversationId === 'string' ? args.conversationId.trim() : '';
+  if (!targetId) throw new Error('conversationId is required.');
+  const targetConv = getUserConversation(targetId, params.userId);
+  if (!targetConv) {
+    throw new Error('Conversation not found for this user.');
+  }
+
+  const allMessages: ChatMessage[] = listUserMessages(targetConv.id, params.userId);
+  const untruncate = Boolean(args.untruncate);
+  const includeToolCalls = args.includeToolCalls === undefined ? true : Boolean(args.includeToolCalls);
+  const charOffset =
+    typeof args.charOffset === 'number' && Number.isFinite(args.charOffset) && args.charOffset >= 0
+      ? Math.floor(args.charOffset)
+      : 0;
+  const charLength = Math.min(
+    100000,
+    Math.max(100, Number(args.charLength) || (untruncate ? 100000 : 20000))
+  );
+  const requestedToolCallId = typeof args.toolCallId === 'string' ? args.toolCallId.trim() : '';
+  const requestedMessageId = typeof args.messageId === 'string' ? args.messageId.trim() : '';
+  const hasPosition = typeof args.position === 'number' && Number.isFinite(args.position);
+
+  const convSummary = {
+    id: targetConv.id,
+    title: targetConv.title,
+    modelEntryId: targetConv.modelEntryId,
+    projectId: targetConv.projectId ?? null,
+    totalMessages: allMessages.length,
+    updatedAt: targetConv.updatedAt,
+  };
+
+  // Single tool call inspection / untruncation mode.
+  if (requestedToolCallId) {
+    for (let i = 0; i < allMessages.length; i++) {
+      const m = allMessages[i];
+      if (requestedMessageId && m.id !== requestedMessageId) continue;
+      if (hasPosition && i !== Math.floor(args.position as number)) continue;
+      const tc = (m.toolCalls ?? []).find((t) => t.toolCallId === requestedToolCallId);
+      if (!tc) continue;
+      const rawInputText = stringifyToolPayload(tc.rawInput);
+      const rawOutputText = extractToolCallOutputText(tc);
+      const maxLen = Math.min(100000, charLength);
+      const inSlice = sliceWithHint({
+        text: rawInputText,
+        offset: charOffset,
+        length: maxLen,
+        hint: `Call read_chat with conversationId="${targetConv.id}", messageId="${m.id}", toolCallId="${tc.toolCallId}", charOffset=${charOffset + maxLen}, charLength=${maxLen}, untruncate=true to read more.`,
+      });
+      const outSlice = sliceWithHint({
+        text: rawOutputText,
+        offset: charOffset,
+        length: maxLen,
+        hint: `Call read_chat with conversationId="${targetConv.id}", messageId="${m.id}", toolCallId="${tc.toolCallId}", charOffset=${charOffset + maxLen}, charLength=${maxLen}, untruncate=true to read more.`,
+      });
+      return {
+        conversation: convSummary,
+        messageId: m.id,
+        position: i,
+        toolCall: {
+          toolCallId: tc.toolCallId,
+          name: tc.name ?? null,
+          title: tc.title,
+          kind: tc.kind ?? null,
+          status: tc.status,
+          locations: tc.locations ?? undefined,
+          input: inSlice.text,
+          inputTotalChars: inSlice.totalChars,
+          inputTruncated: inSlice.truncated,
+          inputNextCharOffset: inSlice.nextCharOffset ?? null,
+          output: outSlice.text,
+          outputTotalChars: outSlice.totalChars,
+          outputTruncated: outSlice.truncated,
+          outputNextCharOffset: outSlice.nextCharOffset ?? null,
+          contentParts: untruncate
+            ? (tc.content ?? []).map((p) =>
+                p.type === 'diff'
+                  ? {
+                      type: 'diff',
+                      path: p.path,
+                      oldText: p.oldText ?? null,
+                      newText: p.newText ?? '',
+                    }
+                  : p
+              )
+            : undefined,
+        },
+      };
+    }
+    throw new Error(`Tool call "${requestedToolCallId}" not found in conversation "${targetConv.id}".`);
+  }
+
+  // Single message inspection / untruncation mode.
+  if (requestedMessageId || hasPosition) {
+    const idx = requestedMessageId
+      ? allMessages.findIndex((m) => m.id === requestedMessageId)
+      : Math.floor(args.position as number);
+    const m = idx >= 0 && idx < allMessages.length ? allMessages[idx] : null;
+    if (!m) {
+      throw new Error('Requested message not found in conversation.');
+    }
+    const text = m.content || '';
+    const sliced = sliceWithHint({
+      text,
+      offset: charOffset,
+      length: charLength,
+      hint: `Call read_chat with conversationId="${targetConv.id}", messageId="${m.id}", charOffset=${charOffset + charLength}, charLength=${charLength}, untruncate=true to continue reading.`,
+    });
+    const maxToolChars = Math.min(20000, Math.max(100, Number(args.maxCharsPerToolCall) || (untruncate ? 40000 : 1200)));
+    return {
+      conversation: convSummary,
+      message: {
+        position: idx,
+        id: m.id,
+        role: m.role,
+        content: sliced.text,
+        totalChars: sliced.totalChars,
+        charOffset: sliced.charOffset ?? 0,
+        contentTruncated: sliced.truncated,
+        nextCharOffset: sliced.nextCharOffset ?? null,
+        untruncateHint: sliced.untruncateHint,
+        modelDisplayName: m.modelDisplayName ?? null,
+        attachments: (m.attachments ?? []).map((a) => ({
+          name: a.name,
+          category: a.category,
+          mimeType: a.mimeType,
+        })),
+        toolCalls:
+          includeToolCalls && m.toolCalls && m.toolCalls.length > 0
+            ? m.toolCalls.map((tc) =>
+                serializeToolCallSummary({
+                  tc,
+                  conversationId: targetConv.id,
+                  messageId: m.id,
+                  maxChars: maxToolChars,
+                  untruncate,
+                })
+              )
+            : [],
+        createdAt: m.createdAt,
+      },
+    };
+  }
+
+  // Paginated message list mode.
+  const limit = Math.min(100, Math.max(1, Number(args.limit) || 30));
+  const maxChars = untruncate
+    ? 100000
+    : Math.min(50000, Math.max(100, Number(args.maxCharsPerMessage) || 2000));
+  const maxToolChars = untruncate
+    ? 40000
+    : Math.min(20000, Math.max(100, Number(args.maxCharsPerToolCall) || 800));
+  const rawBefore =
+    typeof args.beforePosition === 'number' && Number.isFinite(args.beforePosition)
+      ? Math.floor(args.beforePosition)
+      : allMessages.length;
+  const end = Math.min(allMessages.length, Math.max(0, rawBefore));
+  const start = Math.max(0, end - limit);
+
+  const slice = allMessages.slice(start, end).map((m, idx) => {
+    const position = start + idx;
+    const text = m.content || '';
+    const contentSlice = sliceWithHint({
+      text,
+      offset: 0,
+      length: maxChars,
+      hint: `Call read_chat with conversationId="${targetConv.id}", messageId="${m.id}", untruncate=true (or charOffset=${maxChars}) to read the full message.`,
+    });
+    const toolCalls =
+      includeToolCalls && m.toolCalls && m.toolCalls.length > 0
+        ? m.toolCalls.map((tc) =>
+            serializeToolCallSummary({
+              tc,
+              conversationId: targetConv.id,
+              messageId: m.id,
+              maxChars: maxToolChars,
+              untruncate,
+            })
+          )
+        : [];
+    return {
+      position,
+      id: m.id,
+      role: m.role,
+      content: contentSlice.text,
+      totalChars: contentSlice.totalChars,
+      contentTruncated: contentSlice.truncated,
+      nextCharOffset: contentSlice.nextCharOffset ?? null,
+      untruncateHint: contentSlice.untruncateHint,
+      modelDisplayName: m.modelDisplayName ?? null,
+      attachments: (m.attachments ?? []).map((a) => ({
+        name: a.name,
+        category: a.category,
+        mimeType: a.mimeType,
+      })),
+      toolCallCount: m.toolCalls?.length ?? 0,
+      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+      createdAt: m.createdAt,
+    };
+  });
+
+  return {
+    conversation: convSummary,
+    hasEarlier: start > 0,
+    earlierBeforePosition: start > 0 ? start : null,
+    messages: slice,
+  };
 }
 
 function jsonRpcResult(id: unknown, result: unknown) {
@@ -785,27 +1168,13 @@ export async function handleEnsembleMcpHttp(
         if (!settings.chatCollaborationEnabled) {
           throw new Error('Cross-chat tools are disabled by an administrator.');
         }
-        const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
-        const limit = Math.min(50, Math.max(1, Number(args.limit) || 25));
-        const userRole = userRecord?.role ?? 'user';
-        const models = listUserModelsAndAgents(scoped.userId, userRole, true);
-        const modelNames = new Map(models.map((m) => [m.id, m.displayName]));
-        const chats = listUserConversations(scoped.userId)
-          .filter((c) => !query || c.title.toLowerCase().includes(query))
-          .slice(0, limit)
-          .map((c) => ({
-            id: c.id,
-            title: c.title,
-            modelEntryId: c.modelEntryId,
-            modelDisplayName: modelNames.get(c.modelEntryId) ?? c.modelEntryId,
-            projectId: c.projectId ?? null,
-            pinned: Boolean(c.pinned),
-            messageCount: c.messageCount ?? 0,
-            updatedAt: c.updatedAt,
-            isCurrent: c.id === conv.id,
-          }));
+        const payload = executeEnsembleListChatsTool({
+          userId: scoped.userId,
+          currentConversationId: conv.id,
+          args,
+        });
         sendToolCallResult({
-          content: [{ type: 'text', text: JSON.stringify({ chats }, null, 2) }],
+          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
         });
         return;
       }
@@ -833,60 +1202,15 @@ export async function handleEnsembleMcpHttp(
         if (!settings.chatCollaborationEnabled) {
           throw new Error('Cross-chat tools are disabled by an administrator.');
         }
-        const targetId = typeof args.conversationId === 'string' ? args.conversationId.trim() : '';
-        if (!targetId) throw new Error('conversationId is required.');
-        const targetConv = getUserConversation(targetId, scoped.userId);
-        if (!targetConv) {
-          throw new Error('Conversation not found for this user.');
-        }
-        const limit = Math.min(100, Math.max(1, Number(args.limit) || 30));
-        const maxChars = Math.min(20000, Math.max(200, Number(args.maxCharsPerMessage) || 4000));
-        const allMessages = listUserMessages(targetConv.id, scoped.userId);
-        const rawBefore =
-          typeof args.beforePosition === 'number' && Number.isFinite(args.beforePosition)
-            ? Math.floor(args.beforePosition)
-            : allMessages.length;
-        const end = Math.min(allMessages.length, Math.max(0, rawBefore));
-        const start = Math.max(0, end - limit);
-        const slice = allMessages.slice(start, end).map((m, idx) => {
-          const text = m.content || '';
-          const truncated = text.length > maxChars;
-          return {
-            position: start + idx,
-            id: m.id,
-            role: m.role,
-            content: truncated ? `${text.slice(0, maxChars)}\n… [truncated]` : text,
-            contentTruncated: truncated,
-            modelDisplayName: m.modelDisplayName ?? null,
-            attachments: (m.attachments ?? []).map((a) => ({
-              name: a.name,
-              category: a.category,
-              mimeType: a.mimeType,
-            })),
-            createdAt: m.createdAt,
-          };
+        const payload = executeEnsembleReadChatTool({
+          userId: scoped.userId,
+          args,
         });
         sendToolCallResult({
           content: [
             {
               type: 'text',
-              text: JSON.stringify(
-                {
-                  conversation: {
-                    id: targetConv.id,
-                    title: targetConv.title,
-                    modelEntryId: targetConv.modelEntryId,
-                    projectId: targetConv.projectId ?? null,
-                    totalMessages: allMessages.length,
-                    updatedAt: targetConv.updatedAt,
-                  },
-                  hasEarlier: start > 0,
-                  earlierBeforePosition: start > 0 ? start : null,
-                  messages: slice,
-                },
-                null,
-                2
-              ),
+              text: JSON.stringify(payload, null, 2),
             },
           ],
         });

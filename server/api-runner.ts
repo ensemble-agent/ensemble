@@ -19,7 +19,12 @@ import {
   getDeviceToolsForConversation,
   type ModelDeviceTool,
 } from './device-bridge.js';
-import { getConversationInternal, listUserMessages, saveMessage } from './db.js';
+import { getConversationInternal, getSiteSettings, listUserMessages, saveMessage } from './db.js';
+import {
+  executeEnsembleListChatsTool,
+  executeEnsembleReadChatTool,
+  getEnsembleReadOnlyChatTools,
+} from './ensemble-mcp.js';
 import {
   buildAgentContextAddon,
   buildDeviceContextAddon,
@@ -284,16 +289,22 @@ async function executeDirectToolCall(params: {
   }
 
   const matchedMcpTool = mcpTools.find((t) => t.fullName === tc.name);
+  const isEnsembleChatTool =
+    !matchedMcpTool && (tc.name === 'list_chats' || tc.name === 'read_chat');
   const isDeviceTool =
-    !matchedMcpTool && (deviceTools.some((t) => t.name === tc.name) || tc.name.startsWith('device_'));
+    !matchedMcpTool &&
+    !isEnsembleChatTool &&
+    (deviceTools.some((t) => t.name === tc.name) || tc.name.startsWith('device_'));
 
   const item: ToolCallItem = {
     toolCallId: tc.id,
     title: matchedMcpTool
       ? `MCP: ${matchedMcpTool.toolName}`
-      : isDeviceTool
-        ? `Device: ${tc.name}`
-        : tc.name,
+      : isEnsembleChatTool
+        ? `Ensemble: ${tc.name}`
+        : isDeviceTool
+          ? `Device: ${tc.name}`
+          : tc.name,
     name: tc.name,
     kind: 'execute',
     status: 'in_progress',
@@ -322,6 +333,40 @@ async function executeDirectToolCall(params: {
       text: mcpOut.text,
       images: [],
     };
+  } else if (isEnsembleChatTool) {
+    const siteSettings = getSiteSettings();
+    if (!siteSettings.ensembleMcpEnabled || !siteSettings.chatCollaborationEnabled) {
+      outcome = {
+        isError: true,
+        text: 'Cross-chat tools are disabled by an administrator.',
+        images: [],
+      };
+    } else {
+      try {
+        const result =
+          tc.name === 'list_chats'
+            ? executeEnsembleListChatsTool({
+                userId,
+                currentConversationId: conversationId,
+                args: parsedArgs,
+              })
+            : executeEnsembleReadChatTool({
+                userId,
+                args: parsedArgs,
+              });
+        outcome = {
+          isError: false,
+          text: JSON.stringify(result, null, 2),
+          images: [],
+        };
+      } catch (err) {
+        outcome = {
+          isError: true,
+          text: err instanceof Error ? err.message : String(err),
+          images: [],
+        };
+      }
+    }
   } else if (isDeviceTool) {
     const deviceSettings = deviceDeps.getDeviceControlSettings();
     if (!deviceSettings.enabled) {
@@ -590,6 +635,11 @@ export async function runDirectApiTurn(params: {
     explicitAgentServerIds: agent?.enabledTools.mcpServerIds ?? null,
     explicitConversationServerIds: conv?.mcpServerIds ?? null,
   });
+  const siteSettings = getSiteSettings();
+  const ensembleChatTools =
+    siteSettings.ensembleMcpEnabled && siteSettings.chatCollaborationEnabled
+      ? getEnsembleReadOnlyChatTools()
+      : [];
   const mcpTools =
     activeMcpServerIds.length > 0
       ? await listCustomMcpToolsForDirectApi({
@@ -726,6 +776,11 @@ export async function runDirectApiTurn(params: {
           const { deviceTools, systemPromptText } =
             round === 0 ? initialContext : buildRoundContext();
           const combinedAnthropicTools = [
+            ...ensembleChatTools.map((t) => ({
+              name: t.name,
+              description: t.description,
+              input_schema: t.inputSchema,
+            })),
             ...mcpTools.map((t) => ({
               name: t.fullName,
               description: t.description,
@@ -910,6 +965,10 @@ export async function runDirectApiTurn(params: {
             round === 0 ? initialContext : buildRoundContext();
           apiMessages[0] = { role: 'system', content: systemPromptText };
           const combinedOpenAiTools = [
+            ...ensembleChatTools.map((t) => ({
+              type: 'function',
+              function: { name: t.name, description: t.description, parameters: t.inputSchema },
+            })),
             ...mcpTools.map((t) => ({
               type: 'function',
               function: { name: t.fullName, description: t.description, parameters: t.inputSchema },

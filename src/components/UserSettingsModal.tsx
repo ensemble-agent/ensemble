@@ -120,6 +120,8 @@ interface UserSettingsModalProps {
   onChangeNotificationsEnabled?: (enabled: boolean) => void;
   notificationSoundEnabled?: boolean;
   onChangeNotificationSoundEnabled?: (enabled: boolean) => void;
+  markdownAutoFormatEnabled?: boolean;
+  onChangeMarkdownAutoFormatEnabled?: (enabled: boolean) => void;
   onModelsUpdated: () => Promise<void>;
   onPromptsUpdated?: () => Promise<void>;
   onSkillsUpdated?: () => Promise<void>;
@@ -185,6 +187,8 @@ export function UserSettingsModal({
   onChangeNotificationsEnabled,
   notificationSoundEnabled = true,
   onChangeNotificationSoundEnabled,
+  markdownAutoFormatEnabled = true,
+  onChangeMarkdownAutoFormatEnabled,
   onModelsUpdated,
   onPromptsUpdated,
   onSkillsUpdated,
@@ -812,6 +816,25 @@ export function UserSettingsModal({
                               description="Plays a subtle sound when a response completes while the tab is hidden."
                             />
                           )}
+                        </div>
+                      )}
+
+                      {onChangeMarkdownAutoFormatEnabled && (
+                        <div className={`${ADMIN_CARD} space-y-3`}>
+                          <div>
+                            <div className="font-medium text-[var(--cgpt-text)]">
+                              Prompt Editor
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                              Control smart formatting while composing prompts
+                            </div>
+                          </div>
+                          <AdminSwitch
+                            checked={markdownAutoFormatEnabled}
+                            onChange={onChangeMarkdownAutoFormatEnabled}
+                            label="Markdown auto-formatting"
+                            description="Automatically close code blocks when typing ``` and continue numbered lists, bullets, tasks, and quotes on new lines. Press Enter inside a code block to add a line; use Ctrl/Cmd+Enter to send."
+                          />
                         </div>
                       )}
 

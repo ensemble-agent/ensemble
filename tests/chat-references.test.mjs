@@ -6,6 +6,7 @@ import {
   buildReferencedChatsContext,
   prependReferencedChatsToPrompt,
   sanitizeReferencedChatIds,
+  stripReferencedChatsBlock,
 } from '../shared/chat-references.ts';
 
 test('sanitizeReferencedChatIds deduplicates, excludes current chat, and caps count', () => {
@@ -16,48 +17,42 @@ test('sanitizeReferencedChatIds deduplicates, excludes current chat, and caps co
   assert.deepEqual(sanitizeReferencedChatIds(null), []);
 });
 
-test('buildReferencedChatsContext formats XML blocks with safe escaping and truncation hints', () => {
-  const block = buildReferencedChatsContext(
-    [
-      {
-        id: 'conv_abc',
-        title: 'API "Auth" <Design>',
-        modelDisplayName: 'Ensemble Pro',
-        totalMessages: 25,
-        truncated: true,
-        messages: [
-          { role: 'user', content: 'How should tokens rotate?' },
-          {
-            role: 'assistant',
-            content: 'Use short-lived access tokens with refresh rotation.',
-            attachmentNames: ['auth-spec.md'],
-          },
-        ],
-      },
-    ],
-    { maxCharsPerChat: 1000, maxMessagesPerChat: 20 }
-  );
+test('buildReferencedChatsContext emits lightweight chat links without embedding message bodies', () => {
+  const block = buildReferencedChatsContext([
+    {
+      id: 'conv_abc',
+      title: 'API "Auth" <Design>',
+      modelDisplayName: 'Ensemble Pro',
+      totalMessages: 25,
+      messages: [
+        { role: 'user', content: 'SECRET_SHOULD_NOT_BE_INLINE' },
+        {
+          role: 'assistant',
+          content: 'ALSO_SHOULD_NOT_BE_INLINE',
+          attachmentNames: ['auth-spec.md'],
+        },
+      ],
+    },
+  ]);
 
   assert.match(block, /^<referenced_chats>/);
   assert.match(block, /<\/referenced_chats>$/);
-  assert.match(block, /id="conv_abc"/);
-  assert.match(block, /title="API &quot;Auth&quot; &lt;Design&gt;"/);
-  assert.match(block, /model="Ensemble Pro"/);
-  assert.match(block, /call read_chat with conversationId="conv_abc"/);
-  assert.match(block, /\[USER\]: How should tokens rotate\?/);
-  assert.match(block, /\[ASSISTANT\] \(attachments: auth-spec\.md\): Use short-lived access tokens/);
+  assert.match(block, /<chat id="conv_abc" title="API &quot;Auth&quot; &lt;Design&gt;" totalMessages="25" model="Ensemble Pro" \/>/);
+  assert.match(block, /read_chat/);
+  assert.match(block, /untruncate=true/);
+  assert.doesNotMatch(block, /SECRET_SHOULD_NOT_BE_INLINE/);
+  assert.doesNotMatch(block, /ALSO_SHOULD_NOT_BE_INLINE/);
 });
 
-test('prependReferencedChatsToPrompt returns original content when no references exist', () => {
+test('prependReferencedChatsToPrompt and stripReferencedChatsBlock round-trip cleanly', () => {
   assert.equal(prependReferencedChatsToPrompt('Hello', []), 'Hello');
   const combined = prependReferencedChatsToPrompt('Summarize that chat', [
     {
       id: 'c1',
       title: 'Notes',
-      totalMessages: 1,
-      truncated: false,
-      messages: [{ role: 'user', content: 'Bullet 1' }],
+      totalMessages: 3,
     },
   ]);
   assert.match(combined, /^<referenced_chats>[\s\S]*<\/referenced_chats>\n\nSummarize that chat$/);
+  assert.equal(stripReferencedChatsBlock(combined), 'Summarize that chat');
 });

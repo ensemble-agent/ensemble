@@ -41,6 +41,11 @@ import {
   X,
 } from 'lucide-react';
 import {
+  applyMarkdownAutoFenceOnChange,
+  applyMarkdownEnterContinuation,
+  isCursorInsideCodeFence,
+} from './lib/markdownComposer';
+import {
   derivePermissionPolicyForMode,
   isAgentPermissionModeList,
   shouldShowPermissionPolicyControl,
@@ -324,6 +329,7 @@ export function App() {
   const [notificationsEnabledByAdmin, setNotificationsEnabledByAdmin] = useState(true);
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
   const [notificationSoundEnabled, setNotificationSoundEnabled] = useState(true);
+  const [markdownAutoFormatEnabled, setMarkdownAutoFormatEnabled] = useState(true);
   const notificationsEnabledRef = useRef(false);
   const notificationSoundEnabledRef = useRef(true);
   const notificationsAdminRef = useRef(true);
@@ -560,6 +566,8 @@ export function App() {
         );
         const rawSound = window.localStorage.getItem(`ensemble.notificationSound.${st.user.id}`);
         setNotificationSoundEnabled(rawSound !== '0');
+        const rawMdFormat = window.localStorage.getItem(`ensemble.markdownAutoFormat.${st.user.id}`);
+        setMarkdownAutoFormatEnabled(rawMdFormat !== '0');
       } catch {
         // ignore storage errors
       }
@@ -3438,9 +3446,42 @@ export function App() {
                 : 'keyboard';
           }}
           onChange={(e) => {
-            setComposerInput(e.target.value);
-            e.target.style.height = 'auto';
-            e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
+            const el = e.target;
+            let nextValue = el.value;
+            let nextCursor: number | null = null;
+            if (
+              markdownAutoFormatEnabled &&
+              el.selectionStart === el.selectionEnd &&
+              typeof el.selectionStart === 'number'
+            ) {
+              const cur = el.selectionStart;
+              const autoFence = applyMarkdownAutoFenceOnChange(input, nextValue, cur);
+              if (autoFence) {
+                nextValue = autoFence.value;
+                nextCursor = autoFence.cursor;
+              } else if (nextValue.length === input.length + 1 && nextValue[cur - 1] === '\n') {
+                // Fallback for mobile IMEs that insert '\n' without firing keydown Enter.
+                const beforeNl = nextValue.slice(0, cur - 1) + nextValue.slice(cur);
+                const cont = applyMarkdownEnterContinuation(beforeNl, cur - 1, cur - 1);
+                if (cont) {
+                  nextValue = cont.value;
+                  nextCursor = cont.cursor;
+                }
+              }
+            }
+            setComposerInput(nextValue);
+            if (nextCursor !== null) {
+              const pos = nextCursor;
+              requestAnimationFrame(() => {
+                const target = textareaRef.current;
+                if (!target) return;
+                target.setSelectionRange(pos, pos);
+                target.style.height = 'auto';
+                target.style.height = `${Math.min(target.scrollHeight, 192)}px`;
+              });
+            }
+            el.style.height = 'auto';
+            el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
           }}
           onKeyDown={(e) => {
             if (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Alt' && e.key !== 'Meta') {
@@ -3449,7 +3490,7 @@ export function App() {
               }
             }
             if (e.key === 'Enter') {
-              if (e.shiftKey || e.altKey) {
+              if (e.altKey) {
                 return;
               }
               if (e.ctrlKey || e.metaKey) {
@@ -3461,7 +3502,42 @@ export function App() {
                 });
                 return;
               }
-              if (isOnscreenKeyboardInput(e)) {
+              const selStart = e.currentTarget.selectionStart ?? input.length;
+              const selEnd = e.currentTarget.selectionEnd ?? selStart;
+              const insideFence =
+                markdownAutoFormatEnabled &&
+                !e.shiftKey &&
+                isCursorInsideCodeFence(input, selStart);
+              if (e.shiftKey || isOnscreenKeyboardInput(e) || insideFence) {
+                if (markdownAutoFormatEnabled && !e.nativeEvent.isComposing) {
+                  const cont = applyMarkdownEnterContinuation(input, selStart, selEnd);
+                  if (cont) {
+                    e.preventDefault();
+                    setComposerInput(cont.value);
+                    const pos = cont.cursor;
+                    requestAnimationFrame(() => {
+                      const target = textareaRef.current;
+                      if (!target) return;
+                      target.setSelectionRange(pos, pos);
+                      target.style.height = 'auto';
+                      target.style.height = `${Math.min(target.scrollHeight, 192)}px`;
+                    });
+                    return;
+                  }
+                }
+                if (insideFence) {
+                  e.preventDefault();
+                  const nextValue = `${input.slice(0, selStart)}\n${input.slice(selEnd)}`;
+                  const nextPos = selStart + 1;
+                  setComposerInput(nextValue);
+                  requestAnimationFrame(() => {
+                    const target = textareaRef.current;
+                    if (!target) return;
+                    target.setSelectionRange(nextPos, nextPos);
+                    target.style.height = 'auto';
+                    target.style.height = `${Math.min(target.scrollHeight, 192)}px`;
+                  });
+                }
                 return;
               }
               e.preventDefault();
@@ -4640,6 +4716,20 @@ export function App() {
             try {
               window.localStorage.setItem(
                 `ensemble.notificationSound.${user.id}`,
+                next ? '1' : '0'
+              );
+            } catch {
+              // ignore storage errors
+            }
+          }
+        }}
+        markdownAutoFormatEnabled={markdownAutoFormatEnabled}
+        onChangeMarkdownAutoFormatEnabled={(next) => {
+          setMarkdownAutoFormatEnabled(next);
+          if (user?.id) {
+            try {
+              window.localStorage.setItem(
+                `ensemble.markdownAutoFormat.${user.id}`,
                 next ? '1' : '0'
               );
             } catch {
