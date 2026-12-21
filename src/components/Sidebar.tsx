@@ -511,17 +511,20 @@ export function Sidebar({
               onNewChat();
               if (isMobile) onClose();
             }}
-            className="flex shrink-0 items-center gap-2 rounded-lg px-1.5 py-1 text-left transition hover:bg-[var(--cgpt-surface-hover)]"
+            className="flex shrink-0 items-center gap-2 overflow-hidden rounded-lg px-1.5 py-1 text-left transition hover:bg-[var(--cgpt-surface-hover)]"
             title="Ensemble"
+            aria-label="Ensemble"
           >
             <ModelIcon iconKey="ensemble" className="h-5 w-5 shrink-0" />
-            <span className="whitespace-nowrap text-[14px] font-semibold tracking-tight text-[var(--cgpt-text)]">
-              Ensemble
-            </span>
+            {(isMobile || sidebarWidthPx >= 252) && (
+              <span className="whitespace-nowrap text-[14px] font-semibold tracking-tight text-[var(--cgpt-text)]">
+                Ensemble
+              </span>
+            )}
           </button>
         </div>
 
-        <div className="flex items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
             onClick={() => {
