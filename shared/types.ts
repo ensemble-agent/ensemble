@@ -74,6 +74,8 @@ export interface SiteSettings {
   allowAntigravityAppArmorUnconfined: boolean;
   containerIdleTimeoutMinutes: number;
   containerRetentionHours: number;
+  inactiveChatDataRetentionDays: number;
+  inactiveChatDeleteAfterDays: number;
   autoScanIntervalMinutes: number;
   portForwardingEnabled: boolean;
   maxPortForwardsPerUser: number;
@@ -131,6 +133,7 @@ export interface SiteSettings {
   chatSharingEnabled: boolean;
   allowPublicChatSharing: boolean;
   chatCollaborationEnabled: boolean;
+  notificationsEnabled: boolean;
   deviceControlEnabled: boolean;
   deviceToolTimeoutMs: number;
   deviceAllowedTools: string[] | null;
@@ -177,6 +180,7 @@ export interface ProviderConfig {
   cachedCommands?: AcpCommandInfo[];
   createdAt: number;
   updatedAt: number;
+  lastAccessedAt?: number | null;
 }
 
 export type AcpAuthState = 'authenticated' | 'unauthenticated' | 'not_required' | 'unknown';
@@ -263,6 +267,7 @@ export interface ProviderAccount {
   lastError?: string | null;
   createdAt: number;
   updatedAt: number;
+  lastAccessedAt?: number | null;
 }
 
 export interface ModelEntry {
@@ -286,6 +291,7 @@ export interface ModelEntry {
   accessScope: ModelAccessScope;
   createdAt: number;
   updatedAt: number;
+  lastAccessedAt?: number | null;
 }
 
 /** Public model or agent item returned to users (no harness details exposed). */
@@ -375,6 +381,7 @@ export interface McpServerConfig {
   connectedUsersCount?: number;
   createdAt: number;
   updatedAt: number;
+  lastAccessedAt?: number | null;
 }
 
 export interface UserMcpServerView {
@@ -463,6 +470,7 @@ export interface AgentConfig {
   files?: AgentFileInfo[];
   createdAt: number;
   updatedAt: number;
+  lastAccessedAt?: number | null;
 }
 
 export interface CustomPrompt {
@@ -477,6 +485,7 @@ export interface CustomPrompt {
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
+  lastAccessedAt?: number | null;
 }
 
 export interface CustomSkill {
@@ -492,6 +501,7 @@ export interface CustomSkill {
   userDisabled?: boolean;
   createdAt: number;
   updatedAt: number;
+  lastAccessedAt?: number | null;
 }
 
 export type ContainerLifecycleStatus =
@@ -660,6 +670,7 @@ export interface ArtifactItem {
   version: number;
   createdAt: number;
   updatedAt: number;
+  lastAccessedAt?: number | null;
 }
 
 export interface WorkspaceFileEntry {
@@ -712,6 +723,7 @@ export interface Project {
   fileCount?: number;
   createdAt: number;
   updatedAt: number;
+  lastAccessedAt?: number | null;
 }
 
 export interface Conversation {
@@ -743,6 +755,7 @@ export interface Conversation {
   shareOneTime?: boolean;
   createdAt: number;
   updatedAt: number;
+  lastAccessedAt?: number | null;
 }
 
 export type ContextSegmentKey =

@@ -361,6 +361,9 @@ ensureColumn('site_settings', 'chat_collaboration_enabled', 'INTEGER NOT NULL DE
 ensureColumn('site_settings', 'allow_public_chat_sharing', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'allow_antigravity_apparmor_unconfined', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'container_idle_timeout_minutes', 'INTEGER NOT NULL DEFAULT 30');
+ensureColumn('site_settings', 'inactive_chat_data_retention_days', 'REAL NOT NULL DEFAULT 0');
+ensureColumn('site_settings', 'inactive_chat_delete_after_days', 'REAL NOT NULL DEFAULT 0');
+ensureColumn('site_settings', 'notifications_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'device_control_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('site_settings', 'device_tool_timeout_ms', 'INTEGER NOT NULL DEFAULT 120000');
 ensureColumn('site_settings', 'device_allowed_tools', 'TEXT');
@@ -370,6 +373,7 @@ ensureColumn('messages', 'attachments_json', 'TEXT');
 ensureColumn('messages', 'parent_id', 'TEXT');
 ensureColumn('messages', 'selected_child_id', 'TEXT');
 ensureColumn('conversations', 'active_leaf_id', 'TEXT');
+ensureColumn('conversations', 'last_accessed_at', 'INTEGER');
 ensureColumn('conversations', 'project_id', 'TEXT');
 ensureColumn('conversations', 'mcp_server_ids_json', 'TEXT');
 ensureColumn('conversations', 'share_token', 'TEXT');
@@ -1128,6 +1132,16 @@ export function getSiteSettings(): SiteSettings {
         ? 30
         : Math.max(0, Number(row.container_idle_timeout_minutes)),
     containerRetentionHours: Number(row.container_retention_hours),
+    inactiveChatDataRetentionDays:
+      row.inactive_chat_data_retention_days === undefined ||
+      row.inactive_chat_data_retention_days === null
+        ? 0
+        : Math.max(0, Number(row.inactive_chat_data_retention_days)),
+    inactiveChatDeleteAfterDays:
+      row.inactive_chat_delete_after_days === undefined ||
+      row.inactive_chat_delete_after_days === null
+        ? 0
+        : Math.max(0, Number(row.inactive_chat_delete_after_days)),
     autoScanIntervalMinutes: Number(row.auto_scan_interval_minutes),
     portForwardingEnabled: Boolean(row.port_forwarding_enabled),
     maxPortForwardsPerUser: Number(row.max_port_forwards_per_user),
@@ -1242,6 +1256,8 @@ export function getSiteSettings(): SiteSettings {
       row.chat_collaboration_enabled === undefined
         ? true
         : Boolean(row.chat_collaboration_enabled),
+    notificationsEnabled:
+      row.notifications_enabled === undefined ? true : Boolean(row.notifications_enabled),
     allowPublicChatSharing:
       row.allow_public_chat_sharing === undefined
         ? true
@@ -1319,6 +1335,16 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     0,
     Math.round(Number(next.containerIdleTimeoutMinutes ?? 30))
   );
+  const cleanInactiveDataDays =
+    Number.isFinite(Number(next.inactiveChatDataRetentionDays)) &&
+    Number(next.inactiveChatDataRetentionDays) >= 0
+      ? Number(next.inactiveChatDataRetentionDays)
+      : 0;
+  const cleanInactiveDeleteDays =
+    Number.isFinite(Number(next.inactiveChatDeleteAfterDays)) &&
+    Number(next.inactiveChatDeleteAfterDays) >= 0
+      ? Number(next.inactiveChatDeleteAfterDays)
+      : 0;
   const cleanRetention =
     Number.isFinite(Number(next.portForwardRetentionHours)) && Number(next.portForwardRetentionHours) >= 0
       ? Number(next.portForwardRetentionHours)
@@ -1362,6 +1388,8 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       allow_antigravity_apparmor_unconfined = ?,
       container_idle_timeout_minutes = ?,
       container_retention_hours = ?,
+      inactive_chat_data_retention_days = ?,
+      inactive_chat_delete_after_days = ?,
       auto_scan_interval_minutes = ?,
       port_forwarding_enabled = ?,
       max_port_forwards_per_user = ?,
@@ -1415,6 +1443,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       file_uploads_enabled = ?,
       chat_sharing_enabled = ?,
       chat_collaboration_enabled = ?,
+      notifications_enabled = ?,
       allow_public_chat_sharing = ?,
       device_control_enabled = ?,
       device_tool_timeout_ms = ?,
@@ -1428,6 +1457,8 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.allowAntigravityAppArmorUnconfined === false ? 0 : 1,
     cleanIdleTimeoutMinutes,
     next.containerRetentionHours,
+    cleanInactiveDataDays,
+    cleanInactiveDeleteDays,
     next.autoScanIntervalMinutes,
     next.portForwardingEnabled ? 1 : 0,
     next.maxPortForwardsPerUser,
@@ -1481,6 +1512,7 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.fileUploadsEnabled === false ? 0 : 1,
     next.chatSharingEnabled === false ? 0 : 1,
     next.chatCollaborationEnabled === false ? 0 : 1,
+    next.notificationsEnabled === false ? 0 : 1,
     next.allowPublicChatSharing === false ? 0 : 1,
     next.deviceControlEnabled === false ? 0 : 1,
     cleanDeviceTimeoutMs,
@@ -1519,6 +1551,7 @@ function mapProvider(r: Record<string, unknown>): ProviderConfig {
     cachedCommands: parseJsonSafe<AcpCommandInfo[]>(r.cached_commands_json, []),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    lastAccessedAt: r.last_accessed_at ? Number(r.last_accessed_at) : Number(r.updated_at),
   };
 }
 
@@ -1678,6 +1711,7 @@ function mapAccount(r: Record<string, unknown>, includeSecrets: boolean): Provid
     lastError: r.last_error ? String(r.last_error) : null,
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    lastAccessedAt: r.last_accessed_at ? Number(r.last_accessed_at) : Number(r.updated_at),
   };
 }
 
@@ -1816,6 +1850,7 @@ function mapModel(r: Record<string, unknown>): ModelEntry {
     accessScope,
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    lastAccessedAt: r.last_accessed_at ? Number(r.last_accessed_at) : Number(r.updated_at),
   };
 }
 
@@ -2140,6 +2175,7 @@ function mapConversation(r: Record<string, unknown>): Conversation {
       r.message_count === undefined || r.message_count === null ? undefined : Number(r.message_count),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    lastAccessedAt: r.last_accessed_at ? Number(r.last_accessed_at) : Number(r.updated_at),
   };
 }
 
@@ -2249,6 +2285,25 @@ export function listActiveContainerConversations(): Conversation[] {
          AND container_status IN ('ready', 'starting', 'provisioning')`
     )
     .all() as Array<Record<string, unknown>>;
+  return rows.map(mapConversation);
+}
+
+export function touchConversationAccessed(id: string, userId: string, at = Date.now()): void {
+  db.prepare(
+    'UPDATE conversations SET last_accessed_at = ? WHERE id = ? AND user_id = ?'
+  ).run(at, id, userId);
+}
+
+export function listInactiveConversations(cutoffMs: number, options?: { skipPinned?: boolean }): Conversation[] {
+  const skipPinnedSql = options?.skipPinned ? 'AND COALESCE(pinned, 0) = 0' : '';
+  const rows = db
+    .prepare(
+      `SELECT * FROM conversations
+       WHERE COALESCE(last_accessed_at, updated_at) <= ?
+         AND container_status NOT IN ('ready', 'starting', 'provisioning')
+         ${skipPinnedSql}`
+    )
+    .all(cutoffMs) as Array<Record<string, unknown>>;
   return rows.map(mapConversation);
 }
 
@@ -2905,6 +2960,7 @@ function mapProject(r: Record<string, unknown>): Project {
     fileCount: countDirFilesRecursive(dir),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    lastAccessedAt: r.last_accessed_at ? Number(r.last_accessed_at) : Number(r.updated_at),
   };
 }
 
@@ -3023,6 +3079,7 @@ function mapArtifact(r: Record<string, unknown>): ArtifactItem {
     version: Number(r.version),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    lastAccessedAt: r.last_accessed_at ? Number(r.last_accessed_at) : Number(r.updated_at),
   };
 }
 
@@ -3809,6 +3866,7 @@ function mapAgent(r: Record<string, unknown>): AgentConfig {
     files: listAgentFiles(id),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    lastAccessedAt: r.last_accessed_at ? Number(r.last_accessed_at) : Number(r.updated_at),
   };
 }
 
@@ -4220,6 +4278,7 @@ function mapCustomPrompt(r: Record<string, unknown>): CustomPrompt {
     enabled: r.enabled === undefined ? true : Boolean(r.enabled),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    lastAccessedAt: r.last_accessed_at ? Number(r.last_accessed_at) : Number(r.updated_at),
   };
 }
 
@@ -4332,6 +4391,7 @@ function mapSkill(r: Record<string, unknown>): CustomSkill {
     enabled: r.enabled === undefined ? true : Boolean(r.enabled),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    lastAccessedAt: r.last_accessed_at ? Number(r.last_accessed_at) : Number(r.updated_at),
   };
 }
 

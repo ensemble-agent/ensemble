@@ -92,7 +92,6 @@ import {
   saveProject,
   switchConversationMessageVersion,
   transcribeAudioBlob,
-  truncateConversationMessages,
   editConversationMessage,
   uploadConversationAttachment,
 } from './lib/api';
@@ -322,11 +321,21 @@ export function App() {
   const [chatSharingEnabled, setChatSharingEnabled] = useState(true);
   const [allowPublicChatSharing, setAllowPublicChatSharing] = useState(true);
   const [chatCollaborationEnabled, setChatCollaborationEnabled] = useState(true);
+  const [notificationsEnabledByAdmin, setNotificationsEnabledByAdmin] = useState(true);
+  const [notificationsEnabled, setNotificationsEnabled] = useState(false);
+  const [notificationSoundEnabled, setNotificationSoundEnabled] = useState(true);
+  const notificationsEnabledRef = useRef(false);
+  const notificationSoundEnabledRef = useRef(true);
+  const notificationsAdminRef = useRef(true);
+  notificationsEnabledRef.current = notificationsEnabled;
+  notificationSoundEnabledRef.current = notificationSoundEnabled;
+  notificationsAdminRef.current = notificationsEnabledByAdmin;
   const [referencedChatIds, setReferencedChatIds] = useState<string[]>([]);
   const [chatRefPickerOpen, setChatRefPickerOpen] = useState(false);
   const [chatRefSearch, setChatRefSearch] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<PendingComposerAttachment[]>([]);
   const [composerDragOver, setComposerDragOver] = useState(false);
+  const [composerChatDragOver, setComposerChatDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [customPrompts, setCustomPrompts] = useState<CustomPrompt[]>([]);
   const [customSkills, setCustomSkills] = useState<CustomSkill[]>([]);
@@ -417,6 +426,8 @@ export function App() {
   const progressClearTimerRef = useRef<number | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement>(null);
   const shouldAutoScrollRef = useRef<boolean>(true);
+  const lastScrollTopRef = useRef<number>(0);
+  const touchStartYRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const scrollStateRef = useRef<{
     conversationId: string | null;
@@ -543,6 +554,18 @@ export function App() {
     setChatSharingEnabled(st.chatSharingEnabled ?? true);
     setAllowPublicChatSharing(st.allowPublicChatSharing ?? true);
     setChatCollaborationEnabled(st.chatCollaborationEnabled ?? true);
+    setNotificationsEnabledByAdmin(st.notificationsEnabled ?? true);
+    if (st.user?.id && typeof window !== 'undefined') {
+      try {
+        setNotificationsEnabled(
+          window.localStorage.getItem(`ensemble.notifications.${st.user.id}`) === '1'
+        );
+        const rawSound = window.localStorage.getItem(`ensemble.notificationSound.${st.user.id}`);
+        setNotificationSoundEnabled(rawSound !== '0');
+      } catch {
+        // ignore storage errors
+      }
+    }
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
     setAuthChecked(true);
@@ -1211,7 +1234,62 @@ export function App() {
         }
 
         if (msg.type === 'turn_complete') {
-          if (msg.conversationId !== activeIdRef.current) return;
+          const isOtherChat = msg.conversationId !== activeIdRef.current;
+          const shouldNotify =
+            msg.stopReason !== 'cancelled' &&
+            notificationsAdminRef.current &&
+            (document.hidden || isOtherChat);
+          if (shouldNotify && (notificationsEnabledRef.current || notificationSoundEnabledRef.current)) {
+            const convTitle =
+              conversationsRef.current.find((c) => c.id === msg.conversationId)?.title ||
+              'Ensemble';
+            if (notificationSoundEnabledRef.current && typeof window !== 'undefined') {
+              try {
+                const AudioCtx =
+                  window.AudioContext ||
+                  (window as unknown as { webkitAudioContext?: typeof AudioContext })
+                    .webkitAudioContext;
+                if (AudioCtx) {
+                  const ctx = new AudioCtx();
+                  const osc = ctx.createOscillator();
+                  const gain = ctx.createGain();
+                  osc.type = 'sine';
+                  osc.frequency.setValueAtTime(660, ctx.currentTime);
+                  osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.08);
+                  gain.gain.setValueAtTime(0.06, ctx.currentTime);
+                  gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.25);
+                  osc.connect(gain);
+                  gain.connect(ctx.destination);
+                  osc.start();
+                  osc.stop(ctx.currentTime + 0.26);
+                  osc.onended = () => void ctx.close().catch(() => {});
+                }
+              } catch {
+                // ignore autoplay / audio context restrictions
+              }
+            }
+            if (
+              notificationsEnabledRef.current &&
+              typeof Notification !== 'undefined' &&
+              Notification.permission === 'granted'
+            ) {
+              try {
+                const n = new Notification(msg.error ? `${convTitle} — Error` : `${convTitle} is ready`, {
+                  body: msg.error
+                    ? String(msg.error).slice(0, 140)
+                    : 'Your response has finished generating.',
+                  tag: `ensemble-turn-${msg.conversationId}`,
+                });
+                n.onclick = () => {
+                  window.focus();
+                  n.close();
+                };
+              } catch {
+                // ignore notification errors
+              }
+            }
+          }
+          if (isOtherChat) return;
           if (msg.stopReason === 'cancelled') {
             if (progressClearTimerRef.current) {
               window.clearTimeout(progressClearTimerRef.current);
@@ -1317,33 +1395,65 @@ export function App() {
     shouldAutoScrollRef.current = true;
     setShowScrollToBottom(false);
     if (smooth) {
-      smoothScrollUntilRef.current = performance.now() + 700;
+      smoothScrollUntilRef.current = performance.now() + 500;
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     } else {
+      smoothScrollUntilRef.current = 0;
       el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, []);
+
+  const unstickAutoScroll = useCallback(() => {
+    const el = messagesScrollRef.current;
+    if (shouldAutoScrollRef.current) {
+      shouldAutoScrollRef.current = false;
+    }
+    if (smoothScrollUntilRef.current > 0) {
+      smoothScrollUntilRef.current = 0;
+      if (el) {
+        // Cancel any in-flight browser smooth scroll immediately at the current offset.
+        el.scrollTo({ top: el.scrollTop, behavior: 'auto' });
+      }
+    }
+    if (el) {
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setShowScrollToBottom(distanceFromBottom > 60 && el.scrollHeight > el.clientHeight + 120);
     }
   }, []);
 
   const handleMessagesScroll = useCallback(() => {
     const el = messagesScrollRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distanceFromBottom <= 80;
-    // While our own smooth follow-scroll is catching up with new content, a
-    // transient far-from-bottom measurement must not un-pin the view.
+    const prevTop = lastScrollTopRef.current;
+    const currentTop = el.scrollTop;
+    lastScrollTopRef.current = currentTop;
+
+    const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight;
+    const scrolledUp = currentTop < prevTop - 2;
     const smoothInFlight = performance.now() < smoothScrollUntilRef.current;
-    if (nearBottom) {
-      shouldAutoScrollRef.current = true;
-    } else if (!smoothInFlight || !shouldAutoScrollRef.current) {
+
+    if (scrolledUp) {
       shouldAutoScrollRef.current = false;
+      smoothScrollUntilRef.current = 0;
+      setShowScrollToBottom(distanceFromBottom > 60 && el.scrollHeight > el.clientHeight + 120);
+      return;
     }
-    setShowScrollToBottom(!nearBottom && !smoothInFlight && el.scrollHeight > el.clientHeight + 120);
+
+    if (distanceFromBottom <= 28) {
+      shouldAutoScrollRef.current = true;
+      setShowScrollToBottom(false);
+    } else if (!smoothInFlight) {
+      shouldAutoScrollRef.current = false;
+      setShowScrollToBottom(distanceFromBottom > 60 && el.scrollHeight > el.clientHeight + 120);
+    }
   }, []);
 
   const lastMessage = messages[messages.length - 1];
   // Before paint: a conversation switch (or its first message load) jumps straight to
   // the bottom so the first painted frame of long history is the bottom, never the top.
-  // Same-conversation updates follow the bottom smoothly only while the user is pinned.
+  // Same-conversation streaming updates follow immediately ONLY while pinned, never
+  // queueing long smooth animations that fight upward user scrolls.
   useLayoutEffect(() => {
     const el = messagesScrollRef.current;
     if (!el) return;
@@ -1358,12 +1468,14 @@ export function App() {
       setShowScrollToBottom(false);
       smoothScrollUntilRef.current = 0;
       el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
       return;
     }
     if (messages.length === 0 || !shouldAutoScrollRef.current) return;
     if (el.scrollHeight - el.scrollTop - el.clientHeight <= 1) return;
-    smoothScrollUntilRef.current = performance.now() + 700;
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    smoothScrollUntilRef.current = 0;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
   }, [activeId, messages, lastMessage]);
 
   // Keeps the empty-state overlay (heading above, starter chips below) anchored to the
@@ -2390,17 +2502,18 @@ export function App() {
         permissionPolicy,
         thinkingLevel,
       });
-      setMessages(res.messages);
-      setConversations((prev) =>
-        prev.map((c) => (c.id === activeId ? { ...c, messageCount: res.messages.length } : c))
+      if (res.messages.length > 0) {
+        setMessages(res.messages);
+        setConversations((prev) =>
+          prev.map((c) => (c.id === activeId ? { ...c, messageCount: res.messages.length } : c))
+        );
+      }
+      shouldAutoScrollRef.current = true;
+    } catch (err) {
+      notifySaved(
+        err instanceof Error ? err.message : 'Failed to regenerate response',
+        'info'
       );
-    } catch {
-      const remaining = await truncateConversationMessages(activeId, prevUser.createdAt);
-      setMessages(remaining);
-      setConversations((prev) =>
-        prev.map((c) => (c.id === activeId ? { ...c, messageCount: remaining.length } : c))
-      );
-      await sendPrompt(prevUser.content);
     }
   };
 
@@ -3120,15 +3233,28 @@ export function App() {
 
       <div
         onDragEnter={(e) => {
-          if (!fileUploadsEnabled) return;
-          if (e.dataTransfer?.types?.includes('Files')) {
+          const types = e.dataTransfer?.types;
+          if (!types) return;
+          if (chatCollaborationEnabled && types.includes('application/x-ensemble-chat-ref')) {
+            e.preventDefault();
+            setComposerChatDragOver(true);
+            return;
+          }
+          if (fileUploadsEnabled && types.includes('Files')) {
             e.preventDefault();
             setComposerDragOver(true);
           }
         }}
         onDragOver={(e) => {
-          if (!fileUploadsEnabled) return;
-          if (e.dataTransfer?.types?.includes('Files')) {
+          const types = e.dataTransfer?.types;
+          if (!types) return;
+          if (chatCollaborationEnabled && types.includes('application/x-ensemble-chat-ref')) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'link';
+            setComposerChatDragOver(true);
+            return;
+          }
+          if (fileUploadsEnabled && types.includes('Files')) {
             e.preventDefault();
             setComposerDragOver(true);
           }
@@ -3136,21 +3262,52 @@ export function App() {
         onDragLeave={(e) => {
           if (e.currentTarget.contains(e.relatedTarget as Node)) return;
           setComposerDragOver(false);
+          setComposerChatDragOver(false);
         }}
         onDrop={(e) => {
           setComposerDragOver(false);
+          setComposerChatDragOver(false);
+          const chatRefRaw = e.dataTransfer?.getData('application/x-ensemble-chat-ref');
+          if (chatRefRaw && chatCollaborationEnabled) {
+            e.preventDefault();
+            try {
+              const parsed = JSON.parse(chatRefRaw) as { id?: string; title?: string };
+              const refId = typeof parsed?.id === 'string' ? parsed.id.trim() : '';
+              if (refId && refId !== activeId) {
+                setReferencedChatIds((prev) => {
+                  if (prev.includes(refId)) return prev;
+                  if (prev.length >= 5) {
+                    notifySaved('You can reference up to 5 chats per message', 'info');
+                    return prev;
+                  }
+                  return [...prev, refId];
+                });
+                textareaRef.current?.focus();
+              }
+            } catch {
+              // ignore invalid drag payload
+            }
+            return;
+          }
           if (!fileUploadsEnabled) return;
           if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
             e.preventDefault();
             void handleFilesSelected(e.dataTransfer.files);
           }
         }}
-        className={`rounded-[28px] border bg-[var(--cgpt-surface)] px-3.5 pb-2.5 pt-2 shadow-sm transition ${
-          composerDragOver
-            ? 'border-sky-500 ring-2 ring-sky-500/20'
-            : 'border-[var(--cgpt-border)] focus-within:border-black/20 dark:focus-within:border-white/20'
+        className={`relative rounded-[28px] border bg-[var(--cgpt-surface)] px-3.5 pb-2.5 pt-2 shadow-sm transition ${
+          composerChatDragOver
+            ? 'border-emerald-500 ring-2 ring-emerald-500/25'
+            : composerDragOver
+              ? 'border-sky-500 ring-2 ring-sky-500/20'
+              : 'border-[var(--cgpt-border)] focus-within:border-black/20 dark:focus-within:border-white/20'
         }`}
       >
+        {composerChatDragOver && (
+          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[28px] bg-[var(--cgpt-surface)]/90 text-xs font-semibold text-emerald-500 backdrop-blur-[1px]">
+            Drop chat here to reference it in this prompt
+          </div>
+        )}
         <input
           ref={fileInputRef}
           type="file"
@@ -3853,6 +4010,7 @@ export function App() {
         }}
         onTogglePin={handleTogglePin}
         sharingEnabled={chatSharingEnabled}
+        chatCollaborationEnabled={chatCollaborationEnabled}
         onShareConversation={(conv) => setShareConvId(conv.id)}
         onOpenAdmin={() => setAdminOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
@@ -4385,23 +4543,38 @@ export function App() {
             </AnimatePresence>
             <div
               ref={messagesScrollRef}
+              tabIndex={-1}
               onScroll={handleMessagesScroll}
               onWheel={(e) => {
                 if (e.deltaY < 0) {
-                  shouldAutoScrollRef.current = false;
-                  smoothScrollUntilRef.current = 0;
+                  unstickAutoScroll();
                 }
               }}
-              onTouchMove={() => {
-                const el = messagesScrollRef.current;
-                if (!el) return;
-                const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-                if (distanceFromBottom > 80) {
-                  shouldAutoScrollRef.current = false;
-                  smoothScrollUntilRef.current = 0;
+              onTouchStart={(e) => {
+                if (e.touches.length === 1) {
+                  touchStartYRef.current = e.touches[0].clientY;
                 }
               }}
-              className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4 pt-3 sm:px-4 sm:pb-6 sm:pt-4"
+              onTouchMove={(e) => {
+                if (e.touches.length === 1 && touchStartYRef.current !== null) {
+                  // Finger moving down means user is scrolling UP toward earlier messages.
+                  if (e.touches[0].clientY - touchStartYRef.current > 4) {
+                    unstickAutoScroll();
+                  }
+                }
+              }}
+              onTouchEnd={() => {
+                touchStartYRef.current = null;
+              }}
+              onTouchCancel={() => {
+                touchStartYRef.current = null;
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') {
+                  unstickAutoScroll();
+                }
+              }}
+              className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4 pt-3 outline-none sm:px-4 sm:pb-6 sm:pt-4"
             >
               <AnimatePresence initial={false}>
                 {!isEmpty && messagesReady ? (
@@ -4595,6 +4768,32 @@ export function App() {
         onToggleDarkMode={() => setDarkMode((d) => !d)}
         permissionPolicy={defaultPermissionPolicy ?? permissionPolicy}
         onChangePermissionPolicy={handleChangeDefaultPermissionPolicy}
+        notificationsEnabledByAdmin={notificationsEnabledByAdmin}
+        notificationsEnabled={notificationsEnabled}
+        onChangeNotificationsEnabled={(next) => {
+          setNotificationsEnabled(next);
+          if (user?.id) {
+            try {
+              window.localStorage.setItem(`ensemble.notifications.${user.id}`, next ? '1' : '0');
+            } catch {
+              // ignore storage errors
+            }
+          }
+        }}
+        notificationSoundEnabled={notificationSoundEnabled}
+        onChangeNotificationSoundEnabled={(next) => {
+          setNotificationSoundEnabled(next);
+          if (user?.id) {
+            try {
+              window.localStorage.setItem(
+                `ensemble.notificationSound.${user.id}`,
+                next ? '1' : '0'
+              );
+            } catch {
+              // ignore storage errors
+            }
+          }
+        }}
         onModelsUpdated={refreshModels}
         onPromptsUpdated={refreshPrompts}
         onSkillsUpdated={refreshSkills}

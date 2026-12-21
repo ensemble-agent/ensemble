@@ -769,10 +769,27 @@ export async function runDirectApiTurn(params: {
                 Number(u.input_tokens ?? 0) +
                 Number(u.cache_read_input_tokens ?? 0) +
                 Number(u.cache_creation_input_tokens ?? 0);
-              if (used > 0) recordRuntimeContextUsage(conversationId, { usedTokens: used });
-            } else if (data.type === 'message_delta' && data.usage?.input_tokens) {
-              const used = Number(data.usage.input_tokens ?? 0);
-              if (used > 0) recordRuntimeContextUsage(conversationId, { usedTokens: used });
+              if (used > 0) {
+                recordRuntimeContextUsage(conversationId, {
+                  usedTokens: used,
+                  modelEntryId: modelEntry.id,
+                  source: 'usage_update',
+                });
+              }
+            } else if (data.type === 'message_delta' && data.usage) {
+              const u = data.usage;
+              const inputTotal =
+                Number(u.input_tokens ?? 0) +
+                Number(u.cache_read_input_tokens ?? 0) +
+                Number(u.cache_creation_input_tokens ?? 0);
+              const outTotal = Number(u.output_tokens ?? 0);
+              if (inputTotal > 0) {
+                recordRuntimeContextUsage(conversationId, {
+                  usedTokens: inputTotal + outTotal,
+                  modelEntryId: modelEntry.id,
+                  source: 'prompt_result',
+                });
+              }
             }
             if (data.type === 'content_block_start' && data.content_block?.type === 'tool_use') {
               blockTools.set(Number(data.index ?? 0), {
@@ -929,6 +946,8 @@ export async function runDirectApiTurn(params: {
             if (data.usage && typeof data.usage.prompt_tokens === 'number' && data.usage.prompt_tokens > 0) {
               recordRuntimeContextUsage(conversationId, {
                 usedTokens: Number(data.usage.prompt_tokens) + Number(data.usage.completion_tokens ?? 0),
+                modelEntryId: modelEntry.id,
+                source: 'usage_update',
               });
             }
             const delta = data.choices?.[0]?.delta;

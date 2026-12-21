@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -91,6 +92,7 @@ import {
   ACCOUNTS_DIR,
   DEFAULT_SESSION_IMAGE,
   defaultProjectRoot,
+  deleteUserConversation,
   getConversationByContainerName,
   getConversationInternal,
   getProjectWorkspaceDir,
@@ -101,6 +103,7 @@ import {
   getUserWorkspaceDir,
   listActiveContainerConversations,
   listAllPortForwards,
+  listInactiveConversations,
   listProviderAccounts,
   listStoppedContainersDueForRemoval,
   listUserMessages,
@@ -2093,6 +2096,8 @@ export class AcpManager {
     const idleTimeoutMinutes = Math.max(0, Number(settings.containerIdleTimeoutMinutes ?? 30));
     const idleCutoffMs = idleTimeoutMinutes * 60_000;
     const retentionMs = Math.max(0, Number(settings.containerRetentionHours ?? 6)) * 3_600_000;
+    const inactiveDataDays = Math.max(0, Number(settings.inactiveChatDataRetentionDays ?? 0));
+    const inactiveDeleteDays = Math.max(0, Number(settings.inactiveChatDeleteAfterDays ?? 0));
     const dockerOk = Boolean(execDockerFn) || isDockerAvailable();
     const dockerFn = execDockerFn ?? execDocker;
 
@@ -2207,14 +2212,38 @@ export class AcpManager {
               if (currentConv.containerStatus === 'none') {
                 await this.removeContainerByName(name, dockerFn);
                 affected++;
-              } else if (currentConv.containerStatus !== 'stopped') {
-                const stoppedAt = currentConv.endedAt ?? currentConv.updatedAt ?? now;
-                updateConversation(currentConv.id, currentConv.userId, {
-                  containerName: name,
-                  containerStatus: 'stopped',
-                  endedAt: stoppedAt,
-                  removeAfterAt: stoppedAt + retentionMs,
-                });
+              } else {
+                const stoppedAt =
+                  currentConv.endedAt ??
+                  (currentConv.removeAfterAt && retentionMs > 0
+                    ? currentConv.removeAfterAt - retentionMs
+                    : null) ??
+                  currentConv.updatedAt ??
+                  now;
+                const dueAt =
+                  currentConv.removeAfterAt !== null && currentConv.removeAfterAt !== undefined
+                    ? currentConv.removeAfterAt
+                    : stoppedAt + retentionMs;
+                if (now >= dueAt || now - stoppedAt >= retentionMs) {
+                  await this.removeContainerByName(name, dockerFn);
+                  updateConversation(currentConv.id, currentConv.userId, {
+                    containerName: null,
+                    containerStatus: 'none',
+                    removeAfterAt: null,
+                  });
+                  affected++;
+                } else if (
+                  currentConv.containerStatus !== 'stopped' ||
+                  currentConv.removeAfterAt === null ||
+                  currentConv.removeAfterAt === undefined
+                ) {
+                  updateConversation(currentConv.id, currentConv.userId, {
+                    containerName: name,
+                    containerStatus: 'stopped',
+                    endedAt: stoppedAt,
+                    removeAfterAt: dueAt,
+                  });
+                }
               }
             }
           } finally {
@@ -2278,6 +2307,72 @@ export class AcpManager {
         affected++;
       } finally {
         release();
+      }
+    }
+
+    // Remove inactive chat containers & workspace data when configured (keeps chat messages intact)
+    if (inactiveDataDays > 0) {
+      const dataCutoffMs = now - inactiveDataDays * 86_400_000;
+      for (const conv of listInactiveConversations(dataCutoffMs)) {
+        if (this.isConversationBusy(conv.id)) continue;
+        const release = this.tryAcquireContainerLock(conv.id);
+        if (!release) continue;
+        try {
+          const currentConv = getConversationInternal(conv.id);
+          if (!currentConv) continue;
+          const lastAccessed = currentConv.lastAccessedAt ?? currentConv.updatedAt;
+          if (lastAccessed > dataCutoffMs) continue;
+          let cleaned = false;
+          if (currentConv.containerName) {
+            if (dockerOk) {
+              await this.removeContainerByName(currentConv.containerName, dockerFn);
+            }
+            updateConversation(currentConv.id, currentConv.userId, {
+              containerName: null,
+              containerStatus: 'none',
+              removeAfterAt: null,
+            });
+            cleaned = true;
+          }
+          const wsDir = getUserWorkspaceDir(currentConv.userId, currentConv.id);
+          if (existsSync(wsDir)) {
+            rmSync(wsDir, { recursive: true, force: true });
+            cleaned = true;
+          }
+          if (cleaned) affected++;
+        } finally {
+          release();
+        }
+      }
+    }
+
+    // Permanently delete inactive unpinned chats (containers, workspaces, messages, artifacts)
+    if (inactiveDeleteDays > 0) {
+      const deleteCutoffMs = now - inactiveDeleteDays * 86_400_000;
+      for (const conv of listInactiveConversations(deleteCutoffMs, { skipPinned: true })) {
+        if (this.isConversationBusy(conv.id)) continue;
+        const release = this.tryAcquireContainerLock(conv.id);
+        if (!release) continue;
+        try {
+          const currentConv = getConversationInternal(conv.id);
+          if (!currentConv || currentConv.pinned) continue;
+          const lastAccessed = currentConv.lastAccessedAt ?? currentConv.updatedAt;
+          if (lastAccessed > deleteCutoffMs) continue;
+          await this.closeActiveAcpProcess(currentConv.id);
+          await closeConversationSocketServer(currentConv.id).catch(() => {});
+          if (currentConv.containerName && dockerOk) {
+            await this.removeContainerByName(currentConv.containerName, dockerFn);
+          }
+          removeConversationSocketDir(currentConv.id);
+          const wsDir = getUserWorkspaceDir(currentConv.userId, currentConv.id);
+          if (existsSync(wsDir)) {
+            rmSync(wsDir, { recursive: true, force: true });
+          }
+          deleteUserConversation(currentConv.id, currentConv.userId);
+          affected++;
+        } finally {
+          release();
+        }
       }
     }
     return affected;
@@ -2408,21 +2503,23 @@ export class AcpManager {
     let stateStr = '';
     let secLabel = '';
     let prevAccountLabel = '';
+    let prevProviderLabel = '';
     try {
       const inspectOut = await dockerFn(
         [
           'inspect',
           '-f',
-          '{{.State.Running}}\t{{index .Config.Labels "ensemble.sec_v2"}}\t{{index .Config.Labels "ensemble.account"}}',
+          '{{.State.Running}}\t{{index .Config.Labels "ensemble.sec_v2"}}\t{{index .Config.Labels "ensemble.account"}}\t{{index .Config.Labels "ensemble.provider"}}',
           containerName,
         ],
         4000,
         signal
       );
-      const [running = '', sec = '', acc = ''] = inspectOut.split('\t');
+      const [running = '', sec = '', acc = '', prov = ''] = inspectOut.split('\t');
       stateStr = running;
       secLabel = sec;
       prevAccountLabel = acc;
+      prevProviderLabel = prov;
     } catch (err) {
       if (isCancelled() || err instanceof SetupCancelledError) {
         throw new SetupCancelledError();
@@ -2431,7 +2528,12 @@ export class AcpManager {
     }
     assertNotCancelled();
 
-    if (stateStr && (secLabel !== expectedSecLabel || (accountLabel !== 'none' && prevAccountLabel !== accountLabel))) {
+    if (
+      stateStr &&
+      (secLabel !== expectedSecLabel ||
+        (prevProviderLabel && prevProviderLabel !== params.provider.id) ||
+        (accountLabel !== 'none' && prevAccountLabel !== accountLabel))
+    ) {
       await this.removeContainerByName(containerName, dockerFn);
       updateConversation(params.conversationId, params.userId, {
         containerName: null,
@@ -3968,6 +4070,8 @@ export class AcpManager {
       recordRuntimeContextUsage(session.conversationId, {
         usedTokens: used,
         contextWindowTokens: size,
+        modelEntryId: session.modelEntryId,
+        source: 'usage_update',
       });
       const usage = computeConversationContextUsage({
         conversationId: session.conversationId,
@@ -4703,11 +4807,29 @@ export class AcpManager {
             }
           }
 
-          const rawResUsage = (res as unknown as { usage?: { inputTokens?: number; cachedReadTokens?: number; totalTokens?: number } }).usage;
-          if (rawResUsage && typeof rawResUsage.inputTokens === 'number') {
-            const inputCtx = rawResUsage.inputTokens + (rawResUsage.cachedReadTokens ?? 0);
+          const rawResUsage = (res as unknown as {
+            usage?: {
+              inputTokens?: number;
+              outputTokens?: number;
+              cachedReadTokens?: number;
+              totalTokens?: number;
+            };
+          }).usage;
+          if (rawResUsage) {
+            const hasInput = typeof rawResUsage.inputTokens === 'number';
+            const inputCtx = hasInput
+              ? rawResUsage.inputTokens! +
+                (rawResUsage.cachedReadTokens ?? 0) +
+                (rawResUsage.outputTokens ?? 0)
+              : typeof rawResUsage.totalTokens === 'number'
+                ? rawResUsage.totalTokens
+                : 0;
             if (inputCtx > 0) {
-              recordRuntimeContextUsage(params.conversationId, { usedTokens: inputCtx });
+              recordRuntimeContextUsage(params.conversationId, {
+                usedTokens: inputCtx,
+                modelEntryId: session.modelEntryId,
+                source: 'prompt_result',
+              });
             }
           }
 
@@ -5043,10 +5165,16 @@ export class AcpManager {
 
     const settings = getSiteSettings();
     const now = Date.now();
-    const removeAfterAt = now + Math.max(0, settings.containerRetentionHours) * 3_600_000;
+    const retentionHours = Math.max(0, Number(settings.containerRetentionHours ?? 0));
+    const removeImmediately = retentionHours === 0;
+    const removeAfterAt = now + retentionHours * 3_600_000;
 
     if (conv.containerName && isDockerAvailable()) {
-      await this.stopContainerByName(conv.containerName);
+      if (removeImmediately) {
+        await this.removeContainerByName(conv.containerName);
+      } else {
+        await this.stopContainerByName(conv.containerName);
+      }
     }
 
     for (const pf of listAllPortForwards()) {
@@ -5055,10 +5183,17 @@ export class AcpManager {
       }
     }
 
+    const nextContainerName = removeImmediately ? null : conv.containerName;
+    const nextContainerStatus = removeImmediately
+      ? 'none'
+      : conv.containerName
+        ? 'stopped'
+        : 'none';
     const updated = updateConversation(conversationId, userId, {
-      containerStatus: conv.containerName ? 'stopped' : 'none',
+      containerName: nextContainerName,
+      containerStatus: nextContainerStatus,
       endedAt: now,
-      removeAfterAt: conv.containerName ? removeAfterAt : null,
+      removeAfterAt: !removeImmediately && conv.containerName ? removeAfterAt : null,
     });
 
     if (updated) {
@@ -5069,8 +5204,8 @@ export class AcpManager {
       state: {
         conversationId,
         status: 'stopped',
-        containerStatus: conv.containerName ? 'stopped' : 'none',
-        containerName: conv.containerName,
+        containerStatus: nextContainerStatus,
+        containerName: nextContainerName,
       },
     });
   }

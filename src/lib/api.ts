@@ -99,6 +99,7 @@ export function fetchAuthStatus(): Promise<{
   chatSharingEnabled?: boolean;
   allowPublicChatSharing?: boolean;
   chatCollaborationEnabled?: boolean;
+  notificationsEnabled?: boolean;
 }> {
   return apiFetch('/api/auth/status');
 }
@@ -935,6 +936,14 @@ export function adminStopContainer(name: string): Promise<{ ok: boolean }> {
 
 export function adminRemoveContainer(name: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/admin/containers/${encodeURIComponent(name)}`, { method: 'DELETE' });
+}
+
+export function adminReapContainers(): Promise<{
+  ok: boolean;
+  affected: number;
+  containers: ManagedContainerInfo[];
+}> {
+  return apiFetch('/api/admin/containers/reap', { method: 'POST' });
 }
 
 export async function adminFetchForwards(): Promise<PortForward[]> {
