@@ -99,6 +99,7 @@ import {
   setUserModelPermission,
   setUserSkillEnabled,
   switchConversationMessageBranch,
+  touchConversationAccessed,
   uninstallMarketplaceMcpServer,
   updateConversation,
   updatePortForward,
@@ -475,6 +476,7 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     chatSharingEnabled: settings.chatSharingEnabled,
     allowPublicChatSharing: settings.allowPublicChatSharing,
     chatCollaborationEnabled: settings.chatCollaborationEnabled,
+    notificationsEnabled: settings.notificationsEnabled,
   });
 });
 
@@ -784,6 +786,7 @@ app.get('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
     res.status(404).json({ error: 'Conversation not found' });
     return;
   }
+  touchConversationAccessed(conv.id, req.user!.id);
   const messages = mergeActiveTurnMessage(conv.id, listUserMessages(conv.id, req.user!.id));
   const runtimeState = getEffectiveRuntimeState(conv.id, conv.containerStatus, conv.containerName);
   const forwards = listUserPortForwards(req.user!.id, conv.id);
@@ -871,7 +874,7 @@ app.post('/api/conversations/:id/compact', requireAuth, async (req: AuthedReques
   res.json(result);
 });
 
-app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
+app.patch('/api/conversations/:id', requireAuth, async (req: AuthedRequest, res) => {
   const convId = String(req.params.id);
   let nextModelId: string | undefined;
   if (typeof req.body?.modelEntryId === 'string') {
@@ -922,11 +925,23 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
     nextMcpServerIds !== undefined &&
     JSON.stringify(existingConv.mcpServerIds ?? null) !== JSON.stringify(nextMcpServerIds ?? null);
 
+  const resolvedPrev = resolveModelOrAgentForUser(
+    existingConv.modelEntryId,
+    req.user!.id,
+    req.user!.role
+  );
   const effectiveModelId = nextModelId ?? existingConv.modelEntryId;
   const resolvedEffective = resolveModelOrAgentForUser(
     effectiveModelId,
     req.user!.id,
     req.user!.role
+  );
+  const modelChanged = Boolean(nextModelId && nextModelId !== existingConv.modelEntryId);
+  const providerOrAccountChanged = Boolean(
+    modelChanged &&
+      (resolvedPrev?.provider.id !== resolvedEffective?.provider.id ||
+        resolvedPrev?.modelEntry.accountId !== resolvedEffective?.modelEntry.accountId ||
+        resolvedPrev?.agent?.id !== resolvedEffective?.agent?.id)
   );
   let nextPermissionPolicy = normalizePermissionPolicy(req.body?.permissionPolicy) ?? undefined;
   if (nextPermissionPolicy !== undefined) {
@@ -949,15 +964,18 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthedRequest, res) => {
     thinkingLevel:
       req.body?.thinkingLevel !== undefined ? req.body.thinkingLevel : undefined,
     mcpServerIds: nextMcpServerIds,
-    ...(mcpChanged ? { acpSessionId: null } : {}),
+    ...(mcpChanged || providerOrAccountChanged ? { acpSessionId: null } : {}),
     pinned: typeof req.body?.pinned === 'boolean' ? req.body.pinned : undefined,
   });
   if (!updated) {
     res.status(404).json({ error: 'Conversation not found' });
     return;
   }
-  if (mcpChanged) {
+  if (mcpChanged || modelChanged) {
     clearRuntimeContextUsage(convId);
+  }
+  if (providerOrAccountChanged) {
+    await acpManager.resetConversationSession(convId, req.user!.id);
   }
   if (nextPermissionPolicy !== undefined) {
     acpManager.updateSessionPermissionPolicy(convId, updated.permissionPolicy);
@@ -1253,20 +1271,31 @@ app.post(
     cancelApiTurn(conv.id);
 
     const parentMessageId = target.parentId ?? null;
+    updateConversation(conv.id, req.user!.id, {
+      modelEntryId: requestedModelId,
+      permissionPolicy: effectivePolicy,
+      thinkingLevel: effectiveThinking,
+    });
+    touchConversationAccessed(conv.id, req.user!.id);
     setConversationActiveLeaf(conv.id, req.user!.id, parentMessageId);
     clearRuntimeContextUsage(conv.id);
     await acpManager.resetConversationSession(conv.id, req.user!.id);
 
     const remainingMessages = listUserMessages(conv.id, req.user!.id);
-    broadcast(conv.id, {
-      type: 'messages_replaced',
-      conversationId: conv.id,
-      messages: remainingMessages,
-    });
+    // Avoid flashing an empty "New chat" screen when replacing the root message;
+    // the new turn's user + assistant messages are created right after submit().
+    if (remainingMessages.length > 0) {
+      broadcast(conv.id, {
+        type: 'messages_replaced',
+        conversationId: conv.id,
+        messages: remainingMessages,
+      });
+    }
     const usage = computeConversationContextUsage({
       conversationId: conv.id,
       userId: req.user!.id,
       userRole: req.user!.role,
+      modelEntryId: requestedModelId,
     });
     broadcast(conv.id, { type: 'context_usage', conversationId: conv.id, usage });
 
@@ -1284,12 +1313,13 @@ app.post(
       'steer'
     );
 
+    const responseMessages = listUserMessages(conv.id, req.user!.id);
     res.json({
       ok: true,
       parentMessageId,
       action: submission.action,
       item: submission.item,
-      messages: remainingMessages,
+      messages: responseMessages.length > 0 ? responseMessages : remainingMessages,
     });
   }
 );
@@ -2211,6 +2241,7 @@ app.get('/api/mcp/servers', requireAuth, (req: AuthedRequest, res) => {
     chatSharingEnabled: settings.chatSharingEnabled,
     allowPublicChatSharing: settings.allowPublicChatSharing,
     chatCollaborationEnabled: settings.chatCollaborationEnabled,
+    notificationsEnabled: settings.notificationsEnabled,
   });
 });
 
@@ -2960,6 +2991,11 @@ app.post('/api/admin/containers/:name/stop', requireAuth, requireAdmin, async (r
 app.delete('/api/admin/containers/:name', requireAuth, requireAdmin, async (req, res) => {
   const ok = await acpManager.removeContainerByName(String(req.params.name));
   res.json({ ok });
+});
+
+app.post('/api/admin/containers/reap', requireAuth, requireAdmin, async (_req, res) => {
+  const affected = await acpManager.reapExpiredContainers();
+  res.json({ ok: true, affected, containers: acpManager.listManagedContainers() });
 });
 
 app.get('/api/admin/forwards', requireAuth, requireAdmin, (_req, res) => {
@@ -3956,6 +3992,7 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
     permissionPolicy,
     thinkingLevel,
   });
+  touchConversationAccessed(conv.id, item.userId);
   if (updatedConv) {
     broadcast(conv.id, { type: 'conversation_updated', conversation: updatedConv });
   }

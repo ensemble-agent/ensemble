@@ -115,6 +115,11 @@ interface UserSettingsModalProps {
   onToggleDarkMode: () => void;
   permissionPolicy: PermissionPolicy;
   onChangePermissionPolicy: (policy: PermissionPolicy) => void;
+  notificationsEnabledByAdmin?: boolean;
+  notificationsEnabled?: boolean;
+  onChangeNotificationsEnabled?: (enabled: boolean) => void;
+  notificationSoundEnabled?: boolean;
+  onChangeNotificationSoundEnabled?: (enabled: boolean) => void;
   onModelsUpdated: () => Promise<void>;
   onPromptsUpdated?: () => Promise<void>;
   onSkillsUpdated?: () => Promise<void>;
@@ -175,6 +180,11 @@ export function UserSettingsModal({
   onToggleDarkMode,
   permissionPolicy,
   onChangePermissionPolicy,
+  notificationsEnabledByAdmin = true,
+  notificationsEnabled = false,
+  onChangeNotificationsEnabled,
+  notificationSoundEnabled = true,
+  onChangeNotificationSoundEnabled,
   onModelsUpdated,
   onPromptsUpdated,
   onSkillsUpdated,
@@ -759,6 +769,51 @@ export function UserSettingsModal({
                           ]}
                         />
                       </div>
+
+                      {notificationsEnabledByAdmin && onChangeNotificationsEnabled && (
+                        <div className={`${ADMIN_CARD} space-y-3`}>
+                          <div>
+                            <div className="font-medium text-[var(--cgpt-text)]">
+                              Notifications
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                              Get notified when a response finishes while you are in another tab or chat
+                            </div>
+                          </div>
+                          <AdminSwitch
+                            checked={notificationsEnabled}
+                            onChange={(checked) => {
+                              if (
+                                checked &&
+                                typeof Notification !== 'undefined' &&
+                                Notification.permission === 'default'
+                              ) {
+                                void Notification.requestPermission().finally(() => {
+                                  onChangeNotificationsEnabled(true);
+                                });
+                                return;
+                              }
+                              onChangeNotificationsEnabled(checked);
+                            }}
+                            label="Browser notification when answer is ready"
+                            description={
+                              typeof Notification === 'undefined'
+                                ? 'Browser notifications are not supported in this environment.'
+                                : Notification.permission === 'denied'
+                                  ? 'Blocked in browser site settings — allow notifications for this site.'
+                                  : 'Shows a desktop/mobile notification when a reply finishes in the background.'
+                            }
+                          />
+                          {onChangeNotificationSoundEnabled && (
+                            <AdminSwitch
+                              checked={notificationSoundEnabled}
+                              onChange={onChangeNotificationSoundEnabled}
+                              label="Play notification chime"
+                              description="Plays a subtle sound when a response completes while the tab is hidden."
+                            />
+                          )}
+                        </div>
+                      )}
 
                       <div ref={shortcutsCardRef} className={`${ADMIN_CARD} space-y-2.5`}>
                         <div>

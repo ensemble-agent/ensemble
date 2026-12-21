@@ -61,6 +61,7 @@ interface SidebarProps {
   onDeleteConversation: (id: string) => void;
   onTogglePin: (conv: Conversation) => void;
   sharingEnabled?: boolean;
+  chatCollaborationEnabled?: boolean;
   onShareConversation?: (conv: Conversation) => void;
   onOpenAdmin: () => void;
   onOpenSettings: () => void;
@@ -156,6 +157,7 @@ export function Sidebar({
   onDeleteConversation,
   onTogglePin,
   sharingEnabled = false,
+  chatCollaborationEnabled = true,
   onShareConversation,
   onOpenAdmin,
   onOpenSettings,
@@ -384,7 +386,20 @@ export function Sidebar({
     return (
       <div
         key={conv.id}
+        draggable={chatCollaborationEnabled}
+        onDragStart={(e) => {
+          if (!chatCollaborationEnabled) return;
+          e.dataTransfer.setData(
+            'application/x-ensemble-chat-ref',
+            JSON.stringify({ id: conv.id, title: conv.title })
+          );
+          e.dataTransfer.setData('text/plain', `@chat:${conv.title}`);
+          e.dataTransfer.effectAllowed = 'copyLink';
+        }}
+        title={chatCollaborationEnabled ? 'Click to open, or drag to the prompt bar to reference' : undefined}
         className={`group relative flex items-center rounded-lg px-2.5 py-2 text-[14px] transition md:text-[13.5px] ${
+          chatCollaborationEnabled ? 'cursor-grab active:cursor-grabbing' : ''
+        } ${
           hasDraft
             ? isActive
               ? 'border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'

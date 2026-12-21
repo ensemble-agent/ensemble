@@ -91,6 +91,10 @@ export function ModelPicker({
   const beginSheetTouch = (e: React.TouchEvent, fromHandle: boolean) => {
     if (e.touches.length !== 1) return;
     const target = e.target as HTMLElement | null;
+    if (!fromHandle && target?.closest('[data-no-swipe]')) {
+      sheetDragRef.current = null;
+      return;
+    }
     const scrollEl = !fromHandle
       ? (target?.closest('[class*="overflow-y-auto"]') as HTMLElement | null)
       : null;
@@ -431,10 +435,19 @@ export function ModelPicker({
             </div>
           ) : isSplitMode && activeGroup ? (
             <>
-              {/* Mobile: sleek single-row scrollable provider pills */}
-              <div className="shrink-0 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/30 px-2.5 py-2 sm:hidden">
+              {/* Mobile: sleek single-row scrollable provider pills (isolated from sheet/sidebar touch handlers for iOS Safari) */}
+              <div
+                data-no-swipe
+                onTouchStart={(e) => e.stopPropagation()}
+                onTouchMove={(e) => e.stopPropagation()}
+                onTouchEnd={(e) => e.stopPropagation()}
+                onTouchCancel={(e) => e.stopPropagation()}
+                className="shrink-0 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/30 px-2.5 py-2 sm:hidden"
+              >
                 <LayoutGroup id={`${pickerUid}-mobile-labs`}>
-                  <motion.div layoutScroll className="flex gap-1.5 overflow-x-auto pb-0.5">
+                  <div
+                    className="flex touch-pan-x gap-1.5 overflow-x-auto overscroll-x-contain pb-0.5 [-webkit-overflow-scrolling:touch] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  >
                     {groups.map((group) => {
                       const isActiveGroup = group.key === activeGroup.key;
                       const containsSelected = group.key === selectedGroupKey;
@@ -474,7 +487,7 @@ export function ModelPicker({
                         </button>
                       );
                     })}
-                  </motion.div>
+                  </div>
                 </LayoutGroup>
               </div>
 

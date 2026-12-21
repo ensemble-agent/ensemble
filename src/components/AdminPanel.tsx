@@ -77,6 +77,7 @@ import {
   adminInstallRegistryAgent,
   adminLogoutAccount,
   adminPollAuthFlow,
+  adminReapContainers,
   adminRemoveContainer,
   adminResetAccount,
   adminRespondAuthFlow,
@@ -2075,7 +2076,7 @@ export function AdminPanel({
                               Each chat runs in its own isolated container. Stopped containers are cleaned up after retention while persistent workspace files remain.
                             </p>
                           </div>
-                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                             <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
                               Default Session Image
                               <input
@@ -2124,16 +2125,51 @@ export function AdminPanel({
                               />
                             </label>
                             <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
-                              Retention After End (hrs)
+                              Remove Stopped After (hrs)
                               <input
                                 type="number"
                                 min={0}
                                 step={0.5}
+                                title="Hours to keep a stopped container before removing it (0 = remove immediately when stopped)"
                                 value={settings.containerRetentionHours}
                                 onChange={(e) =>
                                   setSettings({
                                     ...settings,
                                     containerRetentionHours: Number(e.target.value),
+                                  })
+                                }
+                                className={`${ADMIN_INPUT} mt-1`}
+                              />
+                            </label>
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Clean Inactive Workspaces (days)
+                              <input
+                                type="number"
+                                min={0}
+                                step={1}
+                                title="Days without opening a chat before removing its container and workspace files while keeping messages (0 = never)"
+                                value={settings.inactiveChatDataRetentionDays}
+                                onChange={(e) =>
+                                  setSettings({
+                                    ...settings,
+                                    inactiveChatDataRetentionDays: Number(e.target.value),
+                                  })
+                                }
+                                className={`${ADMIN_INPUT} mt-1`}
+                              />
+                            </label>
+                            <label className="text-[11px] text-[var(--cgpt-text-secondary)]">
+                              Delete Inactive Chats (days)
+                              <input
+                                type="number"
+                                min={0}
+                                step={1}
+                                title="Days without opening an unpinned chat before permanently deleting the chat, workspace, and container (0 = never)"
+                                value={settings.inactiveChatDeleteAfterDays}
+                                onChange={(e) =>
+                                  setSettings({
+                                    ...settings,
+                                    inactiveChatDeleteAfterDays: Number(e.target.value),
                                   })
                                 }
                                 className={`${ADMIN_INPUT} mt-1`}
@@ -2157,7 +2193,31 @@ export function AdminPanel({
                               description="On AppArmor-enabled Docker hosts (e.g. Ubuntu/Debian), pass --security-opt apparmor=unconfined only to Antigravity containers so sbox can mount a private /proc in its user namespace. Seccomp, cap-drop ALL, no-new-privileges, read-only rootfs, /sys/firmware masking, and UID 10001 remain enforced. When off, Antigravity fails closed on AppArmor hosts."
                             />
                           </div>
-                          <div className="flex justify-end">
+                          <div className="flex flex-wrap items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const res = await adminReapContainers();
+                                  setContainers(res.containers);
+                                  notifySaved(
+                                    res.affected > 0
+                                      ? `Cleaned up ${res.affected} expired container/chat item(s)`
+                                      : 'No expired containers or inactive chats due for cleanup',
+                                    res.affected > 0 ? 'success' : 'info'
+                                  );
+                                } catch (err) {
+                                  notifySaved(
+                                    err instanceof Error ? err.message : 'Cleanup failed',
+                                    'info'
+                                  );
+                                }
+                              }}
+                              className={ADMIN_BTN.secondary}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Run Cleanup Now
+                            </button>
                             <button
                               type="button"
                               onClick={() => handleSaveSettings(settings)}
@@ -2285,7 +2345,15 @@ export function AdminPanel({
                                 handleSaveSettings({ chatCollaborationEnabled: checked })
                               }
                               label="Enable Chat Reading & Cross-Chat Agent Tools"
-                              description="Let users attach chats for reference and let agents read, message, or create user chats"
+                              description="Let users drag/attach chats for reference and let agents read, message, or create user chats"
+                            />
+                            <AdminSwitch
+                              checked={settings.notificationsEnabled}
+                              onChange={(checked) =>
+                                handleSaveSettings({ notificationsEnabled: checked })
+                              }
+                              label="Enable Answer-Ready Notifications"
+                              description="Allow users to receive browser/native notifications and chimes when responses finish"
                             />
                           </div>
                           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">

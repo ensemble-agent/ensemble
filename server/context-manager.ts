@@ -46,6 +46,8 @@ type BroadcastFn = (conversationId: string, msg: WsServerMessage) => void;
 interface RuntimeUsageRecord {
   usedTokens: number;
   contextWindowTokens?: number | null;
+  modelEntryId?: string | null;
+  source?: 'usage_update' | 'prompt_result';
   updatedAt: number;
 }
 
@@ -63,7 +65,12 @@ export function isConversationCompacting(conversationId: string): boolean {
 
 export function recordRuntimeContextUsage(
   conversationId: string,
-  usage: { usedTokens?: number | null; contextWindowTokens?: number | null }
+  usage: {
+    usedTokens?: number | null;
+    contextWindowTokens?: number | null;
+    modelEntryId?: string | null;
+    source?: 'usage_update' | 'prompt_result';
+  }
 ): void {
   const used =
     typeof usage.usedTokens === 'number' && Number.isFinite(usage.usedTokens) && usage.usedTokens >= 0
@@ -77,10 +84,28 @@ export function recordRuntimeContextUsage(
       : null;
   if (used === null && win === null) return;
   const prev = runtimeUsageByConv.get(conversationId);
+  const now = Date.now();
+  const nextModelId =
+    usage.modelEntryId !== undefined ? usage.modelEntryId : prev?.modelEntryId ?? null;
+  const modelChanged = Boolean(
+    usage.modelEntryId && prev?.modelEntryId && prev.modelEntryId !== usage.modelEntryId
+  );
+  // If we just received a live usage_update from ACP for the same model within the last 10s,
+  // avoid letting a partial prompt_result usage snapshot downgrade/jump the counter.
+  const keepFreshUsageUpdate =
+    !modelChanged &&
+    usage.source === 'prompt_result' &&
+    prev?.source === 'usage_update' &&
+    now - prev.updatedAt < 10_000 &&
+    prev.usedTokens > 0;
   runtimeUsageByConv.set(conversationId, {
-    usedTokens: used ?? prev?.usedTokens ?? 0,
-    contextWindowTokens: win ?? prev?.contextWindowTokens ?? null,
-    updatedAt: Date.now(),
+    usedTokens: keepFreshUsageUpdate
+      ? prev!.usedTokens
+      : used ?? (modelChanged ? 0 : prev?.usedTokens ?? 0),
+    contextWindowTokens: win ?? (modelChanged ? null : prev?.contextWindowTokens ?? null),
+    modelEntryId: nextModelId,
+    source: keepFreshUsageUpdate ? prev!.source : usage.source ?? prev?.source,
+    updatedAt: now,
   });
 }
 
@@ -167,7 +192,13 @@ export function computeConversationContextUsage(params: {
   const provider = resolved?.provider ?? null;
   const agent = resolved?.agent ?? null;
 
-  const runtimeRec = conv ? runtimeUsageByConv.get(conv.id) ?? null : null;
+  const rawRuntimeRec = conv ? runtimeUsageByConv.get(conv.id) ?? null : null;
+  // Ignore stale runtime usage reported for a different model/provider.
+  const runtimeRec =
+    rawRuntimeRec &&
+    (!rawRuntimeRec.modelEntryId || rawRuntimeRec.modelEntryId === effectiveModelId)
+      ? rawRuntimeRec
+      : null;
   const contextWindowTokens = resolveContextWindowTokens({
     modelEntry,
     provider,
@@ -264,23 +295,57 @@ export function computeConversationContextUsage(params: {
     }
   }
 
+  const draftTokens = estimateTokensFromText(params.draftText ?? '');
   const localSum =
     systemTokens + toolsTokens + compactedTokens + messagesTokens + toolOutputsTokens;
+  const localWithoutDraft = Math.max(0, localSum - draftTokens);
   const hasRuntimeUsed = Boolean(runtimeRec && runtimeRec.usedTokens > 0);
-  const harnessTokens =
-    runtimeRec && runtimeRec.usedTokens > localSum ? runtimeRec.usedTokens - localSum : 0;
-  const usedTokens = localSum + harnessTokens;
+
+  let usedTokens: number;
+  let effectiveSystemTokens = systemTokens;
+  let effectiveToolsTokens = toolsTokens;
+  let effectiveCompactedTokens = compactedTokens;
+  let effectiveMessagesTokens = messagesTokens;
+  let effectiveToolOutputsTokens = toolOutputsTokens;
+  let harnessTokens = 0;
+
+  if (hasRuntimeUsed && runtimeRec) {
+    // Treat the harness/ACP reading as authoritative so switching between
+    // estimated and real token counts doesn't wildly jump between max(local, runtime)
+    // and the true context occupancy.
+    const authoritativeBase = runtimeRec.usedTokens;
+    usedTokens = authoritativeBase + draftTokens;
+    if (authoritativeBase >= localWithoutDraft) {
+      harnessTokens = authoritativeBase - localWithoutDraft;
+    } else if (localWithoutDraft > 0) {
+      const scale = authoritativeBase / localWithoutDraft;
+      effectiveSystemTokens = Math.round(systemTokens * scale);
+      effectiveToolsTokens = Math.round(toolsTokens * scale);
+      effectiveCompactedTokens = Math.round(compactedTokens * scale);
+      effectiveToolOutputsTokens = Math.round(toolOutputsTokens * scale);
+      effectiveMessagesTokens = Math.max(
+        draftTokens,
+        usedTokens -
+          (effectiveSystemTokens +
+            effectiveToolsTokens +
+            effectiveCompactedTokens +
+            effectiveToolOutputsTokens)
+      );
+    }
+  } else {
+    usedTokens = localSum;
+  }
 
   const rawSegments: Array<{
     key: ContextBreakdownSegment['key'];
     label: string;
     tokens: number;
   }> = [
-    { key: 'system', label: 'System & Instructions', tokens: systemTokens },
-    { key: 'tools', label: 'MCP & Tools', tokens: toolsTokens },
-    { key: 'compacted', label: 'Compacted Summary', tokens: compactedTokens },
-    { key: 'messages', label: 'Messages', tokens: messagesTokens },
-    { key: 'tool_outputs', label: 'Tool Calls & Outputs', tokens: toolOutputsTokens },
+    { key: 'system', label: 'System & Instructions', tokens: effectiveSystemTokens },
+    { key: 'tools', label: 'MCP & Tools', tokens: effectiveToolsTokens },
+    { key: 'compacted', label: 'Compacted Summary', tokens: effectiveCompactedTokens },
+    { key: 'messages', label: 'Messages', tokens: effectiveMessagesTokens },
+    { key: 'tool_outputs', label: 'Tool Calls & Outputs', tokens: effectiveToolOutputsTokens },
     { key: 'harness', label: 'Harness & Session', tokens: harnessTokens },
   ];
 
