@@ -601,7 +601,7 @@ test('runDirectApiTurn exposes device tools, streams throttled output, passes im
     assert.equal(antMsg.stopReason, 'end_turn');
     assert.deepEqual(
       anthropicPayloads[0].tools.map((t) => t.name),
-      ['device_shell_exec', 'device_screen_capture']
+      ['list_chats', 'read_chat', 'device_shell_exec', 'device_screen_capture']
     );
 
     // Check throttled in_progress updates for shell_exec: initial + t=0 + t>=250 + final completed
@@ -681,7 +681,7 @@ test('runDirectApiTurn exposes device tools, streams throttled output, passes im
     assert.equal(oaiMsg.content, 'OpenAI done');
     assert.deepEqual(
       openAiPayloads[0].tools.map((t) => t.function.name),
-      ['device_shell_exec', 'device_screen_capture']
+      ['list_chats', 'read_chat', 'device_shell_exec', 'device_screen_capture']
     );
     const oaiShotToolMsg = openAiPayloads[1].messages.find(
       (m) => m.role === 'tool' && m.tool_call_id === 'call_shot'

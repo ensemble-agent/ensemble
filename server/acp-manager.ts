@@ -3546,7 +3546,8 @@ export class AcpManager {
       const allowBuiltInEnsembleMcp =
         !params.agent ||
         params.agent.enabledTools.ports ||
-        params.agent.enabledTools.artifacts;
+        params.agent.enabledTools.artifacts ||
+        settings.chatCollaborationEnabled;
       if (settings.ensembleMcpEnabled && allowBuiltInEnsembleMcp) {
         pushMcpEntry('ensemble', '/api/mcp/ensemble');
       }
