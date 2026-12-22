@@ -16,13 +16,14 @@ export function parseWorkspaceLinkHref(href?: string | null): ParsedWorkspaceLin
   if (/^(https?:|mailto:|tel:|data:|javascript:|blob:)/i.test(raw)) {
     return null;
   }
-  if (raw.startsWith('#') || raw.startsWith('/p/') || raw.startsWith('/api/')) {
+  if (raw.startsWith('#') || /^\/(p|api|share)\//.test(raw)) {
     return null;
   }
 
   let isExplicitWorkspace = false;
-  if (raw.startsWith('file://')) {
-    raw = raw.slice('file://'.length);
+  const scheme = /^(sandbox:|file:(\/\/(localhost)?)?)/i.exec(raw);
+  if (scheme) {
+    raw = raw.slice(scheme[0].length);
     isExplicitWorkspace = true;
   }
 
@@ -39,6 +40,13 @@ export function parseWorkspaceLinkHref(href?: string | null): ParsedWorkspaceLin
     }
   }
 
+  // Markdown rendering percent-encodes spaces and non-ASCII characters.
+  try {
+    raw = decodeURIComponent(raw);
+  } catch {
+    // a literal % in the file name
+  }
+
   raw = raw.replace(/\\/g, '/');
 
   if (raw === '/workspace' || raw === '/workspace/') {
@@ -51,8 +59,9 @@ export function parseWorkspaceLinkHref(href?: string | null): ParsedWorkspaceLin
     isExplicitWorkspace = true;
     raw = raw.slice(2);
   } else if (raw.startsWith('/')) {
-    // Only treat root-relative non-/workspace paths as workspace if explicitly file://
-    if (!isExplicitWorkspace) return null;
+    // Other absolute paths count only when they name a file; the server looks it up in the workspace.
+    if (!isExplicitWorkspace && !/\.[A-Za-z0-9]{1,10}$/.test(raw)) return null;
+    isExplicitWorkspace = true;
     raw = raw.replace(/^\/+/, '');
   }
 
@@ -60,12 +69,10 @@ export function parseWorkspaceLinkHref(href?: string | null): ParsedWorkspaceLin
   const parts = raw.split('/').filter(Boolean);
   if (parts.some((p) => p === '..')) return null;
 
-  // For bare relative filenames like `notes.txt` or `src/app.ts`, require no scheme / reasonable filename
   const clean = parts.join('/');
   if (!clean) return isExplicitWorkspace ? { path: '', line } : null;
-  if (!isExplicitWorkspace && !/^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/.test(clean)) {
-    return null;
-  }
+  // Anything still carrying a URL scheme is not a file in the workspace.
+  if (!isExplicitWorkspace && /^[a-z][a-z0-9+.-]*:/i.test(clean)) return null;
 
   return { path: clean, line };
 }

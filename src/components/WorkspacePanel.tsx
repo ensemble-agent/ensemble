@@ -263,6 +263,7 @@ export function WorkspacePanel({
       if (!activeConversationId || !filePath) return;
       setLoadingFile(true);
       setError(null);
+      let resolvedPath: string | null = null;
       try {
         const file = await fetchWorkspaceFileContent(activeConversationId, filePath);
         setOpenFile({
@@ -276,6 +277,7 @@ export function WorkspacePanel({
           savedContent: file.content,
           highlightLine,
         });
+        resolvedPath = file.path;
         setEditorMode(
           file.mimeType.startsWith('image/') && !file.mimeType.includes('svg') ? 'preview' : 'edit'
         );
@@ -296,6 +298,7 @@ export function WorkspacePanel({
       } finally {
         setLoadingFile(false);
       }
+      return resolvedPath;
     },
     [activeConversationId]
   );
@@ -318,10 +321,10 @@ export function WorkspacePanel({
       setMobilePane('files');
       return;
     }
-    const parts = clean.split('/');
-    const parent = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
-    void loadDirectory(parent);
-    void loadFile(clean, requestedFile.line);
+    // The server may find the file in another folder than the link says, so list that one.
+    void loadFile(clean, requestedFile.line).then((found) => {
+      if (found) void loadDirectory(found.split('/').slice(0, -1).join('/'));
+    });
   }, [requestedFile, activeConversationId, loadDirectory, loadFile]);
 
   const isDirty = Boolean(openFile && openFile.content !== openFile.savedContent);

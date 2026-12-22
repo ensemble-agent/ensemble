@@ -1,5 +1,5 @@
 import { memo, useMemo, useState, type ReactNode } from 'react';
-import ReactMarkdown, { type Components } from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeHighlight from 'rehype-highlight';
@@ -72,6 +72,11 @@ function CodeBlock({ className, children }: CodeBlockProps) {
       </pre>
     </div>
   );
+}
+
+// The default transform empties file:/sandbox: URLs, which models use for workspace files.
+function keepWorkspaceUrls(url: string): string {
+  return /^(file|sandbox):/i.test(url) ? url : defaultUrlTransform(url);
 }
 
 export const MarkdownRenderer = memo(function MarkdownRenderer({
@@ -202,6 +207,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         remarkPlugins={REMARK_PLUGINS}
         rehypePlugins={REHYPE_PLUGINS}
         components={components}
+        urlTransform={keepWorkspaceUrls}
       >
         {normalizedContent}
       </ReactMarkdown>
