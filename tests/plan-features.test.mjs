@@ -101,7 +101,7 @@ function freePort() {
   });
 }
 
-test('client logs reach the central log redacted; logs and registry support are admin only', async () => {
+test('client logs reach the central log redacted; logs are admin only', async () => {
   const serverDir = mkdtempSync(join(tmpdir(), 'ensemble-logs-'));
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
@@ -197,10 +197,6 @@ test('client logs reach the central log redacted; logs and registry support are 
     await completed;
     ws.close();
     assert.deepEqual(messages.map((m) => m.role), ['user', 'assistant']);
-
-    const support = { tested: true };
-    assert.equal((await call('/api/admin/registry/goose/support', user, 'PUT', support)).status, 403);
-    assert.equal((await call('/api/admin/registry/goose/support', admin, 'PUT', support)).status, 200);
   } finally {
     child.kill('SIGKILL');
     rmSync(serverDir, { recursive: true, force: true });

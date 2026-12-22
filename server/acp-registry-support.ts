@@ -1,5 +1,5 @@
-// Registry agents verified to work with Ensemble. Admins can override each one in the panel.
-const TESTED_BY_DEFAULT = new Set([
+// Agents the Ensemble team has confirmed working. Deliberately not editable by site admins.
+const TESTED_AGENTS = new Set([
   'opencode',
   'kiro',
   'github-copilot-cli',
@@ -7,6 +7,6 @@ const TESTED_BY_DEFAULT = new Set([
   'codex-acp',
 ]);
 
-export function isTestedAgent(agentId: string, overrides: Map<string, boolean>): boolean {
-  return overrides.get(agentId) ?? TESTED_BY_DEFAULT.has(agentId);
+export function isTestedAgent(agentId: string): boolean {
+  return TESTED_AGENTS.has(agentId);
 }

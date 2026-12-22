@@ -115,8 +115,6 @@ import {
   upsertModelEntry,
   markModelIfEdited,
   resetModelToStock,
-  getRegistrySupportOverrides,
-  setRegistrySupport,
   upsertProject,
   upsertProvider,
   upsertProviderAccount,
@@ -2898,23 +2896,12 @@ app.get('/api/admin/registry', requireAuth, requireAdmin, async (req, res) => {
   try {
     const q = typeof req.query.q === 'string' ? req.query.q : '';
     const agents = await listRegistryCatalog(q);
-    const overrides = getRegistrySupportOverrides();
     res.json({
-      agents: agents.map((agent) => ({ ...agent, tested: isTestedAgent(agent.id, overrides) })),
+      agents: agents.map((agent) => ({ ...agent, tested: isTestedAgent(agent.id) })),
     });
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to fetch ACP Registry' });
   }
-});
-
-app.put('/api/admin/registry/:agentId/support', requireAuth, requireAdmin, (req, res) => {
-  const agentId = String(req.params.agentId);
-  if (!/^[a-zA-Z0-9._-]{1,100}$/.test(agentId) || typeof req.body?.tested !== 'boolean') {
-    res.status(400).json({ error: 'A valid agent id and boolean tested are required' });
-    return;
-  }
-  setRegistrySupport(agentId, req.body.tested);
-  res.json({ ok: true });
 });
 
 app.post('/api/admin/registry/:agentId/install', requireAuth, requireAdmin, async (req, res) => {

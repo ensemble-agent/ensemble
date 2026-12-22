@@ -86,7 +86,6 @@ import {
   adminSaveProvider,
   adminScanAccountModels,
   adminScanProviderModels,
-  adminSetRegistrySupport,
   adminStartAccountLogin,
   adminStopContainer,
   adminTestLiveVoice,
@@ -1995,6 +1994,11 @@ export function AdminPanel({
                                     <p className="mt-2 line-clamp-2 text-[11.5px] leading-relaxed text-[var(--cgpt-text-secondary)]">
                                       {agent.description}
                                     </p>
+                                    <p className="mt-2 text-[11px] leading-relaxed text-[var(--cgpt-text-muted)]">
+                                      {agent.tested
+                                        ? 'Confirmed by the Ensemble team to work out of the box with no known issues.'
+                                        : 'Not confirmed by the Ensemble team. It may work or not, may have breaking issues, or may need a manual CLI login.'}
+                                    </p>
                                   </div>
 
                                   <div className="flex items-center justify-between border-t border-[var(--cgpt-border)] pt-2.5">
@@ -2004,21 +2008,6 @@ export function AdminPanel({
                                       >
                                         {agent.tested ? 'Tested' : 'Untested'}
                                       </span>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          void adminSetRegistrySupport(agent.id, !agent.tested)
-                                            .then(() => loadRegistry(registryQuery))
-                                            .catch((err) =>
-                                              setRegistryFeedback(
-                                                err instanceof Error ? err.message : 'Update failed'
-                                              )
-                                            )
-                                        }
-                                        className="underline-offset-2 hover:text-[var(--cgpt-text)] hover:underline"
-                                      >
-                                        {agent.tested ? 'Mark untested' : 'Mark tested'}
-                                      </button>
                                       {!agent.supportedOnCurrentPlatform && (
                                         <span className={ADMIN_BADGE.danger}>Unsupported arch</span>
                                       )}
