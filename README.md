@@ -57,6 +57,10 @@ npm run dev
 npm test
 ```
 
+## Logs
+
+Server, container, chat and client error events are written to `docker logs ensemble-web` and to daily files in `data/logs/`. Recorded level, retention and client error collection are set under **Admin Panel → Logs**.
+
 ## Branding
 
 Logo, banner, palette, typography, and voice guidelines live in [`docs/branding.md`](docs/branding.md). Source assets are in [`assets/`](assets/):

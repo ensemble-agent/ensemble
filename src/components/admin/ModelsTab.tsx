@@ -9,6 +9,7 @@ import {
   Search,
   SlidersHorizontal,
   Trash2,
+  RotateCcw,
   X,
 } from 'lucide-react';
 import {
@@ -31,6 +32,7 @@ import {
   adminDeleteModel,
   adminSaveModel,
   adminScanProviderModels,
+  adminResetModel,
   previewFormattedModelName,
   previewModelIcon,
 } from '../../lib/api';
@@ -85,6 +87,7 @@ export function ModelsTab({
   const [showAddDrawer, setShowAddDrawer] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanNote, setScanNote] = useState<string | null>(null);
+  const [overwriteEdited, setOverwriteEdited] = useState(false);
 
   // Add model form
   const [addProviderId, setAddProviderId] = useState<string>(providers[0]?.id || 'ensemble-sandbox');
@@ -224,7 +227,7 @@ export function ModelsTab({
       const errors: string[] = [];
       for (const p of targets) {
         try {
-          const res = await adminScanProviderModels(p.id);
+          const res = await adminScanProviderModels(p.id, overwriteEdited);
           totalAdded += res.added.length;
           if (res.error) errors.push(`${p.name}: ${res.error}`);
         } catch (err) {
@@ -330,6 +333,14 @@ export function ModelsTab({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <div className="flex h-8 items-center gap-1.5 text-xs text-[var(--cgpt-text-secondary)]">
+              <AdminCheckbox
+                checked={overwriteEdited}
+                onChange={() => setOverwriteEdited((v) => !v)}
+                ariaLabel="Scan also overwrites edited models"
+              />
+              <span>Overwrite edited</span>
+            </div>
             <button
               type="button"
               onClick={handleScan}
@@ -1143,6 +1154,7 @@ export function ModelsTab({
                                 </div>
                                 <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
                                   {m.rawModelId} · {provName} · {m.source}
+                                  {m.customized ? ' · edited' : ''}
                                 </div>
                                 {m.description && (
                                   <div className="mt-0.5 line-clamp-1 text-[11px] text-[var(--cgpt-text-secondary)]">
@@ -1220,6 +1232,28 @@ export function ModelsTab({
                                 <Pencil className="h-3.5 w-3.5" />
                               </button>
 
+                              {m.customized && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onConfirm({
+                                      title: 'Reset to stock?',
+                                      description: `Discard your edits to "${m.displayName}" (name, icon, prompt, limits)? Visibility is kept.`,
+                                      label: 'Reset',
+                                      run: async () => {
+                                        await adminResetModel(m.id);
+                                        await onReload();
+                                        await onModelsUpdated();
+                                      },
+                                    })
+                                  }
+                                  title="Reset to stock"
+                                  aria-label="Reset to stock"
+                                  className={ADMIN_BTN.icon}
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() =>

@@ -66,6 +66,16 @@ export interface AntigravityAppArmorEnforcementResult {
   failed: AntigravityAppArmorEnforcementFailure[];
 }
 
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+export interface LogEntry {
+  ts: string;
+  level: LogLevel;
+  scope: string;
+  msg: string;
+  data?: Record<string, unknown>;
+}
+
 export interface SiteSettings {
   allowRegistration: boolean;
   defaultContainerImage: string;
@@ -134,6 +144,10 @@ export interface SiteSettings {
   allowPublicChatSharing: boolean;
   chatCollaborationEnabled: boolean;
   notificationsEnabled: boolean;
+  protectEditedModels: boolean;
+  logLevel: LogLevel;
+  logRetentionDays: number;
+  clientLogReportingEnabled: boolean;
   deviceControlEnabled: boolean;
   deviceToolTimeoutMs: number;
   deviceAllowedTools: string[] | null;
@@ -241,6 +255,8 @@ export interface AcpRegistryAgent {
   license?: string;
   distributionKinds: Array<'binary' | 'npx' | 'uvx'>;
   supportedOnCurrentPlatform: boolean;
+  /** Whether this agent is marked as tested with Ensemble (admin listing only). */
+  tested?: boolean;
   installedVersion?: string | null;
 }
 
@@ -287,6 +303,8 @@ export interface ModelEntry {
   defaultPermissionPolicy?: PermissionPolicy | null;
   maxPermissionPolicy?: PermissionPolicy | null;
   source: 'manual' | 'scanned';
+  /** True once an admin edited the model; auto scan then leaves it alone. */
+  customized?: boolean;
   enabled: boolean;
   accessScope: ModelAccessScope;
   createdAt: number;

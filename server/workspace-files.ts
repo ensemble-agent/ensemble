@@ -224,6 +224,17 @@ export function isAttachmentCategoryAttachedToContext(category: AttachmentCatego
   return category === 'image' || category === 'video' || category === 'text' || category === 'doc';
 }
 
+/** Image type from the file's magic bytes; names and client-declared types are often wrong. */
+export function sniffImageMimeType(data: Buffer): string | null {
+  if (data.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))) return 'image/png';
+  if (data.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return 'image/jpeg';
+  if (/^GIF8[79]a/.test(data.toString('latin1', 0, 6))) return 'image/gif';
+  if (data.toString('latin1', 0, 4) === 'RIFF' && data.toString('latin1', 8, 12) === 'WEBP') {
+    return 'image/webp';
+  }
+  return null;
+}
+
 export function detectMimeType(filePath: string): string {
   const ext = extname(filePath).toLowerCase();
   return MIME_BY_EXT[ext] || 'application/octet-stream';

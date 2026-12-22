@@ -113,6 +113,10 @@ import {
   upsertCustomPrompt,
   upsertMcpServer,
   upsertModelEntry,
+  markModelIfEdited,
+  resetModelToStock,
+  getRegistrySupportOverrides,
+  setRegistrySupport,
   upsertProject,
   upsertProvider,
   upsertProviderAccount,
@@ -236,6 +240,11 @@ import {
   onDeviceStateChange,
 } from './device-bridge.js';
 
+import { installProcessLogging, log, readRecentLogs, LOG_DIR } from './logger.js';
+import { isTestedAgent } from './acp-registry-support.js';
+
+installProcessLogging();
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3001);
 
@@ -270,6 +279,25 @@ app.put('/api/device-transfers/:token', (req, res) => {
 app.all('/p/:forwardId', handleHttpPortProxy);
 app.all('/p/:forwardId/*splat', handleHttpPortProxy);
 app.use(express.json({ limit: '4mb' }));
+app.use('/api', (req: AuthedRequest, res, next) => {
+  const started = Date.now();
+  res.on('finish', () => {
+    // Route templates only, so tokens embedded in URLs never reach the logs.
+    const route = typeof req.route?.path === 'string' ? req.route.path : null;
+    if (!route || route === '/api/client-logs') return;
+    const status = res.statusCode;
+    const adminRoute = route.startsWith('/api/admin');
+    const adminChange = adminRoute && req.method !== 'GET' && status < 400;
+    const level =
+      status >= 500 ? 'error' : status === 403 || (status >= 400 && adminRoute) ? 'warn' : adminChange ? 'info' : 'debug';
+    log(level, 'http', `${req.method} ${route} ${status}`, {
+      userId: req.user?.id,
+      target: adminRoute ? req.params?.id : undefined,
+      ms: Date.now() - started,
+    });
+  });
+  next();
+});
 
 // Dedicated minimal Express handler for per-container Unix socket IPC (ONLY MCP + Secret Gateway)
 const internalIpcApp = express();
@@ -344,8 +372,26 @@ const wsHeartbeatTimer = setInterval(() => {
 }, 25_000);
 wsHeartbeatTimer.unref();
 
+function logChatEvent(userId: string | undefined, msg: WsServerMessage): void {
+  if (msg.type === 'turn_complete') {
+    log(msg.error ? 'error' : 'info', 'chat', msg.error ? `Turn failed: ${msg.error}` : 'Turn finished', {
+      userId,
+      conversationId: msg.conversationId,
+      stopReason: msg.stopReason,
+    });
+  } else if (msg.type === 'container_progress' && msg.progress.step === 'error') {
+    log('error', 'container', `Workspace setup failed: ${msg.progress.label}`, {
+      userId,
+      conversationId: msg.conversationId,
+    });
+  } else if (msg.type === 'session_state' && msg.state.status === 'error' && msg.state.error) {
+    log('error', 'session', msg.state.error, { userId, conversationId: msg.state.conversationId });
+  }
+}
+
 function broadcast(conversationId: string, msg: WsServerMessage): void {
   const conv = getConversationInternal(conversationId);
+  logChatEvent(conv?.userId, msg);
   const raw = JSON.stringify(msg);
   for (const [ws, clientState] of wsClients.entries()) {
     if (ws.readyState !== ws.OPEN) continue;
@@ -425,7 +471,12 @@ const scanTimer = setInterval(async () => {
   lastAutoScanRun = Date.now();
   for (const p of listProviders()) {
     if (p.enabled && p.autoScanModels) {
-      await acpManager.scanProviderModels(p.id).catch(() => {});
+      await acpManager
+        .scanProviderModels(p.id)
+        .then((r) => {
+          if (r.error) log('warn', 'models', `Auto scan failed: ${r.error}`, { providerId: p.id });
+        })
+        .catch((err) => log('warn', 'models', `Auto scan failed: ${String(err)}`, { providerId: p.id }));
       upsertProvider({ id: p.id, name: p.name, kind: p.kind, lastScannedAt: Date.now() });
     }
   }
@@ -584,11 +635,13 @@ app.post('/api/auth/login', authRateLimit, (req, res) => {
   }
   const found = getUserByEmailOrUsername(identifier);
   if (!found || !verifyPassword(password, found.passwordHash)) {
+    log('warn', 'auth', 'Failed sign-in', { userId: found?.id, ip: req.ip });
     res.status(401).json({ error: 'Invalid credentials' });
     return;
   }
   const token = createSessionToken(found.id);
   setSessionCookie(res, token);
+  log('info', 'auth', 'Signed in', { userId: found.id });
   const { passwordHash: _ignored, ...user } = found;
   res.json({ user });
 });
@@ -2694,7 +2747,10 @@ app.post('/api/admin/providers/:id/scan', requireAuth, requireAdmin, async (req,
     res.status(404).json({ error: 'Provider not found' });
     return;
   }
-  const result = await acpManager.scanProviderModels(providerId);
+  const result = await acpManager.scanProviderModels(providerId, {
+    overwriteEdited: req.body?.overwriteEdited === true,
+  });
+  if (result.error) log('warn', 'models', `Scan failed: ${result.error}`, { providerId });
   upsertProvider({
     id: provider.id,
     name: provider.name,
@@ -2763,7 +2819,10 @@ app.post('/api/admin/accounts/:id/reset', requireAuth, requireAdmin, (req, res) 
 });
 
 app.post('/api/admin/accounts/:id/scan', requireAuth, requireAdmin, async (req, res) => {
-  const result = await acpManager.scanAccountModels(String(req.params.id));
+  const result = await acpManager.scanAccountModels(String(req.params.id), {
+    overwriteEdited: req.body?.overwriteEdited === true,
+  });
+  if (result.error) log('warn', 'models', `Scan failed: ${result.error}`, { accountId: req.params.id });
   res.json(result);
 });
 
@@ -2787,15 +2846,75 @@ app.get('/api/registry/icon/:agentId', async (req, res) => {
   }
 });
 
+// ---- Logs ----
+const clientLogWindows = new Map<string, { start: number; count: number }>();
+
+app.post('/api/client-logs', requireAuth, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const body = req.body ?? {};
+  if (!Array.isArray(body.entries) || body.entries.length > 20) {
+    res.status(400).json({ error: 'entries must be an array of at most 20 items' });
+    return;
+  }
+  const now = Date.now();
+  let window = clientLogWindows.get(userId);
+  if (!window || now - window.start > 60_000) {
+    window = { start: now, count: 0 };
+    clientLogWindows.set(userId, window);
+  }
+  if (getSiteSettings().clientLogReportingEnabled) {
+    const clip = (value: unknown, max: number) =>
+      typeof value === 'string' ? value.slice(0, max) : undefined;
+    for (const item of body.entries) {
+      const message = clip(item?.message, 2000);
+      if (!message || window.count >= 60) continue;
+      window.count += 1;
+      log(item.level === 'error' ? 'error' : 'warn', 'client', message, {
+        userId,
+        source: body.source === 'native' ? 'native' : 'web',
+        platform: clip(body.platform, 40),
+        appVersion: clip(body.appVersion, 40),
+        context: clip(item.context, 4000),
+      });
+    }
+  }
+  res.status(204).end();
+});
+
+app.get('/api/admin/logs', requireAuth, requireAdmin, (req, res) => {
+  const { level, q, limit } = req.query;
+  res.json({
+    directory: LOG_DIR,
+    entries: readRecentLogs({
+      level: level === 'info' || level === 'warn' || level === 'error' ? level : 'debug',
+      query: typeof q === 'string' ? q : undefined,
+      limit: Number(limit) || undefined,
+    }),
+  });
+});
+
 // ---- Admin ACP Registry & Account Auth Flows ----
 app.get('/api/admin/registry', requireAuth, requireAdmin, async (req, res) => {
   try {
     const q = typeof req.query.q === 'string' ? req.query.q : '';
     const agents = await listRegistryCatalog(q);
-    res.json({ agents });
+    const overrides = getRegistrySupportOverrides();
+    res.json({
+      agents: agents.map((agent) => ({ ...agent, tested: isTestedAgent(agent.id, overrides) })),
+    });
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to fetch ACP Registry' });
   }
+});
+
+app.put('/api/admin/registry/:agentId/support', requireAuth, requireAdmin, (req, res) => {
+  const agentId = String(req.params.agentId);
+  if (!/^[a-zA-Z0-9._-]{1,100}$/.test(agentId) || typeof req.body?.tested !== 'boolean') {
+    res.status(400).json({ error: 'A valid agent id and boolean tested are required' });
+    return;
+  }
+  setRegistrySupport(agentId, req.body.tested);
+  res.json({ ok: true });
 });
 
 app.post('/api/admin/registry/:agentId/install', requireAuth, requireAdmin, async (req, res) => {
@@ -2918,7 +3037,10 @@ app.post('/api/admin/models', requireAuth, requireAdmin, (req, res) => {
     res.status(400).json({ error: 'rawModelId and providerId are required' });
     return;
   }
-  const saved = upsertModelEntry(body);
+  const before = listAllModels().find(
+    (m) => m.providerId === body.providerId && m.rawModelId === body.rawModelId
+  );
+  const saved = markModelIfEdited(before ?? null, upsertModelEntry(body));
   res.json({ model: saved });
 });
 
@@ -2966,7 +3088,21 @@ app.put('/api/admin/models/:id', requireAuth, requireAdmin, (req, res) => {
     rawModelId: req.body.rawModelId ?? existing.rawModelId,
     providerId: req.body.providerId ?? existing.providerId,
   });
-  res.json({ model: saved });
+  res.json({ model: markModelIfEdited(existing, saved) });
+});
+
+app.post('/api/admin/models/:id/reset', requireAuth, requireAdmin, async (req, res) => {
+  const reset = resetModelToStock(String(req.params.id));
+  if (!reset) {
+    res.status(404).json({ error: 'Model not found' });
+    return;
+  }
+  // Re-fetch what the provider reports (description, thinking levels); best effort.
+  const scan = reset.accountId
+    ? acpManager.scanAccountModels(reset.accountId)
+    : acpManager.scanProviderModels(reset.providerId);
+  await scan.catch(() => {});
+  res.json({ model: getModelEntry(reset.id) });
 });
 
 app.delete('/api/admin/models/:id', requireAuth, requireAdmin, (req, res) => {
@@ -3822,6 +3958,13 @@ if (process.env.NODE_ENV === 'production') {
   }
 }
 
+app.use((err: unknown, req: express.Request, _res: express.Response, next: express.NextFunction) => {
+  log('error', 'http', `Unhandled error: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`, {
+    method: req.method,
+  });
+  next(err);
+});
+
 // ---- HTTP Upgrade Routing (/ws vs /p/:forwardId) ----
 server.on('upgrade', (req, socket, head) => {
   const url = req.url || '';
@@ -4018,8 +4161,17 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
   };
   saveMessage(userMsg);
   setConversationActiveLeaf(conv.id, item.userId, userMsg.id);
-  const userMsgWithBranch = attachMessageBranchMeta(conv.id, item.userId, userMsg);
-  broadcast(conv.id, { type: 'message_created', message: userMsgWithBranch });
+  if (item.parentMessageId !== undefined) {
+    // An edit or regenerate: clients must drop the old branch, even when it started at the first message.
+    broadcast(conv.id, {
+      type: 'messages_replaced',
+      conversationId: conv.id,
+      messages: listUserMessages(conv.id, item.userId),
+    });
+  } else {
+    const userMsgWithBranch = attachMessageBranchMeta(conv.id, item.userId, userMsg);
+    broadcast(conv.id, { type: 'message_created', message: userMsgWithBranch });
+  }
 
   const assistantMsg: ChatMessage = {
     id: `msg_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
@@ -4415,6 +4567,7 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
 });
 
 process.on('SIGINT', async () => {
+  log('info', 'server', 'Shutting down (SIGINT)');
   cancelAllDeviceCallsOnShutdown();
   acpManager.stopReaper();
   await acpManager.closeAll();
@@ -4422,6 +4575,7 @@ process.on('SIGINT', async () => {
   process.exit(0);
 });
 process.on('SIGTERM', async () => {
+  log('info', 'server', 'Shutting down (SIGTERM)');
   cancelAllDeviceCallsOnShutdown();
   acpManager.stopReaper();
   await acpManager.closeAll();
@@ -4430,5 +4584,5 @@ process.on('SIGTERM', async () => {
 });
 
 server.listen(PORT, () => {
-  console.log(`Ensemble multi-user server listening on http://localhost:${PORT}`);
+  log('info', 'server', `Ensemble multi-user server listening on http://localhost:${PORT}`, { logDir: LOG_DIR });
 });

@@ -208,11 +208,21 @@ function extractRawOutputSummary(rawOutput: unknown): {
   return { exitCode, displayText: JSON.stringify(rawOutput, null, 2) };
 }
 
+type PermissionOutcome = 'Accepted' | 'Declined' | 'Cancelled';
+
+function permissionOutcome(perm: PermissionRequestItem): PermissionOutcome {
+  if (perm.status === 'cancelled') return 'Cancelled';
+  const chosen = perm.options.find((o) => o.optionId === perm.selectedOptionId);
+  return chosen?.kind.startsWith('reject') ? 'Declined' : 'Accepted';
+}
+
+type TimelineToolCall = ToolCallItem & { permissionOutcome?: PermissionOutcome };
+
 function ToolCallRow({
   tool,
   onOpenWorkspaceFile,
 }: {
-  tool: ToolCallItem;
+  tool: TimelineToolCall;
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -250,6 +260,17 @@ function ToolCallRow({
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          {tool.permissionOutcome && (
+            <span
+              className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                tool.permissionOutcome === 'Accepted'
+                  ? 'bg-emerald-500/10 text-emerald-500'
+                  : 'bg-rose-500/15 text-rose-400'
+              }`}
+            >
+              {tool.permissionOutcome}
+            </span>
+          )}
           {exitCode !== null && (
             <span
               className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
@@ -419,9 +440,6 @@ function PermissionCard({
   perm: PermissionRequestItem;
   onResolve?: (requestId: string, optionId?: string, cancelled?: boolean) => void;
 }) {
-  const isPending = perm.status === 'pending';
-  const chosen = perm.options.find((o) => o.optionId === perm.selectedOptionId);
-
   return (
     <motion.div
       initial={{ opacity: 0, y: 6, scale: 0.99 }}
@@ -436,11 +454,7 @@ function PermissionCard({
             {perm.toolCall.title || perm.toolCall.name || 'Permission Request'}
           </div>
           <div className="mt-0.5 text-[12.5px] text-[var(--cgpt-text-secondary)]">
-            {isPending
-              ? 'This ACP harness needs your approval before running this action.'
-              : perm.status === 'cancelled'
-                ? 'Permission request cancelled.'
-                : `Approved: ${chosen?.name ?? perm.selectedOptionId}`}
+            This ACP harness needs your approval before running this action.
           </div>
 
           {perm.toolCall.rawInput !== undefined && (
@@ -449,7 +463,7 @@ function PermissionCard({
             </pre>
           )}
 
-          {isPending && onResolve && (
+          {onResolve && (
             <div className="mt-3 flex flex-wrap gap-2">
               {perm.options.map((opt) => {
                 const isReject = opt.kind.startsWith('reject');
@@ -1394,10 +1408,23 @@ export function MessageItem({
 
   const hasBlocks = Boolean(message.blocks && message.blocks.length > 0);
   const hasPlan = Boolean(message.plan && message.plan.length > 0);
-  const hasPermissions = Boolean(message.permissions && message.permissions.length > 0);
   const hasTrace = Boolean(message.trace && message.trace.length > 0);
   const timeline = buildChatTimeline(message);
-  const toolById = new Map((message.toolCalls ?? []).map((t) => [t.toolCallId, t]));
+  const permissions = message.permissions ?? [];
+  const toolById = new Map<string, TimelineToolCall>(
+    (message.toolCalls ?? []).map((t) => [t.toolCallId, t])
+  );
+  // Only unanswered prompts of a live turn stay on screen; answers become a label on the tool call.
+  const pendingPermissions = message.isStreaming
+    ? permissions.filter((p) => p.status === 'pending')
+    : [];
+  const answeredWithoutToolRow: PermissionRequestItem[] = [];
+  for (const perm of permissions) {
+    if (perm.status === 'pending') continue;
+    const tool = toolById.get(perm.toolCall.toolCallId);
+    if (tool) toolById.set(tool.toolCallId, { ...tool, permissionOutcome: permissionOutcome(perm) });
+    else answeredWithoutToolRow.push(perm);
+  }
   const artifactById = new Map(artifacts.map((a) => [a.id, a]));
   const blockArtifactIds = new Set(
     (message.blocks ?? [])
@@ -1518,9 +1545,22 @@ export function MessageItem({
           </div>
         )}
 
-        {hasPermissions && (
+        {answeredWithoutToolRow.map((perm) => (
+          <div
+            key={perm.requestId}
+            className="flex items-center gap-1.5 text-[12px] text-[var(--cgpt-text-muted)]"
+          >
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">
+              {perm.toolCall.title || perm.toolCall.name || 'Permission request'}
+            </span>
+            <span className="shrink-0">· {permissionOutcome(perm)}</span>
+          </div>
+        ))}
+
+        {pendingPermissions.length > 0 && (
           <div className="space-y-2">
-            {message.permissions!.map((perm) => (
+            {pendingPermissions.map((perm) => (
               <PermissionCard key={perm.requestId} perm={perm} onResolve={onResolvePermission} />
             ))}
           </div>

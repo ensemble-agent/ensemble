@@ -4,7 +4,7 @@ import { extname, posix } from 'node:path';
 import type { AttachmentCategory, ChatAttachment } from '../shared/types.js';
 import { mapContainerPathToHost } from './acp-manager.js';
 import { getUserWorkspaceDir } from './db.js';
-import { isAttachmentCategoryAttachedToContext } from './workspace-files.js';
+import { isAttachmentCategoryAttachedToContext, sniffImageMimeType } from './workspace-files.js';
 
 const MAX_INLINE_TEXT_CHARS = 48_000;
 const MAX_INLINE_IMAGE_BYTES = 12 * 1024 * 1024;
@@ -273,16 +273,18 @@ export function prepareAttachmentContextForPrompt(params: {
 
     if (att.category === 'image') {
       if (actualSize <= MAX_INLINE_IMAGE_BYTES) {
-        const base64Data = readFileSync(hostPath).toString('base64');
+        const data = readFileSync(hostPath);
+        const mimeType = sniffImageMimeType(data) ?? (att.mimeType || 'image/png');
+        const base64Data = data.toString('base64');
         summaryLines.push(
-          `- \`${att.name}\` (image, ${att.mimeType}, ${formatByteSize(actualSize)}) -> saved at \`${containerPath}\` (attached to context)`
+          `- \`${att.name}\` (image, ${mimeType}, ${formatByteSize(actualSize)}) -> saved at \`${containerPath}\` (attached to context)`
         );
         binaries.push({
           id: att.id,
           name: att.name,
           workspacePath: relPath,
           containerPath,
-          mimeType: att.mimeType || 'image/png',
+          mimeType,
           size: actualSize,
           category: att.category,
           base64Data,

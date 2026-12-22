@@ -20,6 +20,7 @@ import type {
   ChatMessage,
   ChatShareMode,
   ContainerLifecycleStatus,
+  LogLevel,
   Conversation,
   CustomPrompt,
   CustomSkill,
@@ -560,10 +561,38 @@ ensureColumn('models', 'default_permission_policy', 'TEXT');
 ensureColumn('models', 'max_permission_policy', 'TEXT');
 ensureColumn('agents', 'default_permission_policy', 'TEXT');
 ensureColumn('agents', 'max_permission_policy', 'TEXT');
+ensureColumn('site_settings', 'protect_edited_models', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'log_level', "TEXT NOT NULL DEFAULT 'info'");
+ensureColumn('site_settings', 'log_retention_days', 'INTEGER NOT NULL DEFAULT 14');
+ensureColumn('site_settings', 'client_log_reporting_enabled', 'INTEGER NOT NULL DEFAULT 1');
+db.exec('CREATE TABLE IF NOT EXISTS registry_support (agent_id TEXT PRIMARY KEY, tested INTEGER NOT NULL)');
+
+const hadCustomizedColumn = (db.prepare('PRAGMA table_info(models)').all() as Array<{ name: string }>).some(
+  (c) => c.name === 'customized'
+);
+ensureColumn('models', 'customized', 'INTEGER NOT NULL DEFAULT 0');
+if (!hadCustomizedColumn) {
+  // Databases from before the flag existed: guess which models an admin has already edited.
+  for (const row of db.prepare('SELECT * FROM models').all() as Array<Record<string, unknown>>) {
+    const rawId = String(row.raw_model_id);
+    const formatted = formatModelDisplayName(rawId);
+    const icon = inferModelIcon(rawId);
+    const edited =
+      row.source === 'manual' ||
+      String(row.display_name).replace(/\bPRO\b/g, 'Pro') !== formatted ||
+      (icon !== 'spark' && row.icon_key !== icon) ||
+      row.system_prompt ||
+      row.temperature !== null ||
+      row.context_window_tokens !== null ||
+      row.default_permission_policy ||
+      row.max_permission_policy;
+    if (edited) db.prepare('UPDATE models SET customized = 1 WHERE id = ?').run(String(row.id));
+  }
+}
 
 // Normalize any scanned models whose icon_key, Pro casing, or OpenCode group predates current formatting
 for (const row of db
-  .prepare("SELECT id, raw_model_id, display_name, icon_key, provider_group FROM models WHERE source = 'scanned'")
+  .prepare("SELECT id, raw_model_id, display_name, icon_key, provider_group FROM models WHERE source = 'scanned' AND customized = 0")
   .all() as Array<{
     id: string;
     raw_model_id: string;
@@ -1258,6 +1287,14 @@ export function getSiteSettings(): SiteSettings {
         : Boolean(row.chat_collaboration_enabled),
     notificationsEnabled:
       row.notifications_enabled === undefined ? true : Boolean(row.notifications_enabled),
+    protectEditedModels:
+      row.protect_edited_models === undefined ? true : Boolean(row.protect_edited_models),
+    logLevel: normalizeLogLevel(row.log_level),
+    logRetentionDays: clampLogRetentionDays(row.log_retention_days),
+    clientLogReportingEnabled:
+      row.client_log_reporting_enabled === undefined
+        ? true
+        : Boolean(row.client_log_reporting_enabled),
     allowPublicChatSharing:
       row.allow_public_chat_sharing === undefined
         ? true
@@ -1270,6 +1307,15 @@ export function getSiteSettings(): SiteSettings {
         : clampDeviceToolTimeoutMs(row.device_tool_timeout_ms),
     deviceAllowedTools: parseDeviceAllowedTools(row.device_allowed_tools),
   };
+}
+
+function normalizeLogLevel(value: unknown): LogLevel {
+  return value === 'debug' || value === 'warn' || value === 'error' ? value : 'info';
+}
+
+function clampLogRetentionDays(value: unknown): number {
+  const days = Math.round(Number(value));
+  return Number.isFinite(days) ? Math.min(365, Math.max(1, days)) : 14;
 }
 
 export function getSpeechSecretsInternal(): {
@@ -1447,7 +1493,11 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       allow_public_chat_sharing = ?,
       device_control_enabled = ?,
       device_tool_timeout_ms = ?,
-      device_allowed_tools = ?
+      device_allowed_tools = ?,
+      protect_edited_models = ?,
+      log_level = ?,
+      log_retention_days = ?,
+      client_log_reporting_enabled = ?
     WHERE id = 1`
   ).run(
     next.allowRegistration ? 1 : 0,
@@ -1516,7 +1566,11 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.allowPublicChatSharing === false ? 0 : 1,
     next.deviceControlEnabled === false ? 0 : 1,
     cleanDeviceTimeoutMs,
-    cleanDeviceAllowedTools
+    cleanDeviceAllowedTools,
+    next.protectEditedModels === false ? 0 : 1,
+    normalizeLogLevel(next.logLevel),
+    clampLogRetentionDays(next.logRetentionDays),
+    next.clientLogReportingEnabled === false ? 0 : 1
   );
   return getSiteSettings();
 }
@@ -1846,6 +1900,7 @@ function mapModel(r: Record<string, unknown>): ModelEntry {
     defaultPermissionPolicy: normalizePermissionPolicy(r.default_permission_policy),
     maxPermissionPolicy: normalizePermissionPolicy(r.max_permission_policy),
     source: r.source as 'manual' | 'scanned',
+    customized: Boolean(r.customized),
     enabled: accessScope !== 'hidden' && enabled,
     accessScope,
     createdAt: Number(r.created_at),
@@ -2048,6 +2103,78 @@ export function upsertModelEntry(input: {
   return getModelEntry(id)!;
 }
 
+const EDITABLE_MODEL_FIELDS = [
+  'displayName',
+  'iconKey',
+  'providerGroup',
+  'description',
+  'systemPrompt',
+  'temperature',
+  'thinkingLevels',
+  'defaultThinkingLevel',
+  'contextWindowTokens',
+  'defaultPermissionPolicy',
+  'maxPermissionPolicy',
+] as const;
+
+/** Flags a model as admin-edited when something other than visibility or account binding changed. */
+export function markModelIfEdited(before: ModelEntry | null, after: ModelEntry): ModelEntry {
+  const changed =
+    !before ||
+    EDITABLE_MODEL_FIELDS.some(
+      (key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(after[key] ?? null)
+    );
+  if (!changed) return after;
+  db.prepare('UPDATE models SET customized = 1 WHERE id = ?').run(after.id);
+  return { ...after, customized: true };
+}
+
+export function upsertScannedModel(
+  input: Parameters<typeof upsertModelEntry>[0],
+  opts: { overwriteEdited?: boolean } = {}
+): ModelEntry {
+  const row = db
+    .prepare('SELECT * FROM models WHERE provider_id = ? AND raw_model_id = ?')
+    .get(input.providerId, input.rawModelId) as Record<string, unknown> | undefined;
+  if (row?.customized && !opts.overwriteEdited && getSiteSettings().protectEditedModels) {
+    return mapModel(row);
+  }
+  return upsertModelEntry({ ...input, source: 'scanned' });
+}
+
+export function resetModelToStock(id: string): ModelEntry | null {
+  const existing = getModelEntry(id);
+  if (!existing) return null;
+  const provider = getProvider(existing.providerId);
+  db.prepare(
+    `UPDATE models SET display_name = ?, icon_key = ?, description = NULL, system_prompt = NULL,
+      temperature = NULL, thinking_levels_json = NULL, default_thinking_level = NULL,
+      context_window_tokens = NULL, default_permission_policy = NULL, max_permission_policy = NULL,
+      customized = 0, updated_at = ? WHERE id = ?`
+  ).run(
+    formatModelDisplayName(existing.rawModelId),
+    inferModelIcon(existing.rawModelId, provider?.name ?? existing.providerId),
+    Date.now(),
+    id
+  );
+  return getModelEntry(id);
+}
+
+export function getRegistrySupportOverrides(): Map<string, boolean> {
+  const rows = db.prepare('SELECT agent_id, tested FROM registry_support').all() as Array<{
+    agent_id: string;
+    tested: number;
+  }>;
+  return new Map(rows.map((r) => [r.agent_id, Boolean(r.tested)]));
+}
+
+export function setRegistrySupport(agentId: string, tested: boolean): void {
+  db.prepare(
+    `INSERT INTO registry_support (agent_id, tested) VALUES (?, ?)
+     ON CONFLICT(agent_id) DO UPDATE SET tested = excluded.tested`
+  ).run(agentId, tested ? 1 : 0);
+}
+
 export function bulkUpdateModels(
   modelIds: string[],
   patch: {
@@ -2074,7 +2201,7 @@ export function bulkUpdateModels(
       const existing = getModelEntry(id);
       if (!existing) continue;
       updated.push(
-        upsertModelEntry({
+        markModelIfEdited(existing, upsertModelEntry({
           ...existing,
           ...(patch.iconKey !== undefined ? { iconKey: patch.iconKey } : {}),
           ...(patch.providerGroup !== undefined ? { providerGroup: patch.providerGroup } : {}),
@@ -2096,7 +2223,7 @@ export function bulkUpdateModels(
           ...(patch.maxPermissionPolicy !== undefined
             ? { maxPermissionPolicy: patch.maxPermissionPolicy }
             : {}),
-        })
+        }))
       );
     }
     db.exec('COMMIT');

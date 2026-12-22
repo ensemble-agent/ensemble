@@ -47,7 +47,10 @@ import type {
   UserPublic,
   UserRole,
   WorkspaceFileEntry,
+  LogEntry,
+  LogLevel,
 } from '../../shared/types';
+import { reportClientLog } from './clientLogs';
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -59,6 +62,9 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!res.ok) {
+    if (res.status >= 500) {
+      reportClientLog('error', `${init?.method ?? 'GET'} ${url.split('?')[0]} failed: ${res.status}`);
+    }
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(err.error || `Request failed (${res.status})`);
   }
@@ -820,9 +826,32 @@ export function adminDeleteProvider(id: string): Promise<{ ok: boolean }> {
 }
 
 export function adminScanProviderModels(
-  id: string
+  id: string,
+  overwriteEdited = false
 ): Promise<{ added: ModelEntry[]; error?: string }> {
-  return apiFetch(`/api/admin/providers/${id}/scan`, { method: 'POST' });
+  return apiFetch(`/api/admin/providers/${id}/scan`, {
+    method: 'POST',
+    body: JSON.stringify({ overwriteEdited }),
+  });
+}
+
+export function adminResetModel(id: string): Promise<{ model: ModelEntry }> {
+  return apiFetch(`/api/admin/models/${encodeURIComponent(id)}/reset`, { method: 'POST' });
+}
+
+export function adminSetRegistrySupport(agentId: string, tested: boolean): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/admin/registry/${encodeURIComponent(agentId)}/support`, {
+    method: 'PUT',
+    body: JSON.stringify({ tested }),
+  });
+}
+
+export function adminFetchLogs(opts: {
+  level: LogLevel;
+  query: string;
+}): Promise<{ directory: string; entries: LogEntry[] }> {
+  const params = new URLSearchParams({ level: opts.level, q: opts.query, limit: '300' });
+  return apiFetch(`/api/admin/logs?${params}`);
 }
 
 export async function adminFetchAccounts(providerId?: string): Promise<ProviderAccount[]> {

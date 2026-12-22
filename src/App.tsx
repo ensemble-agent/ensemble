@@ -1,3 +1,12 @@
+import {
+  DEFAULT_NOTIFICATION_EVENTS,
+  loadNotificationEvents,
+  onNotificationOpenChat,
+  requestNotificationPermission,
+  saveNotificationEvents,
+  showSystemNotification,
+  type NotificationEvent,
+} from './lib/notifications';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
@@ -296,6 +305,30 @@ const STARTER_CHIPS = [
   },
 ];
 
+function playNotificationChime() {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(660, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.08);
+    gain.gain.setValueAtTime(0.06, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.25);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.26);
+    osc.onended = () => void ctx.close().catch(() => {});
+  } catch {
+    // ignore autoplay / audio context restrictions
+  }
+}
+
 export function App() {
   const [darkMode, setDarkMode] = useState(true);
   const [authChecked, setAuthChecked] = useState(false);
@@ -336,6 +369,22 @@ export function App() {
   notificationsEnabledRef.current = notificationsEnabled;
   notificationSoundEnabledRef.current = notificationSoundEnabled;
   notificationsAdminRef.current = notificationsEnabledByAdmin;
+  const [notificationEvents, setNotificationEvents] = useState(DEFAULT_NOTIFICATION_EVENTS);
+  const notifyRef = useRef<(event: NotificationEvent, conversationId: string, body: string) => void>(
+    () => {}
+  );
+  notifyRef.current = (event, conversationId, body) => {
+    const isOtherChat = conversationId !== activeIdRef.current;
+    const isAway = document.hidden || !document.hasFocus();
+    if (!notificationsAdminRef.current || !notificationEvents[event]) return;
+    if (!isOtherChat && !isAway) return;
+    if (notificationSoundEnabledRef.current) playNotificationChime();
+    if (!notificationsEnabledRef.current) return;
+    const title =
+      conversationsRef.current.find((c) => c.id === conversationId)?.title || 'Ensemble';
+    const suffix = { response: 'is ready', error: 'failed', permission: 'needs approval' }[event];
+    void showSystemNotification({ title: `${title} ${suffix}`, body, conversationId });
+  };
   const [referencedChatIds, setReferencedChatIds] = useState<string[]>([]);
   const [pendingAttachments, setPendingAttachments] = useState<PendingComposerAttachment[]>([]);
   const [composerDragOver, setComposerDragOver] = useState(false);
@@ -562,8 +611,9 @@ export function App() {
     if (st.user?.id && typeof window !== 'undefined') {
       try {
         setNotificationsEnabled(
-          window.localStorage.getItem(`ensemble.notifications.${st.user.id}`) === '1'
+          window.localStorage.getItem(`ensemble.notifications.${st.user.id}`) !== '0'
         );
+        setNotificationEvents(loadNotificationEvents(st.user.id));
         const rawSound = window.localStorage.getItem(`ensemble.notificationSound.${st.user.id}`);
         setNotificationSoundEnabled(rawSound !== '0');
         const rawMdFormat = window.localStorage.getItem(`ensemble.markdownAutoFormat.${st.user.id}`);
@@ -770,6 +820,11 @@ export function App() {
       setThinkingLevel(detail.conversation.thinkingLevel ?? null);
     },
     [sendWs, setComposerText, syncForwardsWithNotification]
+  );
+
+  useEffect(
+    () => onNotificationOpenChat((conversationId) => void openConversation(conversationId)),
+    [openConversation]
   );
 
   useEffect(() => {
@@ -1200,6 +1255,11 @@ export function App() {
         }
 
         if (msg.type === 'permission_request') {
+          notifyRef.current(
+            'permission',
+            msg.conversationId,
+            msg.permission.toolCall.title || msg.permission.toolCall.name || 'A tool needs approval.'
+          );
           if (msg.conversationId !== activeIdRef.current) return;
           setMessages((prev) =>
             prev.map((m) =>
@@ -1241,59 +1301,12 @@ export function App() {
 
         if (msg.type === 'turn_complete') {
           const isOtherChat = msg.conversationId !== activeIdRef.current;
-          const shouldNotify =
-            msg.stopReason !== 'cancelled' &&
-            notificationsAdminRef.current &&
-            (document.hidden || isOtherChat);
-          if (shouldNotify && (notificationsEnabledRef.current || notificationSoundEnabledRef.current)) {
-            const convTitle =
-              conversationsRef.current.find((c) => c.id === msg.conversationId)?.title ||
-              'Ensemble';
-            if (notificationSoundEnabledRef.current && typeof window !== 'undefined') {
-              try {
-                const AudioCtx =
-                  window.AudioContext ||
-                  (window as unknown as { webkitAudioContext?: typeof AudioContext })
-                    .webkitAudioContext;
-                if (AudioCtx) {
-                  const ctx = new AudioCtx();
-                  const osc = ctx.createOscillator();
-                  const gain = ctx.createGain();
-                  osc.type = 'sine';
-                  osc.frequency.setValueAtTime(660, ctx.currentTime);
-                  osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.08);
-                  gain.gain.setValueAtTime(0.06, ctx.currentTime);
-                  gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.25);
-                  osc.connect(gain);
-                  gain.connect(ctx.destination);
-                  osc.start();
-                  osc.stop(ctx.currentTime + 0.26);
-                  osc.onended = () => void ctx.close().catch(() => {});
-                }
-              } catch {
-                // ignore autoplay / audio context restrictions
-              }
-            }
-            if (
-              notificationsEnabledRef.current &&
-              typeof Notification !== 'undefined' &&
-              Notification.permission === 'granted'
-            ) {
-              try {
-                const n = new Notification(msg.error ? `${convTitle} — Error` : `${convTitle} is ready`, {
-                  body: msg.error
-                    ? String(msg.error).slice(0, 140)
-                    : 'Your response has finished generating.',
-                  tag: `ensemble-turn-${msg.conversationId}`,
-                });
-                n.onclick = () => {
-                  window.focus();
-                  n.close();
-                };
-              } catch {
-                // ignore notification errors
-              }
-            }
+          if (msg.stopReason !== 'cancelled') {
+            notifyRef.current(
+              msg.error ? 'error' : 'response',
+              msg.conversationId,
+              msg.error ? String(msg.error).slice(0, 140) : 'Your response has finished generating.'
+            );
           }
           if (isOtherChat) return;
           if (msg.stopReason === 'cancelled') {
@@ -2291,6 +2304,8 @@ export function App() {
     if (!trimmed && readyItems.length === 0 && stagedItems.length === 0) return;
     if (!sendLockRef.current.tryAcquire()) return;
     setIsSendingPrompt(true);
+    // Asked from the first sent message, while the browser still treats this as a user gesture.
+    if (notificationsEnabledByAdmin && notificationsEnabled) requestNotificationPermission();
 
     const fromNewChat = !activeIdRef.current;
     const shouldClearComposer = Boolean(opts?.fromComposer) || fromNewChat;
@@ -4699,6 +4714,11 @@ export function App() {
         onChangePermissionPolicy={handleChangeDefaultPermissionPolicy}
         notificationsEnabledByAdmin={notificationsEnabledByAdmin}
         notificationsEnabled={notificationsEnabled}
+        notificationEvents={notificationEvents}
+        onChangeNotificationEvents={(next) => {
+          setNotificationEvents(next);
+          if (user?.id) saveNotificationEvents(user.id, next);
+        }}
         onChangeNotificationsEnabled={(next) => {
           setNotificationsEnabled(next);
           if (user?.id) {

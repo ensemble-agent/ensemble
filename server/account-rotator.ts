@@ -1,5 +1,6 @@
 import type { ModelEntry, ProviderAccount, ProviderConfig } from '../shared/types.js';
 import { getSiteSettings, listProviderAccounts, upsertProviderAccount } from './db.js';
+import { log } from './logger.js';
 
 export function isRateLimitError(message: string): boolean {
   return /429|rate[_\s-]?limit|quota|too many requests|resource[_\s-]?exhausted|limit reached|usage limit|overloaded|resets in \d+\s*[hms]/i.test(
@@ -136,6 +137,11 @@ export async function handleRateLimitAndRotate(
   modelEntry?: ModelEntry | null
 ): Promise<ProviderAccount | null> {
   const resetAt = parseResetTimeMs(errorText, 60);
+  log('warn', 'accounts', 'Account rate limited', {
+    providerId: failedAccount.providerId,
+    accountId: failedAccount.id,
+    resetAt: new Date(resetAt).toISOString(),
+  });
   upsertProviderAccount({
     id: failedAccount.id,
     providerId: failedAccount.providerId,
