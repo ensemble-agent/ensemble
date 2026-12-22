@@ -565,7 +565,6 @@ ensureColumn('site_settings', 'protect_edited_models', 'INTEGER NOT NULL DEFAULT
 ensureColumn('site_settings', 'log_level', "TEXT NOT NULL DEFAULT 'info'");
 ensureColumn('site_settings', 'log_retention_days', 'INTEGER NOT NULL DEFAULT 14');
 ensureColumn('site_settings', 'client_log_reporting_enabled', 'INTEGER NOT NULL DEFAULT 1');
-db.exec('CREATE TABLE IF NOT EXISTS registry_support (agent_id TEXT PRIMARY KEY, tested INTEGER NOT NULL)');
 
 const hadCustomizedColumn = (db.prepare('PRAGMA table_info(models)').all() as Array<{ name: string }>).some(
   (c) => c.name === 'customized'
@@ -2158,21 +2157,6 @@ export function resetModelToStock(id: string): ModelEntry | null {
     id
   );
   return getModelEntry(id);
-}
-
-export function getRegistrySupportOverrides(): Map<string, boolean> {
-  const rows = db.prepare('SELECT agent_id, tested FROM registry_support').all() as Array<{
-    agent_id: string;
-    tested: number;
-  }>;
-  return new Map(rows.map((r) => [r.agent_id, Boolean(r.tested)]));
-}
-
-export function setRegistrySupport(agentId: string, tested: boolean): void {
-  db.prepare(
-    `INSERT INTO registry_support (agent_id, tested) VALUES (?, ?)
-     ON CONFLICT(agent_id) DO UPDATE SET tested = excluded.tested`
-  ).run(agentId, tested ? 1 : 0);
 }
 
 export function bulkUpdateModels(

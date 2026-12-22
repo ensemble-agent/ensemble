@@ -839,13 +839,6 @@ export function adminResetModel(id: string): Promise<{ model: ModelEntry }> {
   return apiFetch(`/api/admin/models/${encodeURIComponent(id)}/reset`, { method: 'POST' });
 }
 
-export function adminSetRegistrySupport(agentId: string, tested: boolean): Promise<{ ok: boolean }> {
-  return apiFetch(`/api/admin/registry/${encodeURIComponent(agentId)}/support`, {
-    method: 'PUT',
-    body: JSON.stringify({ tested }),
-  });
-}
-
 export function adminFetchLogs(opts: {
   level: LogLevel;
   query: string;
