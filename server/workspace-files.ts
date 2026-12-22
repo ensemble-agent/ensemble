@@ -12,7 +12,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, extname, posix, resolve } from 'node:path';
+import { basename, dirname, extname, join, posix, resolve } from 'node:path';
 import type { AttachmentCategory, ChatAttachment, WorkspaceFileEntry } from '../shared/types.js';
 import {
   SANDBOX_GID,
@@ -243,9 +243,7 @@ export function detectMimeType(filePath: string): string {
 export function normalizeWorkspaceRelPath(requestedPath?: string | null): string {
   let raw = (requestedPath ?? '').trim();
   if (!raw) return '';
-  if (raw.startsWith('file://')) {
-    raw = raw.slice('file://'.length);
-  }
+  raw = raw.replace(/^sandbox:/, '').replace(/^file:(\/\/(localhost)?)?/, '');
   // Strip trailing line/column anchor like :42 or :42:10 or #L10-L20
   raw = raw.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '');
   raw = raw.replace(/\\/g, '/');
@@ -455,7 +453,68 @@ export function readWorkspaceFileContent(
   conversationId: string,
   requestedPath: string
 ) {
-  return readFileContentTarget(resolveSafeHostPath(userId, conversationId, requestedPath));
+  return readFileContentTarget(resolveLinkedFileTarget(userId, conversationId, requestedPath));
+}
+
+const LINK_SEARCH_LIMIT = 20_000;
+
+function listFilesForLinkSearch(rootDir: string, prefix: string, found: Array<[string, string]>): void {
+  const pending = [''];
+  let seen = 0;
+  while (pending.length > 0 && seen < LINK_SEARCH_LIMIT) {
+    const dir = pending.shift()!;
+    let entries;
+    try {
+      entries = readdirSync(join(rootDir, dir), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      seen += 1;
+      const rel = dir ? `${dir}/${entry.name}` : entry.name;
+      // Dirent types don't follow symlinks, so the walk stays inside the workspace.
+      if (entry.isDirectory() && entry.name !== 'node_modules' && entry.name !== '.git') {
+        pending.push(rel);
+      } else if (entry.isFile()) {
+        found.push([`${prefix}${rel}`, join(rootDir, rel)]);
+      }
+    }
+  }
+}
+
+/**
+ * Like resolveSafeHostPath, but for reading: models often link a file by a name relative to some
+ * subfolder, by a host-style absolute path, or percent-encoded.
+ */
+function resolveLinkedFileTarget(userId: string, conversationId: string, requestedPath: string) {
+  const exact = resolveSafeHostPath(userId, conversationId, requestedPath);
+  if (!exact.fullRelPath || existsSync(exact.hostPath)) return exact;
+
+  let wanted = exact.fullRelPath;
+  try {
+    wanted = normalizeWorkspaceRelPath(decodeURIComponent(requestedPath));
+  } catch {
+    // not percent-encoded
+  }
+  const decoded = resolveSafeHostPath(userId, conversationId, wanted);
+  if (!wanted || existsSync(decoded.hostPath)) return decoded;
+
+  const files: Array<[string, string]> = [];
+  listFilesForLinkSearch(getUserWorkspaceDir(userId, conversationId), '', files);
+  if (exact.projectRootDir) listFilesForLinkSearch(exact.projectRootDir, 'project/', files);
+
+  let best: { rel: string; score: number; mtime: number } | null = null;
+  for (const [rel, hostPath] of files) {
+    let score = 0;
+    if (rel.endsWith(`/${wanted}`)) score = 2;
+    else if (rel.includes('/') && wanted.endsWith(`/${rel}`)) score = 1;
+    if (!score) continue;
+    const mtime = statSync(hostPath).mtimeMs;
+    if (!best || score > best.score || (score === best.score && mtime > best.mtime)) {
+      best = { rel, score, mtime };
+    }
+  }
+  return best ? resolveSafeHostPath(userId, conversationId, best.rel) : decoded;
 }
 
 export function readProjectFileContent(
@@ -496,7 +555,7 @@ export function resolveWorkspaceDownloadFile(
   conversationId: string,
   requestedPath: string
 ) {
-  return resolveDownloadTarget(resolveSafeHostPath(userId, conversationId, requestedPath));
+  return resolveDownloadTarget(resolveLinkedFileTarget(userId, conversationId, requestedPath));
 }
 
 export function resolveProjectDownloadFile(
