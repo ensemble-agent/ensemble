@@ -57,6 +57,7 @@ import {
   isAgentPermissionModeList,
   resolveModeIdForPermissionPolicy,
 } from '../shared/acp-modes.js';
+import { log } from './logger.js';
 import { createMcpSessionToken } from './auth.js';
 import { cancelDeviceCallsForConversation, getDeviceControlSettings } from './device-bridge.js';
 import { MCP_BRIDGE_CONTAINER_DIR, MCP_BRIDGE_HOST_DIR, ensureMcpBridgeScript } from './ensemble-mcp.js';
@@ -112,7 +113,7 @@ import {
   updateConversation,
   updatePortForward,
   updateProviderCachedCommands,
-  upsertModelEntry,
+  upsertScannedModel,
 } from './db.js';
 import {
   handleRateLimitAndRotate,
@@ -1284,6 +1285,8 @@ export function markConversationTerminalActive(conversationId: string, delta: 1 
 
 type UserBroadcastFn = (userId: string, msg: WsServerMessage) => void;
 
+type ScanOptions = { overwriteEdited?: boolean };
+
 export class AcpManager {
   private sessions = new Map<string, LiveAcpSession>();
   private broadcast: BroadcastFn;
@@ -1795,6 +1798,7 @@ export class AcpManager {
     this.verifiedUsernsContainers.delete(containerName);
     try {
       await execDockerFn(['rm', '-f', containerName], 10_000);
+      log('info', 'container', 'Container removed', { containerName });
       return true;
     } catch {
       return false;
@@ -2783,6 +2787,11 @@ export class AcpManager {
         containerName,
         containerStatus: params.standalone ? 'ready' : 'initializing',
       });
+      log('info', 'container', 'Container started', {
+        userId: params.userId,
+        conversationId: params.conversationId,
+        containerName,
+      });
       if (params.standalone) {
         this.emitProgress(params.conversationId, {
           step: 'ready',
@@ -3205,6 +3214,15 @@ export class AcpManager {
     });
 
     child.on('exit', (code, signal) => {
+      const clean = code === 0 || signal === 'SIGTERM' || signal === 'SIGKILL';
+      log(clean ? 'info' : 'warn', 'session', 'Agent process exited', {
+        userId: params.userId,
+        conversationId: params.conversationId,
+        providerId: params.provider.id,
+        code,
+        signal,
+        stderr: clean ? undefined : liveSession.stderrBuffer.slice(-1000),
+      });
       for (const perm of liveSession.pendingPermissions.values()) {
         perm.resolve({ outcome: { outcome: 'cancelled' } });
       }
@@ -3846,6 +3864,7 @@ export class AcpManager {
   }
 
   private ingestScannedConfigOptions(provider: ProviderConfig, options: SessionConfigOption[]): void {
+    const scanOpts: ScanOptions = {};
     const modelOpt = options.find((o) => o.category === 'model' || o.id === 'model');
     if (!modelOpt || modelOpt.type !== 'select') return;
 
@@ -3854,22 +3873,22 @@ export class AcpManager {
     for (const item of modelOpt.options) {
       if ('options' in item) {
         for (const sub of item.options) {
-          upsertModelEntry({
+          upsertScannedModel({
             rawModelId: sub.value,
             providerId: provider.id,
             description: sub.description ?? undefined,
             thinkingLevels: scannedThinking,
             source: 'scanned',
-          });
+          }, scanOpts);
         }
       } else {
-        upsertModelEntry({
+        upsertScannedModel({
           rawModelId: item.value,
           providerId: provider.id,
           description: item.description ?? undefined,
           thinkingLevels: scannedThinking,
           source: 'scanned',
-        });
+        }, scanOpts);
       }
     }
   }
@@ -5229,7 +5248,7 @@ export class AcpManager {
   }
 
   /** Scans a single API endpoint/account (OpenAI-compatible, Anthropic, or Gemini) for models. */
-  async scanAccountModels(accountId: string): Promise<{ added: ModelEntry[]; error?: string }> {
+  async scanAccountModels(accountId: string, scanOpts: ScanOptions = {}): Promise<{ added: ModelEntry[]; error?: string }> {
     const account = getProviderAccount(accountId, true);
     if (!account) return { added: [], error: 'API account not found' };
     const provider = getProvider(account.providerId);
@@ -5276,7 +5295,7 @@ export class AcpManager {
             return true;
           })
           .map((item) =>
-            upsertModelEntry({
+            upsertScannedModel({
               rawModelId: item.id,
               providerId: provider.id,
               accountId: account.id,
@@ -5288,7 +5307,7 @@ export class AcpManager {
                 ['off', 'low', 'medium', 'high', 'xhigh'],
               defaultThinkingLevel: 'medium',
               source: 'scanned',
-            })
+            }, scanOpts)
           );
         return { added };
       }
@@ -5306,7 +5325,7 @@ export class AcpManager {
           .filter((m) => m.name)
           .map((item) => {
             const rawId = item.name.replace(/^models\//, '');
-            return upsertModelEntry({
+            return upsertScannedModel({
               rawModelId: rawId,
               providerId: provider.id,
               accountId: account.id,
@@ -5316,7 +5335,7 @@ export class AcpManager {
               thinkingLevels: ['low', 'medium', 'high'],
               defaultThinkingLevel: 'medium',
               source: 'scanned',
-            });
+            }, scanOpts);
           });
         return { added };
       }
@@ -5349,7 +5368,7 @@ export class AcpManager {
             (/\b(gpt-5|o[134]|codex|claude)\b/i.test(item.id)
               ? (['off', 'low', 'medium', 'high', 'xhigh'] as ThinkingLevel[])
               : undefined);
-          return upsertModelEntry({
+          return upsertScannedModel({
             rawModelId: item.id,
             providerId: provider.id,
             accountId: account.id,
@@ -5361,7 +5380,7 @@ export class AcpManager {
               ? 'medium'
               : inferredEfforts?.[0],
             source: 'scanned',
-          });
+          }, scanOpts);
         });
       return { added };
     } catch (err) {
@@ -5594,7 +5613,7 @@ export class AcpManager {
   }
 
   /** Scans a provider (Ensemble multi-API endpoints, ACP, or HTTP) for available models. */
-  async scanProviderModels(providerId: string): Promise<{ added: ModelEntry[]; error?: string }> {
+  async scanProviderModels(providerId: string, scanOpts: ScanOptions = {}): Promise<{ added: ModelEntry[]; error?: string }> {
     const provider = getProvider(providerId);
     if (!provider) return { added: [], error: 'Provider not found' };
 
@@ -5606,7 +5625,7 @@ export class AcpManager {
         const allAdded: ModelEntry[] = [];
         const errors: string[] = [];
         for (const acc of apiAccounts) {
-          const r = await this.scanAccountModels(acc.id);
+          const r = await this.scanAccountModels(acc.id, scanOpts);
           allAdded.push(...r.added);
           if (r.error) errors.push(`${acc.label}: ${r.error}`);
         }
@@ -5630,11 +5649,11 @@ export class AcpManager {
         if (!res.ok) return { added: [], error: `HTTP ${res.status}` };
         const json = (await res.json()) as { data?: Array<{ id: string }> };
         const added = (json.data ?? []).map((item) =>
-          upsertModelEntry({
+          upsertScannedModel({
             rawModelId: item.id,
             providerId: provider.id,
             source: 'scanned',
-          })
+          }, scanOpts)
         );
         return { added };
       } catch (err) {
@@ -5656,24 +5675,24 @@ export class AcpManager {
         if ('options' in item) {
           for (const sub of item.options) {
             added.push(
-              upsertModelEntry({
+              upsertScannedModel({
                 rawModelId: sub.value,
                 providerId: provider.id,
                 description: sub.description ?? undefined,
                 thinkingLevels: scannedThinking,
                 source: 'scanned',
-              })
+              }, scanOpts)
             );
           }
         } else {
           added.push(
-            upsertModelEntry({
+            upsertScannedModel({
               rawModelId: item.value,
               providerId: provider.id,
               description: item.description ?? undefined,
               thinkingLevels: scannedThinking,
               source: 'scanned',
-            })
+            }, scanOpts)
           );
         }
       }

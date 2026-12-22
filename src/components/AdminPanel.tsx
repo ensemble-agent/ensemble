@@ -33,6 +33,7 @@ import {
   Trash2,
   Users,
   X,
+  ScrollText,
 } from 'lucide-react';
 import { inferModelIcon } from '../../shared/model-providers';
 import type {
@@ -85,6 +86,7 @@ import {
   adminSaveProvider,
   adminScanAccountModels,
   adminScanProviderModels,
+  adminSetRegistrySupport,
   adminStartAccountLogin,
   adminStopContainer,
   adminTestLiveVoice,
@@ -102,6 +104,7 @@ import { ModelIcon } from './ModelIcon';
 import { ThemedSelect } from './ThemedSelect';
 import { AgentsTab } from './admin/AgentsTab';
 import { McpServersTab } from './admin/McpServersTab';
+import { LogsTab } from './admin/LogsTab';
 import { ModelsTab } from './admin/ModelsTab';
 import { PromptsTab } from './admin/PromptsTab';
 import { RemoteDevicesTab } from './admin/RemoteDevicesTab';
@@ -132,6 +135,7 @@ type AdminTab =
   | 'containers'
   | 'forwards'
   | 'devices'
+  | 'logs'
   | 'settings';
 
 interface AdminPanelProps {
@@ -743,6 +747,12 @@ export function AdminPanel({
       label: 'Remote Devices',
       subtitle: 'Configure remote device bridge policies, tool allowlist & view online user devices',
       icon: MonitorSmartphone,
+    },
+    {
+      id: 'logs',
+      label: 'Logs',
+      subtitle: 'Server, container and client events, retention and recorded level',
+      icon: ScrollText,
     },
     {
       id: 'settings',
@@ -1931,7 +1941,9 @@ export function AdminPanel({
                           </div>
                         ) : (
                           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                            {registryAgents.map((agent) => {
+                            {[...registryAgents]
+                              .sort((a, b) => Number(b.tested ?? false) - Number(a.tested ?? false))
+                              .map((agent) => {
                               const installedProvider = providers.find(
                                 (p) => p.registryAgentId === agent.id
                               );
@@ -1987,6 +1999,26 @@ export function AdminPanel({
 
                                   <div className="flex items-center justify-between border-t border-[var(--cgpt-border)] pt-2.5">
                                     <div className="flex items-center gap-2 text-[11px] text-[var(--cgpt-text-muted)]">
+                                      <span
+                                        className={agent.tested ? ADMIN_BADGE.success : ADMIN_BADGE.neutral}
+                                      >
+                                        {agent.tested ? 'Tested' : 'Untested'}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void adminSetRegistrySupport(agent.id, !agent.tested)
+                                            .then(() => loadRegistry(registryQuery))
+                                            .catch((err) =>
+                                              setRegistryFeedback(
+                                                err instanceof Error ? err.message : 'Update failed'
+                                              )
+                                            )
+                                        }
+                                        className="underline-offset-2 hover:text-[var(--cgpt-text)] hover:underline"
+                                      >
+                                        {agent.tested ? 'Mark untested' : 'Mark tested'}
+                                      </button>
                                       {!agent.supportedOnCurrentPlatform && (
                                         <span className={ADMIN_BADGE.danger}>Unsupported arch</span>
                                       )}
@@ -2352,8 +2384,8 @@ export function AdminPanel({
                               onChange={(checked) =>
                                 handleSaveSettings({ notificationsEnabled: checked })
                               }
-                              label="Enable Answer-Ready Notifications"
-                              description="Allow users to receive browser/native notifications and chimes when responses finish"
+                              label="Enable Chat Notifications"
+                              description="Allow users to receive browser/native notifications and chimes for finished, failed and approval-pending responses"
                             />
                           </div>
                           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -2525,6 +2557,13 @@ export function AdminPanel({
                       />
                     )}
 
+                    {tab === 'logs' && settings && (
+                      <LogsTab
+                        settings={settings}
+                        onSaveSettings={(patch) => void handleSaveSettings(patch)}
+                      />
+                    )}
+
                     {/* TAB: SITE SETTINGS */}
                     {tab === 'settings' && settings && (
                       <div className="space-y-4">
@@ -2540,6 +2579,14 @@ export function AdminPanel({
                               }
                               label="Allow New User Registration"
                               description="Let visitors sign up with a new account"
+                            />
+                            <AdminSwitch
+                              checked={settings.protectEditedModels}
+                              onChange={(checked) =>
+                                handleSaveSettings({ protectEditedModels: checked })
+                              }
+                              label="Protect Edited Models From Scans"
+                              description="Model scans leave models you have edited unchanged"
                             />
                             <AdminSwitch
                               checked={settings.modelPickerSplitByProvider}

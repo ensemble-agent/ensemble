@@ -1,3 +1,4 @@
+import type { NotificationEventPrefs } from '../lib/notifications';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, animate, motion, useMotionValue } from 'framer-motion';
 import {
@@ -117,6 +118,8 @@ interface UserSettingsModalProps {
   onChangePermissionPolicy: (policy: PermissionPolicy) => void;
   notificationsEnabledByAdmin?: boolean;
   notificationsEnabled?: boolean;
+  notificationEvents?: NotificationEventPrefs;
+  onChangeNotificationEvents?: (next: NotificationEventPrefs) => void;
   onChangeNotificationsEnabled?: (enabled: boolean) => void;
   notificationSoundEnabled?: boolean;
   onChangeNotificationSoundEnabled?: (enabled: boolean) => void;
@@ -184,6 +187,8 @@ export function UserSettingsModal({
   onChangePermissionPolicy,
   notificationsEnabledByAdmin = true,
   notificationsEnabled = false,
+  notificationEvents,
+  onChangeNotificationEvents,
   onChangeNotificationsEnabled,
   notificationSoundEnabled = true,
   onChangeNotificationSoundEnabled,
@@ -781,7 +786,7 @@ export function UserSettingsModal({
                               Notifications
                             </div>
                             <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                              Get notified when a response finishes while you are in another tab or chat
+                              Get notified while you are in another tab, window or chat
                             </div>
                           </div>
                           <AdminSwitch
@@ -799,21 +804,39 @@ export function UserSettingsModal({
                               }
                               onChangeNotificationsEnabled(checked);
                             }}
-                            label="Browser notification when answer is ready"
+                            label="Browser notifications"
                             description={
                               typeof Notification === 'undefined'
                                 ? 'Browser notifications are not supported in this environment.'
                                 : Notification.permission === 'denied'
                                   ? 'Blocked in browser site settings — allow notifications for this site.'
-                                  : 'Shows a desktop/mobile notification when a reply finishes in the background.'
+                                  : 'Shows desktop/mobile notifications for the events below.'
                             }
                           />
+                          {notificationEvents &&
+                            onChangeNotificationEvents &&
+                            (
+                              [
+                                ['response', 'Response finished'],
+                                ['error', 'Response failed'],
+                                ['permission', 'Permission needed'],
+                              ] as const
+                            ).map(([key, label]) => (
+                              <AdminSwitch
+                                key={key}
+                                checked={notificationEvents[key]}
+                                onChange={(checked) =>
+                                  onChangeNotificationEvents({ ...notificationEvents, [key]: checked })
+                                }
+                                label={label}
+                              />
+                            ))}
                           {onChangeNotificationSoundEnabled && (
                             <AdminSwitch
                               checked={notificationSoundEnabled}
                               onChange={onChangeNotificationSoundEnabled}
                               label="Play notification chime"
-                              description="Plays a subtle sound when a response completes while the tab is hidden."
+                              description="Plays a subtle sound for the events below."
                             />
                           )}
                         </div>
