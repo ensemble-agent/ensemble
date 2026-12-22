@@ -4161,8 +4161,17 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
   };
   saveMessage(userMsg);
   setConversationActiveLeaf(conv.id, item.userId, userMsg.id);
-  const userMsgWithBranch = attachMessageBranchMeta(conv.id, item.userId, userMsg);
-  broadcast(conv.id, { type: 'message_created', message: userMsgWithBranch });
+  if (item.parentMessageId !== undefined) {
+    // An edit or regenerate: clients must drop the old branch, even when it started at the first message.
+    broadcast(conv.id, {
+      type: 'messages_replaced',
+      conversationId: conv.id,
+      messages: listUserMessages(conv.id, item.userId),
+    });
+  } else {
+    const userMsgWithBranch = attachMessageBranchMeta(conv.id, item.userId, userMsg);
+    broadcast(conv.id, { type: 'message_created', message: userMsgWithBranch });
+  }
 
   const assistantMsg: ChatMessage = {
     id: `msg_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,

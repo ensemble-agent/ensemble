@@ -10,6 +10,25 @@ import { DatabaseSync } from 'node:sqlite';
 const dataDir = mkdtempSync(join(tmpdir(), 'ensemble-plan-features-'));
 process.env.ENSEMBLE_DATA_DIR = dataDir;
 const db = await import('../dist/server/db.js');
+const { uploadConversationAttachment } = await import('../dist/server/workspace-files.js');
+const { prepareAttachmentContextForPrompt } = await import('../dist/server/attachments.js');
+
+test('images are sent with the type of their contents, not their file name', () => {
+  const attachment = uploadConversationAttachment({
+    userId: 'u1',
+    conversationId: 'c1',
+    filename: 'photo.png',
+    mimeType: 'image/png',
+    data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16]),
+    maxBytes: 1024,
+  });
+  const prepared = prepareAttachmentContextForPrompt({
+    userId: 'u1',
+    conversationId: 'c1',
+    attachments: [attachment],
+  });
+  assert.equal(prepared.binaries[0].mimeType, 'image/jpeg');
+});
 
 test('scans leave edited models alone unless overwrite or protection off', () => {
   db.upsertProvider({ id: 'p1', name: 'Provider', kind: 'acp' });
@@ -139,6 +158,45 @@ test('client logs reach the central log redacted; logs and registry support are 
       assert.match(text, /boom/);
       assert.doesNotMatch(text, /supersecret|abc\.def\.ghi/);
     }
+
+    // Regenerating the first message must replace it for connected clients, not append to it.
+    const { default: WebSocket } = await import('ws');
+    const { conversation } = await (await call('/api/conversations', admin, 'POST', {})).json();
+    const ws = new WebSocket(`${base.replace('http', 'ws')}/ws`, { headers: { Cookie: admin } });
+    let messages = [];
+    let finished;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw);
+      if (msg.type === 'messages_replaced') messages = msg.messages;
+      if (msg.type === 'message_created') messages.push(msg.message);
+      if (msg.type === 'turn_complete') finished?.();
+    });
+    await new Promise((done) => ws.once('open', done));
+    ws.send(JSON.stringify({ type: 'subscribe', conversationId: conversation.id }));
+    const turn = () => new Promise((done) => (finished = done));
+    let completed = turn();
+    ws.send(
+      JSON.stringify({
+        type: 'send_prompt',
+        conversationId: conversation.id,
+        content: 'hello',
+        modelEntryId: conversation.modelEntryId,
+      })
+    );
+    await completed;
+    messages = messages.filter((m, i, all) => all.findIndex((o) => o.id === m.id) === i);
+    assert.equal(messages.length, 2);
+    completed = turn();
+    const edit = await call(
+      `/api/conversations/${conversation.id}/messages/${messages[0].id}/edit`,
+      admin,
+      'POST',
+      { content: 'hello' }
+    );
+    assert.equal(edit.status, 200);
+    await completed;
+    ws.close();
+    assert.deepEqual(messages.map((m) => m.role), ['user', 'assistant']);
 
     const support = { tested: true };
     assert.equal((await call('/api/admin/registry/goose/support', user, 'PUT', support)).status, 403);
