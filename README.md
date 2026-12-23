@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="Ensemble — multi-user ACP &amp; Direct API AI workspace" width="100%" />
+  <img src="assets/banner.svg" alt="Ensemble — Many agents. One workspace." width="100%" />
 </p>
 
 <h1 align="center">Ensemble</h1>
@@ -11,58 +11,50 @@
   <a href="https://github.com/ensemble-agent/ensemble/pkgs/container/ensemble"><img src="https://img.shields.io/badge/GHCR-ensemble-6366F1?style=flat-square" alt="GHCR image" /></a>
 </p>
 
-<p align="center"><strong>Multi-user ACP &amp; Direct API AI workspace with isolated per-chat Docker containers.</strong></p>
+<p align="center"><strong>Many agents. One workspace.</strong><br />Self-hosted, multi-user AI workspace for official ACP harnesses &amp; direct APIs.</p>
 
-**Ensemble** is a ChatGPT, LibreChat, and Apple-animation-inspired web workspace that connects to **official AI coding harnesses via the Agent Client Protocol (ACP)** — alongside your existing LibreChat-style OpenAI/Anthropic/Ollama API endpoints — without token scraping or unofficial OAuth proxies.
+<p align="center"><em>Inspired by <a href="https://github.com/pingdotgg/t3code">T3 Code</a> and <a href="https://github.com/LibreChat-AI/LibreChat">LibreChat</a>.</em></p>
 
-## Why ACP + Per-Session Containers?
+## Screenshots
 
-Connecting tools like LibreChat directly to Claude Code or Antigravity by extracting internal OAuth tokens risks violating terms of service and triggering account bans.
+<p align="center">
+  <img src="screenshots/chat.png" alt="Ensemble chat with ACP plan, tool calls, and workspace context" width="100%" />
+</p>
 
-Instead, Ensemble acts as a **real ACP Client** (`@agentclientprotocol/sdk` over `stdio` JSON-RPC 2.0) running inside Docker:
-- **Containerized Control Plane (`ensemble-web`):** The React UI, SQLite persistence, and ACP WebSocket bridge run inside a dedicated Docker container (`ghcr.io/ensemble-agent/ensemble:latest`, [Dockerfile](Dockerfile), [compose.yaml](compose.yaml)).
-- **Separate Lightweight Container per ACP Session:** Every ACP session spawns its own isolated, ephemeral Docker container (`ghcr.io/ensemble-agent/ensemble-acp-session:latest`, [Dockerfile.acp-session](Dockerfile.acp-session)) with memory/CPU limits and scoped workspace mounts, communicating directly via `stdio` JSON-RPC 2.0.
-- **Official Harnesses Stay Official:** Spawns local ACP adapters (`@agentclientprotocol/claude-agent-acp`, `@zed-industries/codex-acp`, `opencode acp`, `gemini --acp`, `antigravity-acp`, or any custom ACP binary) using their own sanctioned auth.
-- **Full Protocol Capabilities:** Streams `agent_thought_chunk`, `agent_message_chunk`, `plan` steps, `tool_call` progress, `available_commands_update`, `modes`, `configOptions`, `fs/read_text_file`, `fs/write_text_file`, `terminal/*`, and interactive `session/request_permission` approval sheets.
-- **Unified with Direct APIs:** Also supports OpenAI-compatible (OpenAI, OpenRouter, LiteLLM, Ollama) and Anthropic API endpoints for your own API keys.
+| Artifacts & workspace | Admin panel |
+| --- | --- |
+| <img src="screenshots/artifact.png" alt="Ensemble artifact viewer beside chat" width="100%" /> | <img src="screenshots/admin.png" alt="Ensemble admin panel model management" width="100%" /> |
 
-## Quick Start (Docker / GHCR)
+## Why Ensemble
+
+- **Real ACP client** — runs official Claude Code, Codex, OpenCode, Gemini, Antigravity, or any custom ACP adapter inside isolated per-chat Docker containers.
+- **Direct APIs too** — use OpenAI-compatible, Anthropic, OpenRouter, LiteLLM, or Ollama endpoints with your own keys.
+- **Multi-user by design** — accounts, roles, admin panel, SQLite persistence, and strict per-user data separation.
+- **Full workspace** — streamed plans and thoughts, tool diffs, terminal, workspace files, artifacts, port previews, MCP, voice, and TTS.
+- **Official auth only** — no token scraping or unofficial OAuth proxies.
+
+## Quick Start
 
 ```bash
-# Pull prebuilt images from GitHub Container Registry and start Ensemble
 docker pull ghcr.io/ensemble-agent/ensemble-acp-session:latest
 docker compose pull
 docker compose up -d
 ```
 
-Or build locally from source:
+Open `http://localhost:3001`.
+
+Build locally instead:
 
 ```bash
 docker build -t ensemble-acp-session:latest -f Dockerfile.acp-session .
 ENSEMBLE_SESSION_IMAGE=ensemble-acp-session:latest docker compose up -d --build
 ```
 
-Open `http://localhost:3001` in your browser.
+Local development: `npm install && npm run dev` · Integration tests: `npm test`
 
-### Local Development (Optional)
+## Links
 
-```bash
-npm install
-npm run dev
-```
-
-### Run ACP Integration Test
-
-```bash
-npm test
-```
-
-## Logs
-
-Server, container, chat and client error events are written to `docker logs ensemble-web` and to daily files in `data/logs/`. Recorded level, retention and client error collection are set under **Admin Panel → Logs**.
-
-## Branding
-
-Logo, banner, palette, typography, and voice guidelines live in [`docs/branding.md`](docs/branding.md). Source assets are in [`assets/`](assets/):
-- [`assets/icon.svg`](assets/icon.svg) — application mark
-- [`assets/banner.svg`](assets/banner.svg) — README / social banner
+- [Native client](https://github.com/ensemble-agent/native-client) — Flutter app for desktop and Android
+- [Brand guidelines](docs/branding.md) — assets, palette, typography, and voice
+- [Container hardening](docs/container-hardening.md) · [Device control](docs/device-control.md)
+- [GitHub Container Registry](https://github.com/ensemble-agent/ensemble/pkgs/container/ensemble)

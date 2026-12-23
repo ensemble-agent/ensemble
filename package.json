@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Apple-animated ChatGPT & LibreChat-inspired web workspace powered by official Agent Client Protocol (ACP) harnesses and API providers.",
+  "description": "Self-hosted, multi-user AI workspace for official ACP harnesses and direct API models. Inspired by T3 Code and LibreChat.",
   "scripts": {
     "dev": "concurrently -k -n api,web -c cyan,magenta \"tsx watch server/index.ts\" \"vite\"",
     "build": "vite build && tsc -p tsconfig.server.json",
