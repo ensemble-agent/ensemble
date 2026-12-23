@@ -22,9 +22,9 @@ Ensemble is an independent project and is not affiliated with or endorsed by eit
 
 | Surface | Description |
 | --- | --- |
-| GitHub repo | Self-hosted multi-user AI workspace for ACP harnesses & API models. Inspired by T3 Code and LibreChat. |
+| GitHub repo | Self-hosted, multi-user AI workspace for official ACP harnesses and direct APIs. Inspired by T3 Code and LibreChat. |
 | Native client | Native Flutter client for Ensemble on desktop and Android. Inspired by T3 Code and LibreChat. |
-| GitHub org | Home of Ensemble — a self-hosted multi-user AI workspace inspired by T3 Code and LibreChat. |
+| GitHub org | Home of Ensemble — self-hosted multi-user AI workspace & native client. Inspired by T3 Code and LibreChat. |
 | package.json | Self-hosted, multi-user AI workspace for official ACP harnesses and direct API models. Inspired by T3 Code and LibreChat. |
 
 ## Assets
