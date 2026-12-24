@@ -19,7 +19,6 @@ import {
   Share2,
   ShieldCheck,
   SquarePen,
-  SquareTerminal,
   Sun,
   Trash2,
   X,
@@ -45,7 +44,6 @@ interface SidebarProps {
   activeProjectId: string | null;
   runningConversationIds?: Set<string>;
   activeMainTab: 'chat' | 'workspace' | 'project';
-  workspaceExplorerEnabled: boolean;
   darkMode: boolean;
   draftsByConversation?: Record<string, string>;
   newChatDraft?: { text: string; projectId: string | null } | null;
@@ -57,7 +55,6 @@ interface SidebarProps {
   onNewChat: (projectId?: string | null) => void;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string) => Promise<void>;
-  onOpenWorkspace: () => void;
   onDeleteConversation: (id: string) => void;
   onTogglePin: (conv: Conversation) => void;
   sharingEnabled?: boolean;
@@ -141,7 +138,6 @@ export function Sidebar({
   activeProjectId,
   runningConversationIds,
   activeMainTab,
-  workspaceExplorerEnabled,
   darkMode,
   draftsByConversation,
   newChatDraft,
@@ -153,7 +149,6 @@ export function Sidebar({
   onNewChat,
   onSelectProject,
   onCreateProject,
-  onOpenWorkspace,
   onDeleteConversation,
   onTogglePin,
   sharingEnabled = false,
@@ -412,7 +407,11 @@ export function Sidebar({
         <button
           type="button"
           onClick={() => onSelectConversation(conv.id)}
-          className="flex min-w-0 flex-1 items-start gap-2 py-0.5 text-left md:group-hover:pr-[4.5rem] md:group-focus-within:pr-[4.5rem]"
+          className={`flex min-w-0 flex-1 items-start gap-2 py-0.5 text-left ${
+            sharingEnabled && onShareConversation
+              ? 'md:group-hover:pr-[6.75rem] md:group-focus-within:pr-[6.75rem]'
+              : 'md:group-hover:pr-[4.5rem] md:group-focus-within:pr-[4.5rem]'
+          }`}
         >
           <ModelIcon
             iconKey={modelIconMap.get(conv.modelEntryId) ?? 'ensemble'}
@@ -443,7 +442,7 @@ export function Sidebar({
         </button>
 
         <div
-          className={`ml-1 flex shrink-0 items-center gap-0.5 rounded-r-lg transition-opacity md:pointer-events-none md:absolute md:inset-y-0 md:right-0 md:ml-0 md:pr-1.5 md:pl-6 md:opacity-0 md:group-focus-within:pointer-events-auto md:group-focus-within:opacity-100 md:group-hover:pointer-events-auto md:group-hover:opacity-100 ${
+          className={`ml-2 flex shrink-0 items-center gap-0.5 rounded-r-lg transition-opacity md:pointer-events-none md:absolute md:inset-y-0 md:right-0 md:ml-0 md:pr-1.5 md:pl-6 md:opacity-0 md:group-focus-within:pointer-events-auto md:group-focus-within:opacity-100 md:group-hover:pointer-events-auto md:group-hover:opacity-100 ${
             isActive
               ? 'opacity-100 md:bg-gradient-to-l md:from-[var(--cgpt-surface)] md:via-[var(--cgpt-surface)] md:to-transparent'
               : 'opacity-80 md:bg-gradient-to-l md:from-[var(--cgpt-surface-hover)] md:via-[var(--cgpt-surface-hover)] md:to-transparent'
@@ -562,24 +561,6 @@ export function Sidebar({
           <SquarePen className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
           <span>New chat</span>
         </button>
-
-        {workspaceExplorerEnabled && (
-          <button
-            type="button"
-            onClick={() => {
-              onOpenWorkspace();
-              if (isMobile) onClose();
-            }}
-            className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-[14px] transition ${
-              activeMainTab === 'workspace'
-                ? 'bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
-                : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
-            }`}
-          >
-            <SquareTerminal className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
-            <span>Files &amp; Terminal</span>
-          </button>
-        )}
       </div>
 
       <AnimatePresence initial={false}>

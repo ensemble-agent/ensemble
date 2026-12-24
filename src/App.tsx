@@ -3917,7 +3917,6 @@ export function App() {
         activeProjectId={activeProjectId}
         runningConversationIds={runningConversationIds}
         activeMainTab={mainTab}
-        workspaceExplorerEnabled={workspaceExplorerEnabled}
         darkMode={darkMode}
         draftsByConversation={
           draftsEnabled
@@ -3947,7 +3946,6 @@ export function App() {
           setMainTab('project');
         }}
         onCreateProject={handleCreateProject}
-        onOpenWorkspace={() => setMainTab('workspace')}
         onDeleteConversation={(id) => {
           const target = conversations.find((c) => c.id === id) ?? null;
           setPendingDeleteConv(target);
