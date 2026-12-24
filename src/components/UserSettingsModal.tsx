@@ -134,15 +134,31 @@ interface UserSettingsModalProps {
 }
 
 function SmoothSettingsBody({ children }: { children: ReactNode }) {
+  const outerRef = useRef<HTMLDivElement | null>(null);
   const innerRef = useRef<HTMLDivElement | null>(null);
-  const [height, setHeight] = useState<number | null>(null);
+  const [contentHeight, setContentHeight] = useState<number | null>(null);
+  const [maxBodyHeight, setMaxBodyHeight] = useState<number | null>(null);
 
   useEffect(() => {
     const el = innerRef.current;
     if (!el) return;
     const update = () => {
       const next = el.scrollHeight;
-      if (next > 0) setHeight(next);
+      if (next > 0) setContentHeight(next);
+
+      const modal = outerRef.current?.parentElement;
+      if (modal) {
+        // Only count chrome rendered before the body (grab handle, header, tabs).
+        let chromeHeight = 0;
+        for (const child of Array.from(modal.children)) {
+          if (child === outerRef.current) break;
+          chromeHeight += (child as HTMLElement).offsetHeight;
+        }
+        const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
+        const isDesktop = window.matchMedia('(min-width: 640px)').matches;
+        const available = (isDesktop ? viewportHeight * 0.9 : viewportHeight) - chromeHeight - 2;
+        setMaxBodyHeight(Math.max(160, available));
+      }
     };
     update();
     if (typeof ResizeObserver === 'undefined') {
@@ -152,18 +168,29 @@ function SmoothSettingsBody({ children }: { children: ReactNode }) {
     const observer = new ResizeObserver(update);
     observer.observe(el);
     window.addEventListener('resize', update);
+    window.visualViewport?.addEventListener('resize', update);
     return () => {
       observer.disconnect();
       window.removeEventListener('resize', update);
+      window.visualViewport?.removeEventListener('resize', update);
     };
   }, []);
 
+  const targetHeight =
+    contentHeight === null
+      ? null
+      : maxBodyHeight === null
+        ? contentHeight
+        : Math.min(contentHeight, maxBodyHeight);
+  const needsScroll =
+    contentHeight !== null && maxBodyHeight !== null && contentHeight > maxBodyHeight + 0.5;
+
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto text-xs">
+    <div ref={outerRef} className="min-h-0 flex-1 text-xs">
       <motion.div
-        animate={height !== null ? { height } : undefined}
+        animate={targetHeight !== null ? { height: targetHeight } : undefined}
         transition={{ type: 'spring', stiffness: 360, damping: 34 }}
-        className="overflow-hidden"
+        className={needsScroll ? 'overflow-y-auto overscroll-contain' : 'overflow-hidden'}
       >
         <div
           ref={innerRef}
@@ -202,6 +229,7 @@ export function UserSettingsModal({
   onClose,
 }: UserSettingsModalProps) {
   const [tab, setTab] = useState<UserSettingsTab>(initialTab);
+  const tabStripRef = useRef<HTMLDivElement>(null);
 
   // Agents state
   const [agents, setAgents] = useState<AgentConfig[]>([]);
@@ -346,6 +374,22 @@ export function UserSettingsModal({
       animate(modalY, 0, { type: 'spring', stiffness: 460, damping: 36 });
     }
   };
+
+  // Allow vertical mouse-wheel scrolling to move the horizontal settings tab strip on desktop
+  useEffect(() => {
+    if (!open) return;
+    const el = tabStripRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [open]);
 
   // Close on Escape unless a nested confirmation dialog is active
   useEffect(() => {
@@ -589,7 +633,6 @@ export function UserSettingsModal({
           className="fixed inset-0 z-50 flex items-stretch justify-center bg-black/60 p-0 backdrop-blur-sm sm:items-center sm:p-4"
         >
           <motion.div
-            layout
             initial={{ opacity: 0, scale: 0.98, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.98, y: 8 }}
@@ -661,7 +704,10 @@ export function UserSettingsModal({
 
             {/* Segmented Tab Bar */}
             <LayoutGroup id="userSettingsTabsGroup">
-              <div className="flex shrink-0 flex-nowrap gap-1 overflow-x-auto border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:px-4">
+              <div
+                ref={tabStripRef}
+                className="flex shrink-0 flex-nowrap gap-1 touch-pan-x overflow-x-auto overscroll-x-contain border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:px-4"
+              >
                 {tabs.map((t) => {
                   const Icon = t.icon;
                   const active = tab === t.id;
