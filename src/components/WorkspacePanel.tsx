@@ -1012,7 +1012,12 @@ export function WorkspacePanel({
                         />
                       ) : (
                         <div className="mx-auto max-w-3xl p-5">
-                          <MarkdownRenderer content={openFile.content} />
+                          <MarkdownRenderer
+                            content={openFile.content}
+                            conversationId={activeConversationId}
+                            basePath={openFile.path}
+                            onOpenWorkspaceFile={(filePath, line) => void loadFile(filePath, line)}
+                          />
                         </div>
                       )
                     ) : (

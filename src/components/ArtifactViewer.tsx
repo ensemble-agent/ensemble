@@ -587,7 +587,12 @@ export function ArtifactViewer({
 
         {effectiveMode === 'preview' && artifact.type === 'markdown' && (
           <div className="mx-auto max-w-3xl p-5 sm:p-7">
-            <MarkdownRenderer content={artifact.content} />
+            <MarkdownRenderer
+              content={artifact.content}
+              conversationId={artifact.conversationId}
+              basePath={artifact.filePath}
+              onOpenWorkspaceFile={(filePath) => onOpenInWorkspace(filePath)}
+            />
           </div>
         )}
 

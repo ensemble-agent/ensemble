@@ -48,3 +48,15 @@ test('link parser accepts the forms models write', () => {
     assert.equal(path(href), null, href);
   }
 });
+
+test('link parser resolves relative image/file paths against basePath without escaping workspace', () => {
+  const path = (href, base) => parseWorkspaceLinkHref(href, base)?.path ?? null;
+  assert.equal(path('./chart.png', '/workspace/docs/report.md'), 'docs/chart.png');
+  assert.equal(path('chart.png', '/workspace/docs/report.md'), 'docs/chart.png');
+  assert.equal(path('../assets/logo.svg', '/workspace/docs/report.md'), 'assets/logo.svg');
+  assert.equal(path('/workspace/root.png', '/workspace/docs/report.md'), 'root.png');
+  assert.equal(path('file:///workspace/root.png', '/workspace/docs/report.md'), 'root.png');
+  assert.equal(path('../../etc/passwd', '/workspace/docs/report.md'), null);
+  assert.equal(path('https://example.com/pic.png', '/workspace/docs/report.md'), null);
+  assert.equal(path('data:image/png;base64,AAAA', '/workspace/docs/report.md'), null);
+});
