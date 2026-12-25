@@ -2828,12 +2828,14 @@ export function App() {
             <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 px-2 py-1 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
               <div className="flex items-center gap-1.5">
                 <span>MCP Servers for This Chat</span>
-                <span className="rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px]">
-                  {chatMcpOverride !== null ? 'Custom' : 'Default'}
-                </span>
+                {userMcpServers.length > 0 && (
+                  <span className="rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px]">
+                    {chatMcpOverride !== null ? 'Custom' : 'Default'}
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2">
-                {chatMcpOverride !== null && (
+                {userMcpServers.length > 0 && chatMcpOverride !== null && (
                   <button
                     type="button"
                     onClick={() => void handleUpdateChatMcp(null)}
@@ -2855,102 +2857,124 @@ export function App() {
                 </button>
               </div>
             </div>
-            <div className="space-y-1">
-              {userMcpServers.map((srv) => {
-                const needsAuth =
-                  (srv.authMode === 'user_credentials' || srv.authMode === 'user_oauth') &&
-                  srv.userStatus !== 'connected';
-                const isSelected = effectiveChatMcpSet.has(srv.id);
-                return (
-                  <div
-                    key={srv.id}
-                    className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 transition hover:bg-[var(--cgpt-surface-hover)]"
-                  >
-                    <button
-                      type="button"
-                      disabled={needsAuth}
-                      onClick={() => {
-                        const base = chatMcpOverride !== null ? chatMcpOverride : defaultEnabledMcpIds;
-                        const next = base.includes(srv.id)
-                          ? base.filter((id) => id !== srv.id)
-                          : [...base, srv.id];
-                        void handleUpdateChatMcp(next);
-                      }}
-                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      <span
-                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
-                          isSelected
-                            ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
-                            : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]'
-                        }`}
-                      >
-                        {isSelected && <Check className="h-3 w-3 stroke-[2.6]" />}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[13px] font-medium text-[var(--cgpt-text)]">
-                            {srv.name}
-                          </span>
-                          <span className="shrink-0 rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
-                            {srv.isPersonal ? 'Personal' : 'Marketplace'}
-                          </span>
-                        </div>
-                        {srv.description && (
-                          <div className="truncate text-[11px] text-[var(--cgpt-text-muted)]">
-                            {srv.description}
-                          </div>
-                        )}
-                      </div>
-                    </button>
-                    {needsAuth && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMcpPickerOpen(false);
-                          setSettingsTab('mcp');
-                          setSettingsOpen(true);
-                        }}
-                        className="shrink-0 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10.5px] font-medium text-amber-400 hover:bg-amber-500/20"
-                      >
-                        Setup
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-            <div className="mt-1.5 flex items-center justify-between border-t border-[var(--cgpt-border)] px-2 pt-1.5 text-[11px]">
-              <div className="flex items-center gap-2.5">
+            {userMcpServers.length === 0 ? (
+              <div className="space-y-2.5 rounded-xl px-3 py-4 text-center">
+                <p className="text-xs text-[var(--cgpt-text-muted)]">
+                  No MCP servers installed or connected yet. Add a personal server or install one from the Marketplace.
+                </p>
                 <button
                   type="button"
-                  onClick={() =>
-                    void handleUpdateChatMcp(
-                      userMcpServers
-                        .filter(
-                          (s) =>
-                            s.authMode !== 'user_credentials' && s.authMode !== 'user_oauth' ||
-                            s.userStatus === 'connected'
-                        )
-                        .map((s) => s.id)
-                    )
-                  }
-                  className="font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+                  onClick={() => {
+                    setMcpPickerOpen(false);
+                    setSettingsTab('mcp');
+                    setSettingsOpen(true);
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-3 text-xs font-medium text-[var(--cgpt-bg)] transition hover:opacity-90"
                 >
-                  Enable all
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleUpdateChatMcp([])}
-                  className="font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
-                >
-                  Disable all
+                  <Plug className="h-3.5 w-3.5" />
+                  Open MCP Settings
                 </button>
               </div>
-              <span className="text-[var(--cgpt-text-muted)]">
-                {effectiveChatMcpSet.size}/{userMcpServers.length} active
-              </span>
-            </div>
+            ) : (
+              <>
+                <div className="space-y-1">
+                  {userMcpServers.map((srv) => {
+                    const needsAuth =
+                      (srv.authMode === 'user_credentials' || srv.authMode === 'user_oauth') &&
+                      srv.userStatus !== 'connected';
+                    const isSelected = effectiveChatMcpSet.has(srv.id);
+                    return (
+                      <div
+                        key={srv.id}
+                        className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 transition hover:bg-[var(--cgpt-surface-hover)]"
+                      >
+                        <button
+                          type="button"
+                          disabled={needsAuth}
+                          onClick={() => {
+                            const base = chatMcpOverride !== null ? chatMcpOverride : defaultEnabledMcpIds;
+                            const next = base.includes(srv.id)
+                              ? base.filter((id) => id !== srv.id)
+                              : [...base, srv.id];
+                            void handleUpdateChatMcp(next);
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          <span
+                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
+                              isSelected
+                                ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
+                                : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]'
+                            }`}
+                          >
+                            {isSelected && <Check className="h-3 w-3 stroke-[2.6]" />}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-[13px] font-medium text-[var(--cgpt-text)]">
+                                {srv.name}
+                              </span>
+                              <span className="shrink-0 rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] text-[var(--cgpt-text-muted)]">
+                                {srv.isPersonal ? 'Personal' : 'Marketplace'}
+                              </span>
+                            </div>
+                            {srv.description && (
+                              <div className="truncate text-[11px] text-[var(--cgpt-text-muted)]">
+                                {srv.description}
+                              </div>
+                            )}
+                          </div>
+                        </button>
+                        {needsAuth && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMcpPickerOpen(false);
+                              setSettingsTab('mcp');
+                              setSettingsOpen(true);
+                            }}
+                            className="shrink-0 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10.5px] font-medium text-amber-400 hover:bg-amber-500/20"
+                          >
+                            Setup
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="mt-1.5 flex items-center justify-between border-t border-[var(--cgpt-border)] px-2 pt-1.5 text-[11px]">
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleUpdateChatMcp(
+                          userMcpServers
+                            .filter(
+                              (s) =>
+                                s.authMode !== 'user_credentials' && s.authMode !== 'user_oauth' ||
+                                s.userStatus === 'connected'
+                            )
+                            .map((s) => s.id)
+                        )
+                      }
+                      className="font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+                    >
+                      Enable all
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleUpdateChatMcp([])}
+                      className="font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+                    >
+                      Disable all
+                    </button>
+                  </div>
+                  <span className="text-[var(--cgpt-text-muted)]">
+                    {effectiveChatMcpSet.size}/{userMcpServers.length} active
+                  </span>
+                </div>
+              </>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -3141,13 +3165,13 @@ export function App() {
                     <span>Prompts</span>
                   </button>
                 )}
-                {customMcpEnabled && userMcpServers.length > 0 && (
+                {customMcpEnabled && (
                   <button
                     type="button"
                     onClick={() => {
                       setMobileToolsOpen(false);
                       setPromptPickerOpen(false);
-                                      setMcpPickerOpen(true);
+                      setMcpPickerOpen(true);
                     }}
                     className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium ${
                       chatMcpOverride !== null
@@ -3156,7 +3180,11 @@ export function App() {
                     }`}
                   >
                     <Plug className="h-3.5 w-3.5" />
-                    <span>MCP ({effectiveChatMcpSet.size}/{userMcpServers.length})</span>
+                    <span>
+                      {userMcpServers.length > 0
+                        ? `MCP (${effectiveChatMcpSet.size}/${userMcpServers.length})`
+                        : 'MCP'}
+                    </span>
                   </button>
                 )}
               </div>
@@ -3702,7 +3730,7 @@ export function App() {
               </button>
             )}
 
-            {customMcpEnabled && userMcpServers.length > 0 && (
+            {customMcpEnabled && (
               <button
                 type="button"
                 onClick={() => {
@@ -3720,9 +3748,11 @@ export function App() {
               >
                 <Plug className="h-3.5 w-3.5" />
                 <span>MCP</span>
-                <span className="rounded-full bg-[var(--cgpt-bg)]/50 px-1.5 py-0.2 text-[10.5px] tabular-nums">
-                  {effectiveChatMcpSet.size}/{userMcpServers.length}
-                </span>
+                {userMcpServers.length > 0 && (
+                  <span className="rounded-full bg-[var(--cgpt-bg)]/50 px-1.5 py-0.2 text-[10.5px] tabular-nums">
+                    {effectiveChatMcpSet.size}/{userMcpServers.length}
+                  </span>
+                )}
               </button>
             )}
 

@@ -829,6 +829,7 @@ interface LiveAcpSession {
   historyNeedsReplay: boolean;
   workspaceGuidanceSent: boolean;
   hadAttachedDevices: boolean;
+  mcpServerKey: string;
   state: SessionRuntimeState;
   activeTurn: ActiveTurn | null;
   pendingPermissions: Map<string, PendingPermission>;
@@ -1286,6 +1287,40 @@ export function markConversationTerminalActive(conversationId: string, delta: 1 
 type UserBroadcastFn = (userId: string, msg: WsServerMessage) => void;
 
 type ScanOptions = { overwriteEdited?: boolean };
+
+function resolveSessionMcpSelection(params: {
+  conversationId: string;
+  userId: string;
+  userRole: UserRole;
+  agent?: AgentConfig | null;
+}) {
+  const settings = getSiteSettings();
+  const prevConv = getConversationInternal(params.conversationId);
+  const allowBuiltInEnsembleMcp =
+    !params.agent ||
+    params.agent.enabledTools.ports ||
+    params.agent.enabledTools.artifacts ||
+    settings.chatCollaborationEnabled;
+  const includeEnsembleMcp = Boolean(settings.ensembleMcpEnabled && allowBuiltInEnsembleMcp);
+  const includeDeviceMcp = Boolean(getDeviceControlSettings().enabled);
+  const customMcpIds = resolveActiveCustomMcpServerIds({
+    userId: params.userId,
+    userRole: params.userRole,
+    explicitAgentServerIds: params.agent?.enabledTools.mcpServerIds ?? null,
+    explicitConversationServerIds: prevConv?.mcpServerIds ?? null,
+  });
+  const keyParts: string[] = [];
+  if (includeEnsembleMcp) keyParts.push('__ensemble__');
+  if (includeDeviceMcp) keyParts.push('__device__');
+  keyParts.push(...[...customMcpIds].sort());
+  return {
+    prevConv,
+    includeEnsembleMcp,
+    includeDeviceMcp,
+    customMcpIds,
+    mcpServerKey: JSON.stringify(keyParts),
+  };
+}
 
 export class AcpManager {
   private sessions = new Map<string, LiveAcpSession>();
@@ -2840,6 +2875,15 @@ export class AcpManager {
     assertNotCancelled();
     const requestedAgentId = params.agent?.id ?? null;
     const existing = this.sessions.get(params.conversationId);
+    const desiredMcp = resolveSessionMcpSelection({
+      conversationId: params.conversationId,
+      userId: params.userId,
+      userRole: params.userRole ?? 'user',
+      agent: params.agent,
+    });
+    const mcpSelectionChanged = Boolean(
+      existing && existing.mcpServerKey !== desiredMcp.mcpServerKey
+    );
     const appArmorState = evaluateUsernsSandboxAppArmor({
       usernsSandbox: providerRequiresUsernsSandbox(params.provider),
       containerRuntime: params.containerRuntime ?? detectContainerRuntime(),
@@ -2885,6 +2929,7 @@ export class AcpManager {
       existing.providerId === params.provider.id &&
       existing.accountId === (params.account?.id ?? null) &&
       existing.agentId === requestedAgentId &&
+      !mcpSelectionChanged &&
       !existing.child.killed &&
       existing.child.exitCode === null
     ) {
@@ -3185,6 +3230,7 @@ export class AcpManager {
       historyNeedsReplay: false,
       workspaceGuidanceSent: false,
       hadAttachedDevices: false,
+      mcpServerKey: desiredMcp.mcpServerKey,
       state: connectingState,
       activeTurn: null,
       pendingPermissions: new Map(),
@@ -3528,7 +3574,13 @@ export class AcpManager {
         | LiveAcpSession['promptCapabilities']
         | undefined;
 
-      const settings = getSiteSettings();
+      const latestMcp = resolveSessionMcpSelection({
+        conversationId: params.conversationId,
+        userId: params.userId,
+        userRole: liveSession.userRole,
+        agent: params.agent,
+      });
+      liveSession.mcpServerKey = latestMcp.mcpServerKey;
       const mcpServers: Array<Record<string, unknown>> = [];
       const supportsHttpMcp = Boolean(initRes.agentCapabilities?.mcpCapabilities?.http);
       const port = process.env.PORT || '3001';
@@ -3561,33 +3613,23 @@ export class AcpManager {
         }
       };
 
-      const allowBuiltInEnsembleMcp =
-        !params.agent ||
-        params.agent.enabledTools.ports ||
-        params.agent.enabledTools.artifacts ||
-        settings.chatCollaborationEnabled;
-      if (settings.ensembleMcpEnabled && allowBuiltInEnsembleMcp) {
+      if (latestMcp.includeEnsembleMcp) {
         pushMcpEntry('ensemble', '/api/mcp/ensemble');
       }
-      if (getDeviceControlSettings().enabled) {
+      if (latestMcp.includeDeviceMcp) {
         pushMcpEntry('device', '/api/mcp/device');
       }
 
-      const prevConv = getConversationInternal(params.conversationId);
+      const prevConv = latestMcp.prevConv;
 
-      const customMcpIds = resolveActiveCustomMcpServerIds({
-        userId: params.userId,
-        userRole: liveSession.userRole,
-        explicitAgentServerIds: params.agent?.enabledTools.mcpServerIds ?? null,
-        explicitConversationServerIds: prevConv?.mcpServerIds ?? null,
-      });
-      for (const srvId of customMcpIds) {
+      for (const srvId of latestMcp.customMcpIds) {
         pushMcpEntry(srvId, `/api/mcp/custom/${encodeURIComponent(srvId)}`);
       }
 
       const prevAcpSessionId = prevConv?.acpSessionId || null;
       const canTryLoadSession = Boolean(
         !params.skipSessionLoad &&
+          !mcpSelectionChanged &&
           prevAcpSessionId &&
           initRes.agentCapabilities?.loadSession &&
           params.provider.id !== 'ensemble-sandbox'
