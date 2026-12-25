@@ -112,6 +112,7 @@ import {
 import { Sidebar } from './components/Sidebar';
 import { ModelPicker } from './components/ModelPicker';
 import { MessageItem } from './components/MessageItem';
+import { useImageLightbox } from './components/ImageLightbox';
 import { ThemedSelect } from './components/ThemedSelect';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ShareDialog } from './components/ShareDialog';
@@ -330,6 +331,7 @@ function playNotificationChime() {
 }
 
 export function App() {
+  const { openImage } = useImageLightbox();
   const [darkMode, setDarkMode] = useState(true);
   const [authChecked, setAuthChecked] = useState(false);
   const [user, setUser] = useState<UserPublic | null>(null);
@@ -3420,11 +3422,24 @@ export function App() {
                       }`}
                     >
                       {thumbSrc ? (
-                        <img
-                          src={thumbSrc}
-                          alt={item.name}
-                          className="h-9 w-9 shrink-0 rounded-xl object-cover"
-                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openImage({
+                              src: thumbSrc,
+                              alt: item.name,
+                              filename: item.name,
+                            })
+                          }
+                          title={`Preview ${item.name}`}
+                          className="h-9 w-9 shrink-0 cursor-zoom-in overflow-hidden rounded-xl"
+                        >
+                          <img
+                            src={thumbSrc}
+                            alt={item.name}
+                            className="h-9 w-9 object-cover"
+                          />
+                        </button>
                       ) : (
                         <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)]">
                           <ChipIcon className="h-4 w-4" />

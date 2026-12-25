@@ -35,6 +35,7 @@ import {
 } from '../lib/api';
 import { ConfirmDialog } from './ConfirmDialog';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { useImageLightbox } from './ImageLightbox';
 import { ThemedSelect } from './ThemedSelect';
 import { WorkspaceTerminal } from './WorkspaceTerminal';
 import { notifySaved } from '../lib/toast';
@@ -128,6 +129,7 @@ export function WorkspacePanel({
   requestedFile,
   onArtifactCreated,
 }: WorkspacePanelProps) {
+  const { openImage } = useImageLightbox();
   const [currentDir, setCurrentDir] = useState('');
   const [entries, setEntries] = useState<WorkspaceFileEntry[]>([]);
   const [loadingDir, setLoadingDir] = useState(false);
@@ -938,11 +940,25 @@ export function WorkspacePanel({
                   >
                     {openFile.mimeType.startsWith('image/') && !openFile.mimeType.includes('svg') ? (
                       <div className="flex h-full items-center justify-center p-6">
-                        <img
-                          src={workspaceDownloadUrl(activeConversationId, openFile.path, true)}
-                          alt={openFile.name}
-                          className="max-h-full max-w-full rounded-xl border border-[var(--cgpt-border)] object-contain shadow-sm"
-                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openImage({
+                              src: workspaceDownloadUrl(activeConversationId, openFile.path, true),
+                              alt: openFile.name,
+                              filename: openFile.name,
+                              downloadUrl: workspaceDownloadUrl(activeConversationId, openFile.path),
+                            })
+                          }
+                          title="Click to zoom image"
+                          className="flex max-h-full max-w-full cursor-zoom-in items-center justify-center rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cgpt-text-muted)]"
+                        >
+                          <img
+                            src={workspaceDownloadUrl(activeConversationId, openFile.path, true)}
+                            alt={openFile.name}
+                            className="max-h-full max-w-full rounded-xl border border-[var(--cgpt-border)] object-contain shadow-sm"
+                          />
+                        </button>
                       </div>
                     ) : openFile.tooLarge || openFile.isBinary ? (
                       <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs text-[var(--cgpt-text-muted)]">
@@ -962,15 +978,32 @@ export function WorkspacePanel({
                         </a>
                       </div>
                     ) : editorMode === 'preview' ? (
-                      openFile.path.toLowerCase().endsWith('.svg') ? (
-                        <div className="flex h-full items-center justify-center p-6">
-                          <img
-                            src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(openFile.content)}`}
-                            alt={openFile.name}
-                            className="max-h-full max-w-full"
-                          />
-                        </div>
-                      ) : /\.(html?|htm)$/i.test(openFile.path) ? (
+                      openFile.path.toLowerCase().endsWith('.svg') ? (() => {
+                        const svgSrc = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(openFile.content)}`;
+                        return (
+                          <div className="flex h-full items-center justify-center p-6">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openImage({
+                                  src: svgSrc,
+                                  alt: openFile.name,
+                                  filename: openFile.name,
+                                  downloadUrl: workspaceDownloadUrl(activeConversationId, openFile.path),
+                                })
+                              }
+                              title="Click to zoom SVG"
+                              className="flex max-h-full max-w-full cursor-zoom-in items-center justify-center rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cgpt-text-muted)]"
+                            >
+                              <img
+                                src={svgSrc}
+                                alt={openFile.name}
+                                className="max-h-full max-w-full"
+                              />
+                            </button>
+                          </div>
+                        );
+                      })() : /\.(html?|htm)$/i.test(openFile.path) ? (
                         <iframe
                           title={openFile.name}
                           sandbox="allow-scripts allow-modals"

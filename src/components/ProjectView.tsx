@@ -33,6 +33,7 @@ import {
   uploadProjectFile,
 } from '../lib/api';
 import { notifySaved } from '../lib/toast';
+import { useImageLightbox } from './ImageLightbox';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ModelIcon } from './ModelIcon';
 import {
@@ -70,6 +71,7 @@ export function ProjectView({
   onProjectUpdated,
   onDeleteProject,
 }: ProjectViewProps) {
+  const { openImage } = useImageLightbox();
   const [name, setName] = useState(project.name);
   const [description, setDescription] = useState(project.description);
   const [instructions, setInstructions] = useState(project.instructions);
@@ -522,11 +524,25 @@ export function ProjectView({
                     </a>
                   </div>
                   <div className="flex max-h-80 items-center justify-center overflow-hidden rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 p-2">
-                    <img
-                      src={projectFileDownloadUrl(project.id, selectedFile.path, true)}
-                      alt={selectedFile.name}
-                      className="max-h-72 max-w-full rounded object-contain"
-                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openImage({
+                          src: projectFileDownloadUrl(project.id, selectedFile.path, true),
+                          alt: selectedFile.name,
+                          filename: selectedFile.name,
+                          downloadUrl: projectFileDownloadUrl(project.id, selectedFile.path, false),
+                        })
+                      }
+                      title="Click to zoom image"
+                      className="flex max-h-72 max-w-full cursor-zoom-in items-center justify-center rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cgpt-text-muted)]"
+                    >
+                      <img
+                        src={projectFileDownloadUrl(project.id, selectedFile.path, true)}
+                        alt={selectedFile.name}
+                        className="max-h-72 max-w-full rounded object-contain"
+                      />
+                    </button>
                   </div>
                 </div>
               ) : selectedFile.isBinary || selectedFile.tooLarge ? (

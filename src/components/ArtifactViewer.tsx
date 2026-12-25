@@ -21,6 +21,7 @@ import type { ArtifactItem, ArtifactType } from '../../shared/types';
 import { copyToClipboard } from '../lib/clipboard';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ThemedSelect } from './ThemedSelect';
+import { useImageLightbox } from './ImageLightbox';
 
 interface ArtifactViewerProps {
   artifact: ArtifactItem;
@@ -213,6 +214,7 @@ export function ArtifactViewer({
   onClose,
 }: ArtifactViewerProps) {
   const canPreview = artifact.type !== 'code';
+  const { openImage } = useImageLightbox();
   const [viewMode, setViewMode] = useState<'preview' | 'code'>(canPreview ? 'preview' : 'code');
   const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -554,15 +556,25 @@ export function ArtifactViewer({
           )
         )}
 
-        {effectiveMode === 'preview' && artifact.type === 'svg' && (
-          <div className="flex h-full w-full items-center justify-center bg-[radial-gradient(#8882_1px,transparent_1px)] [background-size:16px_16px] p-6">
-            <img
-              src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(artifact.content)}`}
-              alt={artifact.title}
-              className="max-h-full max-w-full rounded-lg shadow-sm"
-            />
-          </div>
-        )}
+        {effectiveMode === 'preview' && artifact.type === 'svg' && (() => {
+          const svgSrc = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(artifact.content)}`;
+          return (
+            <div className="flex h-full w-full items-center justify-center bg-[radial-gradient(#8882_1px,transparent_1px)] [background-size:16px_16px] p-6">
+              <button
+                type="button"
+                onClick={() => openImage({ src: svgSrc, alt: artifact.title })}
+                title="Click to zoom SVG"
+                className="flex max-h-full max-w-full cursor-zoom-in items-center justify-center rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cgpt-text-muted)]"
+              >
+                <img
+                  src={svgSrc}
+                  alt={artifact.title}
+                  className="max-h-full max-w-full rounded-lg shadow-sm"
+                />
+              </button>
+            </div>
+          );
+        })()}
 
         {effectiveMode === 'preview' && artifact.type === 'mermaid' && (
           <iframe
