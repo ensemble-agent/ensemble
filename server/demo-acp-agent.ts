@@ -1463,7 +1463,7 @@ const app = agent({ name: 'Ensemble Harness' })
 
       try {
         const tools = getWorkspaceTools(session);
-        for (let round = 0; round < 12; round++) {
+        while (true) {
           if (session.cancelled) return { stopReason: 'cancelled' };
 
           const roundResult = await callModelRound({
@@ -1518,7 +1518,6 @@ const app = agent({ name: 'Ensemble Harness' })
             });
           }
         }
-        return { stopReason: 'max_turn_requests' as never };
       } catch (err) {
         if (session.cancelled || (err instanceof Error && err.name === 'AbortError')) {
           return { stopReason: 'cancelled' };
