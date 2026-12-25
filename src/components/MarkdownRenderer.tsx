@@ -75,18 +75,24 @@ function CodeBlock({ className, children }: CodeBlockProps) {
   );
 }
 
-// The default transform empties file:/sandbox: URLs, which models use for workspace files.
-function keepWorkspaceUrls(url: string): string {
-  return /^(file|sandbox):/i.test(url) ? url : defaultUrlTransform(url);
+// The default transform empties file:/sandbox: URLs (workspace files) and data:image/* URIs.
+function keepWorkspaceUrls(url: string, key?: string): string {
+  if (/^(file|sandbox):/i.test(url)) return url;
+  if (key === 'src' && /^data:image\/(png|jpe?g|gif|webp|svg\+xml);/i.test(url)) {
+    return url;
+  }
+  return defaultUrlTransform(url);
 }
 
 export const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
   conversationId,
+  basePath,
   onOpenWorkspaceFile,
 }: {
   content: string;
   conversationId?: string;
+  basePath?: string;
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
 }) {
   const { openImage } = useImageLightbox();
@@ -143,7 +149,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         return <hr className="my-5 border-[var(--cgpt-border)]" />;
       },
       a({ href, children }) {
-        const workspaceLink = onOpenWorkspaceFile ? parseWorkspaceLinkHref(href) : null;
+        const workspaceLink = onOpenWorkspaceFile ? parseWorkspaceLinkHref(href, basePath) : null;
         if (workspaceLink && onOpenWorkspaceFile) {
           return (
             <button
@@ -169,7 +175,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         );
       },
       img({ src, alt }) {
-        const workspaceImage = conversationId ? parseWorkspaceLinkHref(src) : null;
+        const workspaceImage = conversationId ? parseWorkspaceLinkHref(src, basePath) : null;
         const resolvedSrc =
           workspaceImage && conversationId
             ? workspaceDownloadUrl(conversationId, workspaceImage.path, true)
@@ -223,7 +229,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         return <td className="border-b border-[var(--cgpt-border)] px-3.5 py-2.5">{children}</td>;
       },
     }),
-    [conversationId, onOpenWorkspaceFile, openImage]
+    [basePath, conversationId, onOpenWorkspaceFile, openImage]
   );
 
   return (

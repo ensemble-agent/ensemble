@@ -8,7 +8,10 @@ export interface ParsedWorkspaceLink {
  * `file:///workspace/src/app.ts#L10-L20`, `/workspace/notes.txt:42`, or `./index.html`).
  * External URLs (`http://`, `https://`, `mailto:`, `/p/...`, `/api/...`, `#anchor`) return null.
  */
-export function parseWorkspaceLinkHref(href?: string | null): ParsedWorkspaceLink | null {
+export function parseWorkspaceLinkHref(
+  href?: string | null,
+  basePath?: string | null
+): ParsedWorkspaceLink | null {
   if (!href) return null;
   let raw = href.trim();
   if (!raw) return null;
@@ -21,10 +24,12 @@ export function parseWorkspaceLinkHref(href?: string | null): ParsedWorkspaceLin
   }
 
   let isExplicitWorkspace = false;
+  let isAbsoluteLike = false;
   const scheme = /^(sandbox:|file:(\/\/(localhost)?)?)/i.exec(raw);
   if (scheme) {
     raw = raw.slice(scheme[0].length);
     isExplicitWorkspace = true;
+    isAbsoluteLike = true;
   }
 
   let line: number | undefined;
@@ -54,6 +59,7 @@ export function parseWorkspaceLinkHref(href?: string | null): ParsedWorkspaceLin
   }
   if (raw.startsWith('/workspace/')) {
     isExplicitWorkspace = true;
+    isAbsoluteLike = true;
     raw = raw.slice('/workspace/'.length);
   } else if (raw.startsWith('./')) {
     isExplicitWorkspace = true;
@@ -62,17 +68,46 @@ export function parseWorkspaceLinkHref(href?: string | null): ParsedWorkspaceLin
     // Other absolute paths count only when they name a file; the server looks it up in the workspace.
     if (!isExplicitWorkspace && !/\.[A-Za-z0-9]{1,10}$/.test(raw)) return null;
     isExplicitWorkspace = true;
+    isAbsoluteLike = true;
     raw = raw.replace(/^\/+/, '');
   }
 
-  // Reject path traversal
-  const parts = raw.split('/').filter(Boolean);
-  if (parts.some((p) => p === '..')) return null;
-
-  const clean = parts.join('/');
-  if (!clean) return isExplicitWorkspace ? { path: '', line } : null;
   // Anything still carrying a URL scheme is not a file in the workspace.
-  if (!isExplicitWorkspace && /^[a-z][a-z0-9+.-]*:/i.test(clean)) return null;
+  if (!isExplicitWorkspace && /^[a-z][a-z0-9+.-]*:/i.test(raw)) return null;
+
+  // Resolve relative paths against basePath directory (e.g. markdown artifact at /workspace/docs/report.md)
+  let baseDirParts: string[] = [];
+  if (!isAbsoluteLike && basePath?.trim()) {
+    let cleanBase = basePath.trim().replace(/\\/g, '/');
+    const baseScheme = /^(sandbox:|file:(\/\/(localhost)?)?)/i.exec(cleanBase);
+    if (baseScheme) cleanBase = cleanBase.slice(baseScheme[0].length);
+    if (cleanBase.startsWith('/workspace/')) {
+      cleanBase = cleanBase.slice('/workspace/'.length);
+    } else {
+      cleanBase = cleanBase.replace(/^\/+/, '');
+    }
+    const baseParts = cleanBase.split('/').filter(Boolean);
+    if (baseParts.length > 0 && !basePath.trim().endsWith('/')) {
+      baseParts.pop();
+    }
+    if (!baseParts.some((p) => p === '..')) {
+      baseDirParts = baseParts;
+    }
+  }
+
+  const stack = [...baseDirParts];
+  for (const part of raw.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (stack.length === 0) return null;
+      stack.pop();
+      continue;
+    }
+    stack.push(part);
+  }
+
+  const clean = stack.join('/');
+  if (!clean) return isExplicitWorkspace ? { path: '', line } : null;
 
   return { path: clean, line };
 }

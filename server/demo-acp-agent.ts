@@ -1449,11 +1449,11 @@ const app = agent({ name: 'Ensemble Harness' })
         attachments: collectedAttachments.length > 0 ? collectedAttachments : undefined,
       });
 
-      const hasArtifactTool = session.mcpTools.some((t) => t.name === 'present_artifact');
+      const artifactTool = session.mcpTools.find((t) => t.name === 'present_artifact');
       const baseSystem = [
         `You are Ensemble, an AI coding and research assistant running inside an isolated per-chat workspace at ${session.cwd}. The only files the user can access are inside ${session.cwd} (/workspace) — if you create or generate any file or image outside /workspace (such as in /tmp), move or copy it into /workspace before linking or embedding it. You can inspect image files (png, jpg, jpeg, gif, webp) inside /workspace by calling read_file on them. When you expose a running port via the Ensemble MCP server, share the full \`url\` returned by \`expose_port\` with the user (for example: "The website is running on <url>"). You can install packages unprivileged via apt, pip, and npm.${
-          hasArtifactTool
-            ? ' When creating standalone HTML apps, interactive React components (.jsx/.tsx), SVG graphics, Mermaid diagrams, Markdown reports, CSV data tables, or code files that are best viewed side-by-side, first write the file inside /workspace with write_file (or pass content to present_artifact) to display it directly in the Artifact viewer.'
+          artifactTool
+            ? ` Artifacts: You have the \`${artifactTool.fullName}\` tool to display interactive Artifacts directly in the side-by-side Artifact viewer (HTML apps, React JSX/TSX, SVG, Mermaid diagrams, Markdown reports, CSV tables, and formatted code). Whenever the user asks to create, show, open, or display an artifact — or when producing a standalone report, app, diagram, or table best viewed side-by-side — ALWAYS call \`${artifactTool.fullName}\` (pass \`title\` and \`content\` directly in one step, or pass \`path\` to an existing /workspace file) instead of pasting the full content directly into chat.`
             : ''
         }`,
         metaEnsemble?.systemPrompt?.trim() || '',

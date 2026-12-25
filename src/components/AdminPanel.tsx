@@ -2789,7 +2789,7 @@ export function AdminPanel({
                                 handleSaveSettings({ artifactsEnabled: checked })
                               }
                               label="Enable Workspace Artifacts"
-                              description="Allow agents to present live artifacts via show_artifact"
+                              description="Allow agents to present live artifacts via present_artifact"
                             />
                             <AdminSwitch
                               checked={settings.fileUploadsEnabled}

@@ -197,7 +197,7 @@ const ARTIFACT_MCP_TOOLS = [
   {
     name: 'present_artifact',
     description:
-      'Display an interactive Artifact directly beside the chat for the user (supporting HTML apps, React JSX/TSX, SVG, Mermaid diagrams, Markdown reports, CSV tables, and formatted code) so they see and interact with it immediately without opening the Workspace tab. Either pass the path to an existing /workspace file, or pass content directly (with optional path) to write and present it in one step.',
+      'REQUIRED whenever the user asks to create, show, open, or display an Artifact. Displays an interactive Artifact directly in the side-by-side viewer (HTML apps, React JSX/TSX, SVG, Mermaid diagrams, Markdown reports, CSV tables, and formatted code) instead of pasting the full content into chat. Call directly with title and content in one step, or pass path to an existing /workspace file.',
     inputSchema: {
       type: 'object',
       properties: {
