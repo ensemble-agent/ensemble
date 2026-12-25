@@ -10,6 +10,7 @@ import { copyToClipboard } from '../lib/clipboard';
 import { workspaceDownloadUrl } from '../lib/api';
 import { KATEX_OPTIONS, normalizeLatexDelimiters } from '../../shared/markdown-math';
 import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
+import { useImageLightbox } from './ImageLightbox';
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
 const REHYPE_PLUGINS = [
@@ -88,6 +89,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   conversationId?: string;
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
 }) {
+  const { openImage } = useImageLightbox();
   const normalizedContent = useMemo(() => normalizeLatexDelimiters(content), [content]);
 
   const components = useMemo<Components>(
@@ -172,12 +174,35 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
           workspaceImage && conversationId
             ? workspaceDownloadUrl(conversationId, workspaceImage.path, true)
             : src;
+        const filename = workspaceImage?.path.split('/').filter(Boolean).pop();
         return (
-          <img
-            src={resolvedSrc}
-            alt={alt || ''}
-            className="my-3 max-h-[460px] max-w-full rounded-xl border border-[var(--cgpt-border)] object-contain shadow-sm"
-          />
+          <button
+            type="button"
+            onClick={() =>
+              resolvedSrc &&
+              openImage({
+                src: resolvedSrc,
+                alt: alt || filename || 'Image',
+                filename,
+                downloadUrl:
+                  workspaceImage && conversationId
+                    ? workspaceDownloadUrl(conversationId, workspaceImage.path, false)
+                    : undefined,
+                onOpenFile:
+                  workspaceImage && onOpenWorkspaceFile
+                    ? () => onOpenWorkspaceFile(workspaceImage.path, workspaceImage.line)
+                    : undefined,
+              })
+            }
+            title="Click to zoom image"
+            className="group/md-img my-3 block max-w-full cursor-zoom-in rounded-xl text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cgpt-text-muted)]"
+          >
+            <img
+              src={resolvedSrc}
+              alt={alt || ''}
+              className="max-h-[460px] max-w-full rounded-xl border border-[var(--cgpt-border)] object-contain shadow-sm transition group-hover/md-img:border-[var(--cgpt-text-muted)]"
+            />
+          </button>
         );
       },
       table({ children }) {
@@ -198,7 +223,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         return <td className="border-b border-[var(--cgpt-border)] px-3.5 py-2.5">{children}</td>;
       },
     }),
-    [conversationId, onOpenWorkspaceFile]
+    [conversationId, onOpenWorkspaceFile, openImage]
   );
 
   return (

@@ -40,6 +40,7 @@ import type {
 } from '../../shared/types';
 import { buildChatTimeline } from '../../shared/chat-timeline';
 import { extractSpeakableMessageText } from '../../shared/speech-text';
+import { useImageLightbox } from './ImageLightbox';
 import {
   getSpeechPlaybackState,
   seekSpeechAudio,
@@ -225,6 +226,7 @@ function ToolCallRow({
   tool: TimelineToolCall;
   onOpenWorkspaceFile?: (path: string, line?: number) => void;
 }) {
+  const { openImage } = useImageLightbox();
   const [expanded, setExpanded] = useState(false);
   const contentParts = tool.content ?? [];
   const hasContent = contentParts.length > 0;
@@ -386,12 +388,19 @@ function ToolCallRow({
                     }
                     if (part.type === 'image' && part.text) {
                       return (
-                        <img
+                        <button
                           key={idx}
-                          src={part.text}
-                          alt={tool.title}
-                          className="max-h-56 rounded-lg border border-[var(--cgpt-border)] object-contain"
-                        />
+                          type="button"
+                          onClick={() => openImage({ src: part.text!, alt: tool.title })}
+                          title="Click to zoom image"
+                          className="block cursor-zoom-in rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cgpt-text-muted)]"
+                        >
+                          <img
+                            src={part.text}
+                            alt={tool.title}
+                            className="max-h-56 rounded-lg border border-[var(--cgpt-border)] object-contain transition hover:border-[var(--cgpt-text-muted)]"
+                          />
+                        </button>
                       );
                     }
                     if (part.text) {
@@ -909,6 +918,7 @@ function UserMessageEditor({
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const { openImage } = useImageLightbox();
   const [uploadingCount, setUploadingCount] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const attachmentsRef = useRef(attachments);
@@ -1014,11 +1024,25 @@ function UserMessageEditor({
                 className="group/edit-att relative flex max-w-[220px] items-center gap-2 rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2 py-1.5 pr-6"
               >
                 {att.category === 'image' ? (
-                  <img
-                    src={downloadUrl}
-                    alt={att.name}
-                    className="h-8 w-8 shrink-0 rounded-lg object-cover"
-                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openImage({
+                        src: `${downloadUrl}&inline=1`,
+                        alt: att.name,
+                        filename: att.name,
+                        downloadUrl,
+                      })
+                    }
+                    title={`View ${att.name}`}
+                    className="h-8 w-8 shrink-0 cursor-zoom-in overflow-hidden rounded-lg"
+                  >
+                    <img
+                      src={downloadUrl}
+                      alt={att.name}
+                      className="h-8 w-8 object-cover"
+                    />
+                  </button>
                 ) : (
                   <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)]">
                     <CategoryIcon className="h-4 w-4" />
@@ -1145,6 +1169,7 @@ export function MessageItem({
   editRequestToken,
   animateIn = true,
 }: MessageItemProps) {
+  const { openImage } = useImageLightbox();
   const [copied, setCopied] = useState(false);
   const [traceOpen, setTraceOpen] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -1253,9 +1278,19 @@ export function MessageItem({
                           <button
                             key={att.id}
                             type="button"
-                            onClick={openAttachment}
-                            title={`${att.name} (/workspace/${att.workspacePath})`}
-                            className="group/att relative overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-left transition hover:border-[var(--cgpt-text-muted)]"
+                            onClick={() =>
+                              openImage({
+                                src: `${downloadUrl}&inline=1`,
+                                alt: att.name,
+                                filename: att.name,
+                                downloadUrl,
+                                onOpenFile: onOpenWorkspaceFile
+                                  ? () => onOpenWorkspaceFile(att.workspacePath)
+                                  : undefined,
+                              })
+                            }
+                            title={`Click to zoom ${att.name} (/workspace/${att.workspacePath})`}
+                            className="group/att relative cursor-zoom-in overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-left transition hover:border-[var(--cgpt-text-muted)]"
                           >
                             <img
                               src={downloadUrl}

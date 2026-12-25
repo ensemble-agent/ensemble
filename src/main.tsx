@@ -4,6 +4,7 @@ import './index.css';
 import { installClientErrorReporting } from './lib/clientLogs';
 import App from './App';
 import { SharedChatView } from './components/SharedChatView';
+import { ImageLightboxProvider } from './components/ImageLightbox';
 
 installClientErrorReporting();
 
@@ -12,6 +13,8 @@ const sharedToken = shareMatch ? decodeURIComponent(shareMatch[1]) : null;
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    {sharedToken ? <SharedChatView token={sharedToken} /> : <App />}
+    <ImageLightboxProvider>
+      {sharedToken ? <SharedChatView token={sharedToken} /> : <App />}
+    </ImageLightboxProvider>
   </StrictMode>
 );
