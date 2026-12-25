@@ -144,6 +144,43 @@ function buildConfigOptions(session: DemoSession): SessionConfigOption[] {
   ];
 }
 
+async function parseMcpJsonRpcResponse(
+  res: Response,
+  requestId: unknown
+): Promise<Record<string, unknown>> {
+  const ctype = (res.headers.get('content-type') || '').toLowerCase();
+  const text = await res.text();
+  if (!text.trim()) {
+    return { jsonrpc: '2.0', id: requestId, result: {} };
+  }
+  if (
+    ctype.includes('text/event-stream') ||
+    text.includes('\ndata:') ||
+    text.startsWith('data:') ||
+    text.startsWith('event:')
+  ) {
+    const messages: Array<Record<string, unknown>> = [];
+    for (const chunk of text.split(/\r?\n\r?\n/)) {
+      const dataLines = chunk
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trim())
+        .filter(Boolean);
+      if (dataLines.length === 0) continue;
+      try {
+        messages.push(JSON.parse(dataLines.join('\n')) as Record<string, unknown>);
+      } catch {
+        // ignore partial non-JSON events
+      }
+    }
+    const exact = messages.find((m) => m.id === requestId);
+    if (exact) return exact;
+    if (messages.length > 0) return messages[messages.length - 1];
+    throw new Error(`Unable to parse SSE MCP response: ${text.slice(0, 200)}`);
+  }
+  return JSON.parse(text) as Record<string, unknown>;
+}
+
 async function discoverHttpMcpTools(rawServers: unknown): Promise<McpToolDef[]> {
   if (!Array.isArray(rawServers)) return [];
   const discovered: McpToolDef[] = [];
@@ -157,36 +194,87 @@ async function discoverHttpMcpTools(rawServers: unknown): Promise<McpToolDef[]> 
       headers?: Array<{ name: string; value: string }>;
     };
     if (srv.type !== 'http' || !srv.url || !srv.name) continue;
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    };
     for (const h of srv.headers ?? []) {
       headers[h.name] = h.value;
     }
     const endpoint: McpEndpointConfig = { name: srv.name, url: srv.url, headers };
     try {
+      // Best-effort MCP initialize handshake so Streamable HTTP servers issue Mcp-Session-Id
+      try {
+        const initRes = await fetch(srv.url, {
+          method: 'POST',
+          headers: endpoint.headers,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 0,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-03-26',
+              capabilities: {},
+              clientInfo: { name: 'ensemble-harness-acp', version: '0.3.0' },
+            },
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        const sid = initRes.headers.get('mcp-session-id');
+        if (sid) endpoint.headers['Mcp-Session-Id'] = sid;
+        if (initRes.ok) {
+          await initRes.text().catch(() => '');
+          await fetch(srv.url, {
+            method: 'POST',
+            headers: endpoint.headers,
+            body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }),
+            signal: AbortSignal.timeout(5_000),
+          }).catch(() => null);
+        } else {
+          await initRes.text().catch(() => '');
+        }
+      } catch {
+        // Proceed to tools/list so minimal/legacy servers can still respond
+      }
+
       const res = await fetch(srv.url, {
         method: 'POST',
-        headers,
+        headers: endpoint.headers,
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(15_000),
       });
-      if (!res.ok) continue;
-      const json = (await res.json()) as {
+      const nextSid = res.headers.get('mcp-session-id');
+      if (nextSid) endpoint.headers['Mcp-Session-Id'] = nextSid;
+      if (!res.ok) {
+        process.stderr.write(`[demo-acp-agent] MCP tools/list failed for "${srv.name}": HTTP ${res.status}\n`);
+        continue;
+      }
+      const json = (await parseMcpJsonRpcResponse(res, 1)) as {
         result?: {
           tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
         };
+        error?: { message?: string };
       };
+      if (json.error) {
+        process.stderr.write(
+          `[demo-acp-agent] MCP tools/list error for "${srv.name}": ${json.error.message || 'unknown error'}\n`
+        );
+        continue;
+      }
       for (const t of json.result?.tools ?? []) {
+        if (!t?.name) continue;
         discovered.push({
           serverName: srv.name,
           endpoint,
           name: t.name,
-          fullName: `mcp_${srv.name}_${t.name}`,
+          fullName: `mcp_${srv.name}_${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_'),
           description: t.description || `${srv.name} MCP tool: ${t.name}`,
           inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
         });
       }
-    } catch {
-      // ignore unreachable MCP server
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[demo-acp-agent] MCP discovery failed for "${srv.name}": ${msg}\n`);
     }
   }
   return discovered;
@@ -196,18 +284,28 @@ async function callHttpMcpTool(
   tool: McpToolDef,
   args: Record<string, unknown>
 ): Promise<{ text: string; isError?: boolean }> {
+  const reqId = Date.now();
   const res = await fetch(tool.endpoint.url, {
     method: 'POST',
     headers: tool.endpoint.headers,
     body: JSON.stringify({
       jsonrpc: '2.0',
-      id: Date.now(),
+      id: reqId,
       method: 'tools/call',
       params: { name: tool.name, arguments: args },
     }),
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(30_000),
   });
-  const json = (await res.json()) as {
+  const nextSid = res.headers.get('mcp-session-id');
+  if (nextSid) tool.endpoint.headers['Mcp-Session-Id'] = nextSid;
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    return {
+      text: `MCP HTTP ${res.status}${errText ? `: ${errText.slice(0, 240)}` : ''}`,
+      isError: true,
+    };
+  }
+  const json = (await parseMcpJsonRpcResponse(res, reqId)) as {
     result?: { isError?: boolean; content?: Array<{ type: string; text?: string }> };
     error?: { message?: string };
   };

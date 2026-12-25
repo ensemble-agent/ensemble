@@ -83,6 +83,7 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
     return () => onDirtyChange?.(false);
   }, [editingId, onDirtyChange]);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [testNote, setTestNote] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -274,6 +275,20 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
       setTestNote(err instanceof Error ? err.message : 'Failed to save MCP server');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleEnabled = async (srv: McpServerConfig, nextEnabled: boolean) => {
+    setTogglingId(srv.id);
+    setTestNote(null);
+    try {
+      await adminSaveMcpServer({ id: srv.id, name: srv.name, enabled: nextEnabled });
+      await onReload();
+      notifySaved(`${srv.name} ${nextEnabled ? 'enabled' : 'disabled'}`);
+    } catch (err) {
+      setTestNote(err instanceof Error ? err.message : 'Failed to update MCP server');
+    } finally {
+      setTogglingId(null);
     }
   };
 
@@ -760,119 +775,128 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
       ) : (
         <div className="space-y-2.5">
           {servers.map((srv) => (
-            <div
-              key={srv.id}
-              className={`${ADMIN_CARD} flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between`}
-            >
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {srv.transport === 'stdio' ? (
-                    <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-secondary)]" />
-                  ) : (
-                    <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-secondary)]" />
+            <div key={srv.id} className={`${ADMIN_CARD} space-y-3`}>
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {srv.transport === 'stdio' ? (
+                      <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                    ) : (
+                      <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                    )}
+                    <span className="text-xs font-semibold text-[var(--cgpt-text)]">{srv.name}</span>
+                    <span className={`${ADMIN_BADGE.neutral} uppercase`}>{srv.transport}</span>
+                    {!srv.enabled && (
+                      <span className={ADMIN_BADGE.warning}>Disabled</span>
+                    )}
+                    <span
+                      className={
+                        srv.authMode === 'pre_authenticated'
+                          ? ADMIN_BADGE.success
+                          : srv.authMode === 'none'
+                            ? ADMIN_BADGE.neutral
+                            : ADMIN_BADGE.info
+                      }
+                    >
+                      {srv.authMode === 'pre_authenticated'
+                        ? 'Pre-Auth'
+                        : srv.authMode === 'user_credentials'
+                          ? 'User Keys'
+                          : srv.authMode === 'user_oauth'
+                            ? 'User OAuth'
+                            : 'No Auth'}
+                    </span>
+                    {srv.publishedToMarketplace !== false && (
+                      <span className={ADMIN_BADGE.info}>Marketplace</span>
+                    )}
+                    {srv.accessScope !== 'all' && (
+                      <span className={ADMIN_BADGE.warning}>
+                        {srv.accessScope === 'admin_only' ? 'Admins Only' : 'Hidden'}
+                      </span>
+                    )}
+                    {srv.lastStatus === 'connected' && (
+                      <span className={`${ADMIN_BADGE.success} inline-flex items-center gap-1`}>
+                        <CheckCircle2 className="h-3 w-3" />
+                        {srv.lastTools?.length ?? 0} tools
+                      </span>
+                    )}
+                    {(srv.connectedUsersCount ?? 0) > 0 && (
+                      <span className={`${ADMIN_BADGE.neutral} inline-flex items-center gap-1`}>
+                        <KeyRound className="h-3 w-3" />
+                        {srv.connectedUsersCount} connected
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
+                    {srv.transport === 'stdio'
+                      ? `${srv.command ?? ''} ${(srv.args ?? []).join(' ')}`.trim()
+                      : srv.url}
+                  </div>
+                  {srv.description && (
+                    <p className="line-clamp-1 text-[11px] text-[var(--cgpt-text-secondary)]">
+                      {srv.description}
+                    </p>
                   )}
-                  <span className="text-xs font-semibold text-[var(--cgpt-text)]">{srv.name}</span>
-                  <span className={`${ADMIN_BADGE.neutral} uppercase`}>{srv.transport}</span>
-                  <span
-                    className={
-                      srv.authMode === 'pre_authenticated'
-                        ? ADMIN_BADGE.success
-                        : srv.authMode === 'none'
-                          ? ADMIN_BADGE.neutral
-                          : ADMIN_BADGE.info
-                    }
+                  {srv.lastError && (
+                    <p className="text-[11px] text-rose-400">{srv.lastError}</p>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={testingId === srv.id}
+                    onClick={() => handleTest(srv)}
+                    className={ADMIN_BTN.secondary}
+                    title="Test connection and discover MCP tools"
                   >
-                    {srv.authMode === 'pre_authenticated'
-                      ? 'Pre-Auth'
-                      : srv.authMode === 'user_credentials'
-                        ? 'User Keys'
-                        : srv.authMode === 'user_oauth'
-                          ? 'User OAuth'
-                          : 'No Auth'}
-                  </span>
-                  {srv.publishedToMarketplace !== false && (
-                    <span className={ADMIN_BADGE.info}>Marketplace</span>
-                  )}
-                  {srv.accessScope !== 'all' && (
-                    <span className={ADMIN_BADGE.warning}>
-                      {srv.accessScope === 'admin_only' ? 'Admins Only' : 'Hidden'}
-                    </span>
-                  )}
-                  {srv.lastStatus === 'connected' && (
-                    <span className={`${ADMIN_BADGE.success} inline-flex items-center gap-1`}>
-                      <CheckCircle2 className="h-3 w-3" />
-                      {srv.lastTools?.length ?? 0} tools
-                    </span>
-                  )}
-                  {(srv.connectedUsersCount ?? 0) > 0 && (
-                    <span className={`${ADMIN_BADGE.neutral} inline-flex items-center gap-1`}>
-                      <KeyRound className="h-3 w-3" />
-                      {srv.connectedUsersCount} connected
-                    </span>
-                  )}
+                    {testingId === srv.id ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    Test Tools
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      loadForm(srv);
+                      setEditingId(srv.id);
+                    }}
+                    className={ADMIN_BTN.secondary}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onConfirm({
+                        title: 'Delete MCP server?',
+                        description: `Remove "${srv.name}" and any stored user credentials for it?`,
+                        label: 'Delete',
+                        run: async () => {
+                          await adminDeleteMcpServer(srv.id);
+                          if (editingId === srv.id) setEditingId(null);
+                          await onReload();
+                          notifySaved('MCP server deleted');
+                        },
+                      })
+                    }
+                    className={ADMIN_BTN.iconDanger}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-
-                <div className="truncate font-mono text-[11px] text-[var(--cgpt-text-muted)]">
-                  {srv.transport === 'stdio'
-                    ? `${srv.command ?? ''} ${(srv.args ?? []).join(' ')}`.trim()
-                    : srv.url}
-                </div>
-                {srv.description && (
-                  <p className="line-clamp-1 text-[11px] text-[var(--cgpt-text-secondary)]">
-                    {srv.description}
-                  </p>
-                )}
-                {srv.lastError && (
-                  <p className="text-[11px] text-rose-400">{srv.lastError}</p>
-                )}
               </div>
-
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={testingId === srv.id}
-                  onClick={() => handleTest(srv)}
-                  className={ADMIN_BTN.secondary}
-                  title="Test connection and discover MCP tools"
-                >
-                  {testingId === srv.id ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="h-3.5 w-3.5" />
-                  )}
-                  Test Tools
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    loadForm(srv);
-                    setEditingId(srv.id);
-                  }}
-                  className={ADMIN_BTN.secondary}
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onConfirm({
-                      title: 'Delete MCP server?',
-                      description: `Remove "${srv.name}" and any stored user credentials for it?`,
-                      label: 'Delete',
-                      run: async () => {
-                        await adminDeleteMcpServer(srv.id);
-                        if (editingId === srv.id) setEditingId(null);
-                        await onReload();
-                        notifySaved('MCP server deleted');
-                      },
-                    })
-                  }
-                  className={ADMIN_BTN.iconDanger}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
+              <AdminSwitch
+                checked={srv.enabled}
+                disabled={togglingId === srv.id}
+                onChange={(checked) => void handleToggleEnabled(srv, checked)}
+                label="Server Enabled"
+                description="Controls whether this MCP server is active for users and ACP sessions"
+              />
             </div>
           ))}
         </div>

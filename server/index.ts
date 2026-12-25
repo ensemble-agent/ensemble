@@ -1026,7 +1026,7 @@ app.patch('/api/conversations/:id', requireAuth, async (req: AuthedRequest, res)
   if (mcpChanged || modelChanged) {
     clearRuntimeContextUsage(convId);
   }
-  if (providerOrAccountChanged) {
+  if (providerOrAccountChanged || mcpChanged) {
     await acpManager.resetConversationSession(convId, req.user!.id);
   }
   if (nextPermissionPolicy !== undefined) {
