@@ -772,7 +772,8 @@ export async function runDirectApiTurn(params: {
           }
           return { role: m.role, content: m.content };
         });
-        for (let round = 0; round < 8; round++) {
+        for (let round = 0; ; round++) {
+          if (controller.signal.aborted) break;
           const { deviceTools, systemPromptText } =
             round === 0 ? initialContext : buildRoundContext();
           const combinedAnthropicTools = [
@@ -960,7 +961,8 @@ export async function runDirectApiTurn(params: {
               : effectiveThinking
             : undefined;
 
-        for (let round = 0; round < 8; round++) {
+        for (let round = 0; ; round++) {
+          if (controller.signal.aborted) break;
           const { deviceTools, systemPromptText } =
             round === 0 ? initialContext : buildRoundContext();
           apiMessages[0] = { role: 'system', content: systemPromptText };
