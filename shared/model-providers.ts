@@ -35,6 +35,11 @@ const BRAND_CASING: Record<string, string> = {
   kimi: 'Kimi',
   minimax: 'MiniMax',
   mimo: 'MiMo',
+  muse: 'Muse',
+  hunyuan: 'Hunyuan',
+  tencent: 'Tencent',
+  xiaomi: 'Xiaomi',
+  yuanbao: 'Yuanbao',
   nemotron: 'Nemotron',
   longcat: 'LongCat',
   hy4: 'HY4',
@@ -57,7 +62,10 @@ export const MODEL_ICON_OPTIONS: Array<{ value: ModelIconKey; label: string }> =
   { value: 'grok', label: 'Grok (xAI)' },
   { value: 'kimi', label: 'Kimi (Moonshot)' },
   { value: 'minimax', label: 'MiniMax' },
+  { value: 'hunyuan', label: 'Hunyuan (Tencent)' },
+  { value: 'mimo', label: 'MiMo (Xiaomi)' },
   { value: 'llama', label: 'Llama (Meta)' },
+  { value: 'muse', label: 'Muse (Meta)' },
   { value: 'mistral', label: 'Mistral' },
   { value: 'codex', label: 'Codex' },
   { value: 'opencode', label: 'OpenCode' },
@@ -81,7 +89,10 @@ const ICON_TO_GROUP: Record<Exclude<ModelIconKey, 'spark'>, ModelProviderGroup> 
   codex: { key: 'codex', label: 'Codex', iconKey: 'codex', order: 60 },
   grok: { key: 'grok', label: 'Grok', iconKey: 'grok', order: 65 },
   kimi: { key: 'kimi', label: 'Kimi', iconKey: 'kimi', order: 68 },
+  hunyuan: { key: 'hunyuan', label: 'Hunyuan', iconKey: 'hunyuan', order: 69 },
   llama: { key: 'llama', label: 'Llama', iconKey: 'llama', order: 70 },
+  muse: { key: 'muse', label: 'Muse', iconKey: 'muse', order: 71 },
+  mimo: { key: 'mimo', label: 'MiMo', iconKey: 'mimo', order: 72 },
   mistral: { key: 'mistral', label: 'Mistral', iconKey: 'mistral', order: 80 },
   opencode: { key: 'opencode', label: 'OpenCode', iconKey: 'opencode', order: 90 },
   minimax: { key: 'minimax', label: 'MiniMax', iconKey: 'minimax', order: 92 },
@@ -103,6 +114,9 @@ const EXTRA_BRAND_GROUPS: Array<{ pattern: RegExp; group: ModelProviderGroup }> 
   { pattern: /\b(command|cohere)\b/i, group: ICON_TO_GROUP.cohere },
   { pattern: /\b(sonar|perplexity)\b/i, group: ICON_TO_GROUP.perplexity },
   { pattern: /\bminimax\b/i, group: ICON_TO_GROUP.minimax },
+  { pattern: /\b(hunyuan|tencent|yuanbao)\b/i, group: ICON_TO_GROUP.hunyuan },
+  { pattern: /\b(mimo|xiaomi)\b/i, group: ICON_TO_GROUP.mimo },
+  { pattern: /\bmuse\b/i, group: ICON_TO_GROUP.muse },
   { pattern: /\b(nemotron|nvidia)\b/i, group: ICON_TO_GROUP.nvidia },
   { pattern: /\bnova\b/i, group: ICON_TO_GROUP.nova },
 ];
@@ -185,7 +199,16 @@ function matchModelIconText(text: string): ModelIconKey | null {
   if (s.includes('minimax') || s.includes('abab')) {
     return 'minimax';
   }
-  if (s.includes('llama')) {
+  if (s.includes('hunyuan') || /\b(tencent|yuanbao)\b/.test(s)) {
+    return 'hunyuan';
+  }
+  if (s.includes('mimo') || /\bxiaomi\b/.test(s)) {
+    return 'mimo';
+  }
+  if (s.includes('muse')) {
+    return 'muse';
+  }
+  if (s.includes('llama') || /\bmeta\b/.test(s)) {
     return 'llama';
   }
   if (s.includes('mistral') || s.includes('mixtral') || s.includes('codestral') || s.includes('pixtral')) {
