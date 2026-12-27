@@ -1,7 +1,7 @@
 {
   "name": "Ensemble",
   "short_name": "Ensemble",
-  "description": "Many agents. One workspace. Self-hosted, multi-user AI workspace for ACP harnesses and direct APIs.",
+  "description": "Self-hosted, multi-user AI workspace for ACP harnesses and direct APIs.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#090D16",

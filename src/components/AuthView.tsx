@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
-import { Loader2, ShieldCheck } from 'lucide-react';
+import { Loader2 } from 'lucide-react';
 import type { UserPublic } from '../../shared/types';
 import { loginAccount, registerAccount } from '../lib/api';
 import { ModelIcon } from './ModelIcon';
@@ -51,11 +51,8 @@ export function AuthView({ hasUsers, allowRegistration, onAuthenticated }: AuthV
           <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] shadow-sm">
             <ModelIcon iconKey="ensemble" className="h-7 w-7" />
           </div>
-          <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-[0.16em] text-[var(--cgpt-text-muted)]">
+          <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-[var(--cgpt-text-muted)]">
             Ensemble
-          </div>
-          <div className="mb-2 text-[11.5px] font-medium text-[var(--cgpt-text-secondary)]">
-            Many agents. One workspace.
           </div>
           <h1 className="text-xl font-semibold tracking-tight">
             {mode === 'register' ? 'Create your account' : 'Welcome back'}
@@ -171,33 +168,6 @@ export function AuthView({ hasUsers, allowRegistration, onAuthenticated }: AuthV
             )}
           </div>
         )}
-
-        <div className="mt-5 flex flex-col items-center gap-1.5 text-center text-[11px] text-[var(--cgpt-text-muted)]">
-          <span className="flex items-center justify-center gap-1.5">
-            <ShieldCheck className="h-3.5 w-3.5" />
-            <span>Isolated per-chat containers &amp; strict data separation</span>
-          </span>
-          <span>
-            Inspired by{' '}
-            <a
-              href="https://github.com/pingdotgg/t3code"
-              target="_blank"
-              rel="noreferrer"
-              className="underline decoration-dotted underline-offset-2 hover:text-[var(--cgpt-text-secondary)]"
-            >
-              T3 Code
-            </a>{' '}
-            &amp;{' '}
-            <a
-              href="https://github.com/LibreChat-AI/LibreChat"
-              target="_blank"
-              rel="noreferrer"
-              className="underline decoration-dotted underline-offset-2 hover:text-[var(--cgpt-text-secondary)]"
-            >
-              LibreChat
-            </a>
-          </span>
-        </div>
       </motion.div>
     </div>
   );
