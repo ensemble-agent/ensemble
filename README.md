@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="Ensemble — Many agents. One workspace." width="100%" />
+  <img src="assets/banner.svg" alt="Ensemble" width="100%" />
 </p>
 
 <h1 align="center">Ensemble</h1>
@@ -11,9 +11,7 @@
   <a href="https://github.com/ensemble-agent/ensemble/pkgs/container/ensemble"><img src="https://img.shields.io/badge/GHCR-ensemble-6366F1?style=flat-square" alt="GHCR image" /></a>
 </p>
 
-<p align="center"><strong>Many agents. One workspace.</strong><br />Self-hosted, multi-user AI workspace for official ACP harnesses &amp; direct APIs.</p>
-
-<p align="center"><em>Inspired by <a href="https://github.com/pingdotgg/t3code">T3 Code</a> and <a href="https://github.com/LibreChat-AI/LibreChat">LibreChat</a>.</em></p>
+<p align="center">Self-hosted, multi-user AI workspace for official ACP harnesses &amp; direct APIs.</p>
 
 ## Screenshots
 
