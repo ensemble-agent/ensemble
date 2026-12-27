@@ -279,19 +279,35 @@ test('Encrypted credentials and model specs persist safely in SQLite', () => {
   assert.equal(ocGoModel.iconKey, 'deepseek');
   assert.equal(ocGoModel.providerGroup, 'OpenCode');
   const ocGoGroup = resolveModelProviderGroup(ocGoModel);
-  assert.equal(ocGoGroup.key, 'opencode');
-  assert.equal(ocGoGroup.label, 'OpenCode');
-  assert.equal(ocGoGroup.iconKey, 'opencode');
+  assert.equal(ocGoGroup.key, 'deepseek');
+  assert.equal(ocGoGroup.label, 'DeepSeek');
+  assert.equal(ocGoGroup.iconKey, 'deepseek');
+
+  const ocGoMimoModel = upsertModelEntry({
+    rawModelId: 'opencode-go/mimo-v2-pro',
+    providerId: 'opencode-acp',
+    enabled: true,
+  });
+  assert.equal(ocGoMimoModel.displayName, 'MiMo V2 Pro');
+  assert.equal(ocGoMimoModel.iconKey, 'mimo');
+  assert.equal(ocGoMimoModel.providerGroup, 'OpenCode');
+  const ocGoMimoGroup = resolveModelProviderGroup(ocGoMimoModel);
+  assert.equal(ocGoMimoGroup.key, 'mimo');
+  assert.equal(ocGoMimoGroup.label, 'MiMo');
+  assert.equal(ocGoMimoGroup.iconKey, 'mimo');
 
   const mergedOpenCodeGroups = groupModelsByProvider([
     ocGoModel,
+    ocGoMimoModel,
     { displayName: 'Big Pickle', iconKey: 'opencode', rawModelId: 'opencode/big-pickle' },
     { displayName: 'Legacy Go Model', iconKey: 'spark', providerGroup: 'OpenCode Go' },
   ]);
-  assert.equal(mergedOpenCodeGroups.length, 1);
-  assert.equal(mergedOpenCodeGroups[0].label, 'OpenCode');
-  assert.equal(mergedOpenCodeGroups[0].models.length, 3);
-  db.prepare('DELETE FROM models WHERE id = ?').run(ocGoModel.id);
+  const groupsByKey = new Map(mergedOpenCodeGroups.map((g) => [g.key, g]));
+  assert.equal(groupsByKey.get('opencode')?.label, 'OpenCode');
+  assert.equal(groupsByKey.get('opencode')?.models.length, 2);
+  assert.equal(groupsByKey.get('deepseek')?.models.length, 1);
+  assert.equal(groupsByKey.get('mimo')?.models.length, 1);
+  db.prepare('DELETE FROM models WHERE id IN (?, ?)').run(ocGoModel.id, ocGoMimoModel.id);
 
   assert.equal(getSiteSettings().ensembleMcpEnabled, true);
   assert.equal(getSiteSettings().modelPickerSplitByProvider, true);

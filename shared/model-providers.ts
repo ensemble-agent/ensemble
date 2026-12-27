@@ -254,6 +254,18 @@ export function resolveModelProviderGroup(model: {
   if (custom) {
     const slug = custom.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'custom';
     if (slug === 'opencode' || slug === 'opencode-go') {
+      // OpenCode Go gateways proxy models from many labs. Keep the OpenCode
+      // group for OpenCode-branded or unknown models, but let detected lab icons
+      // (MiMo, DeepSeek, Qwen, etc.) group under their actual lab.
+      if (
+        model.iconKey !== 'spark' &&
+        model.iconKey !== 'opencode' &&
+        model.iconKey !== 'agent' &&
+        model.iconKey !== 'ensemble' &&
+        model.iconKey !== 'sandbox'
+      ) {
+        return ICON_TO_GROUP[model.iconKey];
+      }
       return ICON_TO_GROUP.opencode;
     }
     const matchedIcon =
