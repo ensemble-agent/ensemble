@@ -1,0 +1,628 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type WheelEvent as ReactWheelEvent,
+} from 'react';
+import { motion } from 'framer-motion';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Globe,
+  Hand,
+  Loader2,
+  Play,
+  RotateCw,
+  Square,
+  X,
+} from 'lucide-react';
+import type { BrowserSessionState } from '../../shared/types';
+
+interface BrowserViewerProps {
+  conversationId: string;
+  state: BrowserSessionState;
+  onStart: () => Promise<void>;
+  onStop: () => Promise<void>;
+  onClose: () => void;
+  rightPanelTabs?: {
+    hasArtifacts: boolean;
+    activeTab: 'artifacts' | 'browser';
+    onChangeTab: (tab: 'artifacts' | 'browser') => void;
+  };
+}
+
+const WIDTH_STORAGE_KEY = 'ensemble.browserViewerWidthPct';
+const DEFAULT_WIDTH_PCT = 48;
+const MIN_WIDTH_PCT = 26;
+const MAX_WIDTH_PCT = 78;
+const VIEWPORT_W = 1280;
+const VIEWPORT_H = 720;
+
+function clampWidth(val: number): number {
+  return Math.max(MIN_WIDTH_PCT, Math.min(MAX_WIDTH_PCT, val));
+}
+
+function readStoredWidth(): number {
+  if (typeof window === 'undefined') return DEFAULT_WIDTH_PCT;
+  try {
+    const raw = window.localStorage.getItem(WIDTH_STORAGE_KEY);
+    if (!raw) return DEFAULT_WIDTH_PCT;
+    const n = Number(raw);
+    return Number.isFinite(n) ? clampWidth(n) : DEFAULT_WIDTH_PCT;
+  } catch {
+    return DEFAULT_WIDTH_PCT;
+  }
+}
+
+function saveWidth(val: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(WIDTH_STORAGE_KEY, String(Math.round(val * 10) / 10));
+  } catch {
+    // ignore
+  }
+}
+
+function formatCountdown(state: BrowserSessionState, now: number): string | null {
+  if (state.status !== 'running' || !state.lastActiveAt || state.idleTimeoutMinutes <= 0) {
+    return null;
+  }
+  const expiresAt = state.lastActiveAt + state.idleTimeoutMinutes * 60_000;
+  const remainingSec = Math.max(0, Math.floor((expiresAt - now) / 1000));
+  const m = Math.floor(remainingSec / 60);
+  const s = remainingSec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function BrowserViewer({
+  conversationId,
+  state,
+  onStart,
+  onStop,
+  onClose,
+  rightPanelTabs,
+}: BrowserViewerProps) {
+  const [widthPct, setWidthPct] = useState<number>(readStoredWidth);
+  const [draggingWidth, setDraggingWidth] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 768px)').matches : true
+  );
+  const [parentWidth, setParentWidth] = useState(() =>
+    typeof window !== 'undefined' ? Math.max(360, window.innerWidth - 260) : 960
+  );
+  const asideRef = useRef<HTMLElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  const [frameSrc, setFrameSrc] = useState<string | null>(null);
+  const [wsStatus, setWsStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const [wsError, setWsError] = useState<string | null>(null);
+  const [urlInput, setUrlInput] = useState(state.url || 'about:blank');
+  const [canGoBack, setCanGoBack] = useState(false);
+  const [canGoForward, setCanGoForward] = useState(false);
+  const [interactive, setInteractive] = useState(false);
+  const [busyAction, setBusyAction] = useState<'start' | 'stop' | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 768px)');
+    const update = () => setIsDesktop(mq.matches);
+    update();
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
+  }, []);
+
+  useLayoutEffect(() => {
+    const parentEl = asideRef.current?.parentElement;
+    if (!parentEl) return;
+    const measure = () => {
+      if (parentEl.clientWidth > 0) setParentWidth(parentEl.clientWidth);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
+    const ro = new ResizeObserver(measure);
+    ro.observe(parentEl);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (state.status !== 'running') return;
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [state.status]);
+
+  useEffect(() => {
+    if (state.url && document.activeElement?.getAttribute('data-browser-url-input') !== '1') {
+      setUrlInput(state.url);
+    }
+  }, [state.url]);
+
+  // Connect live CDP screencast WebSocket whenever browser container is running.
+  useEffect(() => {
+    if (state.status !== 'running') {
+      wsRef.current?.close();
+      wsRef.current = null;
+      setWsStatus('disconnected');
+      setFrameSrc(null);
+      return;
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/browser/${encodeURIComponent(conversationId)}`);
+    wsRef.current = ws;
+    setWsStatus('connecting');
+    setWsError(null);
+
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(String(evt.data)) as {
+          type?: string;
+          data?: string;
+          url?: string;
+          status?: string;
+          message?: string;
+          canGoBack?: boolean;
+          canGoForward?: boolean;
+        };
+        if (msg.type === 'frame' && msg.data) {
+          setFrameSrc(`data:image/jpeg;base64,${msg.data}`);
+        } else if (msg.type === 'meta') {
+          if (typeof msg.url === 'string' && document.activeElement?.getAttribute('data-browser-url-input') !== '1') {
+            setUrlInput(msg.url);
+          }
+          setCanGoBack(Boolean(msg.canGoBack));
+          setCanGoForward(Boolean(msg.canGoForward));
+        } else if (msg.type === 'status') {
+          if (msg.status === 'connected') setWsStatus('connected');
+          else if (msg.status === 'stopped') setWsStatus('disconnected');
+        } else if (msg.type === 'error' && msg.message) {
+          setWsError(msg.message);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    ws.onclose = () => {
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+        setWsStatus('disconnected');
+      }
+    };
+    ws.onerror = () => setWsError('Lost live browser stream connection');
+
+    return () => {
+      ws.close();
+      if (wsRef.current === ws) wsRef.current = null;
+    };
+  }, [conversationId, state.status]);
+
+  const sendCmd = useCallback((payload: Record<string, unknown>) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  const mapCoords = (e: ReactMouseEvent<HTMLImageElement> | ReactWheelEvent<HTMLImageElement>) => {
+    const el = imgRef.current;
+    if (!el) return { x: 0, y: 0 };
+    const rect = el.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / Math.max(1, rect.width)) * VIEWPORT_W;
+    const y = ((e.clientY - rect.top) / Math.max(1, rect.height)) * VIEWPORT_H;
+    return {
+      x: Math.max(0, Math.min(VIEWPORT_W, Math.round(x))),
+      y: Math.max(0, Math.min(VIEWPORT_H, Math.round(y))),
+    };
+  };
+
+  const handleMouse = (
+    eventType: 'mousePressed' | 'mouseReleased' | 'mouseMoved',
+    e: ReactMouseEvent<HTMLImageElement>
+  ) => {
+    if (!interactive) return;
+    if (eventType === 'mousePressed') e.currentTarget.focus();
+    const { x, y } = mapCoords(e);
+    const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
+    sendCmd({
+      type: 'mouse',
+      eventType,
+      x,
+      y,
+      button,
+      buttons: e.buttons,
+      clickCount: eventType === 'mouseMoved' ? 0 : 1,
+    });
+  };
+
+  const handleWheel = (e: ReactWheelEvent<HTMLImageElement>) => {
+    if (!interactive) return;
+    const { x, y } = mapCoords(e);
+    sendCmd({
+      type: 'mouse',
+      eventType: 'mouseWheel',
+      x,
+      y,
+      deltaX: Math.round(e.deltaX),
+      deltaY: Math.round(e.deltaY),
+    });
+  };
+
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!interactive || e.target instanceof HTMLInputElement) return;
+    e.preventDefault();
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      sendCmd({ type: 'text', text: e.key });
+      return;
+    }
+    const modifiers =
+      (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+    sendCmd({
+      type: 'key',
+      eventType: 'keyDown',
+      key: e.key,
+      code: e.code,
+      keyCode: e.keyCode,
+      modifiers,
+    });
+  };
+
+  const handleNavigateSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = urlInput.trim();
+    if (!trimmed) return;
+    sendCmd({ type: 'navigate', url: trimmed });
+  };
+
+  const startResize = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!isDesktop) return;
+      e.preventDefault();
+      const parentEl = asideRef.current?.parentElement;
+      if (!parentEl) return;
+      const startRect = parentEl.getBoundingClientRect();
+      setDraggingWidth(true);
+      let latest = widthPct;
+      const onMove = (ev: PointerEvent) => {
+        const nextPct = ((startRect.right - ev.clientX) / Math.max(1, startRect.width)) * 100;
+        latest = clampWidth(nextPct);
+        setWidthPct(latest);
+      };
+      const onUp = () => {
+        setDraggingWidth(false);
+        saveWidth(latest);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    },
+    [isDesktop, widthPct]
+  );
+
+  const handleStartClick = async () => {
+    setBusyAction('start');
+    try {
+      await onStart();
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleStopClick = async () => {
+    setBusyAction('stop');
+    try {
+      await onStop();
+      setInteractive(false);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const targetWidthPx = Math.max(320, Math.round((parentWidth * widthPct) / 100));
+  const countdown = formatCountdown(state, nowTick);
+
+  return (
+    <motion.aside
+      ref={asideRef}
+      initial={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
+      animate={isDesktop ? { width: targetWidthPx, opacity: 1 } : { opacity: 1, x: 0 }}
+      exit={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
+      transition={
+        draggingWidth
+          ? { duration: 0 }
+          : { type: 'spring', stiffness: 360, damping: 34 }
+      }
+      className="fixed inset-0 z-40 flex flex-row overflow-hidden border-l border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] md:static md:z-auto md:h-full md:min-w-[320px] md:shrink-0"
+    >
+      {/* Left-edge desktop resize handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Browser viewer"
+        title="Drag to resize Browser viewer (double-click to reset)"
+        onPointerDown={startResize}
+        onDoubleClick={() => {
+          setWidthPct(DEFAULT_WIDTH_PCT);
+          saveWidth(DEFAULT_WIDTH_PCT);
+        }}
+        className="group hidden w-2.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-[var(--cgpt-bg)]/50 transition-colors hover:bg-[var(--cgpt-surface)]/70 md:flex"
+      >
+        <div
+          className={`rounded-full transition-all duration-150 ${
+            draggingWidth
+              ? 'h-14 w-1.5 bg-[var(--cgpt-text)]'
+              : 'h-10 w-1 bg-[var(--cgpt-border)] group-hover:h-12 group-hover:bg-[var(--cgpt-text-secondary)]'
+          }`}
+        />
+      </div>
+
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Header */}
+        <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3.5 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              {rightPanelTabs && rightPanelTabs.hasArtifacts && (
+                <div className="inline-flex rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5">
+                  {(['artifacts', 'browser'] as const).map((t) => {
+                    const active = rightPanelTabs.activeTab === t;
+                    return (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => rightPanelTabs.onChangeTab(t)}
+                        className={`relative rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                          active
+                            ? 'text-[var(--cgpt-bg)]'
+                            : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
+                        }`}
+                      >
+                        {active && (
+                          <motion.span
+                            layoutId="rightPanelTabPill"
+                            transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                            className="absolute inset-0 rounded-md bg-[var(--cgpt-text)]"
+                          />
+                        )}
+                        <span className="relative z-10 capitalize">{t}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {(!rightPanelTabs || !rightPanelTabs.hasArtifacts) && (
+                <div className="flex items-center gap-2 text-xs font-semibold text-[var(--cgpt-text)]">
+                  <Globe className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                  <span>Browser</span>
+                </div>
+              )}
+
+              <span
+                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium ${
+                  state.agentActive
+                    ? 'border-sky-500/30 bg-sky-500/10 text-sky-400'
+                    : interactive && state.status === 'running'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+                      : state.status === 'running'
+                        ? 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)]'
+                        : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-muted)]'
+                }`}
+              >
+                {state.status === 'starting'
+                  ? 'Starting…'
+                  : state.agentActive
+                    ? `Agent: ${state.currentTool?.replace(/^browser_/, '') || 'working'}`
+                    : state.status === 'running'
+                      ? interactive
+                        ? 'You control'
+                        : 'Live view'
+                      : 'Stopped'}
+              </span>
+
+              {countdown && (
+                <span
+                  title="Idle shutdown countdown"
+                  className="hidden rounded-md border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--cgpt-text-muted)] sm:inline-block"
+                >
+                  {countdown}
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {state.status === 'running' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setInteractive((v) => !v)}
+                    className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition ${
+                      interactive
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-500'
+                        : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
+                    }`}
+                    title={interactive ? 'Hand back control (read-only view)' : 'Take over browser input'}
+                  >
+                    <Hand className="h-3 w-3" />
+                    <span className="hidden sm:inline">{interactive ? 'Hand back' : 'Take over'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleStopClick()}
+                    aria-label="Stop browser container"
+                    title="Stop browser container"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-400 disabled:opacity-40"
+                  >
+                    {busyAction === 'stop' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Square className="h-3 w-3" />
+                    )}
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close Browser panel"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {state.status === 'running' && (
+            <form onSubmit={handleNavigateSubmit} className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={!canGoBack}
+                onClick={() => sendCmd({ type: 'back' })}
+                aria-label="Back"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] disabled:opacity-35"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!canGoForward}
+                onClick={() => sendCmd({ type: 'forward' })}
+                aria-label="Forward"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] disabled:opacity-35"
+              >
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => sendCmd({ type: 'reload' })}
+                aria-label="Reload"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)]"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+              </button>
+              <input
+                data-browser-url-input="1"
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                readOnly={!interactive}
+                placeholder="https://example.com"
+                className="h-7 min-w-0 flex-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 font-mono text-[11px] text-[var(--cgpt-text)] outline-none transition focus:border-[var(--cgpt-text-secondary)] read-only:text-[var(--cgpt-text-secondary)]"
+              />
+            </form>
+          )}
+        </div>
+
+        {/* Viewport */}
+        <div
+          tabIndex={0}
+          onKeyDown={handleKeyDown}
+          className="relative flex flex-1 items-center justify-center overflow-hidden bg-black/90 outline-none"
+        >
+          {state.status === 'stopped' && (
+            <div className="flex max-w-xs flex-col items-center gap-3 px-6 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)]">
+                <Globe className="h-6 w-6" />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--cgpt-text)]">
+                  Per-Chat Browser
+                </h3>
+                <p className="mt-1 text-xs text-[var(--cgpt-text-muted)]">
+                  Starts lazily when the agent uses a browser tool, or launch it now to browse
+                  interactively. Stops automatically after {state.idleTimeoutMinutes || 15} min
+                  idle.
+                </p>
+              </div>
+              {state.error && (
+                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-400">
+                  {state.error}
+                </div>
+              )}
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleStartClick()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-3.5 text-xs font-medium text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:opacity-40"
+              >
+                {busyAction === 'start' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                Launch Browser
+              </button>
+            </div>
+          )}
+
+          {state.status === 'starting' && (
+            <div className="flex flex-col items-center gap-2.5 text-xs text-[var(--cgpt-text-secondary)]">
+              <Loader2 className="h-6 w-6 animate-spin" />
+              <span>Starting isolated Chromium container…</span>
+            </div>
+          )}
+
+          {state.status === 'error' && (
+            <div className="flex max-w-sm flex-col items-center gap-3 px-6 text-center">
+              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
+                {state.error || 'Browser failed to start'}
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleStartClick()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-3.5 text-xs font-medium text-[var(--cgpt-bg)]"
+              >
+                Retry Launch
+              </button>
+            </div>
+          )}
+
+          {state.status === 'running' && (
+            <>
+              {frameSrc ? (
+                <img
+                  ref={imgRef}
+                  src={frameSrc}
+                  alt="Live chat browser viewport"
+                  draggable={false}
+                  tabIndex={0}
+                  onMouseDown={(e) => handleMouse('mousePressed', e)}
+                  onMouseUp={(e) => handleMouse('mouseReleased', e)}
+                  onMouseMove={(e) => handleMouse('mouseMoved', e)}
+                  onWheel={handleWheel}
+                  onContextMenu={(e) => {
+                    if (interactive) e.preventDefault();
+                  }}
+                  className={`max-h-full max-w-full select-none object-contain ${
+                    interactive ? 'cursor-pointer' : 'cursor-default'
+                  }`}
+                />
+              ) : (
+                <div className="flex flex-col items-center gap-2 text-xs text-[var(--cgpt-text-secondary)]">
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                  <span>
+                    {wsStatus === 'connecting'
+                      ? 'Connecting to live browser view…'
+                      : 'Waiting for first frame…'}
+                  </span>
+                </div>
+              )}
+              {wsError && (
+                <div className="absolute bottom-3 left-3 right-3 rounded-lg border border-rose-500/30 bg-black/80 px-3 py-1.5 text-[11px] text-rose-300">
+                  {wsError}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </motion.aside>
+  );
+}

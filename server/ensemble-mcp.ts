@@ -32,6 +32,11 @@ import {
   executeWebScrapeTool,
   executeWebSearchTool,
 } from './web-search/index.js';
+import {
+  browserManager,
+  isBrowserToolName,
+  listBrowserToolsForModel,
+} from './browser/manager.js';
 import { readWorkspaceFileContent, writeWorkspaceTextFile } from './workspace-files.js';
 
 export function inferArtifactTypeAndLanguage(
@@ -865,6 +870,7 @@ export async function handleEnsembleMcpHttp(
   const allowPorts = resolvedAgent ? resolvedAgent.enabledTools.ports : true;
   const allowArtifacts = resolvedAgent ? resolvedAgent.enabledTools.artifacts : true;
   const allowWeb = resolvedAgent ? resolvedAgent.enabledTools.web : true;
+  const allowBrowser = resolvedAgent ? resolvedAgent.enabledTools.browser : true;
 
   const socketConvId = (req as Request & { ensembleSocketConvId?: string }).ensembleSocketConvId;
   if (socketConvId && socketConvId !== conv.id) {
@@ -907,7 +913,9 @@ export async function handleEnsembleMcpHttp(
     const artTools = settings.artifactsEnabled && allowArtifacts ? ARTIFACT_MCP_TOOLS : [];
     const chatTools = settings.chatCollaborationEnabled ? CHAT_COLLAB_MCP_TOOLS : [];
     const webTools = settings.webSearchEnabled && allowWeb ? WEB_SEARCH_MCP_TOOLS : [];
-    const tools = [...portTools, ...artTools, ...chatTools, ...webTools];
+    const browserTools =
+      settings.browserEnabled && allowBrowser ? listBrowserToolsForModel() : [];
+    const tools = [...portTools, ...artTools, ...chatTools, ...webTools, ...browserTools];
     res.json(jsonRpcResult(id, { tools }));
     return;
   }
@@ -1407,6 +1415,29 @@ export async function handleEnsembleMcpHttp(
         });
         sendToolCallResult({
           content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+        });
+        return;
+      }
+
+      if (isBrowserToolName(toolName)) {
+        if (!allowBrowser) throw new Error('Browser tools are disabled for this agent.');
+        if (!settings.browserEnabled) {
+          throw new Error('Browser automation is currently disabled by an administrator.');
+        }
+        const out = await browserManager.callTool({
+          conversationId: conv.id,
+          userId: scoped.userId,
+          toolName,
+          args,
+        });
+        const content: Array<Record<string, unknown>> = [];
+        if (out.text) content.push({ type: 'text', text: out.text });
+        for (const img of out.images) {
+          content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+        }
+        sendToolCallResult({
+          isError: out.isError,
+          content: content.length > 0 ? content : [{ type: 'text', text: 'ok' }],
         });
         return;
       }

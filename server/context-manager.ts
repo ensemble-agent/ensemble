@@ -239,7 +239,11 @@ export function computeConversationContextUsage(params: {
   const systemTokens = estimateTokensFromText(systemParts.filter(Boolean).join('\n\n'));
 
   const allowBuiltInEnsembleMcp =
-    !agent || agent.enabledTools.ports || agent.enabledTools.artifacts || agent.enabledTools.web;
+    !agent ||
+    agent.enabledTools.ports ||
+    agent.enabledTools.artifacts ||
+    agent.enabledTools.web ||
+    agent.enabledTools.browser;
   const toolsTokens = estimateMcpToolsTokens({
     userId: params.userId,
     userRole: params.userRole,

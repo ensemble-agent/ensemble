@@ -391,6 +391,19 @@ ensureColumn('site_settings', 'web_search_tavily_api_key_enc', 'TEXT');
 ensureColumn('site_settings', 'web_search_parallel_api_key_enc', 'TEXT');
 ensureColumn('site_settings', 'web_search_exa_api_key_enc', 'TEXT');
 ensureColumn('site_settings', 'web_search_jina_api_key_enc', 'TEXT');
+ensureColumn('site_settings', 'browser_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'browser_idle_timeout_minutes', 'INTEGER NOT NULL DEFAULT 15');
+ensureColumn('site_settings', 'browser_max_concurrent_global', 'INTEGER NOT NULL DEFAULT 4');
+ensureColumn('site_settings', 'browser_max_concurrent_per_user', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn(
+  'site_settings',
+  'browser_container_image',
+  "TEXT NOT NULL DEFAULT 'mcr.microsoft.com/playwright/mcp:latest'"
+);
+ensureColumn('site_settings', 'browser_container_memory', "TEXT NOT NULL DEFAULT '1536m'");
+ensureColumn('site_settings', 'browser_container_cpus', "TEXT NOT NULL DEFAULT '1.0'");
+ensureColumn('site_settings', 'browser_allow_unsafe_code', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('site_settings', 'browser_allow_private_urls', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('messages', 'attachments_json', 'TEXT');
 ensureColumn('messages', 'parent_id', 'TEXT');
 ensureColumn('messages', 'selected_child_id', 'TEXT');
@@ -1355,6 +1368,40 @@ export function getSiteSettings(): SiteSettings {
     webSearchHasParallelApiKey: Boolean(row.web_search_parallel_api_key_enc),
     webSearchHasExaApiKey: Boolean(row.web_search_exa_api_key_enc),
     webSearchHasJinaApiKey: Boolean(row.web_search_jina_api_key_enc),
+    browserEnabled:
+      row.browser_enabled === undefined ? true : Boolean(row.browser_enabled),
+    browserIdleTimeoutMinutes:
+      row.browser_idle_timeout_minutes === undefined || row.browser_idle_timeout_minutes === null
+        ? 15
+        : Math.max(0, Math.min(1440, Math.round(Number(row.browser_idle_timeout_minutes)))),
+    browserMaxConcurrentGlobal:
+      row.browser_max_concurrent_global === undefined || row.browser_max_concurrent_global === null
+        ? 4
+        : Math.max(1, Math.min(32, Math.round(Number(row.browser_max_concurrent_global)))),
+    browserMaxConcurrentPerUser:
+      row.browser_max_concurrent_per_user === undefined || row.browser_max_concurrent_per_user === null
+        ? 1
+        : Math.max(1, Math.min(10, Math.round(Number(row.browser_max_concurrent_per_user)))),
+    browserContainerImage:
+      typeof row.browser_container_image === 'string' && row.browser_container_image.trim()
+        ? row.browser_container_image.trim()
+        : 'mcr.microsoft.com/playwright/mcp:latest',
+    browserContainerMemory:
+      typeof row.browser_container_memory === 'string' && row.browser_container_memory.trim()
+        ? row.browser_container_memory.trim()
+        : '1536m',
+    browserContainerCpus:
+      typeof row.browser_container_cpus === 'string' && row.browser_container_cpus.trim()
+        ? row.browser_container_cpus.trim()
+        : '1.0',
+    browserAllowUnsafeCode:
+      row.browser_allow_unsafe_code === undefined
+        ? false
+        : Boolean(row.browser_allow_unsafe_code),
+    browserAllowPrivateUrls:
+      row.browser_allow_private_urls === undefined
+        ? false
+        : Boolean(row.browser_allow_private_urls),
   };
 }
 
@@ -1506,6 +1553,14 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       typeof patch.webSearchAllowPrivateUrls === 'boolean'
         ? patch.webSearchAllowPrivateUrls
         : cur.webSearchAllowPrivateUrls,
+    browserAllowUnsafeCode:
+      typeof patch.browserAllowUnsafeCode === 'boolean'
+        ? patch.browserAllowUnsafeCode
+        : cur.browserAllowUnsafeCode,
+    browserAllowPrivateUrls:
+      typeof patch.browserAllowPrivateUrls === 'boolean'
+        ? patch.browserAllowPrivateUrls
+        : cur.browserAllowPrivateUrls,
   };
   const nextSttMode: SpeechEngineMode = next.sttMode === 'openai' ? 'openai' : 'web';
   const nextSttPreset: SpeechApiPreset =
@@ -1674,7 +1729,16 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       web_search_tavily_api_key_enc = ?,
       web_search_parallel_api_key_enc = ?,
       web_search_exa_api_key_enc = ?,
-      web_search_jina_api_key_enc = ?
+      web_search_jina_api_key_enc = ?,
+      browser_enabled = ?,
+      browser_idle_timeout_minutes = ?,
+      browser_max_concurrent_global = ?,
+      browser_max_concurrent_per_user = ?,
+      browser_container_image = ?,
+      browser_container_memory = ?,
+      browser_container_cpus = ?,
+      browser_allow_unsafe_code = ?,
+      browser_allow_private_urls = ?
     WHERE id = 1`
   ).run(
     next.allowRegistration ? 1 : 0,
@@ -1767,7 +1831,22 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     updateEncryptedKey(prevWebSecrets.tavilyApiKey, patch.webSearchTavilyApiKey),
     updateEncryptedKey(prevWebSecrets.parallelApiKey, patch.webSearchParallelApiKey),
     updateEncryptedKey(prevWebSecrets.exaApiKey, patch.webSearchExaApiKey),
-    updateEncryptedKey(prevWebSecrets.jinaApiKey, patch.webSearchJinaApiKey)
+    updateEncryptedKey(prevWebSecrets.jinaApiKey, patch.webSearchJinaApiKey),
+    next.browserEnabled === false ? 0 : 1,
+    Number.isFinite(Number(next.browserIdleTimeoutMinutes))
+      ? Math.max(0, Math.min(1440, Math.round(Number(next.browserIdleTimeoutMinutes))))
+      : 15,
+    Number.isFinite(Number(next.browserMaxConcurrentGlobal))
+      ? Math.max(1, Math.min(32, Math.round(Number(next.browserMaxConcurrentGlobal))))
+      : 4,
+    Number.isFinite(Number(next.browserMaxConcurrentPerUser))
+      ? Math.max(1, Math.min(10, Math.round(Number(next.browserMaxConcurrentPerUser))))
+      : 1,
+    (next.browserContainerImage || '').trim() || 'mcr.microsoft.com/playwright/mcp:latest',
+    (next.browserContainerMemory || '').trim() || '1536m',
+    (next.browserContainerCpus || '').trim() || '1.0',
+    next.browserAllowUnsafeCode ? 1 : 0,
+    next.browserAllowPrivateUrls ? 1 : 0
   );
   return getSiteSettings();
 }
@@ -4033,6 +4112,7 @@ const DEFAULT_AGENT_TOOLS: AgentToolsConfig = {
   ports: true,
   artifacts: true,
   web: true,
+  browser: true,
   mcpServerIds: null,
 };
 
@@ -4045,6 +4125,7 @@ function normalizeAgentTools(raw: unknown): AgentToolsConfig {
     ports: obj.ports !== undefined ? Boolean(obj.ports) : true,
     artifacts: obj.artifacts !== undefined ? Boolean(obj.artifacts) : true,
     web: obj.web !== undefined ? Boolean(obj.web) : true,
+    browser: obj.browser !== undefined ? Boolean(obj.browser) : true,
     mcpServerIds: Array.isArray(obj.mcpServerIds)
       ? obj.mcpServerIds.filter((x): x is string => typeof x === 'string')
       : null,

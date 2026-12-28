@@ -152,6 +152,8 @@ import { derivePermissionPolicyForMode } from '../shared/acp-modes.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
 import { handleEnsembleMcpHttp, inferArtifactTypeAndLanguage } from './ensemble-mcp.js';
 import { executeWebScrapeTool, executeWebSearchTool } from './web-search/index.js';
+import { browserManager } from './browser/manager.js';
+import { handleBrowserWs } from './browser/cdp-ws.js';
 import {
   prependReferencedChatsToPrompt,
   sanitizeReferencedChatIds,
@@ -343,6 +345,7 @@ const wss = new WebSocketServer({ noServer: true });
 const adminAuthShellWss = new WebSocketServer({ noServer: true });
 const workspaceTerminalWss = new WebSocketServer({ noServer: true });
 const liveVoiceWss = new WebSocketServer({ noServer: true });
+const browserWss = new WebSocketServer({ noServer: true });
 
 interface WsClientState {
   userId: string;
@@ -501,6 +504,7 @@ app.get('/api/auth/status', (req: AuthedRequest, res) => {
     portForwardingEnabled: settings.portForwardingEnabled,
     workspaceExplorerEnabled: settings.workspaceExplorerEnabled,
     artifactsEnabled: settings.artifactsEnabled,
+    browserEnabled: settings.browserEnabled,
     maxUploadSizeMb: settings.maxUploadSizeMb,
     modelPickerSplitByProvider: settings.modelPickerSplitByProvider,
     customAgentsEnabled: settings.customAgentsEnabled,
@@ -1231,6 +1235,7 @@ app.delete('/api/conversations/:id', requireAuth, async (req: AuthedRequest, res
   await promptQueue.stop(conv.id);
   promptQueue.clearConversation(conv.id);
   await acpManager.destroyConversationContainer(conv.id);
+  await browserManager.stop(conv.id).catch(() => {});
   cancelApiTurn(conv.id);
   deleteUserConversation(conv.id, req.user!.id);
   res.json({ ok: true });
@@ -2575,6 +2580,24 @@ function validateAdminSettingsPatch(body: unknown): string | null {
     ) {
       return 'webSearchJinaFallbackEnabled must be a boolean';
     }
+    if (
+      Object.prototype.hasOwnProperty.call(rec, 'browserEnabled') &&
+      typeof rec.browserEnabled !== 'boolean'
+    ) {
+      return 'browserEnabled must be a boolean';
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(rec, 'browserAllowUnsafeCode') &&
+      typeof rec.browserAllowUnsafeCode !== 'boolean'
+    ) {
+      return 'browserAllowUnsafeCode must be a boolean';
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(rec, 'browserAllowPrivateUrls') &&
+      typeof rec.browserAllowPrivateUrls !== 'boolean'
+    ) {
+      return 'browserAllowPrivateUrls must be a boolean';
+    }
   }
   return null;
 }
@@ -2737,6 +2760,63 @@ app.post('/api/admin/web-search/test', requireAuth, requireAdmin, async (req: Au
     });
   }
 });
+
+// ---- Per-Chat Browser (Playwright) Endpoints ----
+app.get('/api/conversations/:id/browser', requireAuth, (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  res.json({
+    enabled: getSiteSettings().browserEnabled,
+    state: browserManager.getState(conv.id),
+  });
+});
+
+app.post('/api/conversations/:id/browser/start', requireAuth, async (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  try {
+    await browserManager.ensureStarted(conv.id, req.user!.id);
+    res.json({ state: browserManager.getState(conv.id) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start browser' });
+  }
+});
+
+app.post('/api/conversations/:id/browser/stop', requireAuth, async (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  await browserManager.stop(conv.id);
+  res.json({ state: browserManager.getState(conv.id) });
+});
+
+app.get('/api/admin/browser', requireAuth, requireAdmin, (_req, res) => {
+  res.json({
+    containers: browserManager.listActiveForAdmin(),
+  });
+});
+
+app.post(
+  '/api/admin/browser/:conversationId/stop',
+  requireAuth,
+  requireAdmin,
+  async (req: AuthedRequest, res) => {
+    const convId = String(req.params.conversationId);
+    await browserManager.stop(convId);
+    res.json({ ok: true, containers: browserManager.listActiveForAdmin() });
+  }
+);
 
 app.get('/api/admin/providers', requireAuth, requireAdmin, (_req, res) => {
   res.json({ providers: listProviders().filter(isProviderInstalledOrCustom) });
@@ -3277,6 +3357,7 @@ app.delete('/api/admin/users/:id/chats/:convId', requireAuth, requireAdmin, asyn
   await promptQueue.stop(conv.id);
   promptQueue.clearConversation(conv.id);
   await acpManager.destroyConversationContainer(conv.id);
+  await browserManager.stop(conv.id).catch(() => {});
   cancelApiTurn(conv.id);
   deleteUserConversation(conv.id, userId);
   res.json({ ok: true });
@@ -4046,6 +4127,25 @@ server.on('upgrade', (req, socket, head) => {
     });
     return;
   }
+  if (url.startsWith('/ws/browser/')) {
+    const user = authenticateCookieHeader(req.headers.cookie);
+    if (!user) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const rawConvId = url.slice('/ws/browser/'.length).split('?')[0];
+    const convId = decodeURIComponent(rawConvId || '');
+    if (!convId || !getUserConversation(convId, user.id)) {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    browserWss.handleUpgrade(req, socket, head, (ws) => {
+      void handleBrowserWs(req, ws, user, convId);
+    });
+    return;
+  }
   if (url.startsWith('/ws/realtime')) {
     const origin = recordExternalOrigin(req);
     const user = authenticateCookieHeader(req.headers.cookie);
@@ -4629,5 +4729,7 @@ process.on('SIGTERM', async () => {
 });
 
 server.listen(PORT, () => {
+  browserManager.setBroadcaster(broadcast);
+  void browserManager.cleanupOrphans();
   log('info', 'server', `Ensemble multi-user server listening on http://localhost:${PORT}`, { logDir: LOG_DIR });
 });
