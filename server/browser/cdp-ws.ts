@@ -121,7 +121,7 @@ export async function handleBrowserWs(
           format: 'jpeg',
           quality: 65,
           maxWidth: 1280,
-          maxHeight: 720,
+          maxHeight: 960,
           everyNthFrame: 1,
         });
         send({ type: 'status', status: 'connected' });

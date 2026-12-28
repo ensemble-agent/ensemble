@@ -579,7 +579,7 @@ export class BrowserManager {
       '-e',
       `ALLOW_PRIVATE_URLS=${settings.browserAllowPrivateUrls ? '1' : '0'}`,
       '-e',
-      'BROWSER_VIEWPORT=1280x720',
+      'BROWSER_VIEWPORT=1280x960',
       '-v',
       `${hostScriptPath}:${BROWSER_BOOTSTRAP_CONTAINER_PATH}:ro`,
       '--entrypoint',

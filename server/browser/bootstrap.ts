@@ -99,8 +99,8 @@ import net, { BlockList, isIP } from 'node:net';
 import { join } from 'node:path';
 
 const ALLOW_PRIVATE = process.env.ALLOW_PRIVATE_URLS === '1';
-const VIEWPORT = process.env.BROWSER_VIEWPORT || '1280x720';
-const [VIEW_W, VIEW_H] = VIEWPORT.split('x').map((n) => Math.max(320, Number(n) || 1280));
+const VIEWPORT = process.env.BROWSER_VIEWPORT || '1280x960';
+const [VIEW_W, VIEW_H] = VIEWPORT.split('x').map((n, i) => Math.max(320, Number(n) || (i === 0 ? 1280 : 960)));
 const CDP_INTERNAL_PORT = 9222;
 const CDP_PROXY_PORT = 9223;
 const MCP_PORT = 8931;

@@ -4268,7 +4268,7 @@ export function App() {
                           ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
                           : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
                       }`}
-                      title="Per-chat Playwright Browser"
+                      title="Browser"
                     >
                       <Globe className="h-3.5 w-3.5 shrink-0" />
                       <span>Browser</span>
@@ -4404,7 +4404,7 @@ export function App() {
                           ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
                           : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
                       }`}
-                      title="Per-chat Playwright Browser"
+                      title="Browser"
                     >
                       <Globe className="h-3.5 w-3.5 shrink-0" />
                       <span>Browser</span>

@@ -42,7 +42,7 @@ const DEFAULT_WIDTH_PCT = 48;
 const MIN_WIDTH_PCT = 26;
 const MAX_WIDTH_PCT = 78;
 const VIEWPORT_W = 1280;
-const VIEWPORT_H = 720;
+const VIEWPORT_H = 960;
 
 function clampWidth(val: number): number {
   return Math.max(MIN_WIDTH_PCT, Math.min(MAX_WIDTH_PCT, val));
@@ -339,9 +339,10 @@ export function BrowserViewer({
       transition={
         draggingWidth
           ? { duration: 0 }
-          : { type: 'spring', stiffness: 360, damping: 34 }
+          : { type: 'spring', stiffness: 400, damping: 38 }
       }
-      className="fixed inset-0 z-40 flex flex-row overflow-hidden border-l border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] md:static md:z-auto md:h-full md:min-w-[320px] md:shrink-0"
+      style={{ willChange: isDesktop ? 'width, opacity' : 'transform, opacity' }}
+      className="fixed inset-0 z-40 flex flex-row overflow-hidden border-l border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] md:static md:z-auto md:h-full md:min-w-0 md:shrink-0"
     >
       {/* Left-edge desktop resize handle */}
       <div
@@ -365,7 +366,10 @@ export function BrowserViewer({
         />
       </div>
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div
+        style={isDesktop ? { width: Math.max(310, targetWidthPx - 10) } : undefined}
+        className="flex min-w-0 flex-1 shrink-0 flex-col overflow-hidden md:flex-none"
+      >
         {/* Header */}
         <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3.5 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]">
           <div className="flex items-center justify-between gap-2">
@@ -419,11 +423,11 @@ export function BrowserViewer({
                 {state.status === 'starting'
                   ? 'Starting…'
                   : state.agentActive
-                    ? `Agent: ${state.currentTool?.replace(/^browser_/, '') || 'working'}`
+                    ? `Agent: ${state.currentTool?.replace(/^browser_/, '') || 'active'}`
                     : state.status === 'running'
                       ? interactive
                         ? 'You control'
-                        : 'Live view'
+                        : 'Live'
                       : 'Stopped'}
               </span>
 
@@ -533,12 +537,11 @@ export function BrowserViewer({
               </div>
               <div>
                 <h3 className="text-sm font-semibold text-[var(--cgpt-text)]">
-                  Per-Chat Browser
+                  Browser
                 </h3>
                 <p className="mt-1 text-xs text-[var(--cgpt-text-muted)]">
-                  Starts lazily when the agent uses a browser tool, or launch it now to browse
-                  interactively. Stops automatically after {state.idleTimeoutMinutes || 15} min
-                  idle.
+                  Starts when the agent uses a browser tool. Stops automatically after{' '}
+                  {state.idleTimeoutMinutes || 15} min idle.
                 </p>
               </div>
               {state.error && (
@@ -565,7 +568,7 @@ export function BrowserViewer({
           {state.status === 'starting' && (
             <div className="flex flex-col items-center gap-2.5 text-xs text-[var(--cgpt-text-secondary)]">
               <Loader2 className="h-6 w-6 animate-spin" />
-              <span>Starting isolated Chromium container…</span>
+              <span>Starting Chromium container.</span>
             </div>
           )}
 
@@ -590,7 +593,7 @@ export function BrowserViewer({
                 <img
                   ref={imgRef}
                   src={frameSrc}
-                  alt="Live chat browser viewport"
+                  alt="Browser viewport"
                   draggable={false}
                   tabIndex={0}
                   onMouseDown={(e) => handleMouse('mousePressed', e)}
@@ -600,7 +603,7 @@ export function BrowserViewer({
                   onContextMenu={(e) => {
                     if (interactive) e.preventDefault();
                   }}
-                  className={`max-h-full max-w-full select-none object-contain ${
+                  className={`aspect-[4/3] max-h-full max-w-full select-none object-contain ${
                     interactive ? 'cursor-pointer' : 'cursor-default'
                   }`}
                 />
