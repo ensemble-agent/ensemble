@@ -364,7 +364,7 @@ async function main() {
     '--no-default-browser-check',
     '--remote-debugging-port=' + CDP_INTERNAL_PORT,
     '--remote-debugging-address=127.0.0.1',
-    '--window-size=' + VIEW_W + ',' + VIEW_H,
+    '--window-size=' + VIEW_W + ',' + (VIEW_H + 200),
     '--user-data-dir=/tmp/ensemble-chrome-profile',
   ];
   if (!ALLOW_PRIVATE) {

@@ -68,6 +68,10 @@ export async function handleBrowserWs(
   let seq = 1;
   const pending = new Map<number, PendingCdp>();
   let closed = false;
+  let mainFrameId: string | null = null;
+  const sendLoading = (loading: boolean) => {
+    send({ type: 'loading', loading });
+  };
 
   const callCdp = (method: string, params: Record<string, unknown> = {}) =>
     new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -116,6 +120,20 @@ export async function handleBrowserWs(
       try {
         await callCdp('Page.enable');
         await callCdp('Runtime.enable');
+        // Guarantee an exact 4:3 (1280x960) layout viewport regardless of headless chrome padding.
+        await callCdp('Emulation.setDeviceMetricsOverride', {
+          width: 1280,
+          height: 960,
+          deviceScaleFactor: 1,
+          mobile: false,
+        }).catch(() => {});
+        try {
+          const tree = await callCdp('Page.getFrameTree');
+          const frameTree = tree.frameTree as { frame?: { id?: string } } | undefined;
+          if (frameTree?.frame?.id) mainFrameId = frameTree.frame.id;
+        } catch {
+          // ignore
+        }
         await emitNavMeta();
         await callCdp('Page.startScreencast', {
           format: 'jpeg',
@@ -168,11 +186,23 @@ export async function handleBrowserWs(
         if (data) {
           send({ type: 'frame', data, metadata });
         }
+      } else if (msg.method === 'Page.frameStartedLoading') {
+        const fid = typeof msg.params?.frameId === 'string' ? msg.params.frameId : null;
+        if (!fid || !mainFrameId || fid === mainFrameId) {
+          sendLoading(true);
+        }
+      } else if (msg.method === 'Page.frameStoppedLoading') {
+        const fid = typeof msg.params?.frameId === 'string' ? msg.params.frameId : null;
+        if (!fid || !mainFrameId || fid === mainFrameId) {
+          sendLoading(false);
+          void emitNavMeta();
+        }
       } else if (
         msg.method === 'Page.frameNavigated' ||
         msg.method === 'Page.navigatedWithinDocument' ||
         msg.method === 'Page.loadEventFired'
       ) {
+        if (msg.method === 'Page.loadEventFired') sendLoading(false);
         void emitNavMeta();
       }
     });
@@ -210,6 +240,7 @@ export async function handleBrowserWs(
             send({ type: 'error', message: 'Only http:// and https:// URLs are allowed.' });
             return;
           }
+          sendLoading(true);
           await callCdp('Page.navigate', { url: parsed.toString() });
           await emitNavMeta();
         } else if (type === 'back') {
@@ -217,6 +248,7 @@ export async function handleBrowserWs(
           const idx = Number(hist.currentIndex ?? 0);
           const entries = Array.isArray(hist.entries) ? (hist.entries as Array<{ id: number }>) : [];
           if (idx > 0 && entries[idx - 1]) {
+            sendLoading(true);
             await callCdp('Page.navigateToHistoryEntry', { entryId: entries[idx - 1].id });
             await emitNavMeta();
           }
@@ -225,10 +257,12 @@ export async function handleBrowserWs(
           const idx = Number(hist.currentIndex ?? 0);
           const entries = Array.isArray(hist.entries) ? (hist.entries as Array<{ id: number }>) : [];
           if (idx < entries.length - 1 && entries[idx + 1]) {
+            sendLoading(true);
             await callCdp('Page.navigateToHistoryEntry', { entryId: entries[idx + 1].id });
             await emitNavMeta();
           }
         } else if (type === 'reload') {
+          sendLoading(true);
           await callCdp('Page.reload');
         } else if (type === 'mouse') {
           const eventType = String(cmd.eventType ?? 'mousePressed');

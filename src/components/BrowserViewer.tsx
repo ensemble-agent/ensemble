@@ -6,8 +6,8 @@ import {
   useState,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type TouchEvent as ReactTouchEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import { motion } from 'framer-motion';
@@ -101,6 +101,11 @@ export function BrowserViewer({
   const wsRef = useRef<WebSocket | null>(null);
 
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
+  const [frameDims, setFrameDims] = useState<{ width: number; height: number }>({
+    width: VIEWPORT_W,
+    height: VIEWPORT_H,
+  });
+  const [isLoading, setIsLoading] = useState(false);
   const [wsStatus, setWsStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
   const [wsError, setWsError] = useState<string | null>(null);
   const [urlInput, setUrlInput] = useState(state.url || 'about:blank');
@@ -109,6 +114,14 @@ export function BrowserViewer({
   const [interactive, setInteractive] = useState(false);
   const [busyAction, setBusyAction] = useState<'start' | 'stop' | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const touchStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    moved: boolean;
+  } | null>(null);
 
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 768px)');
@@ -153,6 +166,7 @@ export function BrowserViewer({
       wsRef.current = null;
       setWsStatus('disconnected');
       setFrameSrc(null);
+      setIsLoading(false);
       return;
     }
 
@@ -167,6 +181,8 @@ export function BrowserViewer({
         const msg = JSON.parse(String(evt.data)) as {
           type?: string;
           data?: string;
+          metadata?: { deviceWidth?: number; deviceHeight?: number };
+          loading?: boolean;
           url?: string;
           status?: string;
           message?: string;
@@ -175,6 +191,15 @@ export function BrowserViewer({
         };
         if (msg.type === 'frame' && msg.data) {
           setFrameSrc(`data:image/jpeg;base64,${msg.data}`);
+          const dw = Number(msg.metadata?.deviceWidth);
+          const dh = Number(msg.metadata?.deviceHeight);
+          if (dw > 0 && dh > 0) {
+            setFrameDims((prev) =>
+              prev.width === dw && prev.height === dh ? prev : { width: dw, height: dh }
+            );
+          }
+        } else if (msg.type === 'loading') {
+          setIsLoading(Boolean(msg.loading));
         } else if (msg.type === 'meta') {
           if (typeof msg.url === 'string' && document.activeElement?.getAttribute('data-browser-url-input') !== '1') {
             setUrlInput(msg.url);
@@ -212,40 +237,126 @@ export function BrowserViewer({
     }
   }, []);
 
-  const mapCoords = (e: ReactMouseEvent<HTMLImageElement> | ReactWheelEvent<HTMLImageElement>) => {
+  const mapCoords = (clientX: number, clientY: number) => {
     const el = imgRef.current;
     if (!el) return { x: 0, y: 0 };
     const rect = el.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / Math.max(1, rect.width)) * VIEWPORT_W;
-    const y = ((e.clientY - rect.top) / Math.max(1, rect.height)) * VIEWPORT_H;
+    const x = ((clientX - rect.left) / Math.max(1, rect.width)) * frameDims.width;
+    const y = ((clientY - rect.top) / Math.max(1, rect.height)) * frameDims.height;
     return {
-      x: Math.max(0, Math.min(VIEWPORT_W, Math.round(x))),
-      y: Math.max(0, Math.min(VIEWPORT_H, Math.round(y))),
+      x: Math.max(0, Math.min(frameDims.width, Math.round(x))),
+      y: Math.max(0, Math.min(frameDims.height, Math.round(y))),
     };
   };
 
-  const handleMouse = (
-    eventType: 'mousePressed' | 'mouseReleased' | 'mouseMoved',
-    e: ReactMouseEvent<HTMLImageElement>
-  ) => {
+  const handlePointerDown = (e: ReactPointerEvent<HTMLImageElement>) => {
     if (!interactive) return;
-    if (eventType === 'mousePressed') e.currentTarget.focus();
-    const { x, y } = mapCoords(e);
+    e.stopPropagation();
+    e.currentTarget.focus();
+    const { x, y } = mapCoords(e.clientX, e.clientY);
+    if (e.pointerType === 'touch') {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      touchStateRef.current = {
+        pointerId: e.pointerId,
+        startX: x,
+        startY: y,
+        lastX: x,
+        lastY: y,
+        moved: false,
+      };
+      return;
+    }
     const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
     sendCmd({
       type: 'mouse',
-      eventType,
+      eventType: 'mousePressed',
+      x,
+      y,
+      button,
+      buttons: e.buttons || 1,
+      clickCount: 1,
+    });
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLImageElement>) => {
+    if (!interactive) return;
+    e.stopPropagation();
+    const { x, y } = mapCoords(e.clientX, e.clientY);
+    const ts = touchStateRef.current;
+    if (e.pointerType === 'touch' && ts && ts.pointerId === e.pointerId) {
+      const dxFromStart = Math.abs(x - ts.startX);
+      const dyFromStart = Math.abs(y - ts.startY);
+      if (!ts.moved && (dxFromStart > 8 || dyFromStart > 8)) {
+        ts.moved = true;
+      }
+      if (ts.moved) {
+        const deltaX = ts.lastX - x;
+        const deltaY = ts.lastY - y;
+        if (deltaX !== 0 || deltaY !== 0) {
+          sendCmd({
+            type: 'mouse',
+            eventType: 'mouseWheel',
+            x,
+            y,
+            deltaX,
+            deltaY,
+          });
+        }
+      }
+      ts.lastX = x;
+      ts.lastY = y;
+      return;
+    }
+    sendCmd({
+      type: 'mouse',
+      eventType: 'mouseMoved',
+      x,
+      y,
+      button: 'left',
+      buttons: e.buttons,
+      clickCount: 0,
+    });
+  };
+
+  const handlePointerUp = (e: ReactPointerEvent<HTMLImageElement>) => {
+    if (!interactive) return;
+    e.stopPropagation();
+    const { x, y } = mapCoords(e.clientX, e.clientY);
+    const ts = touchStateRef.current;
+    if (e.pointerType === 'touch' && ts && ts.pointerId === e.pointerId) {
+      touchStateRef.current = null;
+      if (!ts.moved) {
+        sendCmd({ type: 'mouse', eventType: 'mouseMoved', x, y, button: 'left', buttons: 0, clickCount: 0 });
+        sendCmd({ type: 'mouse', eventType: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+        sendCmd({ type: 'mouse', eventType: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
+      }
+      return;
+    }
+    const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
+    sendCmd({
+      type: 'mouse',
+      eventType: 'mouseReleased',
       x,
       y,
       button,
       buttons: e.buttons,
-      clickCount: eventType === 'mouseMoved' ? 0 : 1,
+      clickCount: 1,
     });
+  };
+
+  const handlePointerCancel = (e: ReactPointerEvent<HTMLImageElement>) => {
+    if (touchStateRef.current?.pointerId === e.pointerId) {
+      touchStateRef.current = null;
+    }
+  };
+
+  const stopTouchPropagation = (e: ReactTouchEvent<HTMLImageElement>) => {
+    if (interactive) e.stopPropagation();
   };
 
   const handleWheel = (e: ReactWheelEvent<HTMLImageElement>) => {
     if (!interactive) return;
-    const { x, y } = mapCoords(e);
+    const { x, y } = mapCoords(e.clientX, e.clientY);
     sendCmd({
       type: 'mouse',
       eventType: 'mouseWheel',
@@ -371,7 +482,7 @@ export function BrowserViewer({
         className="flex min-w-0 flex-1 shrink-0 flex-col overflow-hidden md:flex-none"
       >
         {/* Header */}
-        <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3.5 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]">
+        <div className="relative flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3.5 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               {rightPanelTabs && rightPanelTabs.hasArtifacts && (
@@ -424,11 +535,13 @@ export function BrowserViewer({
                   ? 'Starting…'
                   : state.agentActive
                     ? `Agent: ${state.currentTool?.replace(/^browser_/, '') || 'active'}`
-                    : state.status === 'running'
-                      ? interactive
-                        ? 'You control'
-                        : 'Live'
-                      : 'Stopped'}
+                    : isLoading
+                      ? 'Loading…'
+                      : state.status === 'running'
+                        ? interactive
+                          ? 'You control'
+                          : 'Live'
+                        : 'Stopped'}
               </span>
 
               {countdown && (
@@ -510,7 +623,7 @@ export function BrowserViewer({
                 aria-label="Reload"
                 className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)]"
               >
-                <RotateCw className="h-3.5 w-3.5" />
+                <RotateCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
               </button>
               <input
                 data-browser-url-input="1"
@@ -521,6 +634,16 @@ export function BrowserViewer({
                 className="h-7 min-w-0 flex-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 font-mono text-[11px] text-[var(--cgpt-text)] outline-none transition focus:border-[var(--cgpt-text-secondary)] read-only:text-[var(--cgpt-text-secondary)]"
               />
             </form>
+          )}
+          {isLoading && state.status === 'running' && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-sky-500/15">
+              <motion.div
+                initial={{ x: '-100%' }}
+                animate={{ x: '250%' }}
+                transition={{ duration: 1.1, repeat: Infinity, ease: 'easeInOut' }}
+                className="h-full w-2/5 rounded-full bg-sky-400"
+              />
+            </div>
           )}
         </div>
 
@@ -596,15 +719,19 @@ export function BrowserViewer({
                   alt="Browser viewport"
                   draggable={false}
                   tabIndex={0}
-                  onMouseDown={(e) => handleMouse('mousePressed', e)}
-                  onMouseUp={(e) => handleMouse('mouseReleased', e)}
-                  onMouseMove={(e) => handleMouse('mouseMoved', e)}
+                  onPointerDown={handlePointerDown}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                  onPointerCancel={handlePointerCancel}
+                  onTouchStart={stopTouchPropagation}
+                  onTouchMove={stopTouchPropagation}
+                  onTouchEnd={stopTouchPropagation}
                   onWheel={handleWheel}
                   onContextMenu={(e) => {
                     if (interactive) e.preventDefault();
                   }}
-                  className={`aspect-[4/3] max-h-full max-w-full select-none object-contain ${
-                    interactive ? 'cursor-pointer' : 'cursor-default'
+                  className={`max-h-full max-w-full select-none object-contain ${
+                    interactive ? 'cursor-pointer touch-none' : 'cursor-default'
                   }`}
                 />
               ) : (
