@@ -30,6 +30,8 @@ interface ArtifactViewerProps {
   onRefreshArtifact: (artifactId: string) => Promise<void> | void;
   onOpenInWorkspace: (filePath: string) => void;
   onClose: () => void;
+  embedded?: boolean;
+  disablePointerEvents?: boolean;
 }
 
 export function artifactIcon(type: ArtifactType) {
@@ -212,6 +214,8 @@ export function ArtifactViewer({
   onRefreshArtifact,
   onOpenInWorkspace,
   onClose,
+  embedded = false,
+  disablePointerEvents = false,
 }: ArtifactViewerProps) {
   const canPreview = artifact.type !== 'code';
   const { openImage } = useImageLightbox();
@@ -341,48 +345,8 @@ export function ArtifactViewer({
     [artifactWidthPct, isDesktop]
   );
 
-  return (
-    <motion.aside
-      ref={asideRef}
-      initial={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
-      animate={isDesktop ? { width: targetWidthPx, opacity: 1 } : { opacity: 1, x: 0 }}
-      exit={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
-      transition={
-        draggingWidth
-          ? { duration: 0 }
-          : { type: 'spring', stiffness: 400, damping: 38 }
-      }
-      onAnimationStart={() => setIsAnimating(true)}
-      onAnimationComplete={() => setIsAnimating(false)}
-      style={{ willChange: isDesktop ? 'width, opacity' : 'transform, opacity' }}
-      className="fixed inset-0 z-40 flex flex-row overflow-hidden border-l border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] md:static md:z-auto md:h-full md:min-w-0 md:shrink-0"
-    >
-      {/* Left-edge desktop resize handle */}
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize Artifact viewer"
-        title="Drag to resize Artifact viewer (double-click to reset)"
-        onPointerDown={startResize}
-        onDoubleClick={() => {
-          setArtifactWidthPct(DEFAULT_ARTIFACT_WIDTH_PCT);
-          saveArtifactWidth(DEFAULT_ARTIFACT_WIDTH_PCT);
-        }}
-        className="group hidden w-2.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-[var(--cgpt-bg)]/50 transition-colors hover:bg-[var(--cgpt-surface)]/70 md:flex"
-      >
-        <div
-          className={`rounded-full transition-all duration-150 ${
-            draggingWidth
-              ? 'h-14 w-1.5 bg-[var(--cgpt-text)]'
-              : 'h-10 w-1 bg-[var(--cgpt-border)] group-hover:h-12 group-hover:bg-[var(--cgpt-text-secondary)]'
-          }`}
-        />
-      </div>
-
-      <div
-        style={isDesktop ? { width: Math.max(290, targetWidthPx - 10) } : undefined}
-        className="flex min-w-0 flex-1 shrink-0 flex-col overflow-hidden md:flex-none"
-      >
+  const innerContent = (
+    <>
       {/* Artifact Panel Header */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <div className="flex items-center justify-between gap-2">
@@ -527,7 +491,7 @@ export function ArtifactViewer({
       {/* Artifact Content Area */}
       <div
         className={`min-h-0 flex-1 overflow-auto bg-[var(--cgpt-bg)] ${
-          draggingWidth || isAnimating ? 'pointer-events-none select-none' : ''
+          draggingWidth || isAnimating || disablePointerEvents ? 'pointer-events-none select-none' : ''
         }`}
       >
         {effectiveMode === 'preview' && artifact.type === 'html' && (
@@ -643,6 +607,60 @@ export function ArtifactViewer({
           </div>
         )}
       </div>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {innerContent}
+      </div>
+    );
+  }
+
+  return (
+    <motion.aside
+      ref={asideRef}
+      initial={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
+      animate={isDesktop ? { width: targetWidthPx, opacity: 1 } : { opacity: 1, x: 0 }}
+      exit={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
+      transition={
+        draggingWidth
+          ? { duration: 0 }
+          : { type: 'spring', stiffness: 400, damping: 38 }
+      }
+      onAnimationStart={() => setIsAnimating(true)}
+      onAnimationComplete={() => setIsAnimating(false)}
+      style={{ willChange: isDesktop ? 'width, opacity' : 'transform, opacity' }}
+      className="fixed inset-0 z-40 flex flex-row overflow-hidden border-l border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] md:static md:z-auto md:h-full md:min-w-0 md:shrink-0"
+    >
+      {/* Left-edge desktop resize handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Artifact viewer"
+        title="Drag to resize Artifact viewer (double-click to reset)"
+        onPointerDown={startResize}
+        onDoubleClick={() => {
+          setArtifactWidthPct(DEFAULT_ARTIFACT_WIDTH_PCT);
+          saveArtifactWidth(DEFAULT_ARTIFACT_WIDTH_PCT);
+        }}
+        className="group hidden w-2.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-[var(--cgpt-bg)]/50 transition-colors hover:bg-[var(--cgpt-surface)]/70 md:flex"
+      >
+        <div
+          className={`rounded-full transition-all duration-150 ${
+            draggingWidth
+              ? 'h-14 w-1.5 bg-[var(--cgpt-text)]'
+              : 'h-10 w-1 bg-[var(--cgpt-border)] group-hover:h-12 group-hover:bg-[var(--cgpt-text-secondary)]'
+          }`}
+        />
+      </div>
+
+      <div
+        style={isDesktop ? { width: Math.max(290, targetWidthPx - 10) } : undefined}
+        className="flex min-w-0 flex-1 shrink-0 flex-col overflow-hidden md:flex-none"
+      >
+        {innerContent}
       </div>
     </motion.aside>
   );
