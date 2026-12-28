@@ -14,8 +14,10 @@ import {
 } from 'lucide-react';
 import {
   MODEL_ICON_OPTIONS,
+  THINKING_LEVEL_ORDER,
   groupModelsByProvider,
   resolveModelProviderGroup,
+  sortThinkingLevels,
 } from '../../../shared/model-providers';
 import type {
   ModelAccessScope,
@@ -49,7 +51,7 @@ import {
   MODEL_ACCESS_OPTIONS,
 } from './adminUi';
 
-const THINKING_LEVELS: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const THINKING_LEVELS = THINKING_LEVEL_ORDER;
 
 function formatThinkingOptionLabel(lvl: ThinkingLevel): string {
   return lvl === 'xhigh' ? 'XHigh' : lvl;
@@ -269,7 +271,8 @@ export function ModelsTab({
         parsedCtx !== undefined && Number.isFinite(parsedCtx) && parsedCtx > 0
           ? Math.round(parsedCtx)
           : undefined,
-      thinkingLevels: modelThinkingLevels.length > 0 ? modelThinkingLevels : null,
+      thinkingLevels:
+        modelThinkingLevels.length > 0 ? sortThinkingLevels(modelThinkingLevels) : null,
       defaultThinkingLevel:
         modelDefaultThinking && modelThinkingLevels.includes(modelDefaultThinking)
           ? modelDefaultThinking
@@ -962,7 +965,9 @@ export function ModelsTab({
                             applyBulkPatch(
                               {
                                 thinkingLevels:
-                                  bulkThinkingLevels.length > 0 ? bulkThinkingLevels : null,
+                                  bulkThinkingLevels.length > 0
+                                    ? sortThinkingLevels(bulkThinkingLevels)
+                                    : null,
                                 defaultThinkingLevel:
                                   bulkDefaultThinking &&
                                   bulkThinkingLevels.includes(bulkDefaultThinking)
@@ -1219,7 +1224,9 @@ export function ModelsTab({
                                           contextWindowTokens: m.contextWindowTokens
                                             ? String(m.contextWindowTokens)
                                             : '',
-                                          thinkingLevels: m.thinkingLevels ?? [],
+                                          thinkingLevels: sortThinkingLevels(
+                                            m.thinkingLevels ?? []
+                                          ),
                                           defaultThinkingLevel: m.defaultThinkingLevel ?? '',
                                           defaultPermissionPolicy: m.defaultPermissionPolicy ?? '',
                                           maxPermissionPolicy: m.maxPermissionPolicy ?? '',
@@ -1457,7 +1464,10 @@ export function ModelsTab({
                                                         lvl
                                                       )
                                                         ? prev.thinkingLevels.filter((x) => x !== lvl)
-                                                        : [...prev.thinkingLevels, lvl],
+                                                        : sortThinkingLevels([
+                                                            ...prev.thinkingLevels,
+                                                            lvl,
+                                                          ]),
                                                     }
                                                   : null
                                               )

@@ -5,6 +5,7 @@ import { Brain, Check, ChevronDown, Eye, Plus, Search, X } from 'lucide-react';
 import {
   groupModelsByProvider,
   resolveModelProviderGroup,
+  sortThinkingLevels,
 } from '../../shared/model-providers';
 import type { ThinkingLevel, UserModelOption } from '../../shared/types';
 import { ModelIcon } from './ModelIcon';
@@ -167,7 +168,10 @@ export function ModelPicker({
   }, []);
 
   const selected = models.find((m) => m.id === selectedModelId) ?? models[0];
-  const supportedLevels = selected?.thinkingLevels ?? [];
+  const supportedLevels = useMemo(
+    () => sortThinkingLevels(selected?.thinkingLevels ?? []),
+    [selected?.thinkingLevels]
+  );
   const effectiveThinking =
     thinkingLevel && supportedLevels.includes(thinkingLevel)
       ? thinkingLevel
