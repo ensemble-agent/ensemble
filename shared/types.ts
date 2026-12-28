@@ -154,7 +154,35 @@ export interface SiteSettings {
   deviceControlEnabled: boolean;
   deviceToolTimeoutMs: number;
   deviceAllowedTools: string[] | null;
+  webSearchEnabled: boolean;
+  webSearchProviders: WebSearchProviderName[];
+  webSearchTimeoutMs: number;
+  webSearchScrapeDirectTimeoutMs: number;
+  webSearchScrapeReaderTimeoutMs: number;
+  webSearchScrapeMaxChars: number;
+  webSearchJinaFallbackEnabled: boolean;
+  webSearchAllowPrivateUrls: boolean;
+  webSearchRateLimitPerMinute: number;
+  webSearchMaxConcurrent: number;
+  webSearchCacheTtlSeconds: number;
+  webSearchHasFirecrawlApiKey?: boolean;
+  webSearchFirecrawlApiKey?: string;
+  webSearchHasTavilyApiKey?: boolean;
+  webSearchTavilyApiKey?: string;
+  webSearchHasParallelApiKey?: boolean;
+  webSearchParallelApiKey?: string;
+  webSearchHasExaApiKey?: boolean;
+  webSearchExaApiKey?: string;
+  webSearchHasJinaApiKey?: boolean;
+  webSearchJinaApiKey?: string;
 }
+
+export type WebSearchProviderName =
+  | 'firecrawl'
+  | 'tavily'
+  | 'parallel'
+  | 'exa'
+  | 'duckduckgo';
 
 export type ChatShareMode = 'public' | 'registered';
 
@@ -456,6 +484,7 @@ export interface AgentToolsConfig {
   terminal: boolean;
   ports: boolean;
   artifacts: boolean;
+  web: boolean;
   /** null = use user's default enabled custom MCP servers; array = explicit server IDs */
   mcpServerIds: string[] | null;
 }

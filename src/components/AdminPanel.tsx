@@ -11,6 +11,7 @@ import {
   Copy,
   Cpu,
   ExternalLink,
+  Globe,
   KeyRound,
   Layers,
   Loader2,
@@ -109,6 +110,7 @@ import { PromptsTab } from './admin/PromptsTab';
 import { RemoteDevicesTab } from './admin/RemoteDevicesTab';
 import { SkillsTab } from './admin/SkillsTab';
 import { UsersTab } from './admin/UsersTab';
+import { WebSearchTab } from './admin/WebSearchTab';
 import {
   ADMIN_BADGE,
   ADMIN_BTN,
@@ -133,6 +135,7 @@ type AdminTab =
   | 'users'
   | 'containers'
   | 'forwards'
+  | 'web'
   | 'devices'
   | 'logs'
   | 'settings';
@@ -740,6 +743,12 @@ export function AdminPanel({
       subtitle: 'Configure container preview proxying limits and revoke active tunnels',
       icon: Network,
       badge: forwards.length,
+    },
+    {
+      id: 'web',
+      label: 'Web Search',
+      subtitle: 'Built-in web search fallback chain, scraper limits, Jina fallback & API keys',
+      icon: Globe,
     },
     {
       id: 'devices',
@@ -2533,6 +2542,14 @@ export function AdminPanel({
                           </div>
                         </div>
                       </div>
+                    )}
+
+                    {/* TAB: WEB SEARCH */}
+                    {tab === 'web' && settings && (
+                      <WebSearchTab
+                        settings={settings}
+                        onSaveSettings={handleSaveSettings}
+                      />
                     )}
 
                     {/* TAB: REMOTE DEVICES */}

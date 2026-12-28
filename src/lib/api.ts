@@ -1501,3 +1501,13 @@ export function previewFormattedModelName(rawModelId: string): string {
 export function previewModelIcon(rawModelId: string): ModelIconKey {
   return inferModelIcon(rawModelId);
 }
+
+export function adminTestWebSearch(payload:
+  | { mode: 'search'; query: string; provider?: string; limit?: number }
+  | { mode: 'scrape'; url: string; provider?: string; maxChars?: number }
+): Promise<{ ok: boolean; mode: 'search' | 'scrape'; result: Record<string, unknown> }> {
+  return apiFetch('/api/admin/web-search/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}

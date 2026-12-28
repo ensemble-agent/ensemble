@@ -48,6 +48,7 @@ import type {
   UserModelOption,
   UserPublic,
   UserRole,
+  WebSearchProviderName,
 } from '../shared/types.js';
 import { formatModelDisplayName, inferModelIcon } from './model-utils.js';
 import { decryptSecret, encryptSecret } from './auth.js';
@@ -370,6 +371,26 @@ ensureColumn('site_settings', 'device_tool_timeout_ms', 'INTEGER NOT NULL DEFAUL
 ensureColumn('site_settings', 'device_allowed_tools', 'TEXT');
 ensureColumn('site_settings', 'device_max_transfer_upload_bytes', 'INTEGER NOT NULL DEFAULT 20971520');
 ensureColumn('site_settings', 'device_max_transfer_download_bytes', 'INTEGER NOT NULL DEFAULT 20971520');
+ensureColumn('site_settings', 'web_search_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn(
+  'site_settings',
+  'web_search_providers_json',
+  `TEXT NOT NULL DEFAULT '["firecrawl","tavily","parallel","exa","duckduckgo"]'`
+);
+ensureColumn('site_settings', 'web_search_timeout_ms', 'INTEGER NOT NULL DEFAULT 20000');
+ensureColumn('site_settings', 'web_search_scrape_direct_timeout_ms', 'INTEGER NOT NULL DEFAULT 15000');
+ensureColumn('site_settings', 'web_search_scrape_reader_timeout_ms', 'INTEGER NOT NULL DEFAULT 45000');
+ensureColumn('site_settings', 'web_search_scrape_max_chars', 'INTEGER NOT NULL DEFAULT 20000');
+ensureColumn('site_settings', 'web_search_jina_fallback_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('site_settings', 'web_search_allow_private_urls', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('site_settings', 'web_search_rate_limit_per_minute', 'INTEGER NOT NULL DEFAULT 30');
+ensureColumn('site_settings', 'web_search_max_concurrent', 'INTEGER NOT NULL DEFAULT 6');
+ensureColumn('site_settings', 'web_search_cache_ttl_seconds', 'INTEGER NOT NULL DEFAULT 300');
+ensureColumn('site_settings', 'web_search_firecrawl_api_key_enc', 'TEXT');
+ensureColumn('site_settings', 'web_search_tavily_api_key_enc', 'TEXT');
+ensureColumn('site_settings', 'web_search_parallel_api_key_enc', 'TEXT');
+ensureColumn('site_settings', 'web_search_exa_api_key_enc', 'TEXT');
+ensureColumn('site_settings', 'web_search_jina_api_key_enc', 'TEXT');
 ensureColumn('messages', 'attachments_json', 'TEXT');
 ensureColumn('messages', 'parent_id', 'TEXT');
 ensureColumn('messages', 'selected_child_id', 'TEXT');
@@ -1305,7 +1326,143 @@ export function getSiteSettings(): SiteSettings {
         ? 120_000
         : clampDeviceToolTimeoutMs(row.device_tool_timeout_ms),
     deviceAllowedTools: parseDeviceAllowedTools(row.device_allowed_tools),
+    webSearchEnabled:
+      row.web_search_enabled === undefined ? true : Boolean(row.web_search_enabled),
+    webSearchProviders: parseWebSearchProviders(row.web_search_providers_json),
+    webSearchTimeoutMs: clampWebSearchTimeoutMs(row.web_search_timeout_ms, 20_000),
+    webSearchScrapeDirectTimeoutMs: clampWebSearchTimeoutMs(
+      row.web_search_scrape_direct_timeout_ms,
+      15_000
+    ),
+    webSearchScrapeReaderTimeoutMs: clampWebSearchTimeoutMs(
+      row.web_search_scrape_reader_timeout_ms,
+      45_000
+    ),
+    webSearchScrapeMaxChars: clampWebSearchMaxChars(row.web_search_scrape_max_chars),
+    webSearchJinaFallbackEnabled:
+      row.web_search_jina_fallback_enabled === undefined
+        ? true
+        : Boolean(row.web_search_jina_fallback_enabled),
+    webSearchAllowPrivateUrls:
+      row.web_search_allow_private_urls === undefined
+        ? false
+        : Boolean(row.web_search_allow_private_urls),
+    webSearchRateLimitPerMinute: clampWebSearchRateLimit(row.web_search_rate_limit_per_minute),
+    webSearchMaxConcurrent: clampWebSearchConcurrency(row.web_search_max_concurrent),
+    webSearchCacheTtlSeconds: clampWebSearchCacheTtl(row.web_search_cache_ttl_seconds),
+    webSearchHasFirecrawlApiKey: Boolean(row.web_search_firecrawl_api_key_enc),
+    webSearchHasTavilyApiKey: Boolean(row.web_search_tavily_api_key_enc),
+    webSearchHasParallelApiKey: Boolean(row.web_search_parallel_api_key_enc),
+    webSearchHasExaApiKey: Boolean(row.web_search_exa_api_key_enc),
+    webSearchHasJinaApiKey: Boolean(row.web_search_jina_api_key_enc),
   };
+}
+
+const DEFAULT_WEB_SEARCH_PROVIDERS: WebSearchProviderName[] = [
+  'firecrawl',
+  'tavily',
+  'parallel',
+  'exa',
+  'duckduckgo',
+];
+
+function parseWebSearchProviders(raw: unknown): WebSearchProviderName[] {
+  const parsed =
+    typeof raw === 'string'
+      ? parseJsonSafe<unknown>(raw, DEFAULT_WEB_SEARCH_PROVIDERS)
+      : Array.isArray(raw)
+        ? raw
+        : null;
+  if (!Array.isArray(parsed)) return [...DEFAULT_WEB_SEARCH_PROVIDERS];
+  const valid = new Set<string>(DEFAULT_WEB_SEARCH_PROVIDERS);
+  const seen = new Set<WebSearchProviderName>();
+  const out: WebSearchProviderName[] = [];
+  for (const item of parsed) {
+    if (typeof item === 'string' && valid.has(item) && !seen.has(item as WebSearchProviderName)) {
+      seen.add(item as WebSearchProviderName);
+      out.push(item as WebSearchProviderName);
+    }
+  }
+  return out;
+}
+
+function clampWebSearchTimeoutMs(value: unknown, fallback: number): number {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) ? Math.min(180_000, Math.max(500, n)) : fallback;
+}
+
+function clampWebSearchMaxChars(value: unknown): number {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) ? Math.min(200_000, Math.max(200, n)) : 20_000;
+}
+
+function clampWebSearchRateLimit(value: unknown): number {
+  if (value === undefined || value === null || value === '') return 30;
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) ? Math.min(600, Math.max(0, n)) : 30;
+}
+
+function clampWebSearchConcurrency(value: unknown): number {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) ? Math.min(32, Math.max(1, n)) : 6;
+}
+
+function clampWebSearchCacheTtl(value: unknown): number {
+  if (value === undefined || value === null || value === '') return 300;
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) ? Math.min(86_400, Math.max(0, n)) : 300;
+}
+
+export function getWebSearchSecretsInternal(): {
+  firecrawlApiKey: string;
+  tavilyApiKey: string;
+  parallelApiKey: string;
+  exaApiKey: string;
+  jinaApiKey: string;
+} {
+  const row = db
+    .prepare(
+      `SELECT
+        web_search_firecrawl_api_key_enc,
+        web_search_tavily_api_key_enc,
+        web_search_parallel_api_key_enc,
+        web_search_exa_api_key_enc,
+        web_search_jina_api_key_enc
+      FROM site_settings WHERE id = 1`
+    )
+    .get() as Record<string, unknown> | undefined;
+  return {
+    firecrawlApiKey:
+      decryptSecret(
+        row?.web_search_firecrawl_api_key_enc ? String(row.web_search_firecrawl_api_key_enc) : null
+      ) || '',
+    tavilyApiKey:
+      decryptSecret(
+        row?.web_search_tavily_api_key_enc ? String(row.web_search_tavily_api_key_enc) : null
+      ) || '',
+    parallelApiKey:
+      decryptSecret(
+        row?.web_search_parallel_api_key_enc ? String(row.web_search_parallel_api_key_enc) : null
+      ) || '',
+    exaApiKey:
+      decryptSecret(
+        row?.web_search_exa_api_key_enc ? String(row.web_search_exa_api_key_enc) : null
+      ) || '',
+    jinaApiKey:
+      decryptSecret(
+        row?.web_search_jina_api_key_enc ? String(row.web_search_jina_api_key_enc) : null
+      ) || '',
+  };
+}
+
+function updateEncryptedKey(prev: string, patchVal: unknown): string | null {
+  let enc: string | null = prev ? encryptSecret(prev) : null;
+  if (typeof patchVal === 'string') {
+    const trimmed = patchVal.trim();
+    if (trimmed === '__CLEAR__') enc = null;
+    else if (trimmed.length > 0) enc = encryptSecret(trimmed);
+  }
+  return enc;
 }
 
 function normalizeLogLevel(value: unknown): LogLevel {
@@ -1336,14 +1493,19 @@ export function getSpeechSecretsInternal(): {
 export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
   const cur = getSiteSettings();
   const prevSecrets = getSpeechSecretsInternal();
+  const prevWebSecrets = getWebSearchSecretsInternal();
   const next: SiteSettings = {
     ...cur,
     ...patch,
-    // Never let malformed/non-boolean values fail open for this security switch.
+    // Never let malformed/non-boolean values fail open for security switches.
     allowAntigravityAppArmorUnconfined:
       typeof patch.allowAntigravityAppArmorUnconfined === 'boolean'
         ? patch.allowAntigravityAppArmorUnconfined
         : cur.allowAntigravityAppArmorUnconfined,
+    webSearchAllowPrivateUrls:
+      typeof patch.webSearchAllowPrivateUrls === 'boolean'
+        ? patch.webSearchAllowPrivateUrls
+        : cur.webSearchAllowPrivateUrls,
   };
   const nextSttMode: SpeechEngineMode = next.sttMode === 'openai' ? 'openai' : 'web';
   const nextSttPreset: SpeechApiPreset =
@@ -1496,7 +1658,23 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
       protect_edited_models = ?,
       log_level = ?,
       log_retention_days = ?,
-      client_log_reporting_enabled = ?
+      client_log_reporting_enabled = ?,
+      web_search_enabled = ?,
+      web_search_providers_json = ?,
+      web_search_timeout_ms = ?,
+      web_search_scrape_direct_timeout_ms = ?,
+      web_search_scrape_reader_timeout_ms = ?,
+      web_search_scrape_max_chars = ?,
+      web_search_jina_fallback_enabled = ?,
+      web_search_allow_private_urls = ?,
+      web_search_rate_limit_per_minute = ?,
+      web_search_max_concurrent = ?,
+      web_search_cache_ttl_seconds = ?,
+      web_search_firecrawl_api_key_enc = ?,
+      web_search_tavily_api_key_enc = ?,
+      web_search_parallel_api_key_enc = ?,
+      web_search_exa_api_key_enc = ?,
+      web_search_jina_api_key_enc = ?
     WHERE id = 1`
   ).run(
     next.allowRegistration ? 1 : 0,
@@ -1569,7 +1747,27 @@ export function updateSiteSettings(patch: Partial<SiteSettings>): SiteSettings {
     next.protectEditedModels === false ? 0 : 1,
     normalizeLogLevel(next.logLevel),
     clampLogRetentionDays(next.logRetentionDays),
-    next.clientLogReportingEnabled === false ? 0 : 1
+    next.clientLogReportingEnabled === false ? 0 : 1,
+    next.webSearchEnabled === false ? 0 : 1,
+    JSON.stringify(
+      Array.isArray(patch.webSearchProviders)
+        ? parseWebSearchProviders(patch.webSearchProviders)
+        : parseWebSearchProviders(cur.webSearchProviders)
+    ),
+    clampWebSearchTimeoutMs(next.webSearchTimeoutMs, 20_000),
+    clampWebSearchTimeoutMs(next.webSearchScrapeDirectTimeoutMs, 15_000),
+    clampWebSearchTimeoutMs(next.webSearchScrapeReaderTimeoutMs, 45_000),
+    clampWebSearchMaxChars(next.webSearchScrapeMaxChars),
+    next.webSearchJinaFallbackEnabled === false ? 0 : 1,
+    next.webSearchAllowPrivateUrls ? 1 : 0,
+    clampWebSearchRateLimit(next.webSearchRateLimitPerMinute),
+    clampWebSearchConcurrency(next.webSearchMaxConcurrent),
+    clampWebSearchCacheTtl(next.webSearchCacheTtlSeconds),
+    updateEncryptedKey(prevWebSecrets.firecrawlApiKey, patch.webSearchFirecrawlApiKey),
+    updateEncryptedKey(prevWebSecrets.tavilyApiKey, patch.webSearchTavilyApiKey),
+    updateEncryptedKey(prevWebSecrets.parallelApiKey, patch.webSearchParallelApiKey),
+    updateEncryptedKey(prevWebSecrets.exaApiKey, patch.webSearchExaApiKey),
+    updateEncryptedKey(prevWebSecrets.jinaApiKey, patch.webSearchJinaApiKey)
   );
   return getSiteSettings();
 }
@@ -3834,6 +4032,7 @@ const DEFAULT_AGENT_TOOLS: AgentToolsConfig = {
   terminal: true,
   ports: true,
   artifacts: true,
+  web: true,
   mcpServerIds: null,
 };
 
@@ -3845,6 +4044,7 @@ function normalizeAgentTools(raw: unknown): AgentToolsConfig {
     terminal: obj.terminal !== undefined ? Boolean(obj.terminal) : true,
     ports: obj.ports !== undefined ? Boolean(obj.ports) : true,
     artifacts: obj.artifacts !== undefined ? Boolean(obj.artifacts) : true,
+    web: obj.web !== undefined ? Boolean(obj.web) : true,
     mcpServerIds: Array.isArray(obj.mcpServerIds)
       ? obj.mcpServerIds.filter((x): x is string => typeof x === 'string')
       : null,

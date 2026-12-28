@@ -151,6 +151,7 @@ import {
 import { derivePermissionPolicyForMode } from '../shared/acp-modes.js';
 import { handleHttpPortProxy, handleWsPortProxy } from './proxy.js';
 import { handleEnsembleMcpHttp, inferArtifactTypeAndLanguage } from './ensemble-mcp.js';
+import { executeWebScrapeTool, executeWebSearchTool } from './web-search/index.js';
 import {
   prependReferencedChatsToPrompt,
   sanitizeReferencedChatIds,
@@ -2548,14 +2549,32 @@ app.get('/api/mcp/oauth/callback', async (req: AuthedRequest, res) => {
 
 // ---- Admin Panel Endpoints ----
 function validateAdminSettingsPatch(body: unknown): string | null {
-  if (
-    body &&
-    typeof body === 'object' &&
-    !Array.isArray(body) &&
-    Object.prototype.hasOwnProperty.call(body, 'allowAntigravityAppArmorUnconfined') &&
-    typeof (body as Record<string, unknown>).allowAntigravityAppArmorUnconfined !== 'boolean'
-  ) {
-    return 'allowAntigravityAppArmorUnconfined must be a boolean';
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const rec = body as Record<string, unknown>;
+    if (
+      Object.prototype.hasOwnProperty.call(rec, 'allowAntigravityAppArmorUnconfined') &&
+      typeof rec.allowAntigravityAppArmorUnconfined !== 'boolean'
+    ) {
+      return 'allowAntigravityAppArmorUnconfined must be a boolean';
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(rec, 'webSearchAllowPrivateUrls') &&
+      typeof rec.webSearchAllowPrivateUrls !== 'boolean'
+    ) {
+      return 'webSearchAllowPrivateUrls must be a boolean';
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(rec, 'webSearchEnabled') &&
+      typeof rec.webSearchEnabled !== 'boolean'
+    ) {
+      return 'webSearchEnabled must be a boolean';
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(rec, 'webSearchJinaFallbackEnabled') &&
+      typeof rec.webSearchJinaFallbackEnabled !== 'boolean'
+    ) {
+      return 'webSearchJinaFallbackEnabled must be a boolean';
+    }
   }
   return null;
 }
@@ -2676,6 +2695,45 @@ app.post('/api/admin/live-voice/test', requireAuth, requireAdmin, async (_req, r
   } catch (err) {
     res.status(502).json({
       error: err instanceof Error ? err.message : 'Live Voice connection failed',
+    });
+  }
+});
+
+app.post('/api/admin/web-search/test', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const mode = body.mode === 'scrape' ? 'scrape' : 'search';
+    if (mode === 'scrape') {
+      const url = typeof body.url === 'string' ? body.url.trim() : '';
+      if (!url) {
+        res.status(400).json({ error: 'url is required for scrape test.' });
+        return;
+      }
+      const provider = typeof body.provider === 'string' ? body.provider.trim() : 'auto';
+      const maxChars = body.maxChars === undefined ? 2000 : Number(body.maxChars);
+      const result = await executeWebScrapeTool({
+        userId: req.user!.id,
+        args: { url, provider, maxChars },
+      });
+      res.json({ ok: true, mode: 'scrape', result });
+      return;
+    }
+
+    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    if (!query) {
+      res.status(400).json({ error: 'query is required for search test.' });
+      return;
+    }
+    const provider = typeof body.provider === 'string' ? body.provider.trim() : 'auto';
+    const limit = body.limit === undefined ? 5 : Number(body.limit);
+    const result = await executeWebSearchTool({
+      userId: req.user!.id,
+      args: { query, provider, limit },
+    });
+    res.json({ ok: true, mode: 'search', result });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Web search test failed',
     });
   }
 });
