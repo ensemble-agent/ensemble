@@ -995,8 +995,8 @@ export function UserSettingsModal({
 
                   {tab === 'agents' && (
                     <div className="space-y-4">
-                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-3`}>
-                        <div>
+                      <div className={`${ADMIN_CARD} flex items-center justify-between gap-3`}>
+                        <div className="min-w-0 flex-1">
                           <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
                             Your Personal Agents ({agents.length})
                           </h3>
@@ -1010,7 +1010,7 @@ export function UserSettingsModal({
                             onClick={() =>
                               setEditingAgentId(editingAgentId === 'new' ? null : 'new')
                             }
-                            className={ADMIN_BTN.primary}
+                            className={`${ADMIN_BTN.primary} whitespace-nowrap`}
                           >
                             <Plus className="h-3.5 w-3.5" />
                             New Agent
@@ -1143,8 +1143,8 @@ export function UserSettingsModal({
 
                   {tab === 'prompts' && (
                     <div className="space-y-4">
-                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-3`}>
-                        <div>
+                      <div className={`${ADMIN_CARD} flex items-center justify-between gap-3`}>
+                        <div className="min-w-0 flex-1">
                           <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
                             Custom Prompts ({prompts.length})
                           </h3>
@@ -1158,7 +1158,7 @@ export function UserSettingsModal({
                             onClick={() =>
                               setEditingPromptId(editingPromptId === 'new' ? null : 'new')
                             }
-                            className={ADMIN_BTN.primary}
+                            className={`${ADMIN_BTN.primary} whitespace-nowrap`}
                           >
                             <Plus className="h-3.5 w-3.5" />
                             New Prompt
@@ -1278,8 +1278,8 @@ export function UserSettingsModal({
 
                   {tab === 'skills' && (
                     <div className="space-y-4">
-                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-3`}>
-                        <div>
+                      <div className={`${ADMIN_CARD} flex items-center justify-between gap-3`}>
+                        <div className="min-w-0 flex-1">
                           <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
                             Agent Skills ({skills.length})
                           </h3>
@@ -1293,7 +1293,7 @@ export function UserSettingsModal({
                             onClick={() =>
                               setEditingSkillId(editingSkillId === 'new' ? null : 'new')
                             }
-                            className={ADMIN_BTN.primary}
+                            className={`${ADMIN_BTN.primary} whitespace-nowrap`}
                           >
                             <Plus className="h-3.5 w-3.5" />
                             New Skill
@@ -1423,22 +1423,47 @@ export function UserSettingsModal({
 
                   {tab === 'mcp' && (
                     <div className="space-y-4">
-                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-3`}>
-                        <div>
-                          <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
-                            MCP Servers &amp; Marketplace
-                          </h3>
-                          <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                            Connect remote MCP servers or install from the Marketplace.
-                          </p>
+                      <div className={ADMIN_CARD}>
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
+                              MCP Servers &amp; Marketplace
+                            </h3>
+                            <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                              Connect remote MCP servers or install from the Marketplace.
+                            </p>
+                          </div>
+                          {customMcpEnabled && (userCustomMcpEnabled || user.role === 'admin') && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPersonalEditingId(null);
+                                setPersonalName('');
+                                setPersonalDesc('');
+                                setPersonalTransport('http');
+                                setPersonalUrl('');
+                                setPersonalToken('');
+                                if (mcpSubtab === 'marketplace') {
+                                  setMcpSubtab('installed');
+                                  setPersonalFormOpen(true);
+                                } else {
+                                  setPersonalFormOpen((v) => !v);
+                                }
+                              }}
+                              className={`${ADMIN_BTN.primary} whitespace-nowrap`}
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              Connect MCP
+                            </button>
+                          )}
                         </div>
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="mt-3 max-w-full overflow-x-auto border-t border-[var(--cgpt-border)] pt-3">
                           <LayoutGroup id="userMcpSubtabs">
                             <div className="inline-flex items-center gap-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5">
                               <button
                                 type="button"
                                 onClick={() => setMcpSubtab('installed')}
-                                className={`relative h-7 rounded-md px-2.5 text-[11.5px] font-medium transition-colors ${
+                                className={`relative h-7 shrink-0 whitespace-nowrap rounded-md px-2.5 text-[11.5px] font-medium transition-colors ${
                                   mcpSubtab === 'installed'
                                     ? 'text-[var(--cgpt-bg)]'
                                     : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
@@ -1457,7 +1482,7 @@ export function UserSettingsModal({
                                 <button
                                   type="button"
                                   onClick={() => setMcpSubtab('marketplace')}
-                                  className={`relative inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[11.5px] font-medium transition-colors ${
+                                  className={`relative inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 text-[11.5px] font-medium transition-colors ${
                                     mcpSubtab === 'marketplace'
                                       ? 'text-[var(--cgpt-bg)]'
                                       : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
@@ -1476,27 +1501,6 @@ export function UserSettingsModal({
                               )}
                             </div>
                           </LayoutGroup>
-
-                          {mcpSubtab === 'installed' &&
-                            customMcpEnabled &&
-                            (userCustomMcpEnabled || user.role === 'admin') && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setPersonalEditingId(null);
-                                  setPersonalName('');
-                                  setPersonalDesc('');
-                                  setPersonalTransport('http');
-                                  setPersonalUrl('');
-                                  setPersonalToken('');
-                                  setPersonalFormOpen((v) => !v);
-                                }}
-                                className={ADMIN_BTN.primary}
-                              >
-                                <Plus className="h-3.5 w-3.5" />
-                                Connect MCP
-                              </button>
-                            )}
                         </div>
                       </div>
 
@@ -2176,8 +2180,8 @@ export function UserSettingsModal({
 
                   {tab === 'models' && (
                     <div className="space-y-4">
-                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-2`}>
-                        <div>
+                      <div className={`${ADMIN_CARD} flex items-center justify-between gap-3`}>
+                        <div className="min-w-0 flex-1">
                           <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
                             Models &amp; Agent Permissions
                           </h3>
@@ -2189,7 +2193,7 @@ export function UserSettingsModal({
                           <button
                             type="button"
                             onClick={handleShowAllModels}
-                            className={ADMIN_BTN.secondary}
+                            className={`${ADMIN_BTN.secondary} whitespace-nowrap`}
                           >
                             <Eye className="h-3.5 w-3.5" />
                             Show All ({hiddenCount} hidden)
@@ -2301,8 +2305,8 @@ export function UserSettingsModal({
 
                   {tab === 'shares' && (
                     <div className="space-y-4">
-                      <div className={`${ADMIN_CARD} flex flex-wrap items-center justify-between gap-2`}>
-                        <div>
+                      <div className={`${ADMIN_CARD} flex items-center justify-between gap-3`}>
+                        <div className="min-w-0 flex-1">
                           <h3 className="text-xs font-semibold text-[var(--cgpt-text)]">
                             Shared Links
                           </h3>
@@ -2311,7 +2315,7 @@ export function UserSettingsModal({
                             from working.
                           </p>
                         </div>
-                        <span className={ADMIN_BADGE.neutral}>
+                        <span className={`${ADMIN_BADGE.neutral} shrink-0 whitespace-nowrap`}>
                           {sharedLinks.length} active
                         </span>
                       </div>
