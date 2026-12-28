@@ -134,7 +134,7 @@ const MCP_TOOLS = [
   {
     name: 'expose_port',
     description:
-      'Expose a running web server or API port inside your chat container through Ensemble and return the full public URL (including host) to share with the user (e.g. "The website is running on <url>"). Note: the server inside the container must bind to 0.0.0.0 and be started detached (e.g. `nohup ... >/tmp/server.log 2>&1 </dev/null &` or `setsid`) so it keeps running after your turn finishes.',
+      'Expose a running server port inside this container and return its URL. Bind to 0.0.0.0 and detach with `setsid` or `nohup ... >/tmp/server.log 2>&1 </dev/null &` — do NOT rely on `IsDaemon: true` or plain background shell jobs, as they may be killed when your turn ends.',
     inputSchema: {
       type: 'object',
       properties: {
