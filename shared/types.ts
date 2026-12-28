@@ -175,6 +175,39 @@ export interface SiteSettings {
   webSearchExaApiKey?: string;
   webSearchHasJinaApiKey?: boolean;
   webSearchJinaApiKey?: string;
+  browserEnabled: boolean;
+  browserIdleTimeoutMinutes: number;
+  browserMaxConcurrentGlobal: number;
+  browserMaxConcurrentPerUser: number;
+  browserContainerImage: string;
+  browserContainerMemory: string;
+  browserContainerCpus: string;
+  browserAllowUnsafeCode: boolean;
+  browserAllowPrivateUrls: boolean;
+}
+
+export type BrowserSessionStatus = 'stopped' | 'starting' | 'running' | 'error';
+
+export interface BrowserSessionState {
+  conversationId: string;
+  status: BrowserSessionStatus;
+  containerName: string | null;
+  url: string;
+  title: string;
+  agentActive: boolean;
+  currentTool: string | null;
+  startedAt: number | null;
+  lastActiveAt: number | null;
+  idleTimeoutMinutes: number;
+  error: string | null;
+}
+
+export interface AdminBrowserContainerInfo extends BrowserSessionState {
+  userId: string;
+  username: string;
+  conversationTitle: string;
+  memoryLimit: string;
+  cpuLimit: string;
 }
 
 export type WebSearchProviderName =
@@ -485,6 +518,7 @@ export interface AgentToolsConfig {
   ports: boolean;
   artifacts: boolean;
   web: boolean;
+  browser: boolean;
   /** null = use user's default enabled custom MCP servers; array = explicit server IDs */
   mcpServerIds: string[] | null;
 }
@@ -893,6 +927,12 @@ export type WsClientMessage =
   | DeviceClientMessage;
 
 export type WsServerMessage =
+  | {
+      type: 'browser_state';
+      conversationId: string;
+      state: BrowserSessionState;
+      openHint?: boolean;
+    }
   | { type: 'session_state'; state: SessionRuntimeState }
   | { type: 'container_progress'; conversationId: string; progress: ContainerProgress }
   | { type: 'message_created'; message: ChatMessage }

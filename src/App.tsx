@@ -63,6 +63,7 @@ import { clampPermissionPolicy, isPermissionPolicyAllowed } from '../shared/perm
 import type {
   AcpCommandInfo,
   ArtifactItem,
+  BrowserSessionState,
   ChatAttachment,
   ChatMessage,
   ContainerProgress as ContainerProgressType,
@@ -91,6 +92,7 @@ import {
   endChatSession,
   fetchArtifactDetail,
   fetchAuthStatus,
+  fetchBrowserState,
   fetchContextPreview,
   fetchConversationDetail,
   fetchConversations,
@@ -104,6 +106,8 @@ import {
   patchConversation,
   removeConversation,
   saveProject,
+  startBrowserSession,
+  stopBrowserSession,
   switchConversationMessageVersion,
   transcribeAudioBlob,
   editConversationMessage,
@@ -122,6 +126,7 @@ import { PortForwardPopover } from './components/PortForwardPopover';
 import { AdminPanel } from './components/AdminPanel';
 import { UserSettingsModal, type UserSettingsTab } from './components/UserSettingsModal';
 import { ArtifactViewer } from './components/ArtifactViewer';
+import { BrowserViewer } from './components/BrowserViewer';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import { ProjectView } from './components/ProjectView';
 import { ModelIcon } from './components/ModelIcon';
@@ -340,6 +345,7 @@ export function App() {
   const [portForwardingEnabled, setPortForwardingEnabled] = useState(true);
   const [workspaceExplorerEnabled, setWorkspaceExplorerEnabled] = useState(true);
   const [artifactsEnabled, setArtifactsEnabled] = useState(true);
+  const [browserEnabledByAdmin, setBrowserEnabledByAdmin] = useState(true);
   const [maxUploadSizeMb, setMaxUploadSizeMb] = useState(25);
   const [modelPickerSplitByProvider, setModelPickerSplitByProvider] = useState(true);
   const [tasksEnabled, setTasksEnabled] = useState(true);
@@ -424,6 +430,8 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
   const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
+  const [browserPanelOpen, setBrowserPanelOpen] = useState(false);
+  const [browserState, setBrowserState] = useState<BrowserSessionState | null>(null);
   const [forwards, setForwards] = useState<PortForward[]>([]);
   const [runtimeState, setRuntimeState] = useState<SessionRuntimeState | null>(null);
   const [containerProgress, setContainerProgress] = useState<ContainerProgressType | null>(null);
@@ -591,6 +599,7 @@ export function App() {
     setPortForwardingEnabled(st.portForwardingEnabled);
     setWorkspaceExplorerEnabled(st.workspaceExplorerEnabled);
     setArtifactsEnabled(st.artifactsEnabled);
+    setBrowserEnabledByAdmin(st.browserEnabled ?? true);
     setMaxUploadSizeMb(st.maxUploadSizeMb);
     setModelPickerSplitByProvider(st.modelPickerSplitByProvider);
     setTasksEnabled(st.tasksEnabled ?? true);
@@ -626,6 +635,7 @@ export function App() {
     }
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
+    if (st.browserEnabled === false) setBrowserPanelOpen(false);
     setAuthChecked(true);
   }, []);
 
@@ -1169,6 +1179,16 @@ export function App() {
           return;
         }
 
+        if (msg.type === 'browser_state') {
+          if (msg.conversationId !== activeIdRef.current) return;
+          setBrowserState(msg.state);
+          if (msg.openHint) {
+            setActiveArtifactId(null);
+            setBrowserPanelOpen(true);
+          }
+          return;
+        }
+
         if (msg.type === 'artifact_updated') {
           if (msg.conversationId !== activeIdRef.current) return;
           setArtifacts((prev) => {
@@ -1194,6 +1214,7 @@ export function App() {
             );
           }
           if (msg.focus) {
+            setBrowserPanelOpen(false);
             setActiveArtifactId(msg.artifact.id);
           }
           return;
@@ -1580,6 +1601,25 @@ export function App() {
     runtimeState?.modes?.currentModeId,
     clampedPermissionPolicy
   );
+
+  useEffect(() => {
+    if (!activeId || !browserEnabledByAdmin) {
+      setBrowserState(null);
+      setBrowserPanelOpen(false);
+      return;
+    }
+    let cancelled = false;
+    fetchBrowserState(activeId)
+      .then((res) => {
+        if (!cancelled) setBrowserState(res.state);
+      })
+      .catch(() => {
+        if (!cancelled) setBrowserState(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeId, browserEnabledByAdmin]);
 
   const activeArtifact = useMemo(
     () => (activeArtifactId ? artifacts.find((a) => a.id === activeArtifactId) ?? null : null),
@@ -4208,7 +4248,42 @@ export function App() {
                       transition={{ type: 'spring', stiffness: 440, damping: 34 }}
                       className="absolute right-0 top-full z-50 mt-1.5 w-52 overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-2xl shadow-black/30"
                     >
-                      {workspaceExplorerEnabled && activeId && (
+                      {browserEnabledByAdmin && activeId && mainTab === 'chat' && (
+                  <motion.div
+                    key="header-browser-btn"
+                    initial={{ width: 0, opacity: 0, scale: 0.92 }}
+                    animate={{ width: 'auto', opacity: 1, scale: 1 }}
+                    exit={{ width: 0, opacity: 0, scale: 0.92 }}
+                    transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                    className="overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveArtifactId(null);
+                        setBrowserPanelOpen((open) => !open);
+                      }}
+                      className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                        browserPanelOpen
+                          ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                          : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                      }`}
+                      title="Browser"
+                    >
+                      <Globe className="h-3.5 w-3.5 shrink-0" />
+                      <span>Browser</span>
+                      {browserState?.status === 'running' && (
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            browserState.agentActive ? 'animate-pulse bg-sky-400' : 'bg-emerald-500'
+                          }`}
+                        />
+                      )}
+                    </button>
+                  </motion.div>
+                )}
+
+                {workspaceExplorerEnabled && activeId && (
                         <button
                           type="button"
                           onClick={() => {
@@ -4293,9 +4368,10 @@ export function App() {
                   >
                     <button
                       type="button"
-                      onClick={() =>
-                        setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null))
-                      }
+                      onClick={() => {
+                        setBrowserPanelOpen(false);
+                        setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null));
+                      }}
                       className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
                         activeArtifact
                           ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
@@ -4304,6 +4380,41 @@ export function App() {
                     >
                       <Sparkles className="h-3.5 w-3.5 shrink-0" />
                       <span>Artifacts ({artifacts.length})</span>
+                    </button>
+                  </motion.div>
+                )}
+
+                {browserEnabledByAdmin && activeId && mainTab === 'chat' && (
+                  <motion.div
+                    key="header-browser-btn"
+                    initial={{ width: 0, opacity: 0, scale: 0.92 }}
+                    animate={{ width: 'auto', opacity: 1, scale: 1 }}
+                    exit={{ width: 0, opacity: 0, scale: 0.92 }}
+                    transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                    className="overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveArtifactId(null);
+                        setBrowserPanelOpen((open) => !open);
+                      }}
+                      className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                        browserPanelOpen
+                          ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                          : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                      }`}
+                      title="Browser"
+                    >
+                      <Globe className="h-3.5 w-3.5 shrink-0" />
+                      <span>Browser</span>
+                      {browserState?.status === 'running' && (
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            browserState.agentActive ? 'animate-pulse bg-sky-400' : 'bg-emerald-500'
+                          }`}
+                        />
+                      )}
                     </button>
                   </motion.div>
                 )}
@@ -4712,7 +4823,7 @@ export function App() {
           </div>
 
           <AnimatePresence initial={false}>
-            {artifactsEnabled && activeArtifact && (
+            {artifactsEnabled && activeArtifact && !browserPanelOpen && (
               <ArtifactViewer
                 artifact={activeArtifact}
                 artifacts={artifacts}
@@ -4720,6 +4831,49 @@ export function App() {
                 onRefreshArtifact={handleRefreshArtifact}
                 onOpenInWorkspace={(filePath) => handleOpenWorkspaceFile(filePath)}
                 onClose={() => setActiveArtifactId(null)}
+              />
+            )}
+            {browserEnabledByAdmin && activeId && browserPanelOpen && (
+              <BrowserViewer
+                conversationId={activeId}
+                state={
+                  browserState ?? {
+                    conversationId: activeId,
+                    status: 'stopped',
+                    containerName: null,
+                    url: '',
+                    title: '',
+                    agentActive: false,
+                    currentTool: null,
+                    startedAt: null,
+                    lastActiveAt: null,
+                    idleTimeoutMinutes: 15,
+                    error: null,
+                  }
+                }
+                onStart={async () => {
+                  const res = await startBrowserSession(activeId);
+                  setBrowserState(res.state);
+                }}
+                onStop={async () => {
+                  const res = await stopBrowserSession(activeId);
+                  setBrowserState(res.state);
+                }}
+                onClose={() => setBrowserPanelOpen(false)}
+                rightPanelTabs={
+                  artifactsEnabled && artifacts.length > 0
+                    ? {
+                        hasArtifacts: true,
+                        activeTab: 'browser',
+                        onChangeTab: (next) => {
+                          if (next === 'artifacts') {
+                            setBrowserPanelOpen(false);
+                            setActiveArtifactId(artifacts[0]?.id ?? null);
+                          }
+                        },
+                      }
+                    : undefined
+                }
               />
             )}
           </AnimatePresence>

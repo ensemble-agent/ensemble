@@ -17,6 +17,7 @@ import {
   Loader2,
   LogIn,
   LogOut,
+  MonitorPlay,
   MonitorSmartphone,
   Network,
   Package,
@@ -103,6 +104,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { ModelIcon } from './ModelIcon';
 import { ThemedSelect } from './ThemedSelect';
 import { AgentsTab } from './admin/AgentsTab';
+import { BrowserTab } from './admin/BrowserTab';
 import { McpServersTab } from './admin/McpServersTab';
 import { LogsTab } from './admin/LogsTab';
 import { ModelsTab } from './admin/ModelsTab';
@@ -136,6 +138,7 @@ type AdminTab =
   | 'containers'
   | 'forwards'
   | 'web'
+  | 'browser'
   | 'devices'
   | 'logs'
   | 'settings';
@@ -749,6 +752,12 @@ export function AdminPanel({
       label: 'Web Search',
       subtitle: 'Built-in web search fallback chain, scraper limits, Jina fallback & API keys',
       icon: Globe,
+    },
+    {
+      id: 'browser',
+      label: 'Browser',
+      subtitle: 'Per-chat Playwright sidecar containers, idle timeout, concurrency & egress policy',
+      icon: MonitorPlay,
     },
     {
       id: 'devices',
@@ -2547,6 +2556,14 @@ export function AdminPanel({
                     {/* TAB: WEB SEARCH */}
                     {tab === 'web' && settings && (
                       <WebSearchTab
+                        settings={settings}
+                        onSaveSettings={handleSaveSettings}
+                      />
+                    )}
+
+                    {/* TAB: BROWSER */}
+                    {tab === 'browser' && settings && (
+                      <BrowserTab
                         settings={settings}
                         onSaveSettings={handleSaveSettings}
                       />

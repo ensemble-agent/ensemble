@@ -10,12 +10,14 @@ import type {
   AcpCommandInfo,
   AcpRegistryAgent,
   AdminUserSummary,
+  AdminBrowserContainerInfo,
   AgentConfig,
   AgentFileInfo,
   AgentToolsConfig,
   AntigravityAppArmorEnforcementResult,
   ArtifactItem,
   ArtifactType,
+  BrowserSessionState,
   ChatAttachment,
   ChatMessage,
   ChatShareMode,
@@ -79,6 +81,7 @@ export function fetchAuthStatus(): Promise<{
   portForwardingEnabled: boolean;
   workspaceExplorerEnabled: boolean;
   artifactsEnabled: boolean;
+  browserEnabled?: boolean;
   maxUploadSizeMb: number;
   modelPickerSplitByProvider: boolean;
   customAgentsEnabled?: boolean;
@@ -1509,5 +1512,42 @@ export function adminTestWebSearch(payload:
   return apiFetch('/api/admin/web-search/test', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+// ---- Per-Chat Browser (Playwright) ----
+export function fetchBrowserState(
+  conversationId: string
+): Promise<{ enabled: boolean; state: BrowserSessionState }> {
+  return apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/browser`);
+}
+
+export function startBrowserSession(
+  conversationId: string
+): Promise<{ state: BrowserSessionState }> {
+  return apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/browser/start`, {
+    method: 'POST',
+  });
+}
+
+export function stopBrowserSession(
+  conversationId: string
+): Promise<{ state: BrowserSessionState }> {
+  return apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/browser/stop`, {
+    method: 'POST',
+  });
+}
+
+export function adminFetchBrowserContainers(): Promise<{
+  containers: AdminBrowserContainerInfo[];
+}> {
+  return apiFetch('/api/admin/browser');
+}
+
+export function adminStopBrowserContainer(
+  conversationId: string
+): Promise<{ ok: boolean; containers: AdminBrowserContainerInfo[] }> {
+  return apiFetch(`/api/admin/browser/${encodeURIComponent(conversationId)}/stop`, {
+    method: 'POST',
   });
 }

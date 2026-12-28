@@ -600,7 +600,7 @@ test('runDirectApiTurn exposes device tools, streams throttled output, passes im
     assert.equal(antMsg.content, 'Anthropic done');
     assert.equal(antMsg.stopReason, 'end_turn');
     assert.deepEqual(
-      anthropicPayloads[0].tools.map((t) => t.name),
+      anthropicPayloads[0].tools.map((t) => t.name).filter((n) => !n.startsWith('browser_')),
       ['list_chats', 'read_chat', 'web_search', 'web_scrape', 'device_shell_exec', 'device_screen_capture']
     );
 
@@ -680,7 +680,7 @@ test('runDirectApiTurn exposes device tools, streams throttled output, passes im
 
     assert.equal(oaiMsg.content, 'OpenAI done');
     assert.deepEqual(
-      openAiPayloads[0].tools.map((t) => t.function.name),
+      openAiPayloads[0].tools.map((t) => t.function.name).filter((n) => !n.startsWith('browser_')),
       ['list_chats', 'read_chat', 'web_search', 'web_scrape', 'device_shell_exec', 'device_screen_capture']
     );
     const oaiShotToolMsg = openAiPayloads[1].messages.find(
