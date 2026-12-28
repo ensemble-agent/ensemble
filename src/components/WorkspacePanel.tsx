@@ -39,6 +39,7 @@ import { useImageLightbox } from './ImageLightbox';
 import { ThemedSelect } from './ThemedSelect';
 import { WorkspaceTerminal } from './WorkspaceTerminal';
 import { notifySaved } from '../lib/toast';
+import { useHorizontalWheelScroll } from '../lib/horizontalScroll';
 
 interface WorkspacePanelProps {
   conversations: Conversation[];
@@ -168,6 +169,8 @@ export function WorkspacePanel({
   const editorTextareaRef = useRef<HTMLTextAreaElement>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const rightPaneRef = useRef<HTMLDivElement>(null);
+  const breadcrumbStripRef = useRef<HTMLDivElement>(null);
+  useHorizontalWheelScroll(breadcrumbStripRef);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -565,7 +568,10 @@ export function WorkspacePanel({
         >
           {/* Explorer Header */}
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--cgpt-border)] px-3 py-2.5">
-            <div className="flex min-w-0 items-center gap-1 overflow-x-auto text-xs font-medium">
+            <div
+              ref={breadcrumbStripRef}
+              className="flex min-w-0 items-center gap-1 overflow-x-auto text-xs font-medium [scrollbar-width:thin]"
+            >
               <button
                 type="button"
                 onClick={() => void loadDirectory('')}

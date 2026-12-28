@@ -8,6 +8,7 @@ import {
 } from '../../shared/model-providers';
 import type { ThinkingLevel, UserModelOption } from '../../shared/types';
 import { ModelIcon } from './ModelIcon';
+import { useHorizontalWheelScroll } from '../lib/horizontalScroll';
 
 const THINKING_LABELS: Record<ThinkingLevel, string> = {
   off: 'Off',
@@ -74,6 +75,8 @@ export function ModelPicker({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const bodyMeasureRef = useRef<HTMLDivElement>(null);
   const mobilePillRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const mobilePillStripRef = useRef<HTMLDivElement>(null);
+  useHorizontalWheelScroll(mobilePillStripRef, open);
   const mobileSheetY = useMotionValue(0);
   const sheetDragRef = useRef<{
     active: boolean;
@@ -446,7 +449,8 @@ export function ModelPicker({
               >
                 <LayoutGroup id={`${pickerUid}-mobile-labs`}>
                   <div
-                    className="flex touch-pan-x gap-1.5 overflow-x-auto overscroll-x-contain pb-0.5 [-webkit-overflow-scrolling:touch] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                    ref={mobilePillStripRef}
+                    className="flex touch-pan-x gap-1.5 overflow-x-auto overscroll-x-contain pb-0.5 [-webkit-overflow-scrolling:touch] [scrollbar-width:thin]"
                   >
                     {groups.map((group) => {
                       const isActiveGroup = group.key === activeGroup.key;
