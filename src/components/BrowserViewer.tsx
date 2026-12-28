@@ -30,6 +30,8 @@ interface BrowserViewerProps {
   onStart: () => Promise<void>;
   onStop: () => Promise<void>;
   onClose: () => void;
+  embedded?: boolean;
+  hideCloseButton?: boolean;
   rightPanelTabs?: {
     hasArtifacts: boolean;
     activeTab: 'artifacts' | 'browser';
@@ -86,6 +88,8 @@ export function BrowserViewer({
   onStart,
   onStop,
   onClose,
+  embedded = false,
+  hideCloseButton = false,
   rightPanelTabs,
 }: BrowserViewerProps) {
   const [widthPct, setWidthPct] = useState<number>(readStoredWidth);
@@ -441,51 +445,17 @@ export function BrowserViewer({
   const targetWidthPx = Math.max(320, Math.round((parentWidth * widthPct) / 100));
   const countdown = formatCountdown(state, nowTick);
 
-  return (
-    <motion.aside
-      ref={asideRef}
-      initial={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
-      animate={isDesktop ? { width: targetWidthPx, opacity: 1 } : { opacity: 1, x: 0 }}
-      exit={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
-      transition={
-        draggingWidth
-          ? { duration: 0 }
-          : { type: 'spring', stiffness: 400, damping: 38 }
-      }
-      style={{ willChange: isDesktop ? 'width, opacity' : 'transform, opacity' }}
-      className="fixed inset-0 z-40 flex flex-row overflow-hidden border-l border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] md:static md:z-auto md:h-full md:min-w-0 md:shrink-0"
-    >
-      {/* Left-edge desktop resize handle */}
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize Browser viewer"
-        title="Drag to resize Browser viewer (double-click to reset)"
-        onPointerDown={startResize}
-        onDoubleClick={() => {
-          setWidthPct(DEFAULT_WIDTH_PCT);
-          saveWidth(DEFAULT_WIDTH_PCT);
-        }}
-        className="group hidden w-2.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-[var(--cgpt-bg)]/50 transition-colors hover:bg-[var(--cgpt-surface)]/70 md:flex"
-      >
-        <div
-          className={`rounded-full transition-all duration-150 ${
-            draggingWidth
-              ? 'h-14 w-1.5 bg-[var(--cgpt-text)]'
-              : 'h-10 w-1 bg-[var(--cgpt-border)] group-hover:h-12 group-hover:bg-[var(--cgpt-text-secondary)]'
-          }`}
-        />
-      </div>
-
-      <div
-        style={isDesktop ? { width: Math.max(310, targetWidthPx - 10) } : undefined}
-        className="flex min-w-0 flex-1 shrink-0 flex-col overflow-hidden md:flex-none"
-      >
+  const innerContent = (
+    <>
         {/* Header */}
-        <div className="relative flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3.5 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]">
+        <div
+          className={`relative flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3.5 ${
+            embedded ? 'py-2' : 'py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]'
+          }`}
+        >
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
-              {rightPanelTabs && rightPanelTabs.hasArtifacts && (
+              {!hideCloseButton && rightPanelTabs && rightPanelTabs.hasArtifacts && (
                 <div className="inline-flex rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5">
                   {(['artifacts', 'browser'] as const).map((t) => {
                     const active = rightPanelTabs.activeTab === t;
@@ -513,7 +483,7 @@ export function BrowserViewer({
                   })}
                 </div>
               )}
-              {(!rightPanelTabs || !rightPanelTabs.hasArtifacts) && (
+              {!hideCloseButton && (!rightPanelTabs || !rightPanelTabs.hasArtifacts) && (
                 <div className="flex items-center gap-2 text-xs font-semibold text-[var(--cgpt-text)]">
                   <Globe className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
                   <span>Browser</span>
@@ -586,14 +556,16 @@ export function BrowserViewer({
                   </button>
                 </>
               )}
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label="Close Browser panel"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              {!hideCloseButton && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="Close Browser panel"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </div>
 
@@ -752,6 +724,58 @@ export function BrowserViewer({
             </>
           )}
         </div>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {innerContent}
+      </div>
+    );
+  }
+
+  return (
+    <motion.aside
+      ref={asideRef}
+      initial={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
+      animate={isDesktop ? { width: targetWidthPx, opacity: 1 } : { opacity: 1, x: 0 }}
+      exit={isDesktop ? { width: 0, opacity: 0 } : { opacity: 0, x: '100%' }}
+      transition={
+        draggingWidth
+          ? { duration: 0 }
+          : { type: 'spring', stiffness: 400, damping: 38 }
+      }
+      style={{ willChange: isDesktop ? 'width, opacity' : 'transform, opacity' }}
+      className="fixed inset-0 z-40 flex flex-row overflow-hidden border-l border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] md:static md:z-auto md:h-full md:min-w-0 md:shrink-0"
+    >
+      {/* Left-edge desktop resize handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Browser viewer"
+        title="Drag to resize Browser viewer (double-click to reset)"
+        onPointerDown={startResize}
+        onDoubleClick={() => {
+          setWidthPct(DEFAULT_WIDTH_PCT);
+          saveWidth(DEFAULT_WIDTH_PCT);
+        }}
+        className="group hidden w-2.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-[var(--cgpt-bg)]/50 transition-colors hover:bg-[var(--cgpt-surface)]/70 md:flex"
+      >
+        <div
+          className={`rounded-full transition-all duration-150 ${
+            draggingWidth
+              ? 'h-14 w-1.5 bg-[var(--cgpt-text)]'
+              : 'h-10 w-1 bg-[var(--cgpt-border)] group-hover:h-12 group-hover:bg-[var(--cgpt-text-secondary)]'
+          }`}
+        />
+      </div>
+
+      <div
+        style={isDesktop ? { width: Math.max(310, targetWidthPx - 10) } : undefined}
+        className="flex min-w-0 flex-1 shrink-0 flex-col overflow-hidden md:flex-none"
+      >
+        {innerContent}
       </div>
     </motion.aside>
   );

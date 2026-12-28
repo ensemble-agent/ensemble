@@ -127,6 +127,7 @@ import { AdminPanel } from './components/AdminPanel';
 import { UserSettingsModal, type UserSettingsTab } from './components/UserSettingsModal';
 import { ArtifactViewer } from './components/ArtifactViewer';
 import { BrowserViewer } from './components/BrowserViewer';
+import { RightPanelDock, type RightPanelTab } from './components/RightPanelDock';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import { ProjectView } from './components/ProjectView';
 import { ModelIcon } from './components/ModelIcon';
@@ -406,6 +407,7 @@ export function App() {
   const [mcpPickerOpen, setMcpPickerOpen] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [mobileHeaderMenuOpen, setMobileHeaderMenuOpen] = useState(false);
+  const [mobilePortsOpen, setMobilePortsOpen] = useState(false);
   const mobileHeaderMenuRef = useRef<HTMLDivElement>(null);
 
   const [mainTab, setMainTab] = useState<'chat' | 'workspace' | 'project'>('chat');
@@ -1626,6 +1628,10 @@ export function App() {
     runtimeState?.modes?.currentModeId,
     clampedPermissionPolicy
   );
+
+  useEffect(() => {
+    setMobilePortsOpen(false);
+  }, [activeId, portForwardingEnabled]);
 
   useEffect(() => {
     if (!activeId || !browserEnabledByAdmin) {
@@ -4241,188 +4247,246 @@ export function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5 pr-0.5 sm:gap-1 sm:pr-1">
-            {/* Mobile right actions: New Chat + Ports (when active) + compact More actions sheet */}
-            <button
-              type="button"
-              onClick={() => handleNewChat()}
-              aria-label="New chat"
-              className="flex h-10 w-10 items-center justify-center rounded-xl text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] sm:hidden"
-            >
-              <SquarePen className="h-[18px] w-[18px]" />
-            </button>
-
-            {activeId && chatSharingEnabled && (
-              <motion.button
+            {/* Mobile right actions: New Chat + Artifacts + Share + compact More actions sheet */}
+            <div className="flex items-center gap-0.5 sm:hidden">
+              <button
                 type="button"
-                initial={{ opacity: 0, scale: 0.94 }}
-                animate={{ opacity: 1, scale: 1 }}
-                transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                onClick={() => setShareConvId(activeId)}
-                title={
-                  activeConversation?.shareMode === 'public'
-                    ? 'Shared with anyone with link'
-                    : activeConversation?.shareMode === 'registered'
-                      ? 'Shared with registered users only'
-                      : 'Share chat'
-                }
-                className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
-                  activeConversation?.shareMode
-                    ? 'bg-sky-500/10 text-sky-500 hover:bg-sky-500/15 dark:text-sky-400'
-                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
-                }`}
+                onClick={() => handleNewChat()}
+                aria-label="New chat"
+                className="flex h-10 w-10 items-center justify-center rounded-xl text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
               >
-                <Share2 className="h-3.5 w-3.5 shrink-0" />
-                <span className="hidden sm:inline">Share</span>
-              </motion.button>
-            )}
+                <SquarePen className="h-[18px] w-[18px]" />
+              </button>
 
-            {activeId && (
-              <div className="sm:hidden">
+              {artifactsEnabled && artifacts.length > 0 && mainTab === 'chat' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (browserPanelOpen) {
+                      setBrowserPanelOpen(false);
+                      setActiveArtifactId((cur) => cur ?? artifacts[0]?.id ?? null);
+                    } else {
+                      setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null));
+                    }
+                  }}
+                  aria-label={`Artifacts (${artifacts.length})`}
+                  title={`Artifacts (${artifacts.length})`}
+                  className={`relative flex h-10 w-10 items-center justify-center rounded-xl transition ${
+                    activeArtifact && !browserPanelOpen
+                      ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                      : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                  }`}
+                >
+                  <Sparkles className="h-[18px] w-[18px]" />
+                  <span className="absolute right-1 top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--cgpt-text)] px-1 text-[9.5px] font-semibold leading-none text-[var(--cgpt-bg)]">
+                    {artifacts.length}
+                  </span>
+                </button>
+              )}
+
+              {activeId && chatSharingEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setShareConvId(activeId)}
+                  aria-label="Share chat"
+                  title={
+                    activeConversation?.shareMode === 'public'
+                      ? 'Shared with anyone with link'
+                      : activeConversation?.shareMode === 'registered'
+                        ? 'Shared with registered users only'
+                        : 'Share chat'
+                  }
+                  className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
+                    activeConversation?.shareMode
+                      ? 'bg-sky-500/10 text-sky-500 hover:bg-sky-500/15 dark:text-sky-400'
+                      : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                  }`}
+                >
+                  <Share2 className="h-[18px] w-[18px]" />
+                </button>
+              )}
+
+              {activeId && portForwardingEnabled && (
                 <PortForwardPopover
                   conversationId={activeId}
                   enabled={portForwardingEnabled}
                   forwards={forwards}
                   onForwardsChange={(next) => syncForwardsWithNotification(next, true)}
+                  open={mobilePortsOpen}
+                  onOpenChange={setMobilePortsOpen}
+                  hideTrigger
                 />
-              </div>
-            )}
+              )}
 
-            {(activeId || (artifactsEnabled && artifacts.length > 0)) && (
-              <div ref={mobileHeaderMenuRef} className="relative sm:hidden">
-                <button
-                  type="button"
-                  onClick={() => setMobileHeaderMenuOpen((v) => !v)}
-                  aria-label="More chat actions"
-                  aria-expanded={mobileHeaderMenuOpen}
-                  className={`relative flex h-10 w-10 items-center justify-center rounded-xl transition ${
-                    mobileHeaderMenuOpen || mainTab === 'workspace' || Boolean(activeArtifact)
-                      ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
-                      : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
-                  }`}
-                >
-                  <MoreHorizontal className="h-5 w-5" />
-                  {(artifacts.length > 0 || containerIsActive) && (
-                    <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                  )}
-                </button>
+              {(() => {
+                const headerProjId = activeConversation?.projectId ?? draftProjectId;
+                const proj = headerProjId ? projects.find((p) => p.id === headerProjId) : null;
+                const activeForwardCount = forwards.filter((f) => f.status === 'active').length;
+                const showBrowserItem = browserEnabledByAdmin && Boolean(activeId) && mainTab === 'chat';
+                const showWorkspaceItem = workspaceExplorerEnabled && Boolean(activeId);
+                const showPortsItem = portForwardingEnabled && Boolean(activeId);
+                const hasMoreItems =
+                  showBrowserItem || showWorkspaceItem || showPortsItem || Boolean(proj) || containerIsActive;
+                if (!hasMoreItems) return null;
+                const hasActiveIndicator =
+                  containerIsActive || browserState?.status === 'running' || activeForwardCount > 0;
 
-                <AnimatePresence>
-                  {mobileHeaderMenuOpen && (
-                    <motion.div
-                      initial={{ opacity: 0, y: -6, scale: 0.96 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, y: -4, scale: 0.96 }}
-                      transition={{ type: 'spring', stiffness: 440, damping: 34 }}
-                      className="absolute right-0 top-full z-50 mt-1.5 w-52 overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-2xl shadow-black/30"
-                    >
-                      {browserEnabledByAdmin && activeId && mainTab === 'chat' && (
-                  <motion.div
-                    key="header-browser-btn"
-                    initial={{ width: 0, opacity: 0, scale: 0.92 }}
-                    animate={{ width: 'auto', opacity: 1, scale: 1 }}
-                    exit={{ width: 0, opacity: 0, scale: 0.92 }}
-                    transition={{ type: 'spring', stiffness: 400, damping: 34 }}
-                    className="overflow-hidden"
-                  >
+                return (
+                  <div ref={mobileHeaderMenuRef} className="relative">
                     <button
                       type="button"
-                      onClick={() => {
-                        setActiveArtifactId(null);
-                        setBrowserPanelOpen((open) => !open);
-                      }}
-                      className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
-                        browserPanelOpen
+                      onClick={() => setMobileHeaderMenuOpen((v) => !v)}
+                      aria-label="More chat actions"
+                      aria-expanded={mobileHeaderMenuOpen}
+                      className={`relative flex h-10 w-10 items-center justify-center rounded-xl transition ${
+                        mobileHeaderMenuOpen || mainTab === 'workspace' || mobilePortsOpen || browserPanelOpen
                           ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
                           : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
                       }`}
-                      title="Browser"
                     >
-                      <Globe className="h-3.5 w-3.5 shrink-0" />
-                      <span>Browser</span>
-                      {browserState?.status === 'running' && (
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full ${
-                            browserState.agentActive ? 'animate-pulse bg-sky-400' : 'bg-emerald-500'
-                          }`}
-                        />
+                      <MoreHorizontal className="h-5 w-5" />
+                      {hasActiveIndicator && (
+                        <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-emerald-500" />
                       )}
                     </button>
-                  </motion.div>
-                )}
 
-                {workspaceExplorerEnabled && activeId && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMobileHeaderMenuOpen(false);
-                            setMainTab((t) => (t === 'workspace' ? 'chat' : 'workspace'));
-                          }}
-                          className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                    <AnimatePresence>
+                      {mobileHeaderMenuOpen && (
+                        <motion.div
+                          initial={{ opacity: 0, y: -6, scale: 0.96 }}
+                          animate={{ opacity: 1, y: 0, scale: 1 }}
+                          exit={{ opacity: 0, y: -4, scale: 0.96 }}
+                          transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+                          className="absolute right-0 top-full z-50 mt-1.5 w-52 overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-2xl shadow-black/30"
                         >
-                          <span className="flex items-center gap-2">
-                            <SquareTerminal className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
-                            <span>{mainTab === 'workspace' ? 'Back to Chat' : 'Files & Terminal'}</span>
-                          </span>
-                        </button>
+                          {showBrowserItem && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMobileHeaderMenuOpen(false);
+                                if (browserPanelOpen) {
+                                  setBrowserPanelOpen(false);
+                                  setActiveArtifactId(null);
+                                } else {
+                                  setBrowserPanelOpen(true);
+                                }
+                              }}
+                              className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                            >
+                              <span className="flex items-center gap-2">
+                                <Globe className="h-4 w-4 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                                <span>Browser</span>
+                              </span>
+                              {browserState?.status === 'running' && (
+                                <span
+                                  className={`h-2 w-2 rounded-full ${
+                                    browserState.agentActive ? 'animate-pulse bg-sky-400' : 'bg-emerald-500'
+                                  }`}
+                                />
+                              )}
+                            </button>
+                          )}
+
+                          {showWorkspaceItem && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMobileHeaderMenuOpen(false);
+                                setMainTab((t) => (t === 'workspace' ? 'chat' : 'workspace'));
+                              }}
+                              className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                            >
+                              <span className="flex items-center gap-2">
+                                <SquareTerminal className="h-4 w-4 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                                <span>{mainTab === 'workspace' ? 'Back to Chat' : 'Files & Terminal'}</span>
+                              </span>
+                            </button>
+                          )}
+
+                          {showPortsItem && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMobileHeaderMenuOpen(false);
+                                setMobilePortsOpen(true);
+                              }}
+                              className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                            >
+                              <span className="flex items-center gap-2">
+                                <Network className="h-4 w-4 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                                <span>Ports</span>
+                              </span>
+                              {activeForwardCount > 0 && (
+                                <span className="rounded-full bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--cgpt-text-secondary)]">
+                                  {activeForwardCount}
+                                </span>
+                              )}
+                            </button>
+                          )}
+
+                          {proj && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMobileHeaderMenuOpen(false);
+                                setActiveProjectId(proj.id);
+                                setMainTab('project');
+                              }}
+                              className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                            >
+                              <Folder className="h-4 w-4 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                              <span className="truncate">{proj.name}</span>
+                            </button>
+                          )}
+
+                          {containerIsActive && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMobileHeaderMenuOpen(false);
+                                setPendingEndChat(true);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-rose-400 transition hover:bg-rose-500/10"
+                            >
+                              <Power className="h-4 w-4 shrink-0" />
+                              <span>End chat container</span>
+                            </button>
+                          )}
+                        </motion.div>
                       )}
-                      {artifactsEnabled && artifacts.length > 0 && mainTab === 'chat' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMobileHeaderMenuOpen(false);
-                            setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null));
-                          }}
-                          className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
-                        >
-                          <span className="flex items-center gap-2">
-                            <Sparkles className="h-4 w-4 text-[var(--cgpt-text-secondary)]" />
-                            <span>Artifacts</span>
-                          </span>
-                          <span className="rounded-full bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--cgpt-text-secondary)]">
-                            {artifacts.length}
-                          </span>
-                        </button>
-                      )}
-                      {(() => {
-                        const headerProjId = activeConversation?.projectId ?? draftProjectId;
-                        const proj = headerProjId ? projects.find((p) => p.id === headerProjId) : null;
-                        if (!proj) return null;
-                        return (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMobileHeaderMenuOpen(false);
-                              setActiveProjectId(proj.id);
-                              setMainTab('project');
-                            }}
-                            className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
-                          >
-                            <Folder className="h-4 w-4 shrink-0 text-[var(--cgpt-text-secondary)]" />
-                            <span className="truncate">{proj.name}</span>
-                          </button>
-                        );
-                      })()}
-                      {containerIsActive && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMobileHeaderMenuOpen(false);
-                            setPendingEndChat(true);
-                          }}
-                          className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium text-rose-400 transition hover:bg-rose-500/10"
-                        >
-                          <Power className="h-4 w-4 shrink-0" />
-                          <span>End chat container</span>
-                        </button>
-                      )}
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-              </div>
-            )}
+                    </AnimatePresence>
+                  </div>
+                );
+              })()}
+            </div>
 
             {/* Desktop inline header actions */}
             <div className="hidden items-center gap-1 sm:flex">
+              {activeId && chatSharingEnabled && (
+                <motion.button
+                  type="button"
+                  initial={{ opacity: 0, scale: 0.94 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                  onClick={() => setShareConvId(activeId)}
+                  title={
+                    activeConversation?.shareMode === 'public'
+                      ? 'Shared with anyone with link'
+                      : activeConversation?.shareMode === 'registered'
+                        ? 'Shared with registered users only'
+                        : 'Share chat'
+                  }
+                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
+                    activeConversation?.shareMode
+                      ? 'bg-sky-500/10 text-sky-500 hover:bg-sky-500/15 dark:text-sky-400'
+                      : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                  }`}
+                >
+                  <Share2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>Share</span>
+                </motion.button>
+              )}
+
               <AnimatePresence initial={false}>
                 {artifactsEnabled && artifacts.length > 0 && mainTab === 'chat' && (
                   <motion.div
@@ -4436,11 +4500,15 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        setBrowserPanelOpen(false);
-                        setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null));
+                        if (browserPanelOpen) {
+                          setBrowserPanelOpen(false);
+                          setActiveArtifactId((cur) => cur ?? artifacts[0]?.id ?? null);
+                        } else {
+                          setActiveArtifactId((cur) => (cur ? null : artifacts[0]?.id ?? null));
+                        }
                       }}
                       className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
-                        activeArtifact
+                        activeArtifact && !browserPanelOpen
                           ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
                           : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
                       }`}
@@ -4463,8 +4531,12 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        setActiveArtifactId(null);
-                        setBrowserPanelOpen((open) => !open);
+                        if (browserPanelOpen) {
+                          setBrowserPanelOpen(false);
+                          setActiveArtifactId(null);
+                        } else {
+                          setBrowserPanelOpen(true);
+                        }
                       }}
                       className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition ${
                         browserPanelOpen
@@ -4770,7 +4842,10 @@ export function App() {
                             ? (text) => handleToggleSpeak(msg.id, text)
                             : undefined
                         }
-                        onOpenArtifact={(art) => setActiveArtifactId(art.id)}
+                        onOpenArtifact={(art) => {
+                          setBrowserPanelOpen(false);
+                          setActiveArtifactId(art.id);
+                        }}
                         onOpenWorkspaceFile={
                           workspaceExplorerEnabled ? handleOpenWorkspaceFile : undefined
                         }
@@ -4890,59 +4965,105 @@ export function App() {
           </div>
 
           <AnimatePresence initial={false}>
-            {artifactsEnabled && activeArtifact && !browserPanelOpen && (
-              <ArtifactViewer
-                artifact={activeArtifact}
-                artifacts={artifacts}
-                onSelectArtifact={(art) => setActiveArtifactId(art.id)}
-                onRefreshArtifact={handleRefreshArtifact}
-                onOpenInWorkspace={(filePath) => handleOpenWorkspaceFile(filePath)}
-                onClose={() => setActiveArtifactId(null)}
-              />
-            )}
-            {browserEnabledByAdmin && activeId && browserPanelOpen && (
-              <BrowserViewer
-                conversationId={activeId}
-                state={
-                  browserState ?? {
-                    conversationId: activeId,
-                    status: 'stopped',
-                    containerName: null,
-                    url: '',
-                    title: '',
-                    agentActive: false,
-                    currentTool: null,
-                    startedAt: null,
-                    lastActiveAt: null,
-                    idleTimeoutMinutes: 15,
-                    error: null,
-                  }
-                }
-                onStart={async () => {
-                  const res = await startBrowserSession(activeId);
-                  setBrowserState(res.state);
-                }}
-                onStop={async () => {
-                  const res = await stopBrowserSession(activeId);
-                  setBrowserState(res.state);
-                }}
-                onClose={() => setBrowserPanelOpen(false)}
-                rightPanelTabs={
-                  artifactsEnabled && artifacts.length > 0
-                    ? {
-                        hasArtifacts: true,
-                        activeTab: 'browser',
-                        onChangeTab: (next) => {
-                          if (next === 'artifacts') {
-                            setBrowserPanelOpen(false);
-                            setActiveArtifactId(artifacts[0]?.id ?? null);
-                          }
-                        },
-                      }
-                    : undefined
-                }
-              />
-            )}
+            {(() => {
+              const showBrowser = browserEnabledByAdmin && Boolean(activeId) && browserPanelOpen;
+              const showArtifact = artifactsEnabled && Boolean(activeArtifact) && !showBrowser;
+              if (!showBrowser && !showArtifact) return null;
+              const activeRightTab: RightPanelTab = showBrowser ? 'browser' : 'artifacts';
+              const showRightPanelTabs = Boolean(
+                artifactsEnabled && artifacts.length > 0 && browserEnabledByAdmin && activeId
+              );
+              const closeRightPanel = () => {
+                setBrowserPanelOpen(false);
+                setActiveArtifactId(null);
+              };
+
+              return (
+                <RightPanelDock
+                  key="right-panel-dock"
+                  activeTab={activeRightTab}
+                  showTabs={showRightPanelTabs}
+                  artifactsCount={artifacts.length}
+                  browserStatus={browserState?.status}
+                  browserAgentActive={browserState?.agentActive}
+                  onChangeTab={(next) => {
+                    if (next === 'browser') {
+                      setBrowserPanelOpen(true);
+                    } else {
+                      setBrowserPanelOpen(false);
+                      setActiveArtifactId((cur) => cur ?? artifacts[0]?.id ?? null);
+                    }
+                  }}
+                  onClose={closeRightPanel}
+                >
+                  {({ isAnimating, draggingWidth }) => (
+                    <AnimatePresence mode="wait" initial={false}>
+                      {activeRightTab === 'artifacts' && activeArtifact ? (
+                        <motion.div
+                          key="right-panel-artifacts"
+                          initial={{ opacity: 0 }}
+                          animate={{ opacity: 1 }}
+                          exit={{ opacity: 0 }}
+                          transition={{ duration: 0.12 }}
+                          className="flex min-h-0 flex-1 flex-col overflow-hidden"
+                        >
+                          <ArtifactViewer
+                            artifact={activeArtifact}
+                            artifacts={artifacts}
+                            onSelectArtifact={(art) => setActiveArtifactId(art.id)}
+                            onRefreshArtifact={handleRefreshArtifact}
+                            onOpenInWorkspace={(filePath) => handleOpenWorkspaceFile(filePath)}
+                            onClose={closeRightPanel}
+                            embedded
+                            hideCloseButton={showRightPanelTabs}
+                            disablePointerEvents={isAnimating || draggingWidth}
+                          />
+                        </motion.div>
+                      ) : activeId ? (
+                        <motion.div
+                          key="right-panel-browser"
+                          initial={{ opacity: 0 }}
+                          animate={{ opacity: 1 }}
+                          exit={{ opacity: 0 }}
+                          transition={{ duration: 0.12 }}
+                          className="flex min-h-0 flex-1 flex-col overflow-hidden"
+                        >
+                          <BrowserViewer
+                            conversationId={activeId}
+                            state={
+                              browserState ?? {
+                                conversationId: activeId,
+                                status: 'stopped',
+                                containerName: null,
+                                url: '',
+                                title: '',
+                                agentActive: false,
+                                currentTool: null,
+                                startedAt: null,
+                                lastActiveAt: null,
+                                idleTimeoutMinutes: 15,
+                                error: null,
+                              }
+                            }
+                            onStart={async () => {
+                              const res = await startBrowserSession(activeId);
+                              setBrowserState(res.state);
+                            }}
+                            onStop={async () => {
+                              const res = await stopBrowserSession(activeId);
+                              setBrowserState(res.state);
+                            }}
+                            onClose={closeRightPanel}
+                            embedded
+                            hideCloseButton={showRightPanelTabs}
+                          />
+                        </motion.div>
+                      ) : null}
+                    </AnimatePresence>
+                  )}
+                </RightPanelDock>
+              );
+            })()}
           </AnimatePresence>
         </motion.div>
         )}

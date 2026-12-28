@@ -10,6 +10,9 @@ interface PortForwardPopoverProps {
   enabled: boolean;
   forwards: PortForward[];
   onForwardsChange: (forwards: PortForward[]) => void;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  hideTrigger?: boolean;
 }
 
 export function PortForwardPopover({
@@ -17,8 +20,20 @@ export function PortForwardPopover({
   enabled,
   forwards,
   onForwardsChange,
+  open: controlledOpen,
+  onOpenChange,
+  hideTrigger = false,
 }: PortForwardPopoverProps) {
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen ?? internalOpen;
+  const setOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === 'function' ? next(open) : next;
+      if (onOpenChange) onOpenChange(resolved);
+      else setInternalOpen(resolved);
+    },
+    [open, onOpenChange]
+  );
   const [portInput, setPortInput] = useState('4173');
   const [labelInput, setLabelInput] = useState('');
   const [publicAccess, setPublicAccess] = useState(false);
@@ -125,7 +140,8 @@ export function PortForwardPopover({
   };
 
   return (
-    <div ref={rootRef} className="relative z-30">
+    <div ref={rootRef} className={hideTrigger ? 'contents sm:relative sm:z-30' : 'relative z-30'}>
+      {!hideTrigger && (
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -147,6 +163,7 @@ export function PortForwardPopover({
           )}
         </AnimatePresence>
       </button>
+      )}
 
       <AnimatePresence>
         {open && (
