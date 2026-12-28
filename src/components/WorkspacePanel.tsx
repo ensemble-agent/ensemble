@@ -834,7 +834,7 @@ export function WorkspacePanel({
                     Select a file to view or edit
                   </p>
                   <p className="mt-1 max-w-sm text-[11px]">
-                    Edit code, preview HTML/Markdown/SVG, upload assets, or run commands directly in your isolated container below.
+                    Edit code, preview files, upload assets, or run commands below.
                   </p>
                 </div>
               ) : (

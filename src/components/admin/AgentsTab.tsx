@@ -71,7 +71,7 @@ export function AgentsTab({
             Shared Admin Agents ({agents.length})
           </h3>
           <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-            Create custom agents with tailored prompts, tool permissions, reasoning levels, and knowledge files, then expose them to all users or admins only.
+            Create custom agents with prompts, tools, and files for users or admins.
           </p>
         </div>
         <button

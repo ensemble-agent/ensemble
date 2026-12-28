@@ -329,7 +329,7 @@ export function ModelsTab({
               Model Catalog, Logos &amp; Permissions ({filteredModels.length}/{models.length})
             </h3>
             <p className="mt-0.5 text-xs text-[var(--cgpt-text-muted)]">
-              Organize models by lab group, assign icons manually or via auto-detection, control user vs. admin-only access, or apply settings to multiple models at once.
+              Group models by lab, assign icons, set access, or bulk-edit settings.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

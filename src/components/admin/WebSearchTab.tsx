@@ -37,7 +37,7 @@ const PROVIDER_META: Record<
 > = {
   firecrawl: {
     label: 'Firecrawl',
-    description: 'Default web search provider (keyless or API key for higher limits)',
+    description: 'Default provider (keyless or API key)',
     keyField: 'webSearchFirecrawlApiKey',
     hasKeyField: 'webSearchHasFirecrawlApiKey',
   },
@@ -261,20 +261,20 @@ export function WebSearchTab({ settings, onSaveSettings }: WebSearchTabProps) {
             checked={settings.webSearchEnabled}
             onChange={(checked) => void savePatch({ webSearchEnabled: checked })}
             label="Enable Built-in Web Search & Scrape"
-            description="Expose web_search and web_scrape tools to ACP sessions and Direct API models"
+            description="Expose web_search and web_scrape tools."
           />
           <AdminSwitch
             checked={settings.webSearchJinaFallbackEnabled}
             onChange={(checked) => void savePatch({ webSearchJinaFallbackEnabled: checked })}
             label="Enable Jina Reader Fallback"
-            description="Send blocked/JS-shell/PDF URLs to r.jina.ai when direct fetch cannot read them"
+            description="Use r.jina.ai when direct fetch is blocked."
           />
         </div>
         <AdminSwitch
           checked={settings.webSearchAllowPrivateUrls}
           onChange={(checked) => void savePatch({ webSearchAllowPrivateUrls: checked })}
           label="Allow Private / Local URL Scraping (SSRF Override)"
-          description="Only enable if you trust all users and intentionally scrape intranet addresses"
+          description="Allow scraping localhost and private LAN IPs."
         />
         {settings.webSearchAllowPrivateUrls && (
           <div className={ADMIN_WARNING}>
@@ -292,7 +292,7 @@ export function WebSearchTab({ settings, onSaveSettings }: WebSearchTabProps) {
               Search Provider Fallback Chain
             </h3>
             <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-              Auto mode tries enabled providers from top to bottom until one returns results.
+              Auto mode tries enabled providers in order.
             </p>
           </div>
           <span className={ADMIN_BADGE.neutral}>
@@ -471,8 +471,7 @@ export function WebSearchTab({ settings, onSaveSettings }: WebSearchTabProps) {
               Optional Provider API Keys
             </h3>
             <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-              Encrypted at rest with AES-256-GCM and never returned to clients. Leave empty to use
-              keyless mode.
+              Encrypted with AES-256-GCM. Leave empty for keyless mode.
             </p>
           </div>
         </div>

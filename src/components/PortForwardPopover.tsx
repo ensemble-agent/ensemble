@@ -163,7 +163,7 @@ export function PortForwardPopover({
                   Container Port Forwarding
                 </div>
                 <p className="mt-0.5 text-[11.5px] text-[var(--cgpt-text-muted)]">
-                  Running web servers in this chat&apos;s container are scanned automatically for quick exposure.
+                  Running servers in this container appear automatically.
                 </p>
               </div>
               <button

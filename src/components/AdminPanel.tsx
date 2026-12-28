@@ -675,107 +675,107 @@ export function AdminPanel({
     {
       id: 'models',
       label: 'Models',
-      subtitle: 'Group models by lab, assign icons, configure permissions & bulk-edit settings',
+      subtitle: 'Model groups, icons, permissions & bulk edits',
       icon: Layers,
       badge: models.length,
     },
     {
       id: 'agents',
       label: 'Agents',
-      subtitle: 'Create shared custom agents with prompts, tools, reasoning levels & files',
+      subtitle: 'Shared agents, prompts, tools & files',
       icon: Bot,
       badge: agents.length,
     },
     {
       id: 'prompts',
       label: 'Prompts',
-      subtitle: 'Create personal or server-wide slash prompts for your users',
+      subtitle: 'Personal and server-wide slash prompts',
       icon: BookOpen,
       badge: prompts.length,
     },
     {
       id: 'skills',
       label: 'Skills',
-      subtitle: 'Create reusable SKILL.md instruction packages synced into sessions',
+      subtitle: 'Reusable SKILL.md instruction packages',
       icon: Sparkles,
       badge: skills.length,
     },
     {
       id: 'mcp',
       label: 'MCP Servers',
-      subtitle: 'Connect shared pre-authenticated or per-user credential & OAuth MCP servers',
+      subtitle: 'Shared, per-user & OAuth MCP servers',
       icon: Plug,
       badge: mcpServers.length,
     },
     {
       id: 'providers',
       label: 'Providers',
-      subtitle: 'Configure official ACP harnesses and local sandbox endpoints',
+      subtitle: 'ACP harnesses and API endpoints',
       icon: Cpu,
       badge: visibleProviders.length,
     },
     {
       id: 'accounts',
       label: 'Accounts',
-      subtitle: 'Manage API keys, ACP OAuth sessions, and automatic rate-limit failover',
+      subtitle: 'API keys, OAuth logins & failover',
       icon: KeyRound,
       badge: accounts.length,
     },
     {
       id: 'registry',
       label: 'ACP Registry',
-      subtitle: 'One-click install official ACP agents into isolated workspace mounts',
+      subtitle: 'Install official ACP agents',
       icon: Package,
     },
     {
       id: 'users',
       label: 'Users',
-      subtitle: 'Manage accounts, roles, password resets, disk usage, containers & user chats',
+      subtitle: 'Accounts, roles, usage & chats',
       icon: Users,
       badge: users.length,
     },
     {
       id: 'containers',
       label: 'Containers',
-      subtitle: 'Per-chat container resource policies, retention & active instances',
+      subtitle: 'Resource limits, retention & active containers',
       icon: Box,
       badge: containers.length,
     },
     {
       id: 'forwards',
       label: 'Port Forwards',
-      subtitle: 'Configure container preview proxying limits and revoke active tunnels',
+      subtitle: 'Preview proxy limits & active tunnels',
       icon: Network,
       badge: forwards.length,
     },
     {
       id: 'web',
       label: 'Web Search',
-      subtitle: 'Built-in web search fallback chain, scraper limits, Jina fallback & API keys',
+      subtitle: 'Search providers, scrape limits & API keys',
       icon: Globe,
     },
     {
       id: 'browser',
       label: 'Browser',
-      subtitle: 'Per-chat Playwright sidecar containers, idle timeout, concurrency & egress policy',
+      subtitle: 'Sidecar limits, timeout & egress policy',
       icon: MonitorPlay,
     },
     {
       id: 'devices',
       label: 'Remote Devices',
-      subtitle: 'Configure remote device bridge policies, tool allowlist & view online user devices',
+      subtitle: 'Device bridge policy, allowlist & online devices',
       icon: MonitorSmartphone,
     },
     {
       id: 'logs',
       label: 'Logs',
-      subtitle: 'Server, container and client events, retention and recorded level',
+      subtitle: 'Events, retention & log level',
       icon: ScrollText,
     },
     {
       id: 'settings',
       label: 'Settings',
-      subtitle: 'Site registration, model selector layout, workspace upload limits & title generation',
+      subtitle: 'Registration, uploads, layout & titles',
       icon: Settings2,
     },
   ];
@@ -1453,7 +1453,7 @@ export function AdminPanel({
                                   Rate-Limit Rotation Policy
                                 </h3>
                                 <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                                  Wait duration before activating backup accounts after a rate limit to avoid suspension.
+                                  Delay before switching to backup account after a rate limit.
                                 </p>
                               </div>
                               <div className="flex items-end gap-2">
@@ -1487,7 +1487,7 @@ export function AdminPanel({
                                 </h3>
                                 {currentProvider.id === 'ensemble-sandbox' && (
                                   <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                                    Configure OpenAI-compatible, Anthropic, Gemini, OpenRouter, or local Ollama endpoints for sandboxed chats.
+                                    OpenAI-compatible, Anthropic, Gemini, or Ollama endpoints.
                                   </p>
                                 )}
                               </div>
@@ -2119,7 +2119,7 @@ export function AdminPanel({
                               Per-Chat Container Isolation &amp; Retention
                             </h3>
                             <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                              Each chat runs in its own isolated container. Stopped containers are cleaned up after retention while persistent workspace files remain.
+                              Each chat runs in its own isolated container; workspace files persist.
                             </p>
                           </div>
                           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -2159,7 +2159,7 @@ export function AdminPanel({
                                 type="number"
                                 min={0}
                                 step={5}
-                                title="Minutes of inactivity before a chat container automatically stops (0 = never)"
+                                title="Idle minutes before auto-stop (0 = never)"
                                 value={settings.containerIdleTimeoutMinutes}
                                 onChange={(e) =>
                                   setSettings({
@@ -2176,7 +2176,7 @@ export function AdminPanel({
                                 type="number"
                                 min={0}
                                 step={0.5}
-                                title="Hours to keep a stopped container before removing it (0 = remove immediately when stopped)"
+                                title="Hours to keep stopped containers (0 = remove immediately)"
                                 value={settings.containerRetentionHours}
                                 onChange={(e) =>
                                   setSettings({
@@ -2193,7 +2193,7 @@ export function AdminPanel({
                                 type="number"
                                 min={0}
                                 step={1}
-                                title="Days without opening a chat before removing its container and workspace files while keeping messages (0 = never)"
+                                title="Days inactive before removing container & files (0 = never)"
                                 value={settings.inactiveChatDataRetentionDays}
                                 onChange={(e) =>
                                   setSettings({
@@ -2210,7 +2210,7 @@ export function AdminPanel({
                                 type="number"
                                 min={0}
                                 step={1}
-                                title="Days without opening an unpinned chat before permanently deleting the chat, workspace, and container (0 = never)"
+                                title="Days inactive before deleting unpinned chats (0 = never)"
                                 value={settings.inactiveChatDeleteAfterDays}
                                 onChange={(e) =>
                                   setSettings({
@@ -2236,7 +2236,7 @@ export function AdminPanel({
                                 })
                               }
                               label="Allow AppArmor relaxation for Antigravity sandbox"
-                              description="On AppArmor-enabled Docker hosts (e.g. Ubuntu/Debian), pass --security-opt apparmor=unconfined only to Antigravity containers so sbox can mount a private /proc in its user namespace. Seccomp, cap-drop ALL, no-new-privileges, read-only rootfs, /sys/firmware masking, and UID 10001 remain enforced. When off, Antigravity fails closed on AppArmor hosts."
+                              description="Pass apparmor=unconfined to Antigravity containers only; other sandboxing stays enforced."
                             />
                           </div>
                           <div className="flex flex-wrap items-center justify-end gap-2">
@@ -2375,7 +2375,7 @@ export function AdminPanel({
                                 handleSaveSettings({ portForwardingEnabled: checked })
                               }
                               label="Enable Container Port Forwarding (/p/:id)"
-                              description="Allow users and agents to expose container ports via web proxy"
+                              description="Allow exposing container ports via proxy"
                             />
                             <AdminSwitch
                               checked={settings.ensembleMcpEnabled}
@@ -2383,7 +2383,7 @@ export function AdminPanel({
                                 handleSaveSettings({ ensembleMcpEnabled: checked })
                               }
                               label="Expose Ensemble MCP Server to ACP Sessions"
-                              description="Provide port forwarding, artifacts, and cross-chat tools to agents"
+                              description="Expose port, artifact & chat tools to agents"
                             />
                             <AdminSwitch
                               checked={settings.chatCollaborationEnabled}
@@ -2391,7 +2391,7 @@ export function AdminPanel({
                                 handleSaveSettings({ chatCollaborationEnabled: checked })
                               }
                               label="Enable Chat Reading & Cross-Chat Agent Tools"
-                              description="Let users drag/attach chats for reference and let agents read, message, or create user chats"
+                              description="Attach chats for context and enable cross-chat tools"
                             />
                             <AdminSwitch
                               checked={settings.notificationsEnabled}
@@ -2399,7 +2399,7 @@ export function AdminPanel({
                                 handleSaveSettings({ notificationsEnabled: checked })
                               }
                               label="Enable Chat Notifications"
-                              description="Allow users to receive browser/native notifications and chimes for finished, failed and approval-pending responses"
+                              description="Allow browser/native alerts and chimes"
                             />
                           </div>
                           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -2624,7 +2624,7 @@ export function AdminPanel({
                                 handleSaveSettings({ modelPickerSplitByProvider: checked })
                               }
                               label="Split Model Selector by Lab"
-                              description="Group models into lab tabs (Anthropic, OpenAI, Google, etc.)"
+                              description="Group models by lab (Anthropic, OpenAI, etc.)"
                             />
                             <AdminSwitch
                               checked={settings.customAgentsEnabled}
@@ -2632,7 +2632,7 @@ export function AdminPanel({
                                 handleSaveSettings({ customAgentsEnabled: checked })
                               }
                               label="Allow Personal Custom Agents"
-                              description="Let signed-in users build private agents under Your Agents"
+                              description="Let users create private agents"
                             />
                             <AdminSwitch
                               checked={settings.customPromptsEnabled}
@@ -2640,7 +2640,7 @@ export function AdminPanel({
                                 handleSaveSettings({ customPromptsEnabled: checked })
                               }
                               label="Allow Personal Custom Prompts"
-                              description="Let signed-in users create private slash prompts and view server-wide prompts"
+                              description="Let users create private slash prompts"
                             />
                             <AdminSwitch
                               checked={settings.customSkillsEnabled}
@@ -2648,7 +2648,7 @@ export function AdminPanel({
                                 handleSaveSettings({ customSkillsEnabled: checked })
                               }
                               label="Allow Personal Custom Skills"
-                              description="Let signed-in users create personal skills and enable server-wide skills"
+                              description="Let users manage personal and global skills"
                             />
                             <AdminSwitch
                               checked={settings.projectsEnabled}
@@ -2656,7 +2656,7 @@ export function AdminPanel({
                                 handleSaveSettings({ projectsEnabled: checked })
                               }
                               label="Enable Projects & Folders"
-                              description="Let users organize chats in project folders with shared context and files"
+                              description="Organize chats into shared-context folders"
                             />
                             <AdminSwitch
                               checked={settings.customMcpEnabled}
@@ -2672,7 +2672,7 @@ export function AdminPanel({
                                 handleSaveSettings({ mcpMarketplaceEnabled: checked })
                               }
                               label="Enable MCP Marketplace"
-                              description="Allow users to browse and install admin-published MCP servers"
+                              description="Let users install admin-published MCP servers"
                             />
                             <AdminSwitch
                               checked={settings.userCustomMcpEnabled}
@@ -2688,7 +2688,7 @@ export function AdminPanel({
                                 handleSaveSettings({ allowUserInternalMcpUrls: checked })
                               }
                               label="Allow Users to Connect Internal / LAN MCP URLs"
-                              description="Permit non-admin personal MCP connections to localhost, Docker internal hostnames, and private LAN IPs"
+                              description="Allow personal MCP servers to target localhost or LAN IPs"
                             />
                             <AdminSwitch
                               checked={settings.tasksEnabled}
@@ -2696,7 +2696,7 @@ export function AdminPanel({
                                 handleSaveSettings({ tasksEnabled: checked })
                               }
                               label="Show Harness Task Progress"
-                              description="Display live task checklists and progress bars exposed by ACP harnesses"
+                              description="Show live task progress cards from harnesses"
                             />
                             <AdminSwitch
                               checked={settings.voiceInputEnabled}
@@ -2720,7 +2720,7 @@ export function AdminPanel({
                                 handleSaveSettings({ draftsEnabled: checked })
                               }
                               label="Save Unsent Prompt Drafts"
-                              description="Persist half-written prompts across refreshes and highlight drafts in sidebar"
+                              description="Save unsent drafts and highlight them in sidebar"
                             />
                             <AdminSwitch
                               checked={settings.chatSharingEnabled}
@@ -2728,7 +2728,7 @@ export function AdminPanel({
                                 handleSaveSettings({ chatSharingEnabled: checked })
                               }
                               label="Enable Chat Sharing"
-                              description="Let signed-in users create read-only share links for their conversations"
+                              description="Allow read-only share links"
                             />
                             <AdminSwitch
                               checked={settings.allowPublicChatSharing}
@@ -2737,7 +2737,7 @@ export function AdminPanel({
                                 handleSaveSettings({ allowPublicChatSharing: checked })
                               }
                               label="Allow Public (No-Account) Share Links"
-                              description="When off, shared chats can only be opened by registered users who sign in to this site"
+                              description="Off = registered users only"
                             />
                           </div>
                           <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-3">
@@ -2830,7 +2830,7 @@ export function AdminPanel({
                                 handleSaveSettings({ artifactsEnabled: checked })
                               }
                               label="Enable Workspace Artifacts"
-                              description="Allow agents to present live artifacts via present_artifact"
+                              description="Allow live artifacts via present_artifact"
                             />
                             <AdminSwitch
                               checked={settings.fileUploadsEnabled}
@@ -2838,7 +2838,7 @@ export function AdminPanel({
                                 handleSaveSettings({ fileUploadsEnabled: checked })
                               }
                               label="Enable Chat File Uploads"
-                              description="Allow attaching images, videos, docs, text, and databases into /workspace/uploads"
+                              description="Save uploaded files to /workspace/uploads"
                             />
                           </div>
                           <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
@@ -2889,7 +2889,7 @@ export function AdminPanel({
                                 handleSaveSettings({ contextIndicatorEnabled: checked })
                               }
                               label="Show Context Usage Indicator"
-                              description="Display the circular context meter and breakdown popover on the prompt bar"
+                              description="Show context meter on prompt bar"
                             />
                             <AdminSwitch
                               checked={settings.autoCompactEnabled}
@@ -2897,7 +2897,7 @@ export function AdminPanel({
                                 handleSaveSettings({ autoCompactEnabled: checked })
                               }
                               label="Auto-Compact Context at Threshold"
-                              description="Automatically summarize older turns once context usage reaches the configured threshold"
+                              description="Auto-summarize old turns at threshold"
                             />
                           </div>
                           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

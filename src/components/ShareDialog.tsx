@@ -451,8 +451,7 @@ export function ShareDialog({
               )}
 
               <p className="text-[11.5px] leading-relaxed text-[var(--cgpt-text-muted)]">
-                Shared chats are read-only snapshots of the conversation. Workspace files, terminal
-                sessions, and uploaded attachments are not shared.
+                Read-only snapshot. Workspace files, terminal, and attachments are excluded.
               </p>
             </div>
 

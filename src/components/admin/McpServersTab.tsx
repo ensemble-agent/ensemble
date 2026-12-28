@@ -55,7 +55,7 @@ const AUTH_MODE_OPTIONS: Array<{ value: McpServerAuthMode; label: string; descri
   {
     value: 'pre_authenticated',
     label: 'Pre-Authenticated (Shared)',
-    description: 'Admin supplies credentials once for all permitted users (e.g. Playwright)',
+    description: 'Admin provides shared credentials for all users.',
   },
   {
     value: 'user_credentials',
@@ -65,7 +65,7 @@ const AUTH_MODE_OPTIONS: Array<{ value: McpServerAuthMode; label: string; descri
   {
     value: 'user_oauth',
     label: 'User OAuth (Per-User Sign-In)',
-    description: 'Each user signs in via OAuth 2.0 + PKCE (auto-discovery or custom endpoints)',
+    description: 'Each user signs in via OAuth 2.0 + PKCE.',
   },
 ];
 
@@ -323,7 +323,7 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
             Custom MCP Servers ({servers.length})
           </h3>
           <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-            Connect external or internal HTTP/SSE MCP servers (such as Playwright) with no-auth, shared pre-auth, per-user credentials, or OAuth 2.0.
+            Connect HTTP/SSE MCP servers with optional auth or OAuth 2.0.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -895,7 +895,7 @@ export function McpServersTab({ servers, onReload, onConfirm, onDirtyChange }: M
                 disabled={togglingId === srv.id}
                 onChange={(checked) => void handleToggleEnabled(srv, checked)}
                 label="Server Enabled"
-                description="Controls whether this MCP server is active for users and ACP sessions"
+                description="Enable this MCP server for users and ACP sessions."
               />
             </div>
           ))}

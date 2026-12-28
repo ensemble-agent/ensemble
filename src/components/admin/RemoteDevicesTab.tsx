@@ -173,7 +173,7 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
               Remote Devices Policy
             </h3>
             <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-              Control site-wide remote device bridge access, per-tool timeouts, and allowed tool capabilities.
+              Control device bridge access, timeouts, and allowed tools.
             </p>
           </div>
           <span className={enabled ? ADMIN_BADGE.success : ADMIN_BADGE.neutral}>
@@ -189,7 +189,7 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
             void saveDeviceSettings({ enabled: checked });
           }}
           label="Enable Remote Device Control"
-          description="Allow signed-in native clients to register devices and expose tools to attached conversations"
+          description="Allow native clients to expose tools to attached chats."
         />
 
         <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
@@ -229,7 +229,7 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
               File Transfer Size Limits
             </h4>
             <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-              Enforced server-side during streaming for both single files and directory tar archives (1–2048 MB).
+              Server-side transfer cap for files and archives (1–2048 MB).
             </p>
           </div>
           <div className="flex flex-wrap items-end justify-between gap-3">
@@ -309,7 +309,7 @@ export function RemoteDevicesTab({ settings, onReloadSettings }: RemoteDevicesTa
               }
             }}
             label="Allow All Device Tools"
-            description="When off, restrict models and devices to an explicit allowlist of canonical device tools"
+            description="When off, restrict to the selected device tools."
           />
 
           <SpringCollapse open={!allowAllTools} itemKey="device-allowed-tools">

@@ -334,7 +334,7 @@ export function ProjectView({
                 Project Files, Images &amp; Plans
               </h3>
               <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                Upload references, images, or create markdown plans. Agents can read and edit files here directly.
+                Upload references or create plans for agents in this project.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -609,7 +609,7 @@ export function ProjectView({
           </div>
           {projectChats.length === 0 ? (
             <p className="py-4 text-center text-xs text-[var(--cgpt-text-muted)]">
-              No chats in this project yet. Start one so an agent can work with these files.
+              No chats yet. Start one to work with these files.
             </p>
           ) : (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -659,7 +659,7 @@ export function ProjectView({
       <ConfirmDialog
         open={confirmDeleteProj}
         title={`Delete project "${project.name}"?`}
-        description="Removes the project folder and its files. You can choose to keep its chats as regular unassigned chats or delete them too."
+        description="Removes the folder and its files. Keep or delete its chats below."
         confirmLabel="Delete Project (Keep Chats)"
         secondaryLabel="Delete Project & Chats"
         secondaryDestructive
