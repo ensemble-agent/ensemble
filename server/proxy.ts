@@ -56,15 +56,25 @@ if (sawListener && !sawAllowed) {
   process.stderr.write('Refused: port ' + PORT + ' belongs to an internal service\\n');
   process.exit(1);
 }
+if (!sawListener) {
+  process.stderr.write('Nothing is listening on port ' + PORT + ' (checked 127.0.0.1 and ::1)\\n');
+  process.exit(1);
+}
 const hosts = sawV6 && !sawV4 ? ['::1', '127.0.0.1'] : ['127.0.0.1', '::1'];
+const tried = [];
 function dial(list) {
   const [host, ...rest] = list;
+  tried.push(host);
   const sock = net.connect({ host, port: PORT });
   const onInitErr = (err) => {
     if ((err.code === 'ECONNREFUSED' || err.code === 'EADDRNOTAVAIL') && rest.length > 0) {
       sock.destroy();
       dial(rest);
       return;
+    }
+    if (err.code === 'ECONNREFUSED' || err.code === 'EADDRNOTAVAIL') {
+      process.stderr.write('Nothing is listening on port ' + PORT + ' (tried ' + tried.join(' and ') + ')\\n');
+      process.exit(1);
     }
     process.stderr.write(err.message + '\\n');
     process.exit(1);

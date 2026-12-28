@@ -74,6 +74,10 @@ if (currentUid === SANDBOX_UID) {
     process.stderr.write(`Refused: port ${port} belongs to an internal service\n`);
     process.exit(1);
   }
+  if (!sawListener) {
+    process.stderr.write(`Nothing is listening on port ${port} (checked 127.0.0.1 and ::1)\n`);
+    process.exit(1);
+  }
 
   const hosts = sawV6 && !sawV4 ? ['::1', '127.0.0.1'] : ['127.0.0.1', '::1'];
   dialSequential(hosts);
@@ -81,15 +85,22 @@ if (currentUid === SANDBOX_UID) {
   dialSequential(['127.0.0.1', '::1']);
 }
 
-function dialSequential(hosts: string[]): void {
+function dialSequential(hosts: string[], tried: string[] = []): void {
   const [host, ...rest] = hosts;
+  const nextTried = [...tried, host];
   const sock = net.connect({ host, port });
 
   const onInitialError = (err: NodeJS.ErrnoException) => {
     if ((err.code === 'ECONNREFUSED' || err.code === 'EADDRNOTAVAIL') && rest.length > 0) {
       sock.destroy();
-      dialSequential(rest);
+      dialSequential(rest, nextTried);
       return;
+    }
+    if (err.code === 'ECONNREFUSED' || err.code === 'EADDRNOTAVAIL') {
+      process.stderr.write(
+        `Nothing is listening on port ${port} (tried ${nextTried.join(' and ')})\n`
+      );
+      process.exit(1);
     }
     process.stderr.write(`${err.message}\n`);
     process.exit(1);
