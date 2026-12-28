@@ -31,12 +31,6 @@ interface BrowserViewerProps {
   onStop: () => Promise<void>;
   onClose: () => void;
   embedded?: boolean;
-  hideCloseButton?: boolean;
-  rightPanelTabs?: {
-    hasArtifacts: boolean;
-    activeTab: 'artifacts' | 'browser';
-    onChangeTab: (tab: 'artifacts' | 'browser') => void;
-  };
 }
 
 const WIDTH_STORAGE_KEY = 'ensemble.browserViewerWidthPct';
@@ -89,8 +83,6 @@ export function BrowserViewer({
   onStop,
   onClose,
   embedded = false,
-  hideCloseButton = false,
-  rightPanelTabs,
 }: BrowserViewerProps) {
   const [widthPct, setWidthPct] = useState<number>(readStoredWidth);
   const [draggingWidth, setDraggingWidth] = useState(false);
@@ -448,47 +440,13 @@ export function BrowserViewer({
   const innerContent = (
     <>
         {/* Header */}
-        <div
-          className={`relative flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3.5 ${
-            embedded ? 'py-2' : 'py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]'
-          }`}
-        >
+        <div className="relative flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3.5 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
-              {!hideCloseButton && rightPanelTabs && rightPanelTabs.hasArtifacts && (
-                <div className="inline-flex rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5">
-                  {(['artifacts', 'browser'] as const).map((t) => {
-                    const active = rightPanelTabs.activeTab === t;
-                    return (
-                      <button
-                        key={t}
-                        type="button"
-                        onClick={() => rightPanelTabs.onChangeTab(t)}
-                        className={`relative rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
-                          active
-                            ? 'text-[var(--cgpt-bg)]'
-                            : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
-                        }`}
-                      >
-                        {active && (
-                          <motion.span
-                            layoutId="rightPanelTabPill"
-                            transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                            className="absolute inset-0 rounded-md bg-[var(--cgpt-text)]"
-                          />
-                        )}
-                        <span className="relative z-10 capitalize">{t}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-              {!hideCloseButton && (!rightPanelTabs || !rightPanelTabs.hasArtifacts) && (
-                <div className="flex items-center gap-2 text-xs font-semibold text-[var(--cgpt-text)]">
-                  <Globe className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
-                  <span>Browser</span>
-                </div>
-              )}
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--cgpt-text)]">
+                <Globe className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                <span>Browser</span>
+              </div>
 
               <span
                 className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium ${
@@ -556,16 +514,14 @@ export function BrowserViewer({
                   </button>
                 </>
               )}
-              {!hideCloseButton && (
-                <button
-                  type="button"
-                  onClick={onClose}
-                  aria-label="Close Browser panel"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close Browser panel"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           </div>
 

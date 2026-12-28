@@ -4970,32 +4970,13 @@ export function App() {
               const showArtifact = artifactsEnabled && Boolean(activeArtifact) && !showBrowser;
               if (!showBrowser && !showArtifact) return null;
               const activeRightTab: RightPanelTab = showBrowser ? 'browser' : 'artifacts';
-              const showRightPanelTabs = Boolean(
-                artifactsEnabled && artifacts.length > 0 && browserEnabledByAdmin && activeId
-              );
               const closeRightPanel = () => {
                 setBrowserPanelOpen(false);
                 setActiveArtifactId(null);
               };
 
               return (
-                <RightPanelDock
-                  key="right-panel-dock"
-                  activeTab={activeRightTab}
-                  showTabs={showRightPanelTabs}
-                  artifactsCount={artifacts.length}
-                  browserStatus={browserState?.status}
-                  browserAgentActive={browserState?.agentActive}
-                  onChangeTab={(next) => {
-                    if (next === 'browser') {
-                      setBrowserPanelOpen(true);
-                    } else {
-                      setBrowserPanelOpen(false);
-                      setActiveArtifactId((cur) => cur ?? artifacts[0]?.id ?? null);
-                    }
-                  }}
-                  onClose={closeRightPanel}
-                >
+                <RightPanelDock key="right-panel-dock" activeTab={activeRightTab}>
                   {({ isAnimating, draggingWidth }) => (
                     <AnimatePresence mode="wait" initial={false}>
                       {activeRightTab === 'artifacts' && activeArtifact ? (
@@ -5015,7 +4996,6 @@ export function App() {
                             onOpenInWorkspace={(filePath) => handleOpenWorkspaceFile(filePath)}
                             onClose={closeRightPanel}
                             embedded
-                            hideCloseButton={showRightPanelTabs}
                             disablePointerEvents={isAnimating || draggingWidth}
                           />
                         </motion.div>
@@ -5055,7 +5035,6 @@ export function App() {
                             }}
                             onClose={closeRightPanel}
                             embedded
-                            hideCloseButton={showRightPanelTabs}
                           />
                         </motion.div>
                       ) : null}

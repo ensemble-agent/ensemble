@@ -31,7 +31,6 @@ interface ArtifactViewerProps {
   onOpenInWorkspace: (filePath: string) => void;
   onClose: () => void;
   embedded?: boolean;
-  hideCloseButton?: boolean;
   disablePointerEvents?: boolean;
 }
 
@@ -216,7 +215,6 @@ export function ArtifactViewer({
   onOpenInWorkspace,
   onClose,
   embedded = false,
-  hideCloseButton = false,
   disablePointerEvents = false,
 }: ArtifactViewerProps) {
   const canPreview = artifact.type !== 'code';
@@ -350,11 +348,7 @@ export function ArtifactViewer({
   const innerContent = (
     <>
       {/* Artifact Panel Header */}
-      <div
-        className={`flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-4 ${
-          embedded ? 'py-2.5' : 'py-3 pt-[max(0.75rem,env(safe-area-inset-top))]'
-        }`}
-      >
+      <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]">
@@ -406,16 +400,14 @@ export function ArtifactViewer({
             >
               <Download className="h-4 w-4" />
             </button>
-            {!hideCloseButton && (
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label="Close Artifact"
-                className="rounded-lg p-1.5 text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Artifact"
+              className="rounded-lg p-1.5 text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
         </div>
 

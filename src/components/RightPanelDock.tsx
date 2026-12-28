@@ -1,18 +1,18 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 import { motion } from 'framer-motion';
-import { Globe, Sparkles, X } from 'lucide-react';
-import type { BrowserSessionStatus } from '../../shared/types';
 
 export type RightPanelTab = 'artifacts' | 'browser';
 
 interface RightPanelDockProps {
   activeTab: RightPanelTab;
-  showTabs: boolean;
-  artifactsCount: number;
-  browserStatus?: BrowserSessionStatus;
-  browserAgentActive?: boolean;
-  onChangeTab: (tab: RightPanelTab) => void;
-  onClose: () => void;
   children: (ctx: { isAnimating: boolean; draggingWidth: boolean }) => ReactNode;
 }
 
@@ -51,16 +51,7 @@ function saveWidth(val: number): void {
   }
 }
 
-export function RightPanelDock({
-  activeTab,
-  showTabs,
-  artifactsCount,
-  browserStatus,
-  browserAgentActive,
-  onChangeTab,
-  onClose,
-  children,
-}: RightPanelDockProps) {
+export function RightPanelDock({ activeTab, children }: RightPanelDockProps) {
   const [widthPct, setWidthPct] = useState<number>(readStoredWidth);
   const [draggingWidth, setDraggingWidth] = useState(false);
   const [isAnimating, setIsAnimating] = useState(false);
@@ -176,73 +167,6 @@ export function RightPanelDock({
         style={isDesktop ? { width: Math.max(310, targetWidthPx - 10) } : undefined}
         className="flex min-w-0 flex-1 shrink-0 flex-col overflow-hidden md:flex-none"
       >
-        {showTabs && (
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3.5 py-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
-            <div className="inline-flex items-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5">
-              {(
-                [
-                  { id: 'artifacts', label: 'Artifacts', Icon: Sparkles },
-                  { id: 'browser', label: 'Browser', Icon: Globe },
-                ] as const
-              ).map(({ id, label, Icon }) => {
-                const active = activeTab === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => onChangeTab(id)}
-                    aria-pressed={active}
-                    className={`relative inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium transition ${
-                      active
-                        ? 'text-[var(--cgpt-bg)]'
-                        : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
-                    }`}
-                  >
-                    {active && (
-                      <motion.span
-                        layoutId="rightPanelTabPill"
-                        transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                        className="absolute inset-0 rounded-md bg-[var(--cgpt-text)]"
-                      />
-                    )}
-                    <span className="relative z-10 inline-flex items-center gap-1.5">
-                      <Icon className="h-3.5 w-3.5 shrink-0" />
-                      <span>{label}</span>
-                      {id === 'artifacts' && artifactsCount > 0 && (
-                        <span
-                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
-                            active
-                              ? 'bg-[var(--cgpt-bg)]/20 text-[var(--cgpt-bg)]'
-                              : 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)]'
-                          }`}
-                        >
-                          {artifactsCount}
-                        </span>
-                      )}
-                      {id === 'browser' && browserStatus === 'running' && (
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full ${
-                            browserAgentActive ? 'animate-pulse bg-sky-400' : 'bg-emerald-500'
-                          }`}
-                        />
-                      )}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label={`Close ${activeTab === 'browser' ? 'Browser' : 'Artifact'} panel`}
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {children({ isAnimating, draggingWidth })}
         </div>
