@@ -442,6 +442,9 @@ export function App() {
   const [defaultPermissionPolicy, setDefaultPermissionPolicy] = useState<PermissionPolicy | null>(null);
   const defaultPermissionPolicyRef = useRef<PermissionPolicy | null>(null);
   defaultPermissionPolicyRef.current = defaultPermissionPolicy;
+  const [defaultModelId, setDefaultModelId] = useState<string | null>(null);
+  const defaultModelIdRef = useRef<string | null>(null);
+  defaultModelIdRef.current = defaultModelId;
 
   const [input, setInput] = useState('');
   const [isSendingPrompt, setIsSendingPrompt] = useState(false);
@@ -558,7 +561,9 @@ export function App() {
     const list = await fetchUserModels();
     setModels(list);
     if (list.length > 0 && !list.some((m) => m.id === selectedModelId)) {
-      setSelectedModelId(list[0].id);
+      const preferred =
+        defaultModelIdRef.current && list.find((m) => m.id === defaultModelIdRef.current);
+      setSelectedModelId(preferred ? preferred.id : list[0].id);
     }
   }, [selectedModelId]);
 
@@ -864,7 +869,19 @@ export function App() {
       setProjectsEnabled(projectRes.projectsEnabled);
       setUserMcpServers(mcpRes.servers);
       setCustomMcpEnabled(mcpRes.customMcpEnabled);
-      const fallbackModel = modelList[0]?.id || 'model-ensemble-sandbox-pro';
+      let savedDefaultModelId: string | null = null;
+      try {
+        savedDefaultModelId = window.localStorage.getItem(`ensemble.defaultModelId.${user.id}`);
+      } catch {
+        savedDefaultModelId = null;
+      }
+      setDefaultModelId(savedDefaultModelId);
+      defaultModelIdRef.current = savedDefaultModelId;
+      const preferredModel =
+        (savedDefaultModelId && modelList.find((m) => m.id === savedDefaultModelId)) ||
+        modelList[0] ||
+        null;
+      const fallbackModel = preferredModel?.id || 'model-ensemble-sandbox-pro';
       const loadedDrafts = readStoredDrafts(user.id);
       storedDraftsRef.current = loadedDrafts;
       setStoredDrafts(loadedDrafts);
@@ -890,9 +907,17 @@ export function App() {
         setComposerText(restoredNew?.text ?? '');
         setDraftMcpServerIds(null);
         setSelectedModelId(fallbackModel);
-        setPermissionPolicy(modelList[0]?.defaultPermissionPolicy ?? 'ask');
+        setPermissionPolicy(
+          clampPermissionPolicy(
+            preferredModel?.userPermissionPolicy ??
+              defaultPermissionPolicyRef.current ??
+              preferredModel?.defaultPermissionPolicy ??
+              'ask',
+            preferredModel?.maxPermissionPolicy
+          )
+        );
         setThinkingLevel(
-          modelList[0]?.defaultThinkingLevel ?? modelList[0]?.thinkingLevels?.[0] ?? null
+          preferredModel?.defaultThinkingLevel ?? preferredModel?.thinkingLevels?.[0] ?? null
         );
       }
     })();
@@ -2012,7 +2037,15 @@ export function App() {
       setReferencedChatIds([]);
       setMobileToolsOpen(false);
       setMobileHeaderMenuOpen(false);
-      const nextModel = modelMap.get(selectedModelId);
+      const preferredNewModel =
+        (defaultModelIdRef.current ? modelMap.get(defaultModelIdRef.current) : undefined) ??
+        modelMap.get(selectedModelId);
+      if (preferredNewModel) {
+        setSelectedModelId(preferredNewModel.id);
+        const supported = preferredNewModel.thinkingLevels ?? [];
+        setThinkingLevel(preferredNewModel.defaultThinkingLevel ?? supported[0] ?? null);
+      }
+      const nextModel = preferredNewModel ?? modelMap.get(selectedModelId);
       const resolvedDefault = clampPermissionPolicy(
         nextModel?.userPermissionPolicy ??
           defaultPermissionPolicyRef.current ??
@@ -2242,6 +2275,40 @@ export function App() {
     if (activeId) {
       sendWs({ type: 'set_thinking_level', conversationId: activeId, thinkingLevel: level });
       await patchConversation(activeId, { thinkingLevel: level });
+    }
+  };
+
+  const handleChangeDefaultModelId = (modelId: string | null) => {
+    const clean = modelId?.trim() ? modelId.trim() : null;
+    setDefaultModelId(clean);
+    defaultModelIdRef.current = clean;
+    if (userIdRef.current) {
+      try {
+        if (clean) {
+          window.localStorage.setItem(`ensemble.defaultModelId.${userIdRef.current}`, clean);
+        } else {
+          window.localStorage.removeItem(`ensemble.defaultModelId.${userIdRef.current}`);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    if (!activeIdRef.current && clean) {
+      const target = modelMap.get(clean);
+      if (target) {
+        setSelectedModelId(target.id);
+        const supported = target.thinkingLevels ?? [];
+        setThinkingLevel(target.defaultThinkingLevel ?? supported[0] ?? null);
+        setPermissionPolicy(
+          clampPermissionPolicy(
+            target.userPermissionPolicy ??
+              defaultPermissionPolicyRef.current ??
+              target.defaultPermissionPolicy ??
+              'ask',
+            target.maxPermissionPolicy
+          )
+        );
+      }
     }
   };
 
@@ -4909,6 +4976,8 @@ export function App() {
         onToggleDarkMode={() => setDarkMode((d) => !d)}
         permissionPolicy={defaultPermissionPolicy ?? permissionPolicy}
         onChangePermissionPolicy={handleChangeDefaultPermissionPolicy}
+        defaultModelId={defaultModelId}
+        onChangeDefaultModelId={handleChangeDefaultModelId}
         notificationsEnabledByAdmin={notificationsEnabledByAdmin}
         notificationsEnabled={notificationsEnabled}
         notificationEvents={notificationEvents}

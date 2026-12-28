@@ -97,6 +97,7 @@ import {
 } from '../lib/api';
 import { encodeWavPcm16 } from '../lib/audio';
 import { copyToClipboard } from '../lib/clipboard';
+import { useHorizontalWheelScroll } from '../lib/horizontalScroll';
 import { notifySaved } from '../lib/toast';
 import { speakTextWithMode, clearSpeechAudioCache, unlockSpeechAudio } from '../lib/tts';
 import { AuthShellTerminal } from './AuthShellTerminal';
@@ -926,6 +927,9 @@ export function AdminPanel({
     });
   };
 
+  const mobileTabStripRef = useRef<HTMLDivElement | null>(null);
+  useHorizontalWheelScroll(mobileTabStripRef, open);
+
   const renderProviderSelectorBar = () => (
     <div className={`${ADMIN_CARD} mb-4 flex flex-wrap items-center justify-between gap-3`}>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
@@ -1036,7 +1040,10 @@ export function AdminPanel({
 
             {/* Mobile horizontal tab strip */}
             <LayoutGroup id="adminTabsMobileGroup">
-              <div className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3 py-2 md:hidden">
+              <div
+                ref={mobileTabStripRef}
+                className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3 py-2 [scrollbar-width:thin] md:hidden"
+              >
                 {tabs.map((t) => {
                   const Icon = t.icon;
                   const active = tab === t.id;

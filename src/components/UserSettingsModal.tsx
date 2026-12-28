@@ -81,6 +81,7 @@ import {
   uploadUserAgentFile,
 } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
+import { useHorizontalWheelScroll } from '../lib/horizontalScroll';
 import { notifySaved } from '../lib/toast';
 import { KEYBOARD_SHORTCUTS } from '../lib/shortcuts';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -116,6 +117,8 @@ interface UserSettingsModalProps {
   onToggleDarkMode: () => void;
   permissionPolicy: PermissionPolicy;
   onChangePermissionPolicy: (policy: PermissionPolicy) => void;
+  defaultModelId?: string | null;
+  onChangeDefaultModelId?: (modelId: string | null) => void;
   notificationsEnabledByAdmin?: boolean;
   notificationsEnabled?: boolean;
   notificationEvents?: NotificationEventPrefs;
@@ -212,6 +215,8 @@ export function UserSettingsModal({
   onToggleDarkMode,
   permissionPolicy,
   onChangePermissionPolicy,
+  defaultModelId = null,
+  onChangeDefaultModelId,
   notificationsEnabledByAdmin = true,
   notificationsEnabled = false,
   notificationEvents,
@@ -230,6 +235,7 @@ export function UserSettingsModal({
 }: UserSettingsModalProps) {
   const [tab, setTab] = useState<UserSettingsTab>(initialTab);
   const tabStripRef = useRef<HTMLDivElement>(null);
+  useHorizontalWheelScroll(tabStripRef, open);
 
   // Agents state
   const [agents, setAgents] = useState<AgentConfig[]>([]);
@@ -643,7 +649,7 @@ export function UserSettingsModal({
             onTouchMove={moveModalTouch}
             onTouchEnd={endModalTouch}
             onTouchCancel={endModalTouch}
-            className="flex h-full w-full flex-col overflow-hidden rounded-none border-0 bg-[var(--cgpt-bg)] pt-[env(safe-area-inset-top)] text-[var(--cgpt-text)] shadow-2xl sm:h-auto sm:max-h-[90dvh] sm:max-w-2xl sm:rounded-2xl sm:border sm:border-[var(--cgpt-border)] sm:pt-0"
+            className="flex h-full w-full flex-col overflow-hidden rounded-none border-0 bg-[var(--cgpt-bg)] pt-[env(safe-area-inset-top)] text-[var(--cgpt-text)] shadow-2xl sm:h-auto sm:max-h-[90dvh] sm:max-w-4xl sm:rounded-2xl sm:border sm:border-[var(--cgpt-border)] sm:pt-0"
           >
             {/* Mobile grab indicator */}
             <div
@@ -706,7 +712,7 @@ export function UserSettingsModal({
             <LayoutGroup id="userSettingsTabsGroup">
               <div
                 ref={tabStripRef}
-                className="flex shrink-0 flex-nowrap gap-1 touch-pan-x overflow-x-auto overscroll-x-contain border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:px-4"
+                className="flex shrink-0 flex-nowrap gap-1 touch-pan-x overflow-x-auto overscroll-x-contain border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3 py-2 [scrollbar-width:thin] sm:px-4"
               >
                 {tabs.map((t) => {
                   const Icon = t.icon;
@@ -791,6 +797,46 @@ export function UserSettingsModal({
                           <span>{darkMode ? 'Dark' : 'Light'}</span>
                         </button>
                       </div>
+
+                      {onChangeDefaultModelId && (
+                        <div className={`${ADMIN_CARD} space-y-2`}>
+                          <div>
+                            <div className="font-medium text-[var(--cgpt-text)]">
+                              Default Model (This Device)
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                              Model or agent chosen automatically for new chats on this device. Stored locally so phone, web, and desktop can each use a different default.
+                            </div>
+                          </div>
+                          <ThemedSelect<string>
+                            size="sm"
+                            value={
+                              defaultModelId &&
+                              allModels.some((m) => m.id === defaultModelId && !m.isHidden)
+                                ? defaultModelId
+                                : ''
+                            }
+                            onChange={(val) => onChangeDefaultModelId(val || null)}
+                            options={[
+                              {
+                                value: '',
+                                label: 'Automatic (first available model)',
+                                description: 'Use the first visible model in the list',
+                              },
+                              ...allModels
+                                .filter((m) => !m.isHidden)
+                                .map((m) => ({
+                                  value: m.id,
+                                  label: m.displayName,
+                                  description:
+                                    resolveModelProviderGroup(m)?.label ||
+                                    (m.kind === 'agent' ? 'Agent' : undefined),
+                                  icon: <ModelIcon iconKey={m.iconKey} className="h-3.5 w-3.5" />,
+                                })),
+                            ]}
+                          />
+                        </div>
+                      )}
 
                       <div className={`${ADMIN_CARD} space-y-2`}>
                         <div>
