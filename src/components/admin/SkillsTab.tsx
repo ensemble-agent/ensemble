@@ -37,7 +37,7 @@ export function SkillsTab({ skills, onReload, onConfirm, onDirtyChange }: Skills
             Agent Skills ({skills.length})
           </h3>
           <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-            Create reusable SKILL.md instruction packages. Server-wide skills are synced to user workspaces and agent context.
+            Create reusable SKILL.md packages synced to workspaces.
           </p>
         </div>
         <button

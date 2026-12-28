@@ -99,20 +99,20 @@ export function BrowserTab({ settings, onSaveSettings }: BrowserTabProps) {
             checked={settings.browserEnabled}
             onChange={(checked) => void savePatch({ browserEnabled: checked })}
             label="Enable Per-Chat Playwright Browser"
-            description="Lazily launch isolated Chromium sidecar containers per chat with live side-panel viewing"
+            description="Isolated Chromium container per chat."
           />
           <AdminSwitch
             checked={settings.browserAllowUnsafeCode}
             onChange={(checked) => void savePatch({ browserAllowUnsafeCode: checked })}
             label="Allow browser_run_code_unsafe Tool"
-            description="Lets agents run arbitrary Playwright JavaScript snippets inside the browser container"
+            description="Run arbitrary Playwright JS inside the container."
           />
         </div>
         <AdminSwitch
           checked={settings.browserAllowPrivateUrls}
           onChange={(checked) => void savePatch({ browserAllowPrivateUrls: checked })}
           label="Allow Private / Local URL Navigation (Egress Override)"
-          description="Disable the in-container egress proxy that blocks localhost, RFC1918, and metadata IPs"
+          description="Bypass the proxy blocking localhost and private IPs."
         />
         {settings.browserAllowUnsafeCode && (
           <div className={ADMIN_WARNING}>

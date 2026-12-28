@@ -805,7 +805,7 @@ export function UserSettingsModal({
                               Default Model (This Device)
                             </div>
                             <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                              Model or agent chosen automatically for new chats on this device. Stored locally so phone, web, and desktop can each use a different default.
+                              New-chat default stored on this device.
                             </div>
                           </div>
                           <ThemedSelect<string>
@@ -844,7 +844,7 @@ export function UserSettingsModal({
                             Default Tool Permission Policy
                           </div>
                           <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                            Default approval mode applied to new chats (per-model overrides take priority)
+                            Default approval mode for new chats.
                           </div>
                         </div>
                         <ThemedSelect<PermissionPolicy>
@@ -878,7 +878,7 @@ export function UserSettingsModal({
                               Notifications
                             </div>
                             <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                              Get notified while you are in another tab, window or chat
+                              Alerts when viewing another tab or chat.
                             </div>
                           </div>
                           <AdminSwitch
@@ -899,10 +899,10 @@ export function UserSettingsModal({
                             label="Browser notifications"
                             description={
                               typeof Notification === 'undefined'
-                                ? 'Browser notifications are not supported in this environment.'
+                                ? 'Not supported in this browser.'
                                 : Notification.permission === 'denied'
-                                  ? 'Blocked in browser site settings — allow notifications for this site.'
-                                  : 'Shows desktop/mobile notifications for the events below.'
+                                  ? 'Blocked in browser site settings.'
+                                  : 'Show alerts for the events below.'
                             }
                           />
                           {notificationEvents &&
@@ -928,7 +928,7 @@ export function UserSettingsModal({
                               checked={notificationSoundEnabled}
                               onChange={onChangeNotificationSoundEnabled}
                               label="Play notification chime"
-                              description="Plays a subtle sound for the events below."
+                              description="Play a chime for selected events."
                             />
                           )}
                         </div>
@@ -941,14 +941,14 @@ export function UserSettingsModal({
                               Prompt Editor
                             </div>
                             <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                              Control smart formatting while composing prompts
+                              Smart formatting while typing.
                             </div>
                           </div>
                           <AdminSwitch
                             checked={markdownAutoFormatEnabled}
                             onChange={onChangeMarkdownAutoFormatEnabled}
                             label="Markdown auto-formatting"
-                            description="Automatically close code blocks when typing ``` and continue numbered lists, bullets, tasks, and quotes on new lines. Press Enter inside a code block to add a line; use Ctrl/Cmd+Enter to send."
+                            description="Auto-close code blocks and continue lists/quotes on Enter."
                           />
                         </div>
                       )}
@@ -959,7 +959,7 @@ export function UserSettingsModal({
                             Keyboard Shortcuts
                           </div>
                           <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                            Press Ctrl/Cmd+/ (or ? outside inputs) to jump here anytime
+                            Ctrl/Cmd+/ or ? to open.
                           </div>
                         </div>
                         <div className="divide-y divide-[var(--cgpt-border)]/70">
@@ -1284,7 +1284,7 @@ export function UserSettingsModal({
                             Agent Skills ({skills.length})
                           </h3>
                           <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                            Enabled skills are automatically mounted into chat sessions (.agents/skills) and agent context. Personal skills are yours only.
+                            Enabled skills sync into sessions (.agents/skills).
                           </p>
                         </div>
                         {(customSkillsEnabled || user.role === 'admin') && (
@@ -1412,7 +1412,7 @@ export function UserSettingsModal({
                                   );
                                 }}
                                 label="Active in chat sessions"
-                                description="Synced to .agents/skills/SKILL.md and available via slash invocation"
+                                description="Synced to .agents/skills and slash commands"
                               />
                             </div>
                           ))}
@@ -1429,7 +1429,7 @@ export function UserSettingsModal({
                             MCP Servers &amp; Marketplace
                           </h3>
                           <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                            Connect your own remote MCP servers or install admin-curated tools from the Marketplace.
+                            Connect remote MCP servers or install from the Marketplace.
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
@@ -2182,7 +2182,7 @@ export function UserSettingsModal({
                             Models &amp; Agent Permissions
                           </h3>
                           <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-                            Customize visibility and default tool approval policy per model or agent.
+                            Set visibility and approval policy per model.
                           </p>
                         </div>
                         {hiddenCount > 0 && (

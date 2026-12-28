@@ -2969,7 +2969,7 @@ export function App() {
             {userMcpServers.length === 0 ? (
               <div className="space-y-2.5 rounded-xl px-3 py-4 text-center">
                 <p className="text-xs text-[var(--cgpt-text-muted)]">
-                  No MCP servers installed or connected yet. Add a personal server or install one from the Marketplace.
+                  No MCP servers connected. Add one or install from Marketplace.
                 </p>
                 <button
                   type="button"
@@ -3814,7 +3814,7 @@ export function App() {
                 whileTap={{ scale: 0.92 }}
                 onClick={() => fileInputRef.current?.click()}
                 aria-label="Attach files"
-                title="Attach images, videos, docs, text, or databases (saved to /workspace/uploads)"
+                title="Attach files (/workspace/uploads)"
                 className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
               >
                 <Paperclip className="h-4 w-4" />
@@ -5072,7 +5072,7 @@ export function App() {
       <ConfirmDialog
         open={pendingEndChat}
         title="End active chat container?"
-        description="This stops your chat's Docker container now. Your workspace files and chat history are preserved, and the container will be cleaned up after the configured retention period."
+        description="Stop this chat container? Workspace files and history are preserved."
         confirmLabel="End Chat"
         onCancel={() => setPendingEndChat(false)}
         onConfirm={async () => {

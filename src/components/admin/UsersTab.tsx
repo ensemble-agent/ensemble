@@ -610,7 +610,7 @@ export function UsersTab({
                   User Conversations & Workspaces ({chats.length})
                 </h3>
                 <p className="text-[11px] text-[var(--cgpt-text-muted)]">
-                  Select a chat to inspect its read-only transcript, artifacts, container status, and workspace files.
+                  Select a chat to view its transcript, artifacts, and files.
                 </p>
               </div>
             </div>

@@ -37,7 +37,7 @@ export function PromptsTab({ prompts, onReload, onConfirm, onDirtyChange }: Prom
             Custom Prompts ({prompts.length})
           </h3>
           <p className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
-            Create reusable slash prompts. Mark prompts Server-Wide to share them with users, or keep them private to your account.
+            Create reusable slash prompts (private or server-wide).
           </p>
         </div>
         <button
