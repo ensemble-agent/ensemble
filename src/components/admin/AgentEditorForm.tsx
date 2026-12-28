@@ -119,6 +119,7 @@ export function AgentEditorForm({
       terminal: true,
       ports: true,
       artifacts: true,
+      web: true,
       mcpServerIds: null,
     }
   );
@@ -444,6 +445,7 @@ export function AgentEditorForm({
               ['terminal', 'Run Terminal Commands'],
               ['ports', 'Port Forwarding Tools'],
               ['artifacts', 'Present Artifacts'],
+              ['web', 'Web Search & Scrape'],
             ] as const
           ).map(([key, label]) => (
             <label key={key} className="flex cursor-pointer items-center gap-2 text-xs text-[var(--cgpt-text-secondary)]">

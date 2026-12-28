@@ -24,7 +24,9 @@ import {
   executeEnsembleListChatsTool,
   executeEnsembleReadChatTool,
   getEnsembleReadOnlyChatTools,
+  getEnsembleWebTools,
 } from './ensemble-mcp.js';
+import { executeWebScrapeTool, executeWebSearchTool } from './web-search/index.js';
 import {
   buildAgentContextAddon,
   buildDeviceContextAddon,
@@ -260,6 +262,7 @@ async function executeDirectToolCall(params: {
   mcpTools: DirectMcpToolEntry[];
   deviceTools: ModelDeviceTool[];
   deviceDeps: DeviceApiDeps;
+  allowWeb: boolean;
   signal: AbortSignal;
 }): Promise<NormalizedDirectToolOutcome> {
   const {
@@ -271,6 +274,7 @@ async function executeDirectToolCall(params: {
     mcpTools,
     deviceTools,
     deviceDeps,
+    allowWeb,
     signal,
   } = params;
 
@@ -291,9 +295,14 @@ async function executeDirectToolCall(params: {
   const matchedMcpTool = mcpTools.find((t) => t.fullName === tc.name);
   const isEnsembleChatTool =
     !matchedMcpTool && (tc.name === 'list_chats' || tc.name === 'read_chat');
+  const isEnsembleWebTool =
+    !matchedMcpTool &&
+    !isEnsembleChatTool &&
+    (tc.name === 'web_search' || tc.name === 'web_scrape');
   const isDeviceTool =
     !matchedMcpTool &&
     !isEnsembleChatTool &&
+    !isEnsembleWebTool &&
     (deviceTools.some((t) => t.name === tc.name) || tc.name.startsWith('device_'));
 
   const item: ToolCallItem = {
@@ -302,11 +311,13 @@ async function executeDirectToolCall(params: {
       ? `MCP: ${matchedMcpTool.toolName}`
       : isEnsembleChatTool
         ? `Ensemble: ${tc.name}`
-        : isDeviceTool
-          ? `Device: ${tc.name}`
-          : tc.name,
+        : isEnsembleWebTool
+          ? `Web: ${tc.name === 'web_search' ? 'Search' : 'Scrape'}`
+          : isDeviceTool
+            ? `Device: ${tc.name}`
+            : tc.name,
     name: tc.name,
-    kind: 'execute',
+    kind: isEnsembleWebTool ? 'fetch' : 'execute',
     status: 'in_progress',
     rawInput: parsedArgs,
   };
@@ -360,6 +371,50 @@ async function executeDirectToolCall(params: {
           images: [],
         };
       } catch (err) {
+        outcome = {
+          isError: true,
+          text: err instanceof Error ? err.message : String(err),
+          images: [],
+        };
+      }
+    }
+  } else if (isEnsembleWebTool) {
+    const siteSettings = getSiteSettings();
+    if (!allowWeb) {
+      outcome = {
+        isError: true,
+        text: 'Web search tools are disabled for this agent.',
+        images: [],
+      };
+    } else if (!siteSettings.webSearchEnabled) {
+      outcome = {
+        isError: true,
+        text: 'Web search is currently disabled by an administrator.',
+        images: [],
+      };
+    } else {
+      try {
+        const result =
+          tc.name === 'web_search'
+            ? await executeWebSearchTool({
+                userId,
+                args: parsedArgs,
+                signal,
+              })
+            : await executeWebScrapeTool({
+                userId,
+                args: parsedArgs,
+                signal,
+              });
+        outcome = {
+          isError: false,
+          text: JSON.stringify(result, null, 2),
+          images: [],
+        };
+      } catch (err) {
+        if (signal.aborted) {
+          throw err instanceof Error && err.name === 'AbortError' ? err : createAbortError();
+        }
         outcome = {
           isError: true,
           text: err instanceof Error ? err.message : String(err),
@@ -636,10 +691,13 @@ export async function runDirectApiTurn(params: {
     explicitConversationServerIds: conv?.mcpServerIds ?? null,
   });
   const siteSettings = getSiteSettings();
+  const allowWeb = !agent || agent.enabledTools.web;
   const ensembleChatTools =
     siteSettings.ensembleMcpEnabled && siteSettings.chatCollaborationEnabled
       ? getEnsembleReadOnlyChatTools()
       : [];
+  const ensembleWebTools =
+    siteSettings.webSearchEnabled && allowWeb ? getEnsembleWebTools() : [];
   const mcpTools =
     activeMcpServerIds.length > 0
       ? await listCustomMcpToolsForDirectApi({
@@ -782,6 +840,11 @@ export async function runDirectApiTurn(params: {
               description: t.description,
               input_schema: t.inputSchema,
             })),
+            ...ensembleWebTools.map((t) => ({
+              name: t.name,
+              description: t.description,
+              input_schema: t.inputSchema,
+            })),
             ...mcpTools.map((t) => ({
               name: t.fullName,
               description: t.description,
@@ -911,6 +974,7 @@ export async function runDirectApiTurn(params: {
               mcpTools,
               deviceTools,
               deviceDeps,
+              allowWeb,
               signal: controller.signal,
             });
             resultBlocks.push(formatAnthropicToolResultBlock(tc.id, outcome));
@@ -968,6 +1032,10 @@ export async function runDirectApiTurn(params: {
           apiMessages[0] = { role: 'system', content: systemPromptText };
           const combinedOpenAiTools = [
             ...ensembleChatTools.map((t) => ({
+              type: 'function',
+              function: { name: t.name, description: t.description, parameters: t.inputSchema },
+            })),
+            ...ensembleWebTools.map((t) => ({
               type: 'function',
               function: { name: t.name, description: t.description, parameters: t.inputSchema },
             })),
@@ -1077,6 +1145,7 @@ export async function runDirectApiTurn(params: {
               mcpTools,
               deviceTools,
               deviceDeps,
+              allowWeb,
               signal: controller.signal,
             });
             apiMessages.push(formatOpenAiToolResultMessage(tc.id, outcome));

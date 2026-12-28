@@ -1300,6 +1300,7 @@ function resolveSessionMcpSelection(params: {
     !params.agent ||
     params.agent.enabledTools.ports ||
     params.agent.enabledTools.artifacts ||
+    params.agent.enabledTools.web ||
     settings.chatCollaborationEnabled;
   const includeEnsembleMcp = Boolean(settings.ensembleMcpEnabled && allowBuiltInEnsembleMcp);
   const includeDeviceMcp = Boolean(getDeviceControlSettings().enabled);

@@ -27,6 +27,11 @@ import {
 import { scanConversationListeningPorts, validatePortExposable } from './port-scanner.js';
 import { recordMcpToolExecution } from './mcp-tool-history.js';
 import { resolvePublicBaseUrl } from './public-url.js';
+import {
+  WEB_SEARCH_MCP_TOOLS,
+  executeWebScrapeTool,
+  executeWebSearchTool,
+} from './web-search/index.js';
 import { readWorkspaceFileContent, writeWorkspaceTextFile } from './workspace-files.js';
 
 export function inferArtifactTypeAndLanguage(
@@ -564,6 +569,10 @@ export function getEnsembleReadOnlyChatTools() {
   return CHAT_COLLAB_MCP_TOOLS.filter((t) => t.name === 'list_chats' || t.name === 'read_chat');
 }
 
+export function getEnsembleWebTools() {
+  return WEB_SEARCH_MCP_TOOLS;
+}
+
 export function executeEnsembleListChatsTool(params: {
   userId: string;
   currentConversationId: string;
@@ -855,6 +864,7 @@ export async function handleEnsembleMcpHttp(
   )?.agent;
   const allowPorts = resolvedAgent ? resolvedAgent.enabledTools.ports : true;
   const allowArtifacts = resolvedAgent ? resolvedAgent.enabledTools.artifacts : true;
+  const allowWeb = resolvedAgent ? resolvedAgent.enabledTools.web : true;
 
   const socketConvId = (req as Request & { ensembleSocketConvId?: string }).ensembleSocketConvId;
   if (socketConvId && socketConvId !== conv.id) {
@@ -896,7 +906,8 @@ export async function handleEnsembleMcpHttp(
     const portTools = allowPorts ? MCP_TOOLS : [];
     const artTools = settings.artifactsEnabled && allowArtifacts ? ARTIFACT_MCP_TOOLS : [];
     const chatTools = settings.chatCollaborationEnabled ? CHAT_COLLAB_MCP_TOOLS : [];
-    const tools = [...portTools, ...artTools, ...chatTools];
+    const webTools = settings.webSearchEnabled && allowWeb ? WEB_SEARCH_MCP_TOOLS : [];
+    const tools = [...portTools, ...artTools, ...chatTools, ...webTools];
     res.json(jsonRpcResult(id, { tools }));
     return;
   }
@@ -1366,6 +1377,36 @@ export async function handleEnsembleMcpHttp(
               ),
             },
           ],
+        });
+        return;
+      }
+
+      if (toolName === 'web_search') {
+        if (!allowWeb) throw new Error('Web search tools are disabled for this agent.');
+        if (!settings.webSearchEnabled) {
+          throw new Error('Web search is currently disabled by an administrator.');
+        }
+        const payload = await executeWebSearchTool({
+          userId: scoped.userId,
+          args,
+        });
+        sendToolCallResult({
+          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+        });
+        return;
+      }
+
+      if (toolName === 'web_scrape') {
+        if (!allowWeb) throw new Error('Web scrape tools are disabled for this agent.');
+        if (!settings.webSearchEnabled) {
+          throw new Error('Web search is currently disabled by an administrator.');
+        }
+        const payload = await executeWebScrapeTool({
+          userId: scoped.userId,
+          args,
+        });
+        sendToolCallResult({
+          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
         });
         return;
       }
