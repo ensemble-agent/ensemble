@@ -315,12 +315,27 @@ export function resolveModelProviderGroup(model: {
     };
   }
 
+  const text = `${model.rawModelId ?? ''} ${model.displayName}`;
+  const inferred = matchModelIconText(text);
+  // Generic gateway/fallback icons should not hide a recognized lab (e.g. legacy opencode-go/hy4).
+  if (
+    inferred &&
+    inferred !== 'spark' &&
+    inferred !== 'opencode' &&
+    inferred !== 'sandbox' &&
+    inferred !== 'ensemble' &&
+    (model.iconKey === 'spark' ||
+      model.iconKey === 'opencode' ||
+      model.iconKey === 'sandbox' ||
+      model.iconKey === 'ensemble')
+  ) {
+    return ICON_TO_GROUP[inferred];
+  }
+
   if (model.iconKey !== 'spark') {
     return ICON_TO_GROUP[model.iconKey];
   }
 
-  const text = `${model.rawModelId ?? ''} ${model.displayName}`;
-  const inferred = matchModelIconText(text);
   if (inferred && inferred !== 'spark') {
     return ICON_TO_GROUP[inferred];
   }

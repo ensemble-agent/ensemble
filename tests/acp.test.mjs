@@ -2229,6 +2229,18 @@ test('inferModelIcon and resolveModelProviderGroup detect popular AI lab logos a
     resolveModelProviderGroup({ rawModelId: 'np/tencent/hy4-flash:free', iconKey: 'hunyuan' }).label,
     'HY'
   );
+  assert.equal(
+    resolveModelProviderGroup({ displayName: 'HY4', iconKey: 'opencode' }).key,
+    'hunyuan'
+  );
+  assert.equal(
+    resolveModelProviderGroup({ rawModelId: 'opencode-go/hy4-flash', displayName: 'HY4 Flash', iconKey: 'opencode' }).label,
+    'HY'
+  );
+  assert.equal(
+    resolveModelProviderGroup({ rawModelId: 'opencode/big-pickle', displayName: 'Big Pickle', iconKey: 'opencode' }).key,
+    'opencode'
+  );
   assert.deepEqual(sortThinkingLevels(['low', 'medium', 'high', 'minimal']), [
     'minimal',
     'low',
