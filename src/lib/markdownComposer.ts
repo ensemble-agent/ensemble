@@ -254,3 +254,151 @@ export function applyMarkdownEnterContinuation(
 
   return null;
 }
+
+export interface MarkdownSelectionResult {
+  value: string;
+  selectionStart: number;
+  selectionEnd: number;
+}
+
+export function wrapMarkdownSelection(
+  value: string,
+  selectionStart: number,
+  selectionEnd: number,
+  prefix: string,
+  suffix: string,
+  placeholder = 'text'
+): MarkdownSelectionResult {
+  const start = Math.max(0, Math.min(selectionStart, value.length));
+  const end = Math.max(start, Math.min(selectionEnd, value.length));
+  const selected = value.slice(start, end);
+
+  // Toggle off if selection is already wrapped with prefix/suffix
+  if (
+    start >= prefix.length &&
+    value.slice(start - prefix.length, start) === prefix &&
+    value.slice(end, end + suffix.length) === suffix
+  ) {
+    const next =
+      value.slice(0, start - prefix.length) + selected + value.slice(end + suffix.length);
+    return {
+      value: next,
+      selectionStart: start - prefix.length,
+      selectionEnd: end - prefix.length,
+    };
+  }
+
+  if (
+    selected.length >= prefix.length + suffix.length &&
+    selected.startsWith(prefix) &&
+    selected.endsWith(suffix)
+  ) {
+    const inner = selected.slice(prefix.length, selected.length - suffix.length);
+    const next = value.slice(0, start) + inner + value.slice(end);
+    return {
+      value: next,
+      selectionStart: start,
+      selectionEnd: start + inner.length,
+    };
+  }
+
+  const inner = selected || placeholder;
+  const replacement = `${prefix}${inner}${suffix}`;
+  const next = value.slice(0, start) + replacement + value.slice(end);
+  return {
+    value: next,
+    selectionStart: start + prefix.length,
+    selectionEnd: start + prefix.length + inner.length,
+  };
+}
+
+export function toggleMarkdownLinePrefix(
+  value: string,
+  selectionStart: number,
+  selectionEnd: number,
+  prefix: string
+): MarkdownSelectionResult {
+  const start = Math.max(0, Math.min(selectionStart, value.length));
+  const end = Math.max(start, Math.min(selectionEnd, value.length));
+  const lineStart = value.lastIndexOf('\n', start - 1) + 1;
+  const nextNl = value.indexOf('\n', end);
+  const lineEnd = nextNl === -1 ? value.length : nextNl;
+  const block = value.slice(lineStart, lineEnd);
+  const lines = block.split('\n');
+  const allPrefixed = lines.every((l) => !l.trim() || l.startsWith(prefix));
+  const updated = lines
+    .map((l) => {
+      if (!l.trim()) return l;
+      return allPrefixed ? l.slice(prefix.length) : `${prefix}${l}`;
+    })
+    .join('\n');
+  const next = value.slice(0, lineStart) + updated + value.slice(lineEnd);
+  return {
+    value: next,
+    selectionStart: lineStart,
+    selectionEnd: lineStart + updated.length,
+  };
+}
+
+export function applyMarkdownFormatAction(
+  value: string,
+  selectionStart: number,
+  selectionEnd: number,
+  action:
+    | 'bold'
+    | 'italic'
+    | 'strike'
+    | 'code'
+    | 'heading'
+    | 'bullet'
+    | 'ordered'
+    | 'quote'
+    | 'codeblock'
+    | 'link'
+): MarkdownSelectionResult {
+  switch (action) {
+    case 'bold':
+      return wrapMarkdownSelection(value, selectionStart, selectionEnd, '**', '**', 'bold text');
+    case 'italic':
+      return wrapMarkdownSelection(value, selectionStart, selectionEnd, '*', '*', 'italic text');
+    case 'strike':
+      return wrapMarkdownSelection(value, selectionStart, selectionEnd, '~~', '~~', 'text');
+    case 'code':
+      return wrapMarkdownSelection(value, selectionStart, selectionEnd, '`', '`', 'code');
+    case 'heading':
+      return toggleMarkdownLinePrefix(value, selectionStart, selectionEnd, '## ');
+    case 'bullet':
+      return toggleMarkdownLinePrefix(value, selectionStart, selectionEnd, '- ');
+    case 'ordered':
+      return toggleMarkdownLinePrefix(value, selectionStart, selectionEnd, '1. ');
+    case 'quote':
+      return toggleMarkdownLinePrefix(value, selectionStart, selectionEnd, '> ');
+    case 'codeblock': {
+      const start = Math.max(0, Math.min(selectionStart, value.length));
+      const end = Math.max(start, Math.min(selectionEnd, value.length));
+      const selected = value.slice(start, end) || 'code';
+      const leadNl = start > 0 && value[start - 1] !== '\n' ? '\n' : '';
+      const trailNl = end < value.length && value[end] !== '\n' ? '\n' : '';
+      const inserted = `${leadNl}\`\`\`\n${selected}\n\`\`\`${trailNl}`;
+      const next = value.slice(0, start) + inserted + value.slice(end);
+      const innerStart = start + leadNl.length + 4;
+      return {
+        value: next,
+        selectionStart: innerStart,
+        selectionEnd: innerStart + selected.length,
+      };
+    }
+    case 'link': {
+      const start = Math.max(0, Math.min(selectionStart, value.length));
+      const end = Math.max(start, Math.min(selectionEnd, value.length));
+      const selected = value.slice(start, end) || 'link text';
+      const inserted = `[${selected}](https://)`;
+      const urlStart = start + selected.length + 3;
+      return {
+        value: value.slice(0, start) + inserted + value.slice(end),
+        selectionStart: urlStart,
+        selectionEnd: urlStart + 8,
+      };
+    }
+  }
+}

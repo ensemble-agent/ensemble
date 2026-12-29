@@ -16,6 +16,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  Mic,
   Moon,
   Pencil,
   Plug,
@@ -89,6 +90,7 @@ import { ModelIcon } from './ModelIcon';
 import { ThemedSelect } from './ThemedSelect';
 import { PromptEditorForm } from './PromptEditorForm';
 import { SkillEditorForm } from './SkillEditorForm';
+import { UserVoiceSettingsTab } from './UserVoiceSettingsTab';
 import { AgentEditorForm } from './admin/AgentEditorForm';
 import {
   ADMIN_BADGE,
@@ -101,6 +103,7 @@ import {
 
 export type UserSettingsTab =
   | 'general'
+  | 'voice'
   | 'agents'
   | 'prompts'
   | 'skills'
@@ -508,6 +511,7 @@ export function UserSettingsModal({
 
   const tabs: Array<{ id: UserSettingsTab; label: string; icon: typeof Settings; badge?: number }> = [
     { id: 'general', label: 'General', icon: SlidersHorizontal },
+    { id: 'voice', label: 'Voice', icon: Mic },
     { id: 'agents', label: 'Your Agents', icon: Bot, badge: agents.length },
     { id: 'prompts', label: 'Prompts', icon: BookOpen, badge: prompts.length },
     { id: 'skills', label: 'Skills', icon: Sparkles, badge: skills.length },
@@ -992,6 +996,8 @@ export function UserSettingsModal({
                       </div>
                     </>
                   )}
+
+                  {tab === 'voice' && <UserVoiceSettingsTab />}
 
                   {tab === 'agents' && (
                     <div className="space-y-4">

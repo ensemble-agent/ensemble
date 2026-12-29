@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, LayoutGroup, animate, motion, useMotionValue } from 'framer-motion';
-import { Brain, Check, ChevronDown, Eye, Plus, Search, X } from 'lucide-react';
+import { Brain, Check, ChevronDown, Clock, Eye, Plus, Search, Star, X } from 'lucide-react';
 import {
   groupModelsByProvider,
   resolveModelProviderGroup,
@@ -47,10 +47,34 @@ interface ModelPickerProps {
   selectedModelId: string;
   thinkingLevel: ThinkingLevel | null;
   splitByProvider?: boolean;
+  userId?: string;
   onSelectModel: (model: UserModelOption) => void;
   onSelectThinkingLevel: (level: ThinkingLevel) => void;
   onManageAgents?: () => void;
   onManageVisibility?: () => void;
+}
+
+const MAX_RECENT_MODELS = 6;
+
+function readStringListStorage(key: string): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStringListStorage(key: string, values: string[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(values));
+  } catch {
+    // ignore storage failures
+  }
 }
 
 export function ModelPicker({
@@ -58,11 +82,56 @@ export function ModelPicker({
   selectedModelId,
   thinkingLevel,
   splitByProvider = true,
+  userId = 'default',
   onSelectModel,
   onSelectThinkingLevel,
   onManageAgents,
   onManageVisibility,
 }: ModelPickerProps) {
+  const favoritesKey = `ensemble_model_favorites_${userId}`;
+  const recentsKey = `ensemble_model_recents_${userId}`;
+  const [favoriteIds, setFavoriteIds] = useState<string[]>(() =>
+    readStringListStorage(favoritesKey)
+  );
+  const [recentIds, setRecentIds] = useState<string[]>(() =>
+    readStringListStorage(recentsKey)
+  );
+
+  useEffect(() => {
+    setFavoriteIds(readStringListStorage(favoritesKey));
+    const stored = readStringListStorage(recentsKey);
+    if (selectedModelId && !stored.includes(selectedModelId)) {
+      const seeded = [selectedModelId, ...stored].slice(0, MAX_RECENT_MODELS);
+      writeStringListStorage(recentsKey, seeded);
+      setRecentIds(seeded);
+    } else {
+      setRecentIds(stored);
+    }
+  }, [favoritesKey, recentsKey, selectedModelId]);
+
+  const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
+
+  const toggleFavorite = (modelId: string) => {
+    setFavoriteIds((prev) => {
+      const next = prev.includes(modelId)
+        ? prev.filter((id) => id !== modelId)
+        : [modelId, ...prev];
+      writeStringListStorage(favoritesKey, next);
+      return next;
+    });
+  };
+
+  const recordRecentAndSelect = (model: UserModelOption) => {
+    setRecentIds((prev) => {
+      const next = [model.id, ...prev.filter((id) => id !== model.id)].slice(
+        0,
+        MAX_RECENT_MODELS
+      );
+      writeStringListStorage(recentsKey, next);
+      return next;
+    });
+    onSelectModel(model);
+  };
   const pickerUid = useId();
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -179,8 +248,33 @@ export function ModelPicker({
         ? selected.defaultThinkingLevel
         : supportedLevels[0] ?? null;
 
-  const groups = useMemo(() => groupModelsByProvider(models), [models]);
-  const selectedGroupKey = selected ? resolveModelProviderGroup(selected).key : groups[0]?.key ?? '';
+  const baseGroups = useMemo(() => groupModelsByProvider(models), [models]);
+  const groups = useMemo(() => {
+    const byId = new Map(models.map((m) => [m.id, m]));
+    const extras: typeof baseGroups = [];
+    const favModels = favoriteIds.map((id) => byId.get(id)).filter((m): m is UserModelOption => Boolean(m));
+    if (favModels.length > 0) {
+      extras.push({
+        key: '__favorites__',
+        label: 'Favorites',
+        iconKey: 'spark',
+        order: -2,
+        models: favModels,
+      });
+    }
+    const recModels = recentIds.map((id) => byId.get(id)).filter((m): m is UserModelOption => Boolean(m));
+    if (recModels.length > 0) {
+      extras.push({
+        key: '__recent__',
+        label: 'Recent',
+        iconKey: 'spark',
+        order: -1,
+        models: recModels,
+      });
+    }
+    return [...extras, ...baseGroups];
+  }, [baseGroups, models, favoriteIds, recentIds]);
+  const selectedGroupKey = selected ? resolveModelProviderGroup(selected).key : baseGroups[0]?.key ?? groups[0]?.key ?? '';
   const [activeGroupKey, setActiveGroupKey] = useState<string>(selectedGroupKey);
 
   useEffect(() => {
@@ -284,50 +378,67 @@ export function ModelPicker({
 
   const renderModelItem = (model: UserModelOption, showProviderBadge = false) => {
     const active = model.id === selected?.id;
+    const isFav = favoriteSet.has(model.id);
     const modelLevels = model.thinkingLevels ?? [];
     const groupLabel = showProviderBadge ? resolveModelProviderGroup(model).label : null;
 
     return (
       <div
         key={model.id}
-        className={`rounded-xl transition-colors duration-150 ${
+        className={`group/model rounded-xl transition-colors duration-150 ${
           active ? 'bg-[var(--cgpt-surface-hover)]/75' : 'hover:bg-[var(--cgpt-surface-hover)]/45'
         }`}
       >
-        <button
-          type="button"
-          onClick={() => {
-            onSelectModel(model);
-          }}
-          className="flex w-full items-center justify-between gap-2.5 px-3 py-2 text-left"
-        >
-          <div className="flex min-w-0 items-start gap-2.5">
-            <ModelIcon iconKey={model.iconKey} className="mt-0.5 h-4 w-4 shrink-0" />
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span className="truncate text-[13.5px] font-medium text-[var(--cgpt-text)]">
-                  {model.displayName}
-                </span>
-                {model.accessScope === 'admin_only' && (
-                  <span className="shrink-0 rounded-md border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-400">
-                    Admin
+        <div className="flex w-full items-center gap-1 pr-2">
+          <button
+            type="button"
+            onClick={() => recordRecentAndSelect(model)}
+            className="flex min-w-0 flex-1 items-center justify-between gap-2.5 px-3 py-2 text-left"
+          >
+            <div className="flex min-w-0 items-start gap-2.5">
+              <ModelIcon iconKey={model.iconKey} className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-[13.5px] font-medium text-[var(--cgpt-text)]">
+                    {model.displayName}
                   </span>
-                )}
-                {groupLabel && (
-                  <span className="shrink-0 rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cgpt-text-muted)]">
-                    {groupLabel}
-                  </span>
+                  {model.accessScope === 'admin_only' && (
+                    <span className="shrink-0 rounded-md border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-400">
+                      Admin
+                    </span>
+                  )}
+                  {groupLabel && (
+                    <span className="shrink-0 rounded-md bg-[var(--cgpt-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cgpt-text-muted)]">
+                      {groupLabel}
+                    </span>
+                  )}
+                </div>
+                {model.description && (
+                  <p className="mt-0.5 line-clamp-1 text-[11.5px] text-[var(--cgpt-text-muted)]">
+                    {model.description}
+                  </p>
                 )}
               </div>
-              {model.description && (
-                <p className="mt-0.5 line-clamp-1 text-[11.5px] text-[var(--cgpt-text-muted)]">
-                  {model.description}
-                </p>
-              )}
             </div>
-          </div>
-          {active && <Check className="h-4 w-4 shrink-0 text-[var(--cgpt-text)]" />}
-        </button>
+            {active && <Check className="h-4 w-4 shrink-0 text-[var(--cgpt-text)]" />}
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleFavorite(model.id);
+            }}
+            title={isFav ? 'Remove from favorites' : 'Pin to favorites'}
+            aria-label={isFav ? 'Remove from favorites' : 'Pin to favorites'}
+            className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition ${
+              isFav
+                ? 'text-amber-400 opacity-100 hover:bg-amber-500/10'
+                : 'text-[var(--cgpt-text-muted)] opacity-0 group-hover/model:opacity-80 hover:!opacity-100 hover:text-amber-400'
+            }`}
+          >
+            <Star className={`h-3.5 w-3.5 ${isFav ? 'fill-current' : ''}`} />
+          </button>
+        </div>
 
         <AnimatePresence initial={false}>
           {active && modelLevels.length > 0 && (
@@ -430,7 +541,7 @@ export function ModelPicker({
               <div className="shrink-0 px-3 py-1 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
                 Matching models ({filteredModels.length})
               </div>
-              <div className="min-h-0 flex-1 max-h-[calc(82dvh-12rem)] space-y-0.5 overflow-y-auto sm:max-h-[52vh]">
+              <div className="min-h-0 flex-1 max-h-[calc(82dvh-12rem)] space-y-0.5 overflow-y-auto pr-2 [scrollbar-gutter:stable] [scrollbar-width:thin] sm:max-h-[52vh]">
                 {filteredModels.length === 0 ? (
                   <div className="px-3 py-5 text-center text-xs text-[var(--cgpt-text-muted)]">
                     No models match &ldquo;{search.trim()}&rdquo;.
@@ -480,7 +591,13 @@ export function ModelPicker({
                               className="absolute inset-0 rounded-full bg-[var(--cgpt-text)] shadow-sm"
                             />
                           )}
-                          <ModelIcon iconKey={group.iconKey} className="relative z-10 h-3.5 w-3.5 shrink-0" />
+                          {group.key === '__favorites__' ? (
+                            <Star className="relative z-10 h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-400" />
+                          ) : group.key === '__recent__' ? (
+                            <Clock className="relative z-10 h-3.5 w-3.5 shrink-0" />
+                          ) : (
+                            <ModelIcon iconKey={group.iconKey} className="relative z-10 h-3.5 w-3.5 shrink-0" />
+                          )}
                           <span className="relative z-10 whitespace-nowrap">{group.label}</span>
                           <span
                             className={`relative z-10 text-[10.5px] transition-colors duration-150 ${
@@ -508,7 +625,7 @@ export function ModelPicker({
                   <LayoutGroup id={`${pickerUid}-desktop-labs`}>
                     <motion.div
                       layoutScroll
-                      className="min-h-0 max-h-[48vh] space-y-0.5 overflow-y-auto"
+                      className="min-h-0 max-h-[48vh] space-y-0.5 overflow-y-auto pr-2 [scrollbar-gutter:stable] [scrollbar-width:thin]"
                     >
                       {groups.map((group) => {
                         const isActiveGroup = group.key === activeGroup.key;
@@ -532,7 +649,13 @@ export function ModelPicker({
                               />
                             )}
                             <span className="relative z-10 flex min-w-0 items-center gap-2">
-                              <ModelIcon iconKey={group.iconKey} className="h-4 w-4 shrink-0" />
+                              {group.key === '__favorites__' ? (
+                                <Star className="h-4 w-4 shrink-0 fill-amber-400 text-amber-400" />
+                              ) : group.key === '__recent__' ? (
+                                <Clock className="h-4 w-4 shrink-0" />
+                              ) : (
+                                <ModelIcon iconKey={group.iconKey} className="h-4 w-4 shrink-0" />
+                              )}
                               <span className="truncate">{group.label}</span>
                             </span>
                             <span
@@ -578,7 +701,13 @@ export function ModelPicker({
                     >
                       <div className="shrink-0 flex items-center justify-between px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
                         <span className="flex items-center gap-1.5">
-                          <ModelIcon iconKey={activeGroup.iconKey} className="h-3.5 w-3.5" />
+                          {activeGroup.key === '__favorites__' ? (
+                            <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-400" />
+                          ) : activeGroup.key === '__recent__' ? (
+                            <Clock className="h-3.5 w-3.5" />
+                          ) : (
+                            <ModelIcon iconKey={activeGroup.iconKey} className="h-3.5 w-3.5" />
+                          )}
                           <span>{activeGroup.label}</span>
                         </span>
                         <span>
@@ -586,8 +715,13 @@ export function ModelPicker({
                           {activeGroup.models.length === 1 ? 'model' : 'models'}
                         </span>
                       </div>
-                      <div className="min-h-0 flex-1 max-h-[calc(82dvh-13.5rem)] space-y-0.5 overflow-y-auto sm:max-h-[50vh]">
-                        {activeGroup.models.map((m) => renderModelItem(m, false))}
+                      <div className="min-h-0 flex-1 max-h-[calc(82dvh-13.5rem)] space-y-0.5 overflow-y-auto pr-2 [scrollbar-gutter:stable] [scrollbar-width:thin] sm:max-h-[50vh]">
+                        {activeGroup.models.map((m) =>
+                          renderModelItem(
+                            m,
+                            activeGroup.key === '__favorites__' || activeGroup.key === '__recent__'
+                          )
+                        )}
                       </div>
                     </motion.div>
                   </AnimatePresence>
@@ -599,7 +733,7 @@ export function ModelPicker({
               <div className="shrink-0 px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
                 {groups.length === 1 ? groups[0].label : 'Models'}
               </div>
-              <div className="min-h-0 flex-1 max-h-[calc(82dvh-12rem)] space-y-0.5 overflow-y-auto sm:max-h-[52vh]">
+              <div className="min-h-0 flex-1 max-h-[calc(82dvh-12rem)] space-y-0.5 overflow-y-auto pr-2 [scrollbar-gutter:stable] [scrollbar-width:thin] sm:max-h-[52vh]">
                 {models.map((m) => renderModelItem(m, !splitByProvider))}
               </div>
             </div>

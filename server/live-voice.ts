@@ -5,7 +5,6 @@ import WebSocket from 'ws';
 import { clampPermissionPolicy } from '../shared/permissions.js';
 import { extractSpeakableMessageText, sanitizeSpeechText } from '../shared/speech-text.js';
 import type {
-  ChatMessage,
   LiveVoicePreset,
   PermissionPolicy,
   PermissionRequestItem,
@@ -23,7 +22,6 @@ import {
   listUserModels,
   listUserPortForwards,
   resolveModelOrAgentForUser,
-  saveMessage,
   updateConversation,
 } from './db.js';
 import { resolvePublicBaseUrl, setConversationOrigin } from './public-url.js';
@@ -217,45 +215,6 @@ function pickPermissionOptionId(
     options.find((o) => o.kind === 'reject_once' || /reject|deny/i.test(o.optionId)) ??
     options.find((o) => o.kind === 'reject_always');
   return reject ? { optionId: reject.optionId, cancelled: false } : { cancelled: true };
-}
-
-function saveVoiceTurnMessage(params: {
-  session: ActiveLiveVoiceSession;
-  role: 'user' | 'assistant';
-  content: string;
-  messageId?: string;
-  createdAt?: number;
-  isUpdate?: boolean;
-}): ChatMessage | null {
-  const trimmed = params.content.trim();
-  if (!trimmed) return null;
-  const now = params.createdAt ?? Date.now();
-  const msg: ChatMessage = {
-    id:
-      params.messageId ||
-      `msg_lv_${params.role === 'user' ? 'u' : 'a'}_${now}_${Math.random().toString(36).slice(2, 6)}`,
-    conversationId: params.session.conversationId,
-    userId: params.session.userId,
-    role: params.role,
-    content: trimmed,
-    modelDisplayName:
-      params.role === 'assistant' ? `${params.session.liveModel} (Live)` : undefined,
-    createdAt: now,
-  };
-  saveMessage(msg);
-  if (params.isUpdate) {
-    params.session.deps.broadcast(params.session.conversationId, {
-      type: 'message_snapshot',
-      message: msg,
-      replace: true,
-    });
-  } else {
-    params.session.deps.broadcast(params.session.conversationId, {
-      type: 'message_created',
-      message: msg,
-    });
-  }
-  return msg;
 }
 
 function closeSession(conversationId: string): void {
@@ -684,14 +643,7 @@ export async function handleLiveVoiceWs(
         text: trimmed,
         itemId: key,
       });
-      saveVoiceTurnMessage({
-        session,
-        role: 'assistant',
-        content: trimmed,
-        messageId: entry.messageId,
-        createdAt: entry.createdAt,
-        isUpdate: entry.saved,
-      });
+      // Keep live voice chitchat out of chat history; only delegated prompts and main agent responses appear in chat.
       entry.saved = true;
     }
 
@@ -854,10 +806,7 @@ export async function handleLiveVoiceWs(
       const itemId = typeof msg.item_id === 'string' ? msg.item_id : '';
       if (transcript.trim()) {
         sendClientEvent(clientWs, { type: 'user_transcript', text: transcript.trim(), itemId });
-        if (!itemId || !session.savedUserItemIds.has(itemId)) {
-          if (itemId) session.savedUserItemIds.add(itemId);
-          saveVoiceTurnMessage({ session, role: 'user', content: transcript });
-        }
+        if (itemId) session.savedUserItemIds.add(itemId);
       }
       return;
     }
@@ -1129,7 +1078,6 @@ export async function handleLiveVoiceWs(
       });
     } else if (type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
       const text = msg.text.trim();
-      saveVoiceTurnMessage({ session, role: 'user', content: text });
       sendUpstreamEvent(session, {
         type: 'conversation.item.create',
         item: {

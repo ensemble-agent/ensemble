@@ -52,8 +52,11 @@ import {
 import {
   applyMarkdownAutoFenceOnChange,
   applyMarkdownEnterContinuation,
+  applyMarkdownFormatAction,
   isCursorInsideCodeFence,
 } from './lib/markdownComposer';
+import { LiveMarkdownPrompt } from './components/LiveMarkdownPrompt';
+import { DictationBar } from './components/DictationBar';
 import {
   derivePermissionPolicyForMode,
   isAgentPermissionModeList,
@@ -103,6 +106,7 @@ import {
   fetchUserPrompts,
   fetchUserSkills,
   logoutAccount,
+  markConversationRead,
   patchConversation,
   removeConversation,
   saveProject,
@@ -453,6 +457,13 @@ export function App() {
   const [storedDrafts, setStoredDrafts] = useState<StoredDraftsMap>(createEmptyDraftsMap);
   const [contextUsage, setContextUsage] = useState<ConversationContextUsage | null>(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [recordingStream, setRecordingStream] = useState<MediaStream | null>(null);
+  const [promptCursorRequest, setPromptCursorRequest] = useState<{
+    start: number;
+    end: number;
+    nonce: number;
+  } | null>(null);
+  const discardVoiceRef = useRef(false);
   const [transcribingVoice, setTranscribingVoice] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [loadingSpeakMessageId, setLoadingSpeakMessageId] = useState<string | null>(null);
@@ -788,6 +799,12 @@ export function App() {
           : '';
         setComposerText(restoredDraft);
         const knownTarget = conversationsRef.current.find((c) => c.id === convId);
+        if (knownTarget && (knownTarget.unreadCount ?? 0) > 0) {
+          setConversations((prev) =>
+            prev.map((c) => (c.id === convId ? { ...c, unreadCount: 0 } : c))
+          );
+          void markConversationRead(convId).catch(() => {});
+        }
         const expectMessages = !knownTarget || (knownTarget.messageCount ?? 0) > 0;
         if (knownTarget) {
           setSelectedModelId(knownTarget.modelEntryId);
@@ -1358,7 +1375,21 @@ export function App() {
               msg.error ? String(msg.error).slice(0, 140) : 'Your response has finished generating.'
             );
           }
-          if (isOtherChat) return;
+          if (isOtherChat) {
+            if (msg.stopReason !== 'cancelled') {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === msg.conversationId
+                    ? { ...c, unreadCount: (c.unreadCount ?? 0) + 1 }
+                    : c
+                )
+              );
+              const existing = conversationsRef.current.find((c) => c.id === msg.conversationId);
+              const nextUnread = (existing?.unreadCount ?? 0) + 1;
+              void patchConversation(msg.conversationId, { unreadCount: nextUnread }).catch(() => {});
+            }
+            return;
+          }
           if (msg.stopReason === 'cancelled') {
             if (progressClearTimerRef.current) {
               window.clearTimeout(progressClearTimerRef.current);
@@ -1762,6 +1793,8 @@ export function App() {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         mediaStreamRef.current = stream;
+        setRecordingStream(stream);
+        discardVoiceRef.current = false;
         const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find(
           (m) => MediaRecorder.isTypeSupported?.(m)
         );
@@ -1775,11 +1808,16 @@ export function App() {
         };
         recorder.onstop = async () => {
           setIsRecordingVoice(false);
+          setRecordingStream(null);
           for (const track of stream.getTracks()) track.stop();
           mediaStreamRef.current = null;
           mediaRecorderRef.current = null;
           const chunks = audioChunksRef.current;
           audioChunksRef.current = [];
+          if (discardVoiceRef.current) {
+            discardVoiceRef.current = false;
+            return;
+          }
           if (chunks.length === 0) return;
           const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
           if (blob.size < 128) return;
@@ -1828,6 +1866,7 @@ export function App() {
       voiceBaseInputRef.current = input;
       let finalized = '';
       rec.onresult = (event) => {
+        if (discardVoiceRef.current) return;
         let interim = '';
         for (let i = event.resultIndex; i < event.results.length; i += 1) {
           const r = event.results[i];
@@ -1848,8 +1887,14 @@ export function App() {
       };
       rec.onend = () => {
         setIsRecordingVoice(false);
+        setRecordingStream(null);
         recognitionRef.current = null;
+        if (discardVoiceRef.current) {
+          discardVoiceRef.current = false;
+          setComposerInput(voiceBaseInputRef.current);
+        }
       };
+      discardVoiceRef.current = false;
       recognitionRef.current = rec;
       rec.start();
       setIsRecordingVoice(true);
@@ -1858,6 +1903,53 @@ export function App() {
       notifySaved('Unable to start microphone voice input', 'info');
     }
   }, [input, isRecordingVoice, setComposerInput, sttMode, transcribingVoice]);
+
+  const handleDiscardVoice = useCallback(() => {
+    discardVoiceRef.current = true;
+    audioChunksRef.current = [];
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) track.stop();
+      mediaStreamRef.current = null;
+    }
+    setRecordingStream(null);
+    setIsRecordingVoice(false);
+    setComposerInput(voiceBaseInputRef.current);
+    notifySaved('Recording discarded', 'info');
+  }, [setComposerInput]);
+
+  const applyComposerFormat = useCallback(
+    (
+      action: 'bold' | 'italic' | 'code',
+      startOverride?: number,
+      endOverride?: number
+    ) => {
+      const el = textareaRef.current;
+      const start = startOverride ?? el?.selectionStart ?? input.length;
+      const end = endOverride ?? el?.selectionEnd ?? start;
+      const res = applyMarkdownFormatAction(input, start, end, action);
+      setComposerInput(res.value);
+      setPromptCursorRequest((prev) => ({
+        start: res.selectionStart,
+        end: res.selectionEnd,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    },
+    [input, setComposerInput]
+  );
 
   const handleToggleSpeak = useCallback(
     (messageId: string, text: string) => {
@@ -2126,6 +2218,26 @@ export function App() {
         .map((c) => (c.id === updated.id ? updated : c))
         .sort((a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt)
     );
+  };
+
+  const handleRenameConversation = async (conv: Conversation, newTitle: string) => {
+    const updated = await patchConversation(conv.id, { title: newTitle });
+    setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+    notifySaved('Chat renamed');
+  };
+
+  const handleToggleArchiveConversation = async (conv: Conversation) => {
+    const nextArchived = !conv.archived;
+    const updated = await patchConversation(conv.id, { archived: nextArchived });
+    setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+    notifySaved(nextArchived ? 'Chat archived' : 'Chat restored from archive', 'info');
+  };
+
+  const handleSetConversationRead = async (conv: Conversation, unread: boolean) => {
+    const updated = unread
+      ? await patchConversation(conv.id, { unreadCount: 1 })
+      : await markConversationRead(conv.id);
+    setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
   };
 
   // Global clipboard paste: attach images or files even when the composer is not focused
@@ -3591,10 +3703,22 @@ export function App() {
             </motion.div>
           )}
         </AnimatePresence>
-        <textarea
-          ref={textareaRef}
+        <AnimatePresence initial={false}>
+          {(isRecordingVoice || transcribingVoice) && (
+            <DictationBar
+              key="dictation-bar"
+              active={isRecordingVoice}
+              transcribing={transcribingVoice}
+              stream={recordingStream}
+              onDiscard={handleDiscardVoice}
+              onFinish={() => void handleToggleVoice()}
+            />
+          )}
+        </AnimatePresence>
+        <LiveMarkdownPrompt
           value={input}
-          rows={1}
+          textareaRef={textareaRef}
+          cursorRequest={promptCursorRequest}
           onPaste={(e) => {
             if (!fileUploadsEnabled) return;
             const files = extractClipboardFiles(e.clipboardData);
@@ -3616,24 +3740,18 @@ export function App() {
                 ? e.pointerType
                 : 'keyboard';
           }}
-          onChange={(e) => {
-            const el = e.target;
-            let nextValue = el.value;
+          onChange={(rawNextValue, rawCursor) => {
+            let nextValue = rawNextValue;
             let nextCursor: number | null = null;
-            if (
-              markdownAutoFormatEnabled &&
-              el.selectionStart === el.selectionEnd &&
-              typeof el.selectionStart === 'number'
-            ) {
-              const cur = el.selectionStart;
-              const autoFence = applyMarkdownAutoFenceOnChange(input, nextValue, cur);
+            if (markdownAutoFormatEnabled && typeof rawCursor === 'number') {
+              const autoFence = applyMarkdownAutoFenceOnChange(input, nextValue, rawCursor);
               if (autoFence) {
                 nextValue = autoFence.value;
                 nextCursor = autoFence.cursor;
-              } else if (nextValue.length === input.length + 1 && nextValue[cur - 1] === '\n') {
+              } else if (nextValue.length === input.length + 1 && nextValue[rawCursor - 1] === '\n') {
                 // Fallback for mobile IMEs that insert '\n' without firing keydown Enter.
-                const beforeNl = nextValue.slice(0, cur - 1) + nextValue.slice(cur);
-                const cont = applyMarkdownEnterContinuation(beforeNl, cur - 1, cur - 1);
+                const beforeNl = nextValue.slice(0, rawCursor - 1) + nextValue.slice(rawCursor);
+                const cont = applyMarkdownEnterContinuation(beforeNl, rawCursor - 1, rawCursor - 1);
                 if (cont) {
                   nextValue = cont.value;
                   nextCursor = cont.cursor;
@@ -3643,21 +3761,35 @@ export function App() {
             setComposerInput(nextValue);
             if (nextCursor !== null) {
               const pos = nextCursor;
-              requestAnimationFrame(() => {
-                const target = textareaRef.current;
-                if (!target) return;
-                target.setSelectionRange(pos, pos);
-                target.style.height = 'auto';
-                target.style.height = `${Math.min(target.scrollHeight, 192)}px`;
-              });
+              setPromptCursorRequest((prev) => ({
+                start: pos,
+                end: pos,
+                nonce: (prev?.nonce ?? 0) + 1,
+              }));
             }
-            el.style.height = 'auto';
-            el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
           }}
-          onKeyDown={(e) => {
+          onKeyDown={(e, selStart, selEnd) => {
             if (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Alt' && e.key !== 'Meta') {
               if (!e.nativeEvent.isComposing && e.nativeEvent.code && lastInputPointerTypeRef.current !== 'touch') {
                 lastInputPointerTypeRef.current = 'keyboard';
+              }
+            }
+            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+              const lower = e.key.toLowerCase();
+              if (lower === 'b') {
+                e.preventDefault();
+                applyComposerFormat('bold', selStart, selEnd);
+                return;
+              }
+              if (lower === 'i') {
+                e.preventDefault();
+                applyComposerFormat('italic', selStart, selEnd);
+                return;
+              }
+              if (lower === 'e') {
+                e.preventDefault();
+                applyComposerFormat('code', selStart, selEnd);
+                return;
               }
             }
             if (e.key === 'Enter') {
@@ -3673,8 +3805,6 @@ export function App() {
                 });
                 return;
               }
-              const selStart = e.currentTarget.selectionStart ?? input.length;
-              const selEnd = e.currentTarget.selectionEnd ?? selStart;
               const insideFence =
                 markdownAutoFormatEnabled &&
                 !e.shiftKey &&
@@ -3685,14 +3815,11 @@ export function App() {
                   if (cont) {
                     e.preventDefault();
                     setComposerInput(cont.value);
-                    const pos = cont.cursor;
-                    requestAnimationFrame(() => {
-                      const target = textareaRef.current;
-                      if (!target) return;
-                      target.setSelectionRange(pos, pos);
-                      target.style.height = 'auto';
-                      target.style.height = `${Math.min(target.scrollHeight, 192)}px`;
-                    });
+                    setPromptCursorRequest((prev) => ({
+                      start: cont.cursor,
+                      end: cont.cursor,
+                      nonce: (prev?.nonce ?? 0) + 1,
+                    }));
                     return;
                   }
                 }
@@ -3701,13 +3828,21 @@ export function App() {
                   const nextValue = `${input.slice(0, selStart)}\n${input.slice(selEnd)}`;
                   const nextPos = selStart + 1;
                   setComposerInput(nextValue);
-                  requestAnimationFrame(() => {
-                    const target = textareaRef.current;
-                    if (!target) return;
-                    target.setSelectionRange(nextPos, nextPos);
-                    target.style.height = 'auto';
-                    target.style.height = `${Math.min(target.scrollHeight, 192)}px`;
-                  });
+                  setPromptCursorRequest((prev) => ({
+                    start: nextPos,
+                    end: nextPos,
+                    nonce: (prev?.nonce ?? 0) + 1,
+                  }));
+                } else {
+                  e.preventDefault();
+                  const nextValue = `${input.slice(0, selStart)}\n${input.slice(selEnd)}`;
+                  const nextPos = selStart + 1;
+                  setComposerInput(nextValue);
+                  setPromptCursorRequest((prev) => ({
+                    start: nextPos,
+                    end: nextPos,
+                    nonce: (prev?.nonce ?? 0) + 1,
+                  }));
                 }
                 return;
               }
@@ -3724,8 +3859,8 @@ export function App() {
               !e.metaKey &&
               !e.nativeEvent.isComposing &&
               input.length === 0 &&
-              e.currentTarget.selectionStart === 0 &&
-              e.currentTarget.selectionEnd === 0 &&
+              selStart === 0 &&
+              selEnd === 0 &&
               slashSuggestions.length === 0 &&
               !promptPickerOpen &&
               !mcpPickerOpen &&
@@ -3747,7 +3882,6 @@ export function App() {
               ? 'Steer active response (Enter) · Hold Ctrl to queue'
               : 'Ask anything'
           }
-          className="max-h-[192px] w-full resize-none bg-transparent px-1.5 py-2 text-[15.5px] leading-relaxed text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
         />
 
         <div className="mt-1 flex items-center justify-between gap-2">
@@ -4109,6 +4243,9 @@ export function App() {
           setPendingDeleteConv(target);
         }}
         onTogglePin={handleTogglePin}
+        onRenameConversation={handleRenameConversation}
+        onToggleArchive={handleToggleArchiveConversation}
+        onSetConversationRead={handleSetConversationRead}
         sharingEnabled={chatSharingEnabled}
         chatCollaborationEnabled={chatCollaborationEnabled}
         onShareConversation={(conv) => setShareConvId(conv.id)}
@@ -4211,6 +4348,7 @@ export function App() {
                 selectedModelId={selectedModelId}
                 thinkingLevel={thinkingLevel}
                 splitByProvider={modelPickerSplitByProvider}
+                userId={user.id}
                 onSelectModel={handleSelectModel}
                 onSelectThinkingLevel={handleSelectThinkingLevel}
                 onManageAgents={() => {
@@ -4933,6 +5071,7 @@ export function App() {
                       }
                     }}
                     onInterrupt={() => liveClientRef.current?.interrupt()}
+                    onClearTranscript={() => liveClientRef.current?.clearTranscriptHistory()}
                     onHangUp={stopLiveCall}
                   />
                 )}

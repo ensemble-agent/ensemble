@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -8,12 +9,22 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, extname, join, posix, resolve } from 'node:path';
-import type { AttachmentCategory, ChatAttachment, WorkspaceFileEntry } from '../shared/types.js';
+import type {
+  AttachmentCategory,
+  ChatAttachment,
+  WorkspaceFileEntry,
+  WorkspaceGitDiffResult,
+  WorkspaceGitFileStatus,
+  WorkspaceGitStatus,
+  WorkspaceSearchResult,
+} from '../shared/types.js';
+import { createZipBufferFromDirectory } from './workspace-zip.js';
 import {
   SANDBOX_GID,
   SANDBOX_UID,
@@ -815,4 +826,354 @@ export function deleteProjectEntry(
   requestedPath: string
 ): { deletedPath: string } {
   return deleteEntryTarget(resolveSafeProjectHostPath(userId, projectId, requestedPath));
+}
+
+export function renameWorkspaceEntry(
+  userId: string,
+  conversationId: string,
+  fromPath: string,
+  toPath: string
+): WorkspaceFileEntry {
+  const fromTarget = resolveSafeHostPath(userId, conversationId, fromPath);
+  const toTarget = resolveSafeHostPath(userId, conversationId, toPath);
+  if (!fromTarget.relPath || !toTarget.relPath) {
+    throw new Error('Source and destination paths are required.');
+  }
+  if (fromTarget.fullRelPath === 'project' || toTarget.fullRelPath === 'project') {
+    throw new Error('Cannot rename mounted project root.');
+  }
+  if (!existsSync(fromTarget.hostPath)) {
+    throw new Error(`Source not found: /workspace/${fromTarget.fullRelPath}`);
+  }
+  if (existsSync(toTarget.hostPath)) {
+    throw new Error(`Destination already exists: /workspace/${toTarget.fullRelPath}`);
+  }
+  if (toTarget.hostPath.startsWith(`${fromTarget.hostPath}/`)) {
+    throw new Error('Cannot move a folder into itself.');
+  }
+  const destParent = dirname(toTarget.hostPath);
+  if (!existsSync(destParent)) {
+    mkdirSync(destParent, { recursive: true });
+    chownRecursiveBestEffort(destParent, SANDBOX_UID, SANDBOX_GID);
+  }
+  renameSync(fromTarget.hostPath, toTarget.hostPath);
+  const st = statSync(toTarget.hostPath);
+  return {
+    name: basename(toTarget.fullRelPath),
+    path: toTarget.fullRelPath,
+    isDirectory: st.isDirectory(),
+    size: st.isDirectory() ? 0 : st.size,
+    modifiedAt: Math.round(st.mtimeMs),
+  };
+}
+
+export function searchWorkspaceFiles(
+  userId: string,
+  conversationId: string,
+  rawQuery: string,
+  options?: { includeHidden?: boolean; limit?: number }
+): WorkspaceSearchResult[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return [];
+  const includeHidden = options?.includeHidden ?? false;
+  const limit = Math.min(200, Math.max(1, options?.limit ?? 100));
+  const root = resolveSafeHostPath(userId, conversationId, '');
+  if (!existsSync(root.hostPath)) return [];
+
+  const rootReal = realpathSync(root.hostPath);
+  const results: WorkspaceSearchResult[] = [];
+  const skipDirs = new Set(['node_modules', '.git']);
+
+  const walk = (absDir: string, relDir: string) => {
+    if (results.length >= limit) return;
+    let dirents;
+    try {
+      dirents = readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of dirents) {
+      if (results.length >= limit) return;
+      if (!includeHidden && d.name.startsWith('.')) continue;
+      const absChild = join(absDir, d.name);
+      let lst;
+      try {
+        lst = lstatSync(absChild);
+      } catch {
+        continue;
+      }
+      if (lst.isSymbolicLink()) continue;
+      let realChild: string;
+      try {
+        realChild = realpathSync(absChild);
+      } catch {
+        continue;
+      }
+      if (realChild !== rootReal && !realChild.startsWith(`${rootReal}/`)) continue;
+
+      const relChild = relDir ? posix.join(relDir, d.name) : d.name;
+      const isDir = lst.isDirectory();
+      if (d.name.toLowerCase().includes(query) || relChild.toLowerCase().includes(query)) {
+        results.push({
+          name: d.name,
+          path: relChild,
+          isDirectory: isDir,
+          size: isDir ? 0 : lst.size,
+          modifiedAt: Math.round(lst.mtimeMs),
+        });
+      }
+      if (isDir && !skipDirs.has(d.name)) {
+        walk(realChild, relChild);
+      }
+    }
+  };
+
+  walk(rootReal, '');
+  results.sort((a, b) => {
+    if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+    return a.path.localeCompare(b.path, undefined, { sensitivity: 'base' });
+  });
+  return results;
+}
+
+export function buildWorkspaceZip(
+  userId: string,
+  conversationId: string,
+  requestedPath = '',
+  includeHidden = true
+): { name: string; buffer: Buffer } {
+  const target = resolveSafeHostPath(userId, conversationId, requestedPath);
+  if (!existsSync(target.hostPath)) {
+    throw new Error(`Directory not found: /workspace/${target.fullRelPath}`);
+  }
+  const st = statSync(target.hostPath);
+  if (!st.isDirectory()) {
+    throw new Error(`Path is not a directory: /workspace/${target.fullRelPath}`);
+  }
+  const folderName = target.fullRelPath ? basename(target.fullRelPath) : 'workspace';
+  const buffer = createZipBufferFromDirectory(target.hostPath, {
+    includeHidden,
+  });
+  return { name: `${folderName}.zip`, buffer };
+}
+
+const MAX_GIT_DIFF_BYTES = 512 * 1024;
+
+function runGitReadOnly(cwd: string, args: string[]): string {
+  return execFileSync('git', ['-c', 'safe.directory=*', ...args], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 8000,
+    maxBuffer: 4 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+function findGitRepoDir(userId: string, conversationId: string): string | null {
+  const root = resolveSafeHostPath(userId, conversationId, '');
+  if (!existsSync(root.hostPath)) return null;
+  try {
+    const inside = runGitReadOnly(root.hostPath, ['rev-parse', '--is-inside-work-tree']).trim();
+    if (inside === 'true') return root.hostPath;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function getWorkspaceGitStatus(userId: string, conversationId: string): WorkspaceGitStatus {
+  const repoDir = findGitRepoDir(userId, conversationId);
+  if (!repoDir) {
+    return { isGitRepo: false, branch: '', ahead: 0, behind: 0, clean: true, files: [] };
+  }
+
+  let branch = 'HEAD';
+  let ahead = 0;
+  let behind = 0;
+  try {
+    const out = runGitReadOnly(repoDir, ['status', '--porcelain=v1', '-b', '-uall']);
+    const lines = out.split(/\r?\n/).filter(Boolean);
+    const files: WorkspaceGitFileStatus[] = [];
+
+    for (const line of lines) {
+      if (line.startsWith('## ')) {
+        const header = line.slice(3).trim();
+        const branchPart = header.split('...')[0].replace(/^No commits yet on /, '').trim();
+        branch = branchPart || 'HEAD';
+        const aheadMatch = header.match(/ahead (\d+)/);
+        const behindMatch = header.match(/behind (\d+)/);
+        if (aheadMatch) ahead = Number(aheadMatch[1]);
+        if (behindMatch) behind = Number(behindMatch[1]);
+        continue;
+      }
+      if (line.length < 4) continue;
+      const indexStatus = line[0];
+      const worktreeStatus = line[1];
+      let rawPath = line.slice(3).trim();
+      let origPath: string | undefined;
+      if (rawPath.includes(' -> ')) {
+        const parts = rawPath.split(' -> ');
+        origPath = parts[0].replace(/^"|"$/g, '');
+        rawPath = parts[1].replace(/^"|"$/g, '');
+      } else {
+        rawPath = rawPath.replace(/^"|"$/g, '');
+      }
+
+      if (indexStatus === '?' && worktreeStatus === '?') {
+        files.push({
+          path: rawPath,
+          indexStatus,
+          worktreeStatus,
+          category: 'untracked',
+        });
+      } else if (
+        indexStatus === 'U' ||
+        worktreeStatus === 'U' ||
+        (indexStatus === 'A' && worktreeStatus === 'A') ||
+        (indexStatus === 'D' && worktreeStatus === 'D')
+      ) {
+        files.push({
+          path: rawPath,
+          origPath,
+          indexStatus,
+          worktreeStatus,
+          category: 'conflicted',
+        });
+      } else {
+        if (indexStatus !== ' ') {
+          files.push({
+            path: rawPath,
+            origPath,
+            indexStatus,
+            worktreeStatus,
+            category: 'staged',
+          });
+        }
+        if (worktreeStatus !== ' ') {
+          files.push({
+            path: rawPath,
+            origPath,
+            indexStatus,
+            worktreeStatus,
+            category: 'modified',
+          });
+        }
+      }
+    }
+
+    return {
+      isGitRepo: true,
+      branch,
+      ahead,
+      behind,
+      clean: files.length === 0,
+      files,
+    };
+  } catch {
+    return { isGitRepo: false, branch: '', ahead: 0, behind: 0, clean: true, files: [] };
+  }
+}
+
+export function getWorkspaceGitDiff(
+  userId: string,
+  conversationId: string,
+  requestedPath = '',
+  staged = false
+): WorkspaceGitDiffResult {
+  const repoDir = findGitRepoDir(userId, conversationId);
+  if (!repoDir) {
+    return { isGitRepo: false, path: '', staged, diff: '', truncated: false };
+  }
+
+  let safeRel = '';
+  if (requestedPath.trim()) {
+    const target = resolveSafeHostPath(userId, conversationId, requestedPath);
+    safeRel = target.relPath;
+  }
+
+  let diff = '';
+  try {
+    if (!safeRel && !staged) {
+      // "All diff": combine staged changes, unstaged tracked changes, and untracked files
+      const sections: string[] = [];
+      const stagedDiff = runGitReadOnly(repoDir, ['diff', '--cached', '--no-ext-diff', '--no-color']);
+      if (stagedDiff.trim()) sections.push(stagedDiff.trimEnd());
+      const unstagedDiff = runGitReadOnly(repoDir, ['diff', '--no-ext-diff', '--no-color']);
+      if (unstagedDiff.trim()) sections.push(unstagedDiff.trimEnd());
+
+      const status = getWorkspaceGitStatus(userId, conversationId);
+      for (const f of status.files) {
+        if (f.category !== 'untracked') continue;
+        try {
+          const target = resolveSafeHostPath(userId, conversationId, f.path);
+          if (!existsSync(target.hostPath) || !statSync(target.hostPath).isFile()) continue;
+          const st = statSync(target.hostPath);
+          if (st.size > MAX_GIT_DIFF_BYTES) {
+            sections.push(`diff --git a/${f.path} b/${f.path}\nnew file mode 100644\nBinary or large untracked file (${st.size} bytes)`);
+            continue;
+          }
+          const buf = readFileSync(target.hostPath);
+          if (!isProbablyBinary(f.path, buf)) {
+            const textLines = buf.toString('utf8').split(/\r?\n/);
+            sections.push(
+              [
+                `diff --git a/${f.path} b/${f.path}`,
+                'new file mode 100644',
+                '--- /dev/null',
+                `+++ b/${f.path}`,
+                `@@ -0,0 +1,${textLines.length} @@`,
+                ...textLines.map((l) => `+${l}`),
+              ].join('\n')
+            );
+          } else {
+            sections.push(`Binary file ${f.path} (untracked)`);
+          }
+        } catch {
+          // skip unreadable untracked entry
+        }
+        if (sections.join('\n\n').length > MAX_GIT_DIFF_BYTES) break;
+      }
+      diff = sections.join('\n\n');
+    } else {
+      const args = ['diff', '--no-ext-diff', '--no-color'];
+      if (staged) args.push('--cached');
+      if (safeRel) args.push('--', safeRel);
+      diff = runGitReadOnly(repoDir, args);
+
+      // If unstaged diff is empty for a requested untracked file, synthesize an added-file diff
+      if (!diff && safeRel && !staged) {
+        const target = resolveSafeHostPath(userId, conversationId, safeRel);
+        if (existsSync(target.hostPath) && statSync(target.hostPath).isFile()) {
+          const buf = readFileSync(target.hostPath);
+          if (!isProbablyBinary(safeRel, buf)) {
+            const textLines = buf.toString('utf8').split(/\r?\n/);
+            diff = [
+              `diff --git a/${safeRel} b/${safeRel}`,
+              'new file mode 100644',
+              '--- /dev/null',
+              `+++ b/${safeRel}`,
+              `@@ -0,0 +1,${textLines.length} @@`,
+              ...textLines.map((l) => `+${l}`),
+            ].join('\n');
+          } else {
+            diff = `Binary file ${safeRel} (untracked)`;
+          }
+        }
+      }
+    }
+  } catch {
+    diff = '';
+  }
+
+  const truncated = diff.length > MAX_GIT_DIFF_BYTES;
+  if (truncated) {
+    diff = `${diff.slice(0, MAX_GIT_DIFF_BYTES)}\n\n... (diff truncated at 512 KB)`;
+  }
+  return {
+    isGitRepo: true,
+    path: safeRel,
+    staged,
+    diff,
+    truncated,
+  };
 }

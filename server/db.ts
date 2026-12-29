@@ -20,6 +20,7 @@ import type {
   ChatMessage,
   ChatShareMode,
   ContainerLifecycleStatus,
+  ConversationSearchResult,
   LogLevel,
   Conversation,
   CustomPrompt,
@@ -48,6 +49,7 @@ import type {
   UserModelOption,
   UserPublic,
   UserRole,
+  UserVoicePreferences,
   WebSearchProviderName,
 } from '../shared/types.js';
 import { formatModelDisplayName, inferModelIcon } from './model-utils.js';
@@ -417,6 +419,27 @@ ensureColumn('conversations', 'share_mode', 'TEXT');
 ensureColumn('conversations', 'shared_at', 'INTEGER');
 ensureColumn('conversations', 'share_expires_at', 'INTEGER');
 ensureColumn('conversations', 'share_one_time', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('conversations', 'archived', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('conversations', 'unread_count', 'INTEGER NOT NULL DEFAULT 0');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS user_voice_prefs (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    stt_mode TEXT NOT NULL DEFAULT 'default',
+    stt_preset TEXT NOT NULL DEFAULT 'groqcloud',
+    stt_base_url TEXT NOT NULL DEFAULT '',
+    stt_model TEXT NOT NULL DEFAULT '',
+    stt_api_key_enc TEXT,
+    tts_mode TEXT NOT NULL DEFAULT 'default',
+    tts_preset TEXT NOT NULL DEFAULT 'groqcloud',
+    tts_base_url TEXT NOT NULL DEFAULT '',
+    tts_model TEXT NOT NULL DEFAULT '',
+    tts_voice TEXT NOT NULL DEFAULT '',
+    tts_api_key_enc TEXT,
+    tts_auto_play INTEGER NOT NULL DEFAULT 0,
+    tts_rate REAL NOT NULL DEFAULT 1.0,
+    updated_at INTEGER NOT NULL
+  );
+`);
 ensureColumn('port_forwards', 'expires_at', 'INTEGER');
 ensureColumn('provider_accounts', 'api_format', 'TEXT');
 ensureColumn('provider_accounts', 'base_url', 'TEXT');
@@ -2570,6 +2593,8 @@ function mapConversation(r: Record<string, unknown>): Conversation {
     endedAt: r.ended_at ? Number(r.ended_at) : null,
     removeAfterAt: r.remove_after_at ? Number(r.remove_after_at) : null,
     pinned: Boolean(r.pinned),
+    archived: Boolean(r.archived),
+    unreadCount: Math.max(0, Number(r.unread_count ?? 0) || 0),
     shareMode:
       r.share_mode === 'public' || r.share_mode === 'registered'
         ? (r.share_mode as ChatShareMode)
@@ -2770,6 +2795,8 @@ export function updateConversation(
       | 'endedAt'
       | 'removeAfterAt'
       | 'pinned'
+      | 'archived'
+      | 'unreadCount'
     >
   >
 ): Conversation | null {
@@ -2799,6 +2826,8 @@ export function updateConversation(
       ended_at = ?,
       remove_after_at = ?,
       pinned = ?,
+      archived = ?,
+      unread_count = ?,
       updated_at = ?
     WHERE id = ? AND user_id = ?`
   ).run(
@@ -2822,6 +2851,8 @@ export function updateConversation(
     patch.endedAt !== undefined ? patch.endedAt : existing.endedAt ?? null,
     patch.removeAfterAt !== undefined ? patch.removeAfterAt : existing.removeAfterAt ?? null,
     (patch.pinned ?? existing.pinned) ? 1 : 0,
+    (patch.archived ?? existing.archived) ? 1 : 0,
+    Math.max(0, Math.round(patch.unreadCount ?? existing.unreadCount ?? 0)),
     now,
     id,
     userId
@@ -4927,4 +4958,255 @@ export function upsertSkill(input: {
 export function deleteSkill(id: string): boolean {
   const res = db.prepare('DELETE FROM skills WHERE id = ?').run(id);
   return res.changes > 0;
+}
+
+// ---- Conversation Read State & Full-Text Message Search ----
+export function markConversationRead(id: string, userId: string): Conversation | null {
+  const res = db
+    .prepare('UPDATE conversations SET unread_count = 0 WHERE id = ? AND user_id = ?')
+    .run(id, userId);
+  if (res.changes === 0) return null;
+  return getUserConversation(id, userId);
+}
+
+export function incrementConversationUnread(id: string, userId: string): Conversation | null {
+  const res = db
+    .prepare(
+      'UPDATE conversations SET unread_count = COALESCE(unread_count, 0) + 1 WHERE id = ? AND user_id = ?'
+    )
+    .run(id, userId);
+  if (res.changes === 0) return null;
+  return getUserConversation(id, userId);
+}
+
+function buildSearchSnippet(text: string, query: string, maxLen = 140): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  const idx = clean.toLowerCase().indexOf(query.toLowerCase());
+  if (idx === -1) return clean.slice(0, maxLen) + (clean.length > maxLen ? '…' : '');
+  const contextBefore = 36;
+  const start = Math.max(0, idx - contextBefore);
+  const end = Math.min(clean.length, start + maxLen);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < clean.length ? '…' : '';
+  return `${prefix}${clean.slice(start, end)}${suffix}`;
+}
+
+export function searchUserConversations(
+  userId: string,
+  rawQuery: string,
+  options?: { includeArchived?: boolean; limit?: number }
+): ConversationSearchResult[] {
+  const q = rawQuery.trim();
+  if (!q) return [];
+  const limit = Math.min(100, Math.max(1, options?.limit ?? 40));
+  const escaped = q.replace(/[\\%_]/g, (m) => `\\${m}`);
+  const pattern = `%${escaped}%`;
+  const archivedSql = options?.includeArchived ? '' : 'AND COALESCE(c.archived, 0) = 0';
+
+  const titleMatches = db
+    .prepare(
+      `SELECT c.*,
+        (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id) AS message_count
+       FROM conversations c
+       WHERE c.user_id = ? ${archivedSql} AND LOWER(c.title) LIKE LOWER(?) ESCAPE '\\'
+       ORDER BY c.updated_at DESC
+       LIMIT ?`
+    )
+    .all(userId, pattern, limit) as Array<Record<string, unknown>>;
+
+  const messageMatches = db
+    .prepare(
+      `SELECT c.*,
+        (SELECT COUNT(*) FROM messages m2 WHERE m2.conversation_id = c.id AND m2.user_id = c.user_id) AS message_count,
+        COUNT(m.id) AS match_count,
+        MAX(m.created_at) AS latest_match_at,
+        (SELECT m3.content FROM messages m3
+         WHERE m3.conversation_id = c.id AND m3.user_id = c.user_id
+           AND LOWER(m3.content) LIKE LOWER(?) ESCAPE '\\'
+         ORDER BY m3.created_at DESC LIMIT 1) AS sample_content
+       FROM conversations c
+       INNER JOIN messages m ON m.conversation_id = c.id AND m.user_id = c.user_id
+       WHERE c.user_id = ? ${archivedSql} AND LOWER(m.content) LIKE LOWER(?) ESCAPE '\\'
+       GROUP BY c.id
+       ORDER BY latest_match_at DESC
+       LIMIT ?`
+    )
+    .all(pattern, userId, pattern, limit) as Array<Record<string, unknown>>;
+
+  const byId = new Map<string, ConversationSearchResult>();
+  for (const row of titleMatches) {
+    const conv = mapConversation(row);
+    byId.set(conv.id, {
+      conversation: conv,
+      matchSource: 'title',
+      snippet: '',
+      matchCount: 1,
+    });
+  }
+  for (const row of messageMatches) {
+    const conv = mapConversation(row);
+    const sample = String(row.sample_content ?? '');
+    const count = Math.max(1, Number(row.match_count ?? 1));
+    const existing = byId.get(conv.id);
+    if (existing) {
+      existing.matchSource = 'both';
+      existing.snippet = buildSearchSnippet(sample, q);
+      existing.matchCount = count;
+    } else {
+      byId.set(conv.id, {
+        conversation: conv,
+        matchSource: 'message',
+        snippet: buildSearchSnippet(sample, q),
+        matchCount: count,
+      });
+    }
+  }
+
+  return Array.from(byId.values())
+    .sort((a, b) => {
+      if (a.matchSource !== b.matchSource) {
+        const rank = (s: ConversationSearchResult['matchSource']) =>
+          s === 'both' ? 0 : s === 'title' ? 1 : 2;
+        return rank(a.matchSource) - rank(b.matchSource);
+      }
+      return b.conversation.updatedAt - a.conversation.updatedAt;
+    })
+    .slice(0, limit);
+}
+
+// ---- Per-User Voice / STT / TTS Preferences ----
+function normalizeVoiceEngineMode(v: unknown): SpeechEngineMode | 'default' {
+  return v === 'web' || v === 'openai' ? v : 'default';
+}
+
+function normalizeVoicePreset(v: unknown): SpeechApiPreset {
+  return v === 'openrouter' || v === 'custom' ? v : 'groqcloud';
+}
+
+export function getUserVoicePreferences(userId: string): UserVoicePreferences {
+  const row = db
+    .prepare('SELECT * FROM user_voice_prefs WHERE user_id = ?')
+    .get(userId) as Record<string, unknown> | undefined;
+  if (!row) {
+    return {
+      sttMode: 'default',
+      sttPreset: 'groqcloud',
+      sttBaseUrl: '',
+      sttModel: '',
+      sttHasApiKey: false,
+      ttsMode: 'default',
+      ttsPreset: 'groqcloud',
+      ttsBaseUrl: '',
+      ttsModel: '',
+      ttsVoice: '',
+      ttsHasApiKey: false,
+      ttsAutoPlay: false,
+      ttsRate: 1.0,
+    };
+  }
+  const rate = Number(row.tts_rate);
+  return {
+    sttMode: normalizeVoiceEngineMode(row.stt_mode),
+    sttPreset: normalizeVoicePreset(row.stt_preset),
+    sttBaseUrl: String(row.stt_base_url ?? ''),
+    sttModel: String(row.stt_model ?? ''),
+    sttHasApiKey: Boolean(row.stt_api_key_enc),
+    ttsMode: normalizeVoiceEngineMode(row.tts_mode),
+    ttsPreset: normalizeVoicePreset(row.tts_preset),
+    ttsBaseUrl: String(row.tts_base_url ?? ''),
+    ttsModel: String(row.tts_model ?? ''),
+    ttsVoice: String(row.tts_voice ?? ''),
+    ttsHasApiKey: Boolean(row.tts_api_key_enc),
+    ttsAutoPlay: Boolean(row.tts_auto_play),
+    ttsRate: Number.isFinite(rate) ? Math.min(3, Math.max(0.5, rate)) : 1.0,
+  };
+}
+
+export function getUserVoiceSecretsInternal(userId: string): {
+  sttApiKey: string;
+  ttsApiKey: string;
+} {
+  const row = db
+    .prepare('SELECT stt_api_key_enc, tts_api_key_enc FROM user_voice_prefs WHERE user_id = ?')
+    .get(userId) as Record<string, unknown> | undefined;
+  return {
+    sttApiKey: decryptSecret(row?.stt_api_key_enc ? String(row.stt_api_key_enc) : null) || '',
+    ttsApiKey: decryptSecret(row?.tts_api_key_enc ? String(row.tts_api_key_enc) : null) || '',
+  };
+}
+
+export function updateUserVoicePreferences(
+  userId: string,
+  patch: Partial<UserVoicePreferences> & {
+    sttApiKey?: string | null;
+    ttsApiKey?: string | null;
+    clearSttApiKey?: boolean;
+    clearTtsApiKey?: boolean;
+  }
+): UserVoicePreferences {
+  const existing = getUserVoicePreferences(userId);
+  const prevRow = db
+    .prepare('SELECT stt_api_key_enc, tts_api_key_enc FROM user_voice_prefs WHERE user_id = ?')
+    .get(userId) as Record<string, unknown> | undefined;
+
+  let sttKeyEnc: string | null = prevRow?.stt_api_key_enc ? String(prevRow.stt_api_key_enc) : null;
+  if (patch.clearSttApiKey) {
+    sttKeyEnc = null;
+  } else if (typeof patch.sttApiKey === 'string' && patch.sttApiKey.trim()) {
+    sttKeyEnc = encryptSecret(patch.sttApiKey.trim());
+  }
+
+  let ttsKeyEnc: string | null = prevRow?.tts_api_key_enc ? String(prevRow.tts_api_key_enc) : null;
+  if (patch.clearTtsApiKey) {
+    ttsKeyEnc = null;
+  } else if (typeof patch.ttsApiKey === 'string' && patch.ttsApiKey.trim()) {
+    ttsKeyEnc = encryptSecret(patch.ttsApiKey.trim());
+  }
+
+  const nextRateRaw = patch.ttsRate ?? existing.ttsRate;
+  const nextRate = Number.isFinite(Number(nextRateRaw))
+    ? Math.round(Math.min(3, Math.max(0.5, Number(nextRateRaw))) * 10) / 10
+    : 1.0;
+
+  db.prepare(
+    `INSERT INTO user_voice_prefs (
+      user_id, stt_mode, stt_preset, stt_base_url, stt_model, stt_api_key_enc,
+      tts_mode, tts_preset, tts_base_url, tts_model, tts_voice, tts_api_key_enc,
+      tts_auto_play, tts_rate, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+      stt_mode = excluded.stt_mode,
+      stt_preset = excluded.stt_preset,
+      stt_base_url = excluded.stt_base_url,
+      stt_model = excluded.stt_model,
+      stt_api_key_enc = excluded.stt_api_key_enc,
+      tts_mode = excluded.tts_mode,
+      tts_preset = excluded.tts_preset,
+      tts_base_url = excluded.tts_base_url,
+      tts_model = excluded.tts_model,
+      tts_voice = excluded.tts_voice,
+      tts_api_key_enc = excluded.tts_api_key_enc,
+      tts_auto_play = excluded.tts_auto_play,
+      tts_rate = excluded.tts_rate,
+      updated_at = excluded.updated_at`
+  ).run(
+    userId,
+    normalizeVoiceEngineMode(patch.sttMode ?? existing.sttMode),
+    normalizeVoicePreset(patch.sttPreset ?? existing.sttPreset),
+    String(patch.sttBaseUrl ?? existing.sttBaseUrl).trim(),
+    String(patch.sttModel ?? existing.sttModel).trim(),
+    sttKeyEnc,
+    normalizeVoiceEngineMode(patch.ttsMode ?? existing.ttsMode),
+    normalizeVoicePreset(patch.ttsPreset ?? existing.ttsPreset),
+    String(patch.ttsBaseUrl ?? existing.ttsBaseUrl).trim(),
+    String(patch.ttsModel ?? existing.ttsModel).trim(),
+    String(patch.ttsVoice ?? existing.ttsVoice).trim(),
+    ttsKeyEnc,
+    (patch.ttsAutoPlay ?? existing.ttsAutoPlay) ? 1 : 0,
+    nextRate,
+    Date.now()
+  );
+
+  return getUserVoicePreferences(userId);
 }

@@ -5192,13 +5192,21 @@ test('Live Voice: URL normalization, encrypted settings, and WS tool delegation 
       await new Promise((r) => setTimeout(r, 60));
       assert.equal(agentUpdateForwarded, true);
       const savedMsgs = listUserMessages(conv.id, user.id);
-      assert.ok(savedMsgs.some((m) => m.role === 'assistant' && m.content.includes('Checking files now.')));
-      const continuedMatches = savedMsgs.filter(
-        (m) =>
-          m.role === 'assistant' &&
-          m.content === 'Jasne, zajmę się tym. Przygotuję wszystko i sprawdzę testy.'
+      // Live voice chitchat stays in the call transcript, not saved into chat history.
+      assert.equal(
+        savedMsgs.some((m) => m.role === 'assistant' && m.content.includes('Checking files now.')),
+        false
       );
-      assert.equal(continuedMatches.length, 1);
+      assert.equal(
+        savedMsgs.some(
+          (m) =>
+            m.role === 'assistant' &&
+            m.content === 'Jasne, zajmę się tym. Przygotuję wszystko i sprawdzę testy.'
+        ),
+        false
+      );
+      // Main agent response IS preserved in chat history.
+      assert.ok(savedMsgs.some((m) => m.id === assistantMsg.id));
     } finally {
       try {
         clientWs.terminate();
