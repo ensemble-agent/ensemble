@@ -1,16 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion, useMotionValue, useTransform } from 'framer-motion';
 import {
+  Archive,
+  ArchiveRestore,
   ChevronRight,
   ChevronUp,
+  Download,
   Folder,
   FolderOpen,
   FolderPlus,
   Keyboard,
   Loader2,
   LogOut,
+  MailCheck,
+  MailOpen,
+  MessageSquare,
   Moon,
   PanelLeftClose,
+  Pencil,
   PenLine,
   Pin,
   Plus,
@@ -25,11 +33,13 @@ import {
 } from 'lucide-react';
 import type {
   Conversation,
+  ConversationSearchResult,
   ModelIconKey,
   Project,
   UserModelOption,
   UserPublic,
 } from '../../shared/types';
+import { conversationExportUrl, searchConversations } from '../lib/api';
 import { ModelIcon } from './ModelIcon';
 
 interface SidebarProps {
@@ -57,6 +67,9 @@ interface SidebarProps {
   onCreateProject: (name: string) => Promise<void>;
   onDeleteConversation: (id: string) => void;
   onTogglePin: (conv: Conversation) => void;
+  onRenameConversation?: (conv: Conversation, newTitle: string) => Promise<void> | void;
+  onToggleArchive?: (conv: Conversation) => Promise<void> | void;
+  onSetConversationRead?: (conv: Conversation, unread: boolean) => Promise<void> | void;
   sharingEnabled?: boolean;
   chatCollaborationEnabled?: boolean;
   onShareConversation?: (conv: Conversation) => void;
@@ -151,6 +164,9 @@ export function Sidebar({
   onCreateProject,
   onDeleteConversation,
   onTogglePin,
+  onRenameConversation,
+  onToggleArchive,
+  onSetConversationRead,
   sharingEnabled = false,
   chatCollaborationEnabled = true,
   onShareConversation,
@@ -167,8 +183,21 @@ export function Sidebar({
   const [creatingProjectBusy, setCreatingProjectBusy] = useState(false);
   const [expandedProjectIds, setExpandedProjectIds] = useState<Set<string>>(new Set());
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [archivedExpanded, setArchivedExpanded] = useState(false);
+  const [editingConvId, setEditingConvId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
+  const [editingBusy, setEditingBusy] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    conv: Conversation;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [ftsResults, setFtsResults] = useState<ConversationSearchResult[] | null>(null);
+  const [ftsLoading, setFtsLoading] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
   const touchSwipeRef = useRef<{ x: number; y: number } | null>(null);
   const wheelSwipeTriggeredRef = useRef(0);
   const rawDrawerX = useMotionValue(0);
@@ -285,11 +314,140 @@ export function Sidebar({
     return () => mq.removeEventListener('change', update);
   }, []);
 
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onDown = (e: MouseEvent) => {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        close();
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [contextMenu]);
+
+  useEffect(() => {
+    if (!editingConvId) return;
+    const raf = window.requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [editingConvId]);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!searchOpen || trimmed.length < 2) {
+      setFtsResults(null);
+      setFtsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setFtsLoading(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await searchConversations(trimmed, true);
+        if (!cancelled) setFtsResults(res);
+      } catch {
+        if (!cancelled) setFtsResults(null);
+      } finally {
+        if (!cancelled) setFtsLoading(false);
+      }
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, searchOpen]);
+
+  const startRename = (conv: Conversation) => {
+    setContextMenu(null);
+    setEditingConvId(conv.id);
+    setEditingTitle(conv.title);
+  };
+
+  const commitRename = async (conv: Conversation) => {
+    const next = editingTitle.trim();
+    setEditingConvId(null);
+    if (!next || next === conv.title || editingBusy) return;
+    setEditingBusy(true);
+    try {
+      await onRenameConversation?.(conv, next);
+    } finally {
+      setEditingBusy(false);
+    }
+  };
+
+  const triggerExport = (conv: Conversation, format: 'md' | 'json') => {
+    setContextMenu(null);
+    const url = conversationExportUrl(conv.id, format);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = '';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const openContextMenu = (e: React.MouseEvent, conv: Conversation) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 212;
+    const menuHeight = 320;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
+    setContextMenu({ conv, x, y });
+  };
+
+  const activeConversations = useMemo(
+    () => conversations.filter((c) => !c.archived),
+    [conversations]
+  );
+  const archivedConversations = useMemo(
+    () => conversations.filter((c) => c.archived),
+    [conversations]
+  );
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return conversations;
-    return conversations.filter((c) => c.title.toLowerCase().includes(q));
-  }, [conversations, query]);
+    if (!q) return activeConversations;
+    return activeConversations.filter((c) => c.title.toLowerCase().includes(q));
+  }, [activeConversations, query]);
+
+  const ftsByConvId = useMemo(() => {
+    const map = new Map<string, ConversationSearchResult>();
+    if (ftsResults) {
+      for (const r of ftsResults) map.set(r.conversation.id, r);
+    }
+    return map;
+  }, [ftsResults]);
+
+  const renderHighlightedSnippet = (snippet: string, needle: string) => {
+    const q = needle.trim();
+    if (!q || !snippet) return snippet;
+    const idx = snippet.toLowerCase().indexOf(q.toLowerCase());
+    if (idx === -1) return snippet;
+    return (
+      <>
+        {snippet.slice(0, idx)}
+        <mark className="rounded bg-amber-400/25 px-0.5 text-[var(--cgpt-text)]">
+          {snippet.slice(idx, idx + q.length)}
+        </mark>
+        {snippet.slice(idx + q.length)}
+      </>
+    );
+  };
 
   const projectIdSet = useMemo(() => new Set(projects.map((p) => p.id)), [projects]);
   const unassignedConversations = useMemo(
@@ -373,17 +531,20 @@ export function Sidebar({
     );
   };
 
-  const renderConversationRow = (conv: Conversation) => {
+  const renderConversationRow = (conv: Conversation, searchMatch?: ConversationSearchResult) => {
     const isActive = activeMainTab === 'chat' && conv.id === activeConversationId;
     const isRunning = Boolean(conv.isRunning || runningConversationIds?.has(conv.id));
+    const unread = !isActive && (conv.unreadCount ?? 0) > 0 ? conv.unreadCount ?? 0 : 0;
+    const isEditing = editingConvId === conv.id;
     const draftText = draftsByConversation?.[conv.id]?.trim() ?? '';
     const hasDraft = draftText.length > 0;
     return (
       <div
         key={conv.id}
-        draggable={chatCollaborationEnabled}
+        draggable={chatCollaborationEnabled && !isEditing}
+        onContextMenu={(e) => openContextMenu(e, conv)}
         onDragStart={(e) => {
-          if (!chatCollaborationEnabled) return;
+          if (!chatCollaborationEnabled || isEditing) return;
           e.dataTransfer.setData(
             'application/x-ensemble-chat-ref',
             JSON.stringify({ id: conv.id, title: conv.title })
@@ -391,9 +552,13 @@ export function Sidebar({
           e.dataTransfer.setData('text/plain', `@chat:${conv.title}`);
           e.dataTransfer.effectAllowed = 'copyLink';
         }}
-        title={chatCollaborationEnabled ? 'Click to open, or drag to the prompt bar to reference' : undefined}
+        title={
+          chatCollaborationEnabled && !isEditing
+            ? 'Click to open, right-click for actions, or drag to prompt bar to reference'
+            : undefined
+        }
         className={`group relative flex items-center rounded-lg px-2.5 py-2 text-[14px] transition md:text-[13.5px] ${
-          chatCollaborationEnabled ? 'cursor-grab active:cursor-grabbing' : ''
+          chatCollaborationEnabled && !isEditing ? 'cursor-grab active:cursor-grabbing' : ''
         } ${
           hasDraft
             ? isActive
@@ -404,90 +569,136 @@ export function Sidebar({
               : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/70'
         }`}
       >
-        <button
-          type="button"
-          onClick={() => onSelectConversation(conv.id)}
-          className={`flex min-w-0 flex-1 items-start gap-2 py-0.5 text-left ${
-            sharingEnabled && onShareConversation
-              ? 'md:group-hover:pr-[6.75rem] md:group-focus-within:pr-[6.75rem]'
-              : 'md:group-hover:pr-[4.5rem] md:group-focus-within:pr-[4.5rem]'
-          }`}
-        >
-          <ModelIcon
-            iconKey={modelIconMap.get(conv.modelEntryId) ?? 'ensemble'}
-            className="mt-0.5 h-4 w-4 shrink-0"
-          />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <span className="min-w-0 flex-1 truncate">{conv.title}</span>
-              {hasDraft && (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/60 px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--cgpt-text-secondary)]">
-                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500/70" />
-                  Draft
-                </span>
-              )}
-              {isRunning && (
-                <Loader2
-                  className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text-secondary)]"
-                  aria-label="Running"
-                />
-              )}
-            </div>
-            {hasDraft && (
-              <div className="truncate text-[11px] text-[var(--cgpt-text-secondary)]">
-                {draftText.replace(/\s+/g, ' ')}
-              </div>
-            )}
+        {isEditing ? (
+          <div className="flex min-w-0 flex-1 items-center gap-2 py-0.5">
+            <ModelIcon
+              iconKey={modelIconMap.get(conv.modelEntryId) ?? 'ensemble'}
+              className="h-4 w-4 shrink-0"
+            />
+            <input
+              ref={renameInputRef}
+              value={editingTitle}
+              onChange={(e) => setEditingTitle(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void commitRename(conv);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setEditingConvId(null);
+                }
+              }}
+              onBlur={() => void commitRename(conv)}
+              className="min-w-0 flex-1 rounded-md border border-[var(--cgpt-text-muted)] bg-[var(--cgpt-bg)] px-1.5 py-0.5 text-[13px] text-[var(--cgpt-text)] outline-none"
+            />
           </div>
-        </button>
-
-        <div
-          className={`ml-2 flex shrink-0 items-center gap-0.5 rounded-r-lg transition-opacity md:pointer-events-none md:absolute md:inset-y-0 md:right-0 md:ml-0 md:pr-1.5 md:pl-6 md:opacity-0 md:group-focus-within:pointer-events-auto md:group-focus-within:opacity-100 md:group-hover:pointer-events-auto md:group-hover:opacity-100 ${
-            isActive
-              ? 'opacity-100 md:bg-gradient-to-l md:from-[var(--cgpt-surface)] md:via-[var(--cgpt-surface)] md:to-transparent'
-              : 'opacity-80 md:bg-gradient-to-l md:from-[var(--cgpt-surface-hover)] md:via-[var(--cgpt-surface-hover)] md:to-transparent'
-          }`}
-        >
+        ) : (
           <button
             type="button"
-            onClick={() => onTogglePin(conv)}
-            aria-label={conv.pinned ? 'Unpin' : 'Pin'}
-            className={`rounded-md p-1.5 hover:bg-black/10 dark:hover:bg-white/10 ${
-              conv.pinned ? 'text-[var(--cgpt-text)]' : 'text-[var(--cgpt-text-muted)]'
+            onClick={() => onSelectConversation(conv.id)}
+            onDoubleClick={(e) => {
+              if (!onRenameConversation) return;
+              e.preventDefault();
+              startRename(conv);
+            }}
+            className={`flex min-w-0 flex-1 items-start gap-2 py-0.5 text-left ${
+              sharingEnabled && onShareConversation
+                ? 'md:group-hover:pr-[6.75rem] md:group-focus-within:pr-[6.75rem]'
+                : 'md:group-hover:pr-[4.5rem] md:group-focus-within:pr-[4.5rem]'
             }`}
           >
-            <Pin className="h-3.5 w-3.5" />
+            <ModelIcon
+              iconKey={modelIconMap.get(conv.modelEntryId) ?? 'ensemble'}
+              className="mt-0.5 h-4 w-4 shrink-0"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="min-w-0 flex-1 truncate">{conv.title}</span>
+                {unread > 0 && (
+                  <span
+                    className="inline-flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded-full bg-sky-500 px-1 text-[10px] font-semibold text-white"
+                    aria-label={`${unread} unread`}
+                  >
+                    {unread > 99 ? '99+' : unread}
+                  </span>
+                )}
+                {hasDraft && (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/60 px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--cgpt-text-secondary)]">
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500/70" />
+                    Draft
+                  </span>
+                )}
+                {isRunning && (
+                  <Loader2
+                    className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text-secondary)]"
+                    aria-label="Running"
+                  />
+                )}
+              </div>
+              {searchMatch?.snippet ? (
+                <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-[var(--cgpt-text-muted)]">
+                  {renderHighlightedSnippet(searchMatch.snippet, query)}
+                </div>
+              ) : hasDraft ? (
+                <div className="truncate text-[11px] text-[var(--cgpt-text-secondary)]">
+                  {draftText.replace(/\s+/g, ' ')}
+                </div>
+              ) : null}
+            </div>
           </button>
-          {sharingEnabled && onShareConversation && (
+        )}
+
+        {!isEditing && (
+          <div
+            className={`ml-2 flex shrink-0 items-center gap-0.5 rounded-r-lg transition-opacity md:pointer-events-none md:absolute md:inset-y-0 md:right-0 md:ml-0 md:pr-1.5 md:pl-6 md:opacity-0 md:group-focus-within:pointer-events-auto md:group-focus-within:opacity-100 md:group-hover:pointer-events-auto md:group-hover:opacity-100 ${
+              isActive
+                ? 'opacity-100 md:bg-gradient-to-l md:from-[var(--cgpt-surface)] md:via-[var(--cgpt-surface)] md:to-transparent'
+                : 'opacity-80 md:bg-gradient-to-l md:from-[var(--cgpt-surface-hover)] md:via-[var(--cgpt-surface-hover)] md:to-transparent'
+            }`}
+          >
             <button
               type="button"
-              onClick={() => onShareConversation(conv)}
-              aria-label={conv.shareMode ? 'Manage chat sharing' : 'Share chat'}
-              title={
-                conv.shareMode === 'public'
-                  ? 'Shared with anyone with link'
-                  : conv.shareMode === 'registered'
-                    ? 'Shared with registered users only'
-                    : 'Share chat'
-              }
+              onClick={() => onTogglePin(conv)}
+              aria-label={conv.pinned ? 'Unpin' : 'Pin'}
+              title={conv.pinned ? 'Unpin' : 'Pin'}
               className={`rounded-md p-1.5 hover:bg-black/10 dark:hover:bg-white/10 ${
-                conv.shareMode
-                  ? 'text-sky-500 dark:text-sky-400'
-                  : 'text-[var(--cgpt-text-muted)]'
+                conv.pinned ? 'text-[var(--cgpt-text)]' : 'text-[var(--cgpt-text-muted)]'
               }`}
             >
-              <Share2 className="h-3.5 w-3.5" />
+              <Pin className="h-3.5 w-3.5" />
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => onDeleteConversation(conv.id)}
-            aria-label="Delete chat"
-            className="rounded-md p-1.5 text-[var(--cgpt-text-muted)] hover:bg-black/10 hover:text-rose-500 dark:hover:bg-white/10"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
-        </div>
+            {sharingEnabled && onShareConversation && (
+              <button
+                type="button"
+                onClick={() => onShareConversation(conv)}
+                aria-label={conv.shareMode ? 'Manage chat sharing' : 'Share chat'}
+                title={
+                  conv.shareMode === 'public'
+                    ? 'Shared with anyone with link'
+                    : conv.shareMode === 'registered'
+                      ? 'Shared with registered users only'
+                      : 'Share chat'
+                }
+                className={`rounded-md p-1.5 hover:bg-black/10 dark:hover:bg-white/10 ${
+                  conv.shareMode
+                    ? 'text-sky-500 dark:text-sky-400'
+                    : 'text-[var(--cgpt-text-muted)]'
+                }`}
+              >
+                <Share2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onDeleteConversation(conv.id)}
+              aria-label="Delete chat"
+              title="Delete chat"
+              className="rounded-md p-1.5 text-[var(--cgpt-text-muted)] hover:bg-black/10 hover:text-rose-500 dark:hover:bg-white/10"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     );
   };
@@ -586,9 +797,20 @@ export function Sidebar({
                     setSearchOpen(false);
                   }
                 }}
-                placeholder="Search chats..."
+                placeholder="Search titles & messages..."
                 className="w-full bg-transparent text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
               />
+              {ftsLoading && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cgpt-text-muted)]" />}
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  aria-label="Clear search"
+                  className="rounded p-0.5 text-[var(--cgpt-text-muted)] hover:text-[var(--cgpt-text)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
             </div>
           </motion.div>
         )}
@@ -741,7 +963,7 @@ export function Sidebar({
                                 Empty folder
                               </div>
                             ) : (
-                              projChats.map(renderConversationRow)
+                              projChats.map((c) => renderConversationRow(c))
                             )}
                           </motion.div>
                         )}
@@ -763,9 +985,25 @@ export function Sidebar({
           </div>
         )}
 
-        {groups.length === 0 && projects.length === 0 && !hasNewChatDraft ? (
+        {searchOpen && query.trim().length >= 2 && ftsResults !== null ? (
+          <div>
+            <div className="mb-1 flex items-center justify-between px-2.5 pt-1 text-[11.5px] font-medium text-[var(--cgpt-text-muted)]">
+              <span>Search results</span>
+              <span>{ftsResults.length}</span>
+            </div>
+            {ftsResults.length === 0 ? (
+              <div className="px-3 py-8 text-center text-xs text-[var(--cgpt-text-muted)]">
+                No matching chats or messages
+              </div>
+            ) : (
+              <div className="space-y-0.5">
+                {ftsResults.map((res) => renderConversationRow(res.conversation, res))}
+              </div>
+            )}
+          </div>
+        ) : groups.length === 0 && projects.length === 0 && !hasNewChatDraft && archivedConversations.length === 0 ? (
           <div className="px-3 py-8 text-center text-xs text-[var(--cgpt-text-muted)]">
-            No chats yet
+            {query.trim() ? 'No matching chats' : 'No chats yet'}
           </div>
         ) : (
           groups.map((group) => (
@@ -774,10 +1012,44 @@ export function Sidebar({
                 {group.label}
               </div>
               <div className="space-y-0.5">
-                {group.items.map(renderConversationRow)}
+                {group.items.map((c) => renderConversationRow(c, ftsByConvId.get(c.id)))}
               </div>
             </div>
           ))
+        )}
+
+        {(!searchOpen || query.trim().length < 2) && archivedConversations.length > 0 && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setArchivedExpanded((v) => !v)}
+              className="mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+            >
+              <span className="flex items-center gap-1.5">
+                <Archive className="h-3.5 w-3.5" />
+                <span>Archived ({archivedConversations.length})</span>
+              </span>
+              <motion.span
+                animate={{ rotate: archivedExpanded ? 90 : 0 }}
+                transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </motion.span>
+            </button>
+            <AnimatePresence initial={false}>
+              {archivedExpanded && (
+                <motion.div
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                  className="space-y-0.5 overflow-hidden"
+                >
+                  {archivedConversations.map((c) => renderConversationRow(c))}
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
         )}
       </div>
 
@@ -904,6 +1176,149 @@ export function Sidebar({
           />
         </button>
       </div>
+
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {contextMenu && (
+              <motion.div
+                ref={contextMenuRef}
+                initial={{ opacity: 0, scale: 0.96 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.96 }}
+                transition={{ type: 'spring', stiffness: 480, damping: 34 }}
+                style={{ left: contextMenu.x, top: contextMenu.y }}
+                className="fixed z-[110] w-[212px] overflow-hidden rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1 shadow-2xl shadow-black/30"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    const c = contextMenu.conv;
+                    setContextMenu(null);
+                    onSelectConversation(c.id);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                >
+                  <MessageSquare className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                  <span>Open chat</span>
+                </button>
+                {onRenameConversation && (
+                  <button
+                    type="button"
+                    onClick={() => startRename(contextMenu.conv)}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    <Pencil className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                    <span>Rename</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const c = contextMenu.conv;
+                    setContextMenu(null);
+                    onTogglePin(c);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                >
+                  <Pin className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                  <span>{contextMenu.conv.pinned ? 'Unpin' : 'Pin'}</span>
+                </button>
+                {onSetConversationRead && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const c = contextMenu.conv;
+                      setContextMenu(null);
+                      void onSetConversationRead(c, !((c.unreadCount ?? 0) > 0));
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    {(contextMenu.conv.unreadCount ?? 0) > 0 ? (
+                      <>
+                        <MailCheck className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                        <span>Mark as read</span>
+                      </>
+                    ) : (
+                      <>
+                        <MailOpen className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                        <span>Mark as unread</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                {onToggleArchive && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const c = contextMenu.conv;
+                      setContextMenu(null);
+                      void onToggleArchive(c);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    {contextMenu.conv.archived ? (
+                      <>
+                        <ArchiveRestore className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                        <span>Unarchive</span>
+                      </>
+                    ) : (
+                      <>
+                        <Archive className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                        <span>Archive</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                {sharingEnabled && onShareConversation && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const c = contextMenu.conv;
+                      setContextMenu(null);
+                      onShareConversation(c);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    <Share2 className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                    <span>{contextMenu.conv.shareMode ? 'Manage share' : 'Share chat'}</span>
+                  </button>
+                )}
+                <div className="my-1 border-t border-[var(--cgpt-border)]" />
+                <button
+                  type="button"
+                  onClick={() => triggerExport(contextMenu.conv, 'md')}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                >
+                  <Download className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                  <span>Export Markdown</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => triggerExport(contextMenu.conv, 'json')}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                >
+                  <Download className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
+                  <span>Export JSON</span>
+                </button>
+                <div className="my-1 border-t border-[var(--cgpt-border)]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const c = contextMenu.conv;
+                    setContextMenu(null);
+                    onDeleteConversation(c.id);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-rose-500 transition hover:bg-rose-500/10 dark:text-rose-400"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Delete chat</span>
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body
+        )}
     </div>
   );
 

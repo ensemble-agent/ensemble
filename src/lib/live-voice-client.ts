@@ -9,6 +9,13 @@ const ECHO_GATE_RMS = 0.12;
 
 export type CameraFacing = 'environment' | 'user';
 
+export interface LiveTranscriptEntry {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  text: string;
+  timestamp: number;
+}
+
 export interface LiveVoiceClientState {
   status: 'connecting' | 'listening' | 'speaking' | 'error' | 'closed';
   conversationId: string | null;
@@ -25,6 +32,7 @@ export interface LiveVoiceClientState {
   delegatingPrompt: string;
   userTranscript: string;
   assistantTranscript: string;
+  transcriptHistory: LiveTranscriptEntry[];
   micLevel: number;
   error: string | null;
 }
@@ -281,9 +289,33 @@ export class LiveVoiceClient {
       delegatingPrompt: '',
       userTranscript: '',
       assistantTranscript: '',
+      transcriptHistory: [],
       micLevel: 0,
       error: null,
     };
+  }
+
+  private upsertTranscript(role: LiveTranscriptEntry['role'], text: string, finalize = false): void {
+    const clean = text.trim();
+    if (!clean) return;
+    const prev = this.state.transcriptHistory;
+    const last = prev[prev.length - 1];
+    if (!finalize && last && last.role === role) {
+      const next = prev.slice(0, -1).concat({ ...last, text: clean });
+      this.emit({ transcriptHistory: next });
+      return;
+    }
+    const entry: LiveTranscriptEntry = {
+      id: `${role}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      role,
+      text: clean,
+      timestamp: Date.now(),
+    };
+    this.emit({ transcriptHistory: [...prev.slice(-199), entry] });
+  }
+
+  clearTranscriptHistory(): void {
+    this.emit({ transcriptHistory: [], userTranscript: '', assistantTranscript: '' });
   }
 
   getVideoStream(): MediaStream | null {
@@ -450,22 +482,28 @@ export class LiveVoiceClient {
           this.captureAndSendFrame(true);
         }
       } else if (type === 'user_transcript') {
-        const next =
-          typeof msg.text === 'string'
-            ? msg.text
-            : `${this.state.userTranscript}${typeof msg.delta === 'string' ? msg.delta : ''}`;
+        const isFinal = typeof msg.text === 'string';
+        const next = isFinal
+          ? String(msg.text)
+          : `${this.state.userTranscript}${typeof msg.delta === 'string' ? msg.delta : ''}`;
         this.emit({ userTranscript: next });
+        this.upsertTranscript('user', next, isFinal);
       } else if (type === 'assistant_transcript') {
-        const next =
-          typeof msg.text === 'string'
-            ? msg.text
-            : `${this.state.assistantTranscript}${typeof msg.delta === 'string' ? msg.delta : ''}`;
+        const isFinal = typeof msg.text === 'string';
+        const next = isFinal
+          ? String(msg.text)
+          : `${this.state.assistantTranscript}${typeof msg.delta === 'string' ? msg.delta : ''}`;
         this.emit({ assistantTranscript: next });
+        this.upsertTranscript('assistant', next, isFinal);
       } else if (type === 'agent_status') {
+        const delegatingPrompt = typeof msg.prompt === 'string' ? msg.prompt : '';
         this.emit({
           delegating: msg.status === 'delegating',
-          delegatingPrompt: typeof msg.prompt === 'string' ? msg.prompt : '',
+          delegatingPrompt,
         });
+        if (msg.status === 'delegating' && delegatingPrompt) {
+          this.upsertTranscript('system', `Delegated task: ${delegatingPrompt}`, true);
+        }
       } else if (type === 'error') {
         if (msg.fatal === false) return;
         this.emit({

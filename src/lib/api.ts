@@ -23,6 +23,7 @@ import type {
   ChatShareMode,
   Conversation,
   ConversationContextUsage,
+  ConversationSearchResult,
   CustomPrompt,
   CustomSkill,
   DetectedContainerPort,
@@ -48,7 +49,11 @@ import type {
   UserModelOption,
   UserPublic,
   UserRole,
+  UserVoicePreferences,
   WorkspaceFileEntry,
+  WorkspaceGitDiffResult,
+  WorkspaceGitStatus,
+  WorkspaceSearchResult,
   LogEntry,
   LogLevel,
 } from '../../shared/types';
@@ -479,7 +484,15 @@ export async function patchConversation(
   patch: Partial<
     Pick<
       Conversation,
-      'title' | 'modelEntryId' | 'permissionPolicy' | 'thinkingLevel' | 'pinned' | 'projectId' | 'mcpServerIds'
+      | 'title'
+      | 'modelEntryId'
+      | 'permissionPolicy'
+      | 'thinkingLevel'
+      | 'pinned'
+      | 'archived'
+      | 'unreadCount'
+      | 'projectId'
+      | 'mcpServerIds'
     >
   >
 ): Promise<Conversation> {
@@ -488,6 +501,30 @@ export async function patchConversation(
     body: JSON.stringify(patch),
   });
   return data.conversation;
+}
+
+export async function searchConversations(
+  query: string,
+  includeArchived = false
+): Promise<ConversationSearchResult[]> {
+  const qs = new URLSearchParams({ q: query });
+  if (includeArchived) qs.set('includeArchived', '1');
+  const data = await apiFetch<{ results: ConversationSearchResult[] }>(
+    `/api/conversations/search?${qs.toString()}`
+  );
+  return data.results;
+}
+
+export async function markConversationRead(id: string): Promise<Conversation> {
+  const data = await apiFetch<{ conversation: Conversation }>(
+    `/api/conversations/${encodeURIComponent(id)}/read`,
+    { method: 'POST' }
+  );
+  return data.conversation;
+}
+
+export function conversationExportUrl(id: string, format: 'md' | 'json'): string {
+  return `/api/conversations/${encodeURIComponent(id)}/export?format=${format}`;
 }
 
 export async function endChatSession(id: string): Promise<Conversation> {
@@ -1550,4 +1587,98 @@ export function adminStopBrowserContainer(
   return apiFetch(`/api/admin/browser/${encodeURIComponent(conversationId)}/stop`, {
     method: 'POST',
   });
+}
+
+// ---- Workspace Extended (Rename, Search, ZIP, Git) ----
+export async function renameWorkspaceFile(
+  conversationId: string,
+  from: string,
+  to: string
+): Promise<WorkspaceFileEntry> {
+  const data = await apiFetch<{ entry: WorkspaceFileEntry }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/files/rename`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ from, to }),
+    }
+  );
+  return data.entry;
+}
+
+export async function searchWorkspaceFilesApi(
+  conversationId: string,
+  query: string,
+  includeHidden = false
+): Promise<WorkspaceSearchResult[]> {
+  const qs = new URLSearchParams({ q: query });
+  if (includeHidden) qs.set('hidden', '1');
+  const data = await apiFetch<{ results: WorkspaceSearchResult[] }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/files/search?${qs.toString()}`
+  );
+  return data.results;
+}
+
+export function workspaceZipUrl(
+  conversationId: string,
+  dirPath = '',
+  includeHidden = true
+): string {
+  const qs = new URLSearchParams();
+  if (dirPath) qs.set('path', dirPath);
+  if (!includeHidden) qs.set('hidden', '0');
+  const suffix = qs.toString();
+  return `/api/conversations/${encodeURIComponent(conversationId)}/files/zip${suffix ? `?${suffix}` : ''}`;
+}
+
+export function fetchWorkspaceGitStatus(
+  conversationId: string
+): Promise<WorkspaceGitStatus> {
+  return apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/git/status`);
+}
+
+export function fetchWorkspaceGitDiff(
+  conversationId: string,
+  filePath = '',
+  staged = false
+): Promise<WorkspaceGitDiffResult> {
+  const qs = new URLSearchParams();
+  if (filePath) qs.set('path', filePath);
+  if (staged) qs.set('staged', '1');
+  const suffix = qs.toString();
+  return apiFetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/git/diff${suffix ? `?${suffix}` : ''}`
+  );
+}
+
+// ---- Per-User Voice / STT / TTS Preferences ----
+export function fetchUserVoicePreferences(): Promise<{
+  prefs: UserVoicePreferences;
+  serverDefaults: {
+    voiceInputEnabled: boolean;
+    ttsEnabled: boolean;
+    sttMode: SpeechEngineMode;
+    sttPreset: string;
+    sttModel: string;
+    ttsMode: SpeechEngineMode;
+    ttsPreset: string;
+    ttsModel: string;
+    ttsVoice: string;
+  };
+}> {
+  return apiFetch('/api/user/voice');
+}
+
+export async function saveUserVoicePreferences(
+  patch: Partial<UserVoicePreferences> & {
+    sttApiKey?: string;
+    ttsApiKey?: string;
+    clearSttApiKey?: boolean;
+    clearTtsApiKey?: boolean;
+  }
+): Promise<UserVoicePreferences> {
+  const data = await apiFetch<{ prefs: UserVoicePreferences }>('/api/user/voice', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+  return data.prefs;
 }

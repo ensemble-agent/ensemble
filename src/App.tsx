@@ -52,8 +52,13 @@ import {
 import {
   applyMarkdownAutoFenceOnChange,
   applyMarkdownEnterContinuation,
+  applyMarkdownFormatAction,
   isCursorInsideCodeFence,
 } from './lib/markdownComposer';
+import { MarkdownToolbar, type MarkdownToolbarAction } from './components/MarkdownToolbar';
+import { DictationBar } from './components/DictationBar';
+import { BiometricLockOverlay } from './components/BiometricLockOverlay';
+import { loadBiometricLockConfig, type BiometricLockConfig } from './lib/biometricLock';
 import {
   derivePermissionPolicyForMode,
   isAgentPermissionModeList,
@@ -103,6 +108,7 @@ import {
   fetchUserPrompts,
   fetchUserSkills,
   logoutAccount,
+  markConversationRead,
   patchConversation,
   removeConversation,
   saveProject,
@@ -453,6 +459,18 @@ export function App() {
   const [storedDrafts, setStoredDrafts] = useState<StoredDraftsMap>(createEmptyDraftsMap);
   const [contextUsage, setContextUsage] = useState<ConversationContextUsage | null>(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [recordingStream, setRecordingStream] = useState<MediaStream | null>(null);
+  const [markdownToolbarOpen, setMarkdownToolbarOpen] = useState(false);
+  const [biometricConfig, setBiometricConfig] = useState<BiometricLockConfig>({
+    enabled: false,
+    autoLockSeconds: 300,
+    credentialId: null,
+    pinSalt: null,
+    pinHash: null,
+  });
+  const [appLocked, setAppLocked] = useState(false);
+  const biometricInitUserRef = useRef<string | null>(null);
+  const discardVoiceRef = useRef(false);
   const [transcribingVoice, setTranscribingVoice] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [loadingSpeakMessageId, setLoadingSpeakMessageId] = useState<string | null>(null);
@@ -788,6 +806,12 @@ export function App() {
           : '';
         setComposerText(restoredDraft);
         const knownTarget = conversationsRef.current.find((c) => c.id === convId);
+        if (knownTarget && (knownTarget.unreadCount ?? 0) > 0) {
+          setConversations((prev) =>
+            prev.map((c) => (c.id === convId ? { ...c, unreadCount: 0 } : c))
+          );
+          void markConversationRead(convId).catch(() => {});
+        }
         const expectMessages = !knownTarget || (knownTarget.messageCount ?? 0) > 0;
         if (knownTarget) {
           setSelectedModelId(knownTarget.modelEntryId);
@@ -1358,7 +1382,21 @@ export function App() {
               msg.error ? String(msg.error).slice(0, 140) : 'Your response has finished generating.'
             );
           }
-          if (isOtherChat) return;
+          if (isOtherChat) {
+            if (msg.stopReason !== 'cancelled') {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === msg.conversationId
+                    ? { ...c, unreadCount: (c.unreadCount ?? 0) + 1 }
+                    : c
+                )
+              );
+              const existing = conversationsRef.current.find((c) => c.id === msg.conversationId);
+              const nextUnread = (existing?.unreadCount ?? 0) + 1;
+              void patchConversation(msg.conversationId, { unreadCount: nextUnread }).catch(() => {});
+            }
+            return;
+          }
           if (msg.stopReason === 'cancelled') {
             if (progressClearTimerRef.current) {
               window.clearTimeout(progressClearTimerRef.current);
@@ -1762,6 +1800,8 @@ export function App() {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         mediaStreamRef.current = stream;
+        setRecordingStream(stream);
+        discardVoiceRef.current = false;
         const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find(
           (m) => MediaRecorder.isTypeSupported?.(m)
         );
@@ -1775,11 +1815,16 @@ export function App() {
         };
         recorder.onstop = async () => {
           setIsRecordingVoice(false);
+          setRecordingStream(null);
           for (const track of stream.getTracks()) track.stop();
           mediaStreamRef.current = null;
           mediaRecorderRef.current = null;
           const chunks = audioChunksRef.current;
           audioChunksRef.current = [];
+          if (discardVoiceRef.current) {
+            discardVoiceRef.current = false;
+            return;
+          }
           if (chunks.length === 0) return;
           const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
           if (blob.size < 128) return;
@@ -1828,6 +1873,7 @@ export function App() {
       voiceBaseInputRef.current = input;
       let finalized = '';
       rec.onresult = (event) => {
+        if (discardVoiceRef.current) return;
         let interim = '';
         for (let i = event.resultIndex; i < event.results.length; i += 1) {
           const r = event.results[i];
@@ -1848,8 +1894,14 @@ export function App() {
       };
       rec.onend = () => {
         setIsRecordingVoice(false);
+        setRecordingStream(null);
         recognitionRef.current = null;
+        if (discardVoiceRef.current) {
+          discardVoiceRef.current = false;
+          setComposerInput(voiceBaseInputRef.current);
+        }
       };
+      discardVoiceRef.current = false;
       recognitionRef.current = rec;
       rec.start();
       setIsRecordingVoice(true);
@@ -1858,6 +1910,88 @@ export function App() {
       notifySaved('Unable to start microphone voice input', 'info');
     }
   }, [input, isRecordingVoice, setComposerInput, sttMode, transcribingVoice]);
+
+  const handleDiscardVoice = useCallback(() => {
+    discardVoiceRef.current = true;
+    audioChunksRef.current = [];
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) track.stop();
+      mediaStreamRef.current = null;
+    }
+    setRecordingStream(null);
+    setIsRecordingVoice(false);
+    setComposerInput(voiceBaseInputRef.current);
+    notifySaved('Recording discarded', 'info');
+  }, [setComposerInput]);
+
+  // Biometric & PIN app lock lifecycle
+  useEffect(() => {
+    if (!user?.id) {
+      biometricInitUserRef.current = null;
+      setAppLocked(false);
+      return;
+    }
+    const cfg = loadBiometricLockConfig(user.id);
+    setBiometricConfig(cfg);
+    if (biometricInitUserRef.current !== user.id) {
+      biometricInitUserRef.current = user.id;
+      if (cfg.enabled && (cfg.credentialId || cfg.pinHash) && cfg.autoLockSeconds >= 0) {
+        setAppLocked(true);
+      }
+    }
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!user?.id || !biometricConfig.enabled || appLocked) return;
+    if (!biometricConfig.credentialId && !biometricConfig.pinHash) return;
+    if (biometricConfig.autoLockSeconds <= 0) return;
+
+    const timeoutMs = biometricConfig.autoLockSeconds * 1000;
+    let timer = window.setTimeout(() => setAppLocked(true), timeoutMs);
+    const reset = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setAppLocked(true), timeoutMs);
+    };
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'scroll', 'touchstart'];
+    for (const ev of events) window.addEventListener(ev, reset, { passive: true });
+    return () => {
+      window.clearTimeout(timer);
+      for (const ev of events) window.removeEventListener(ev, reset);
+    };
+  }, [user?.id, biometricConfig, appLocked]);
+
+  const applyComposerFormat = useCallback(
+    (action: MarkdownToolbarAction) => {
+      const el = textareaRef.current;
+      const start = el?.selectionStart ?? input.length;
+      const end = el?.selectionEnd ?? start;
+      const res = applyMarkdownFormatAction(input, start, end, action);
+      setComposerInput(res.value);
+      requestAnimationFrame(() => {
+        const target = textareaRef.current;
+        if (!target) return;
+        target.focus();
+        target.setSelectionRange(res.selectionStart, res.selectionEnd);
+        target.style.height = 'auto';
+        target.style.height = `${Math.min(target.scrollHeight, 192)}px`;
+      });
+    },
+    [input, setComposerInput]
+  );
 
   const handleToggleSpeak = useCallback(
     (messageId: string, text: string) => {
@@ -2126,6 +2260,26 @@ export function App() {
         .map((c) => (c.id === updated.id ? updated : c))
         .sort((a, b) => Number(b.pinned ?? 0) - Number(a.pinned ?? 0) || b.updatedAt - a.updatedAt)
     );
+  };
+
+  const handleRenameConversation = async (conv: Conversation, newTitle: string) => {
+    const updated = await patchConversation(conv.id, { title: newTitle });
+    setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+    notifySaved('Chat renamed');
+  };
+
+  const handleToggleArchiveConversation = async (conv: Conversation) => {
+    const nextArchived = !conv.archived;
+    const updated = await patchConversation(conv.id, { archived: nextArchived });
+    setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+    notifySaved(nextArchived ? 'Chat archived' : 'Chat restored from archive', 'info');
+  };
+
+  const handleSetConversationRead = async (conv: Conversation, unread: boolean) => {
+    const updated = unread
+      ? await patchConversation(conv.id, { unreadCount: 1 })
+      : await markConversationRead(conv.id);
+    setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
   };
 
   // Global clipboard paste: attach images or files even when the composer is not focused
@@ -3591,6 +3745,32 @@ export function App() {
             </motion.div>
           )}
         </AnimatePresence>
+        <AnimatePresence initial={false}>
+          {(isRecordingVoice || transcribingVoice) && (
+            <DictationBar
+              key="dictation-bar"
+              active={isRecordingVoice}
+              transcribing={transcribingVoice}
+              stream={recordingStream}
+              onDiscard={handleDiscardVoice}
+              onFinish={() => void handleToggleVoice()}
+            />
+          )}
+        </AnimatePresence>
+        <AnimatePresence initial={false}>
+          {markdownToolbarOpen && (
+            <motion.div
+              key="markdown-toolbar"
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+              className="overflow-hidden"
+            >
+              <MarkdownToolbar onAction={applyComposerFormat} />
+            </motion.div>
+          )}
+        </AnimatePresence>
         <textarea
           ref={textareaRef}
           value={input}
@@ -3658,6 +3838,24 @@ export function App() {
             if (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Alt' && e.key !== 'Meta') {
               if (!e.nativeEvent.isComposing && e.nativeEvent.code && lastInputPointerTypeRef.current !== 'touch') {
                 lastInputPointerTypeRef.current = 'keyboard';
+              }
+            }
+            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+              const lower = e.key.toLowerCase();
+              if (lower === 'b') {
+                e.preventDefault();
+                applyComposerFormat('bold');
+                return;
+              }
+              if (lower === 'i') {
+                e.preventDefault();
+                applyComposerFormat('italic');
+                return;
+              }
+              if (lower === 'e') {
+                e.preventDefault();
+                applyComposerFormat('code');
+                return;
               }
             }
             if (e.key === 'Enter') {
@@ -3921,6 +4119,20 @@ export function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setMarkdownToolbarOpen((v) => !v)}
+              title="Toggle markdown formatting toolbar (Ctrl+B, Ctrl+I)"
+              aria-label="Toggle formatting toolbar"
+              aria-pressed={markdownToolbarOpen}
+              className={`hidden h-8 w-8 shrink-0 items-center justify-center rounded-full font-serif text-[13px] font-semibold transition sm:flex ${
+                markdownToolbarOpen
+                  ? 'bg-[var(--cgpt-surface-hover)] text-[var(--cgpt-text)]'
+                  : 'text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
+              }`}
+            >
+              Aa
+            </button>
             {voiceInputEnabled && (
               <motion.button
                 type="button"
@@ -4109,6 +4321,9 @@ export function App() {
           setPendingDeleteConv(target);
         }}
         onTogglePin={handleTogglePin}
+        onRenameConversation={handleRenameConversation}
+        onToggleArchive={handleToggleArchiveConversation}
+        onSetConversationRead={handleSetConversationRead}
         sharingEnabled={chatSharingEnabled}
         chatCollaborationEnabled={chatCollaborationEnabled}
         onShareConversation={(conv) => setShareConvId(conv.id)}
@@ -4211,6 +4426,7 @@ export function App() {
                 selectedModelId={selectedModelId}
                 thinkingLevel={thinkingLevel}
                 splitByProvider={modelPickerSplitByProvider}
+                userId={user.id}
                 onSelectModel={handleSelectModel}
                 onSelectThinkingLevel={handleSelectThinkingLevel}
                 onManageAgents={() => {
@@ -4933,6 +5149,7 @@ export function App() {
                       }
                     }}
                     onInterrupt={() => liveClientRef.current?.interrupt()}
+                    onClearTranscript={() => liveClientRef.current?.clearTranscriptHistory()}
                     onHangUp={stopLiveCall}
                   />
                 )}
@@ -5132,6 +5349,8 @@ export function App() {
             prev.map((c) => (c.id === updated.id ? updated : c))
           );
         }}
+        onBiometricLockConfigChanged={(cfg) => setBiometricConfig(cfg)}
+        onLockNow={() => setAppLocked(true)}
         onClose={() => {
           setSettingsOpen(false);
           setSettingsTab('general');
@@ -5256,6 +5475,19 @@ export function App() {
       </AnimatePresence>
 
       <TopToast />
+
+      <BiometricLockOverlay
+        open={appLocked}
+        username={user.username}
+        config={biometricConfig}
+        onUnlock={() => setAppLocked(false)}
+        onLogout={() => {
+          setAppLocked(false);
+          stopLiveCall();
+          stopSpeaking();
+          void logoutAccount().then(() => setUser(null));
+        }}
+      />
     </div>
   );
 }

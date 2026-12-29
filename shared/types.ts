@@ -830,6 +830,8 @@ export interface Conversation {
   endedAt?: number | null;
   removeAfterAt?: number | null;
   pinned?: boolean;
+  archived?: boolean;
+  unreadCount?: number;
   messageCount?: number;
   isRunning?: boolean;
   shareMode?: ChatShareMode | null;
@@ -998,3 +1000,59 @@ export type WsServerMessage =
       focus?: boolean;
     }
   | DeviceServerMessage;
+
+export interface ConversationSearchResult {
+  conversation: Conversation;
+  matchSource: 'title' | 'message' | 'both';
+  snippet: string;
+  matchCount: number;
+}
+
+export interface WorkspaceSearchResult {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  size: number;
+  modifiedAt: number;
+}
+
+export interface WorkspaceGitFileStatus {
+  path: string;
+  origPath?: string;
+  indexStatus: string;
+  worktreeStatus: string;
+  category: 'staged' | 'modified' | 'untracked' | 'conflicted';
+}
+
+export interface WorkspaceGitStatus {
+  isGitRepo: boolean;
+  branch: string;
+  ahead: number;
+  behind: number;
+  clean: boolean;
+  files: WorkspaceGitFileStatus[];
+}
+
+export interface WorkspaceGitDiffResult {
+  isGitRepo: boolean;
+  path: string;
+  staged: boolean;
+  diff: string;
+  truncated: boolean;
+}
+
+export interface UserVoicePreferences {
+  sttMode: SpeechEngineMode | 'default';
+  sttPreset: SpeechApiPreset;
+  sttBaseUrl: string;
+  sttModel: string;
+  sttHasApiKey: boolean;
+  ttsMode: SpeechEngineMode | 'default';
+  ttsPreset: SpeechApiPreset;
+  ttsBaseUrl: string;
+  ttsModel: string;
+  ttsVoice: string;
+  ttsHasApiKey: boolean;
+  ttsAutoPlay: boolean;
+  ttsRate: number;
+}

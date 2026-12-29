@@ -2,7 +2,12 @@ import { existsSync } from 'node:fs';
 import { sanitizeSpeechText } from '../shared/speech-text.js';
 import type { SpeechApiPreset } from '../shared/types.js';
 import { isSafeOutboundUrl } from './custom-mcp.js';
-import { getSiteSettings, getSpeechSecretsInternal } from './db.js';
+import {
+  getSiteSettings,
+  getSpeechSecretsInternal,
+  getUserVoicePreferences,
+  getUserVoiceSecretsInternal,
+} from './db.js';
 
 export { sanitizeSpeechText };
 
@@ -157,23 +162,34 @@ export async function transcribeAudioWithSettings(params: {
   audioBuffer: Buffer;
   mimeType: string;
   filename?: string;
+  userId?: string;
 }): Promise<{ text: string }> {
   const settings = getSiteSettings();
   if (!settings.voiceInputEnabled) {
     throw new Error('Voice input is disabled by administrator.');
   }
-  if (settings.sttMode !== 'openai') {
+  const userVoice = params.userId ? getUserVoicePreferences(params.userId) : null;
+  const userSecrets = params.userId ? getUserVoiceSecretsInternal(params.userId) : null;
+  const effectiveMode =
+    userVoice && userVoice.sttMode !== 'default' ? userVoice.sttMode : settings.sttMode;
+  if (effectiveMode !== 'openai') {
     throw new Error('Server STT is only available when STT Engine is set to OpenAI-Compatible API.');
   }
 
-  const preset = settings.sttPreset;
-  const endpoint = buildSpeechEndpoint(settings.sttBaseUrl, preset, '/audio/transcriptions');
+  const useUserStt = Boolean(userVoice && userVoice.sttMode === 'openai');
+  const preset = useUserStt ? userVoice!.sttPreset : settings.sttPreset;
+  const rawBaseUrl = useUserStt ? userVoice!.sttBaseUrl : settings.sttBaseUrl;
+  const endpoint = buildSpeechEndpoint(rawBaseUrl, preset, '/audio/transcriptions');
   if (!isSafeOutboundUrl(endpoint)) {
     throw new Error('Invalid STT API base URL.');
   }
 
-  const model = settings.sttModel.trim() || SPEECH_PRESET_DEFAULTS[preset].sttModel;
-  const { sttApiKey } = getSpeechSecretsInternal();
+  const model =
+    (useUserStt ? userVoice!.sttModel : settings.sttModel).trim() ||
+    SPEECH_PRESET_DEFAULTS[preset].sttModel;
+  const siteSecrets = getSpeechSecretsInternal();
+  const sttApiKey =
+    (useUserStt && userSecrets?.sttApiKey ? userSecrets.sttApiKey : siteSecrets.sttApiKey) || '';
   const { ext, mime } = extensionForMime(params.mimeType, params.filename);
   const fileName = params.filename?.trim() || `recording.${ext}`;
   const isOpenRouterTarget = preset === 'openrouter' || /openrouter\.ai/i.test(endpoint);
@@ -249,12 +265,17 @@ export async function transcribeAudioWithSettings(params: {
 
 export async function synthesizeSpeechWithSettings(params: {
   text: string;
+  userId?: string;
 }): Promise<{ audioBuffer: Buffer; contentType: string }> {
   const settings = getSiteSettings();
   if (!settings.ttsEnabled) {
     throw new Error('Text-to-Speech is disabled by administrator.');
   }
-  if (settings.ttsMode !== 'openai') {
+  const userVoice = params.userId ? getUserVoicePreferences(params.userId) : null;
+  const userSecrets = params.userId ? getUserVoiceSecretsInternal(params.userId) : null;
+  const effectiveMode =
+    userVoice && userVoice.ttsMode !== 'default' ? userVoice.ttsMode : settings.ttsMode;
+  if (effectiveMode !== 'openai') {
     throw new Error('Server TTS is only available when TTS Engine is set to OpenAI-Compatible API.');
   }
 
@@ -263,19 +284,27 @@ export async function synthesizeSpeechWithSettings(params: {
     throw new Error('No speakable text provided.');
   }
 
-  const preset = settings.ttsPreset;
-  const endpoint = buildSpeechEndpoint(settings.ttsBaseUrl, preset, '/audio/speech');
+  const useUserTts = Boolean(userVoice && userVoice.ttsMode === 'openai');
+  const preset = useUserTts ? userVoice!.ttsPreset : settings.ttsPreset;
+  const rawBaseUrl = useUserTts ? userVoice!.ttsBaseUrl : settings.ttsBaseUrl;
+  const endpoint = buildSpeechEndpoint(rawBaseUrl, preset, '/audio/speech');
   if (!isSafeOutboundUrl(endpoint)) {
     throw new Error('Invalid TTS API base URL.');
   }
 
-  const model = settings.ttsModel.trim() || SPEECH_PRESET_DEFAULTS[preset].ttsModel;
-  const voice = settings.ttsVoice.trim() || SPEECH_PRESET_DEFAULTS[preset].ttsVoice;
+  const model =
+    (useUserTts ? userVoice!.ttsModel : settings.ttsModel).trim() ||
+    SPEECH_PRESET_DEFAULTS[preset].ttsModel;
+  const voice =
+    (useUserTts ? userVoice!.ttsVoice : settings.ttsVoice).trim() ||
+    SPEECH_PRESET_DEFAULTS[preset].ttsVoice;
   const initialFormat =
     preset === 'groqcloud' || /orpheus|gemini/i.test(model) ? 'wav' : 'mp3';
   const isOpenRouterTarget = preset === 'openrouter' || /openrouter\.ai/i.test(endpoint);
 
-  const { ttsApiKey } = getSpeechSecretsInternal();
+  const siteSecrets = getSpeechSecretsInternal();
+  const ttsApiKey =
+    (useUserTts && userSecrets?.ttsApiKey ? userSecrets.ttsApiKey : siteSecrets.ttsApiKey) || '';
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };

@@ -16,6 +16,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  Mic,
   Moon,
   Pencil,
   Plug,
@@ -89,6 +90,9 @@ import { ModelIcon } from './ModelIcon';
 import { ThemedSelect } from './ThemedSelect';
 import { PromptEditorForm } from './PromptEditorForm';
 import { SkillEditorForm } from './SkillEditorForm';
+import { UserVoiceSettingsTab } from './UserVoiceSettingsTab';
+import { BiometricLockSettingsCard, MultiServerSwitcherCard } from './GeneralExtraCards';
+import type { BiometricLockConfig } from '../lib/biometricLock';
 import { AgentEditorForm } from './admin/AgentEditorForm';
 import {
   ADMIN_BADGE,
@@ -101,6 +105,7 @@ import {
 
 export type UserSettingsTab =
   | 'general'
+  | 'voice'
   | 'agents'
   | 'prompts'
   | 'skills'
@@ -128,6 +133,8 @@ interface UserSettingsModalProps {
   onChangeNotificationSoundEnabled?: (enabled: boolean) => void;
   markdownAutoFormatEnabled?: boolean;
   onChangeMarkdownAutoFormatEnabled?: (enabled: boolean) => void;
+  onBiometricLockConfigChanged?: (config: BiometricLockConfig) => void;
+  onLockNow?: () => void;
   onModelsUpdated: () => Promise<void>;
   onPromptsUpdated?: () => Promise<void>;
   onSkillsUpdated?: () => Promise<void>;
@@ -226,6 +233,8 @@ export function UserSettingsModal({
   onChangeNotificationSoundEnabled,
   markdownAutoFormatEnabled = true,
   onChangeMarkdownAutoFormatEnabled,
+  onBiometricLockConfigChanged,
+  onLockNow,
   onModelsUpdated,
   onPromptsUpdated,
   onSkillsUpdated,
@@ -508,6 +517,7 @@ export function UserSettingsModal({
 
   const tabs: Array<{ id: UserSettingsTab; label: string; icon: typeof Settings; badge?: number }> = [
     { id: 'general', label: 'General', icon: SlidersHorizontal },
+    { id: 'voice', label: 'Voice', icon: Mic },
     { id: 'agents', label: 'Your Agents', icon: Bot, badge: agents.length },
     { id: 'prompts', label: 'Prompts', icon: BookOpen, badge: prompts.length },
     { id: 'skills', label: 'Skills', icon: Sparkles, badge: skills.length },
@@ -990,8 +1000,21 @@ export function UserSettingsModal({
                           ))}
                         </div>
                       </div>
+
+                      <BiometricLockSettingsCard
+                        user={user}
+                        onConfigChanged={onBiometricLockConfigChanged}
+                        onLockNow={() => {
+                          onClose();
+                          onLockNow?.();
+                        }}
+                      />
+
+                      <MultiServerSwitcherCard />
                     </>
                   )}
+
+                  {tab === 'voice' && <UserVoiceSettingsTab />}
 
                   {tab === 'agents' && (
                     <div className="space-y-4">

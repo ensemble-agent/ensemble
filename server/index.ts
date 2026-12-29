@@ -64,6 +64,7 @@ import {
   getUserConversation,
   getUserMessage,
   getUserProject,
+  getUserVoicePreferences,
   getUserWorkspaceDir,
   hasAppFlag,
   installMarketplaceMcpServer,
@@ -89,9 +90,11 @@ import {
   listUserProjects,
   listUserPrompts,
   listUserSkills,
+  markConversationRead,
   resolveModelOrAgentForUser,
   saveAgentFile,
   saveMessage,
+  searchUserConversations,
   setConversationActiveLeaf,
   setConversationShare,
   setUserHiddenModelIds,
@@ -108,6 +111,7 @@ import {
   updateUserEmail,
   updateUserPassword,
   updateUserRole,
+  updateUserVoicePreferences,
   upsertAgent,
   upsertConversationArtifact,
   upsertCustomPrompt,
@@ -176,19 +180,24 @@ import {
   startMcpOAuthFlow,
 } from './custom-mcp.js';
 import {
+  buildWorkspaceZip,
   classifyAttachmentCategory,
   createProjectDirectory,
   createWorkspaceDirectory,
   deleteProjectEntry,
   deleteWorkspaceEntry,
   detectMimeType,
+  getWorkspaceGitDiff,
+  getWorkspaceGitStatus,
   isAttachmentCategoryAttachedToContext,
   listProjectDirectory,
   listWorkspaceDirectory,
   readProjectFileContent,
   readWorkspaceFileContent,
+  renameWorkspaceEntry,
   resolveProjectDownloadFile,
   resolveWorkspaceDownloadFile,
+  searchWorkspaceFiles,
   uploadConversationAttachment,
   writeProjectTextFile,
   writeProjectUploadedFile,
@@ -567,6 +576,7 @@ app.post(
         audioBuffer,
         mimeType,
         filename,
+        userId: req.user!.id,
       });
       res.json(result);
     } catch (err) {
@@ -584,7 +594,10 @@ app.post('/api/audio/speech', requireAuth, async (req: AuthedRequest, res) => {
     return;
   }
   try {
-    const { audioBuffer, contentType } = await synthesizeSpeechWithSettings({ text });
+    const { audioBuffer, contentType } = await synthesizeSpeechWithSettings({
+      text,
+      userId: req.user!.id,
+    });
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', 'no-store');
     res.send(audioBuffer);
@@ -592,6 +605,67 @@ app.post('/api/audio/speech', requireAuth, async (req: AuthedRequest, res) => {
     res.status(502).json({
       error: err instanceof Error ? err.message : 'Text-to-Speech failed',
     });
+  }
+});
+
+// ---- Per-User Voice / STT / TTS Preferences ----
+app.get('/api/user/voice', requireAuth, (req: AuthedRequest, res) => {
+  const prefs = getUserVoicePreferences(req.user!.id);
+  const settings = getSiteSettings();
+  res.json({
+    prefs,
+    serverDefaults: {
+      voiceInputEnabled: settings.voiceInputEnabled,
+      ttsEnabled: settings.ttsEnabled,
+      sttMode: settings.sttMode,
+      sttPreset: settings.sttPreset,
+      sttModel: settings.sttModel,
+      ttsMode: settings.ttsMode,
+      ttsPreset: settings.ttsPreset,
+      ttsModel: settings.ttsModel,
+      ttsVoice: settings.ttsVoice,
+    },
+  });
+});
+
+app.put('/api/user/voice', requireAuth, (req: AuthedRequest, res) => {
+  const body = req.body ?? {};
+  const settings = getSiteSettings();
+  const checkUrl = (raw: unknown, label: string): string | undefined => {
+    if (raw === undefined) return undefined;
+    const str = typeof raw === 'string' ? raw.trim() : '';
+    if (!str) return '';
+    const allowed = settings.allowUserInternalMcpUrls
+      ? isSafeOutboundUrl(str)
+      : isSafeUserMcpUrl(str);
+    if (!allowed) {
+      throw new Error(`Invalid ${label} base URL.`);
+    }
+    return str;
+  };
+  try {
+    const sttBaseUrl = checkUrl(body.sttBaseUrl, 'STT');
+    const ttsBaseUrl = checkUrl(body.ttsBaseUrl, 'TTS');
+    const prefs = updateUserVoicePreferences(req.user!.id, {
+      sttMode: body.sttMode,
+      sttPreset: body.sttPreset,
+      sttBaseUrl,
+      sttModel: typeof body.sttModel === 'string' ? body.sttModel : undefined,
+      sttApiKey: typeof body.sttApiKey === 'string' ? body.sttApiKey : undefined,
+      clearSttApiKey: body.clearSttApiKey === true,
+      ttsMode: body.ttsMode,
+      ttsPreset: body.ttsPreset,
+      ttsBaseUrl,
+      ttsModel: typeof body.ttsModel === 'string' ? body.ttsModel : undefined,
+      ttsVoice: typeof body.ttsVoice === 'string' ? body.ttsVoice : undefined,
+      ttsApiKey: typeof body.ttsApiKey === 'string' ? body.ttsApiKey : undefined,
+      clearTtsApiKey: body.clearTtsApiKey === true,
+      ttsAutoPlay: typeof body.ttsAutoPlay === 'boolean' ? body.ttsAutoPlay : undefined,
+      ttsRate: body.ttsRate !== undefined ? Number(body.ttsRate) : undefined,
+    });
+    res.json({ prefs });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid voice settings' });
   }
 });
 
@@ -739,6 +813,100 @@ app.get('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
     isRunning: isConversationRunning(c.id),
   }));
   res.json({ conversations });
+});
+
+app.get('/api/conversations/search', requireAuth, (req: AuthedRequest, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q : '';
+  const includeArchived = req.query.includeArchived === '1' || req.query.includeArchived === 'true';
+  if (!q.trim()) {
+    res.json({ results: [] });
+    return;
+  }
+  const results = searchUserConversations(req.user!.id, q, {
+    includeArchived,
+    limit: 50,
+  }).map((r) => ({
+    ...r,
+    conversation: {
+      ...r.conversation,
+      isRunning: isConversationRunning(r.conversation.id),
+    },
+  }));
+  res.json({ results });
+});
+
+app.post('/api/conversations/:id/read', requireAuth, (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const updated = markConversationRead(convId, req.user!.id);
+  if (!updated) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  res.json({ conversation: { ...updated, isRunning: isConversationRunning(updated.id) } });
+});
+
+app.get('/api/conversations/:id/export', requireAuth, (req: AuthedRequest, res) => {
+  const convId = String(req.params.id);
+  const conv = getUserConversation(convId, req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const format = req.query.format === 'json' ? 'json' : 'md';
+  const messages = listUserMessages(conv.id, req.user!.id);
+  const safeBase =
+    (conv.title || 'chat')
+      .replace(/[^a-zA-Z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 60) || 'chat';
+
+  if (format === 'json') {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeBase}.json"`);
+    res.send(
+      JSON.stringify(
+        {
+          id: conv.id,
+          title: conv.title,
+          modelEntryId: conv.modelEntryId,
+          createdAt: conv.createdAt,
+          updatedAt: conv.updatedAt,
+          exportedAt: Date.now(),
+          messages: messages.map((m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            thought: m.thought,
+            modelDisplayName: m.modelDisplayName,
+            createdAt: m.createdAt,
+          })),
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  const lines: string[] = [
+    `# ${conv.title || 'Chat Export'}`,
+    '',
+    `Exported: ${new Date().toISOString()}`,
+    '',
+    '---',
+    '',
+  ];
+  for (const m of messages) {
+    const label = m.role === 'user' ? 'User' : m.modelDisplayName || 'Assistant';
+    const ts = new Date(m.createdAt).toLocaleString();
+    lines.push(`## ${label} (${ts})`);
+    lines.push('');
+    lines.push(m.content || '');
+    lines.push('');
+  }
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${safeBase}.md"`);
+  res.send(lines.join('\n'));
 });
 
 app.post('/api/conversations', requireAuth, (req: AuthedRequest, res) => {
@@ -1023,6 +1191,11 @@ app.patch('/api/conversations/:id', requireAuth, async (req: AuthedRequest, res)
     mcpServerIds: nextMcpServerIds,
     ...(mcpChanged || providerOrAccountChanged ? { acpSessionId: null } : {}),
     pinned: typeof req.body?.pinned === 'boolean' ? req.body.pinned : undefined,
+    archived: typeof req.body?.archived === 'boolean' ? req.body.archived : undefined,
+    unreadCount:
+      typeof req.body?.unreadCount === 'number' && Number.isFinite(req.body.unreadCount)
+        ? Math.max(0, Math.round(req.body.unreadCount))
+        : undefined,
   });
   if (!updated) {
     res.status(404).json({ error: 'Conversation not found' });
@@ -1592,10 +1765,18 @@ app.get('/api/conversations/:id/files/download', requireAuth, (req: AuthedReques
     const filePath = typeof req.query.path === 'string' ? req.query.path : '';
     const info = resolveWorkspaceDownloadFile(req.user!.id, conv.id, filePath);
     const wantsInline = req.query.inline === '1';
-    const safeInlineMime = info.mimeType.startsWith('image/') && !info.mimeType.includes('svg');
+    const lowerMime = info.mimeType.toLowerCase();
+    const isSafeImage = lowerMime.startsWith('image/') && !lowerMime.includes('svg');
+    const isSafeMedia = lowerMime.startsWith('video/') || lowerMime.startsWith('audio/');
+    const isPdf = lowerMime === 'application/pdf';
+    const safeInlineMime = isSafeImage || isSafeMedia || isPdf;
     res.setHeader('Content-Type', info.mimeType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', 'sandbox');
+    if (wantsInline && isPdf) {
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+    } else {
+      res.setHeader('Content-Security-Policy', 'sandbox');
+    }
     if (wantsInline && safeInlineMime) {
       res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(info.name)}"`);
     } else {
@@ -1739,6 +1920,111 @@ app.delete('/api/conversations/:id/files', requireAuth, (req: AuthedRequest, res
     res.json({ ok: true, ...result });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete entry' });
+  }
+});
+
+app.post('/api/conversations/:id/files/rename', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().workspaceExplorerEnabled) {
+    res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const fromPath = typeof req.body?.from === 'string' ? req.body.from : '';
+  const toPath = typeof req.body?.to === 'string' ? req.body.to : '';
+  if (!fromPath || !toPath) {
+    res.status(400).json({ error: 'from and to paths are required' });
+    return;
+  }
+  try {
+    const entry = renameWorkspaceEntry(req.user!.id, conv.id, fromPath, toPath);
+    res.json({ entry });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to rename entry' });
+  }
+});
+
+app.get('/api/conversations/:id/files/search', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().workspaceExplorerEnabled) {
+    res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const q = typeof req.query.q === 'string' ? req.query.q : '';
+  const includeHidden = req.query.hidden === '1' || req.query.hidden === 'true';
+  try {
+    const results = searchWorkspaceFiles(req.user!.id, conv.id, q, { includeHidden });
+    res.json({ results });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to search workspace' });
+  }
+});
+
+app.get('/api/conversations/:id/files/zip', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().workspaceExplorerEnabled) {
+    res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const dirPath = typeof req.query.path === 'string' ? req.query.path : '';
+  const includeHidden = req.query.hidden !== '0' && req.query.hidden !== 'false';
+  try {
+    const { name, buffer } = buildWorkspaceZip(req.user!.id, conv.id, dirPath, includeHidden);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(name)}"`);
+    res.send(buffer);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create ZIP archive' });
+  }
+});
+
+app.get('/api/conversations/:id/git/status', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().workspaceExplorerEnabled) {
+    res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  try {
+    const status = getWorkspaceGitStatus(req.user!.id, conv.id);
+    res.json(status);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to read git status' });
+  }
+});
+
+app.get('/api/conversations/:id/git/diff', requireAuth, (req: AuthedRequest, res) => {
+  if (!getSiteSettings().workspaceExplorerEnabled) {
+    res.status(403).json({ error: 'Workspace explorer is disabled by administrator' });
+    return;
+  }
+  const conv = getUserConversation(String(req.params.id), req.user!.id);
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+  const staged = req.query.staged === '1' || req.query.staged === 'true';
+  try {
+    const result = getWorkspaceGitDiff(req.user!.id, conv.id, filePath, staged);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to read git diff' });
   }
 });
 
@@ -2180,10 +2466,18 @@ app.get('/api/projects/:id/files/download', requireAuth, (req: AuthedRequest, re
     const filePath = typeof req.query.path === 'string' ? req.query.path : '';
     const info = resolveProjectDownloadFile(req.user!.id, project.id, filePath);
     const wantsInline = req.query.inline === '1';
-    const safeInlineMime = info.mimeType.startsWith('image/') && !info.mimeType.includes('svg');
+    const lowerMime = info.mimeType.toLowerCase();
+    const isSafeImage = lowerMime.startsWith('image/') && !lowerMime.includes('svg');
+    const isSafeMedia = lowerMime.startsWith('video/') || lowerMime.startsWith('audio/');
+    const isPdf = lowerMime === 'application/pdf';
+    const safeInlineMime = isSafeImage || isSafeMedia || isPdf;
     res.setHeader('Content-Type', info.mimeType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', 'sandbox');
+    if (wantsInline && isPdf) {
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+    } else {
+      res.setHeader('Content-Security-Policy', 'sandbox');
+    }
     if (wantsInline && safeInlineMime) {
       res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(info.name)}"`);
     } else {
@@ -3925,10 +4219,18 @@ app.get('/api/projects/:id/files/download', requireAuth, (req: AuthedRequest, re
     const filePath = typeof req.query.path === 'string' ? req.query.path : '';
     const info = resolveProjectDownloadFile(req.user!.id, project.id, filePath);
     const wantsInline = req.query.inline === '1';
-    const safeInlineMime = info.mimeType.startsWith('image/') && !info.mimeType.includes('svg');
+    const lowerMime = info.mimeType.toLowerCase();
+    const isSafeImage = lowerMime.startsWith('image/') && !lowerMime.includes('svg');
+    const isSafeMedia = lowerMime.startsWith('video/') || lowerMime.startsWith('audio/');
+    const isPdf = lowerMime === 'application/pdf';
+    const safeInlineMime = isSafeImage || isSafeMedia || isPdf;
     res.setHeader('Content-Type', info.mimeType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', 'sandbox');
+    if (wantsInline && isPdf) {
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+    } else {
+      res.setHeader('Content-Security-Policy', 'sandbox');
+    }
     if (wantsInline && safeInlineMime) {
       res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(info.name)}"`);
     } else {

@@ -1,43 +1,69 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  ArrowDownAZ,
   ArrowLeft,
+  ArrowUpAZ,
   Check,
   ChevronRight,
   Code2,
   Download,
+  ExternalLink,
   Eye,
+  EyeOff,
   File as FileIcon,
+  FileArchive,
   FileCode2,
   FilePlus2,
   FileText,
   Folder,
   FolderOpen,
   FolderPlus,
+  GitBranch,
   Image as ImageIcon,
   Loader2,
+  Music,
+  Pencil,
   RefreshCw,
   Save,
+  Search,
   Sparkles,
   Trash2,
   Upload,
+  Video,
+  WrapText,
+  X,
 } from 'lucide-react';
-import type { ArtifactItem, Conversation, WorkspaceFileEntry } from '../../shared/types';
+import type {
+  ArtifactItem,
+  Conversation,
+  WorkspaceFileEntry,
+  WorkspaceGitDiffResult,
+  WorkspaceGitStatus,
+  WorkspaceSearchResult,
+} from '../../shared/types';
 import {
   createWorkspaceFolder,
   deleteWorkspaceFile,
   fetchWorkspaceFileContent,
   fetchWorkspaceFiles,
+  fetchWorkspaceGitDiff,
+  fetchWorkspaceGitStatus,
   presentWorkspaceArtifact,
+  renameWorkspaceFile,
   saveWorkspaceFileContent,
+  searchWorkspaceFilesApi,
   uploadWorkspaceFile,
   workspaceDownloadUrl,
+  workspaceZipUrl,
 } from '../lib/api';
 import { ConfirmDialog } from './ConfirmDialog';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { useImageLightbox } from './ImageLightbox';
 import { ThemedSelect } from './ThemedSelect';
 import { WorkspaceTerminal } from './WorkspaceTerminal';
+import { WorkspaceCodeEditor } from './WorkspaceCodeEditor';
+import { WorkspaceGitDiffViewer } from './WorkspaceGitDiffViewer';
 import { notifySaved } from '../lib/toast';
 import { useHorizontalWheelScroll } from '../lib/horizontalScroll';
 
@@ -106,10 +132,21 @@ function formatBytes(bytes: number): string {
 function entryIcon(entry: WorkspaceFileEntry) {
   if (entry.isDirectory) return Folder;
   const lower = entry.name.toLowerCase();
-  if (/\.(png|jpe?g|gif|webp|svg|ico)$/.test(lower)) return ImageIcon;
+  if (/\.(png|jpe?g|gif|webp|svg|ico|avif|bmp)$/.test(lower)) return ImageIcon;
+  if (/\.(mp4|webm|mov|m4v|mkv|avi)$/.test(lower)) return Video;
+  if (/\.(mp3|wav|ogg|m4a|flac)$/.test(lower)) return Music;
+  if (/\.(zip|tar|gz|tgz|bz2|7z)$/.test(lower)) return FileArchive;
   if (/\.(md|txt|log|pdf|csv)$/.test(lower)) return FileText;
   if (/\.(html?|jsx?|tsx?|css|json|py|sh|ya?ml|rs|go|c|cpp)$/.test(lower)) return FileCode2;
   return FileIcon;
+}
+
+function isMediaOrPdfPreviewable(mimeType: string): 'pdf' | 'video' | 'audio' | null {
+  const m = mimeType.toLowerCase();
+  if (m === 'application/pdf') return 'pdf';
+  if (m.startsWith('video/')) return 'video';
+  if (m.startsWith('audio/')) return 'audio';
+  return null;
 }
 
 function isPreviewableFile(path: string, mimeType: string): boolean {
@@ -146,6 +183,26 @@ export function WorkspacePanel({
   const [uploading, setUploading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<WorkspaceFileEntry | null>(null);
+  const [pendingUnsavedAction, setPendingUnsavedAction] = useState<(() => void) | null>(null);
+  const [editorWrap, setEditorWrap] = useState(false);
+
+  // Explorer tabs, search, sort, hidden, rename
+  const [explorerTab, setExplorerTab] = useState<'files' | 'git'>('files');
+  const [fileQuery, setFileQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<WorkspaceSearchResult[] | null>(null);
+  const [searchingFiles, setSearchingFiles] = useState(false);
+  const [showHidden, setShowHidden] = useState(false);
+  const [sortBy, setSortBy] = useState<'name' | 'size' | 'modified'>('name');
+  const [sortAsc, setSortAsc] = useState(true);
+  const [renamingEntry, setRenamingEntry] = useState<WorkspaceFileEntry | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+
+  // Git status & diff
+  const [gitStatus, setGitStatus] = useState<WorkspaceGitStatus | null>(null);
+  const [loadingGit, setLoadingGit] = useState(false);
+  const [activeDiff, setActiveDiff] = useState<WorkspaceGitDiffResult | null>(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
+
   const [terminalExpanded, setTerminalExpanded] = useState(false);
   const [mobilePane, setMobilePane] = useState<'files' | 'editor' | 'terminal'>('files');
   const [isDesktop, setIsDesktop] = useState(() =>
@@ -311,11 +368,60 @@ export function WorkspacePanel({
   // Reset and load root directory when active conversation changes
   useEffect(() => {
     setOpenFile(null);
+    setActiveDiff(null);
+    setGitStatus(null);
     setCurrentDir('');
+    setFileQuery('');
+    setSearchResults(null);
     if (activeConversationId) {
       void loadDirectory('');
     }
   }, [activeConversationId, loadDirectory]);
+
+  const loadGitStatus = useCallback(async () => {
+    if (!activeConversationId) return;
+    setLoadingGit(true);
+    try {
+      const status = await fetchWorkspaceGitStatus(activeConversationId);
+      setGitStatus(status);
+    } catch {
+      setGitStatus(null);
+    } finally {
+      setLoadingGit(false);
+    }
+  }, [activeConversationId]);
+
+  useEffect(() => {
+    if (activeConversationId) {
+      void loadGitStatus();
+    }
+  }, [activeConversationId, loadGitStatus]);
+
+  // Debounced recursive workspace file search
+  useEffect(() => {
+    const q = fileQuery.trim();
+    if (!activeConversationId || q.length < 2) {
+      setSearchResults(null);
+      setSearchingFiles(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchingFiles(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await searchWorkspaceFilesApi(activeConversationId, q, showHidden);
+        if (!cancelled) setSearchResults(res);
+      } catch {
+        if (!cancelled) setSearchResults(null);
+      } finally {
+        if (!cancelled) setSearchingFiles(false);
+      }
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeConversationId, fileQuery, showHidden]);
 
   // Open linked file requested from chat markdown or artifact viewer
   useEffect(() => {
@@ -333,6 +439,93 @@ export function WorkspacePanel({
   }, [requestedFile, activeConversationId, loadDirectory, loadFile]);
 
   const isDirty = Boolean(openFile && openFile.content !== openFile.savedContent);
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty]);
+
+  const guardUnsaved = useCallback(
+    (action: () => void) => {
+      if (isDirty) {
+        setPendingUnsavedAction(() => action);
+      } else {
+        action();
+      }
+    },
+    [isDirty]
+  );
+
+  const openGitDiff = useCallback(
+    async (filePath: string, staged: boolean) => {
+      if (!activeConversationId) return;
+      setLoadingDiff(true);
+      setOpenFile(null);
+      setMobilePane('editor');
+      try {
+        const diff = await fetchWorkspaceGitDiff(activeConversationId, filePath, staged);
+        setActiveDiff(diff);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to load git diff.');
+      } finally {
+        setLoadingDiff(false);
+      }
+    },
+    [activeConversationId]
+  );
+
+  const handleRenameSubmit = async () => {
+    if (!renamingEntry || !activeConversationId) return;
+    const trimmed = renameValue.trim().replace(/^\/+|\/+$/g, '');
+    const entry = renamingEntry;
+    setRenamingEntry(null);
+    if (!trimmed || trimmed === entry.name) return;
+    const parent = entry.path.includes('/') ? entry.path.split('/').slice(0, -1).join('/') : '';
+    const toPath = parent ? `${parent}/${trimmed}` : trimmed;
+    setError(null);
+    try {
+      const updated = await renameWorkspaceFile(activeConversationId, entry.path, toPath);
+      if (openFile && openFile.path === entry.path) {
+        setOpenFile((prev) =>
+          prev ? { ...prev, path: updated.path, name: updated.name } : null
+        );
+      }
+      notifySaved(`Renamed to ${updated.name}`);
+      await loadDirectory(currentDir);
+      void loadGitStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Rename failed.');
+    }
+  };
+
+  const visibleEntries = useMemo(() => {
+    const base = fileQuery.trim().length >= 2 && searchResults !== null ? searchResults : entries;
+    const filtered = base.filter((e) => {
+      if (!showHidden && e.name.startsWith('.')) return false;
+      if (fileQuery.trim().length === 1) {
+        return e.name.toLowerCase().includes(fileQuery.trim().toLowerCase());
+      }
+      return true;
+    });
+    const sorted = [...filtered].sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+      let cmp = 0;
+      if (sortBy === 'name') {
+        cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      } else if (sortBy === 'size') {
+        cmp = a.size - b.size;
+      } else {
+        cmp = a.modifiedAt - b.modifiedAt;
+      }
+      return sortAsc ? cmp : -cmp;
+    });
+    return sorted;
+  }, [entries, searchResults, fileQuery, showHidden, sortBy, sortAsc]);
 
   const handleSaveFile = useCallback(async () => {
     if (!activeConversationId || !openFile || openFile.isBinary || openFile.tooLarge) return;
@@ -458,7 +651,7 @@ export function WorkspacePanel({
         <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
-            onClick={onBackToChat}
+            onClick={() => guardUnsaved(onBackToChat)}
             className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)] sm:px-3"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
@@ -474,7 +667,7 @@ export function WorkspacePanel({
                 size="sm"
                 ariaLabel="Select chat workspace"
                 value={activeConversationId}
-                onChange={onSelectConversation}
+                onChange={(nextId) => guardUnsaved(() => onSelectConversation(nextId))}
                 options={conversations.map((c) => ({
                   value: c.id,
                   label: c.title || 'New chat',
@@ -566,15 +759,178 @@ export function WorkspacePanel({
             draggingSplit ? 'select-none' : ''
           }`}
         >
+          {/* Explorer Mode Tabs (Files | Git) */}
+          <div className="flex shrink-0 items-center gap-1 border-b border-[var(--cgpt-border)] px-2.5 py-2">
+            <div className="inline-flex flex-1 items-center gap-0.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5">
+              {(['files', 'git'] as const).map((t) => {
+                const active = explorerTab === t;
+                const gitCount = gitStatus?.files.length ?? 0;
+                return (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => {
+                      setExplorerTab(t);
+                      if (t === 'git') void loadGitStatus();
+                    }}
+                    className={`relative flex flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
+                      active ? 'text-[var(--cgpt-bg)]' : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="workspaceExplorerTabPill"
+                        transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                        className="absolute inset-0 rounded-md bg-[var(--cgpt-text)]"
+                      />
+                    )}
+                    <span className="relative z-10 inline-flex items-center gap-1.5">
+                      {t === 'files' ? (
+                        <>
+                          <Folder className="h-3.5 w-3.5" />
+                          <span>Files</span>
+                        </>
+                      ) : (
+                        <>
+                          <GitBranch className="h-3.5 w-3.5" />
+                          <span>Git</span>
+                          {gitStatus?.isGitRepo && gitCount > 0 && (
+                            <span
+                              className={`rounded-full px-1.5 text-[10px] font-semibold ${
+                                active
+                                  ? 'bg-[var(--cgpt-bg)]/20 text-[var(--cgpt-bg)]'
+                                  : 'bg-amber-500/20 text-amber-400'
+                              }`}
+                            >
+                              {gitCount}
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <a
+              href={workspaceZipUrl(activeConversationId, currentDir, showHidden)}
+              download
+              title={`Download ${currentDir ? currentDir.split('/').pop() : 'workspace'} as ZIP`}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+            >
+              <FileArchive className="h-3.5 w-3.5" />
+            </a>
+          </div>
+
+          {explorerTab === 'git' ? (
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--cgpt-border)] px-3 py-2 text-xs">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <GitBranch className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  <span className="truncate font-mono font-medium text-[var(--cgpt-text)]">
+                    {gitStatus?.isGitRepo ? gitStatus.branch : 'Not a git repo'}
+                  </span>
+                  {gitStatus?.isGitRepo && (gitStatus.ahead > 0 || gitStatus.behind > 0) && (
+                    <span className="shrink-0 text-[10.5px] text-[var(--cgpt-text-muted)]">
+                      {gitStatus.ahead > 0 ? `↑${gitStatus.ahead}` : ''}
+                      {gitStatus.behind > 0 ? `↓${gitStatus.behind}` : ''}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1">
+                  {gitStatus?.isGitRepo && !gitStatus.clean && (
+                    <button
+                      type="button"
+                      onClick={() => guardUnsaved(() => void openGitDiff('', false))}
+                      className="rounded-md border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2 py-1 text-[10.5px] font-medium text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                    >
+                      All diff
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void loadGitStatus()}
+                    title="Refresh git status"
+                    className="rounded-lg p-1 text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loadingGit ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+                {loadingGit && !gitStatus ? (
+                  <div className="flex items-center justify-center gap-2 py-10 text-xs text-[var(--cgpt-text-muted)]">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Checking git status…</span>
+                  </div>
+                ) : !gitStatus?.isGitRepo ? (
+                  <div className="px-4 py-10 text-center text-xs text-[var(--cgpt-text-muted)]">
+                    This workspace is not a Git repository yet.
+                  </div>
+                ) : gitStatus.files.length === 0 ? (
+                  <div className="px-4 py-10 text-center text-xs text-[var(--cgpt-text-muted)]">
+                    Working tree clean — no modified or untracked files.
+                  </div>
+                ) : (
+                  gitStatus.files.map((gf) => {
+                    const isStaged = gf.category === 'staged';
+                    const badge =
+                      gf.category === 'untracked'
+                        ? 'U'
+                        : isStaged
+                          ? gf.indexStatus
+                          : gf.worktreeStatus;
+                    const badgeColor =
+                      gf.category === 'untracked' || badge === 'A'
+                        ? 'text-emerald-400'
+                        : badge === 'D'
+                          ? 'text-rose-400'
+                          : gf.category === 'conflicted'
+                            ? 'text-amber-400'
+                            : 'text-sky-400';
+                    const isSelected = activeDiff?.path === gf.path && activeDiff?.staged === isStaged;
+                    return (
+                      <button
+                        key={`${gf.category}:${gf.path}`}
+                        type="button"
+                        onClick={() => guardUnsaved(() => void openGitDiff(gf.path, isStaged))}
+                        className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition ${
+                          isSelected
+                            ? 'bg-[var(--cgpt-surface)] font-medium text-[var(--cgpt-text)]'
+                            : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/70'
+                        }`}
+                      >
+                        <span className={`w-4 shrink-0 text-center font-mono text-[11px] font-bold ${badgeColor}`}>
+                          {badge}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                          {gf.path}
+                        </span>
+                        {isStaged && (
+                          <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-400">
+                            staged
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
           {/* Explorer Header */}
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--cgpt-border)] px-3 py-2.5">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--cgpt-border)] px-3 py-2">
             <div
               ref={breadcrumbStripRef}
               className="flex min-w-0 items-center gap-1 overflow-x-auto text-xs font-medium [scrollbar-width:thin]"
             >
               <button
                 type="button"
-                onClick={() => void loadDirectory('')}
+                onClick={() => {
+                  setFileQuery('');
+                  void loadDirectory('');
+                }}
                 className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface)]"
               >
                 <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
@@ -585,7 +941,10 @@ export function WorkspacePanel({
                   <ChevronRight className="h-3 w-3 text-[var(--cgpt-text-muted)]" />
                   <button
                     type="button"
-                    onClick={() => void loadDirectory(bc.path)}
+                    onClick={() => {
+                      setFileQuery('');
+                      void loadDirectory(bc.path);
+                    }}
                     className="rounded-md px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
                   >
                     {bc.label}
@@ -597,6 +956,18 @@ export function WorkspacePanel({
             <div className="flex shrink-0 items-center gap-0.5">
               <button
                 type="button"
+                onClick={() => setShowHidden((v) => !v)}
+                title={showHidden ? 'Hide dotfiles' : 'Show hidden dotfiles'}
+                className={`rounded-lg p-1.5 transition ${
+                  showHidden
+                    ? 'bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]'
+                    : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                }`}
+              >
+                {showHidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button"
                 onClick={() => {
                   setCreatingKind((cur) => (cur === 'file' ? null : 'file'));
                   setNewEntryName('');
@@ -604,7 +975,7 @@ export function WorkspacePanel({
                 title="New file"
                 className="rounded-lg p-1.5 text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
               >
-                <FilePlus2 className="h-4 w-4" />
+                <FilePlus2 className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
@@ -615,7 +986,7 @@ export function WorkspacePanel({
                 title="New folder"
                 className="rounded-lg p-1.5 text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
               >
-                <FolderPlus className="h-4 w-4" />
+                <FolderPlus className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
@@ -625,9 +996,9 @@ export function WorkspacePanel({
                 className="rounded-lg p-1.5 text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] disabled:opacity-40"
               >
                 {uploading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
-                  <Upload className="h-4 w-4" />
+                  <Upload className="h-3.5 w-3.5" />
                 )}
               </button>
               <input
@@ -641,13 +1012,64 @@ export function WorkspacePanel({
               />
               <button
                 type="button"
-                onClick={() => void loadDirectory(currentDir)}
+                onClick={() => {
+                  void loadDirectory(currentDir);
+                  void loadGitStatus();
+                }}
                 title="Refresh files"
                 className="rounded-lg p-1.5 text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
               >
-                <RefreshCw className={`h-4 w-4 ${loadingDir ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingDir ? 'animate-spin' : ''}`} />
               </button>
             </div>
+          </div>
+
+          {/* Search & Sort Controls */}
+          <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--cgpt-border)] px-2.5 py-1.5">
+            <div className="relative flex min-w-0 flex-1 items-center">
+              <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-[var(--cgpt-text-muted)]" />
+              <input
+                value={fileQuery}
+                onChange={(e) => setFileQuery(e.target.value)}
+                placeholder="Search files..."
+                className="h-7 w-full rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] pl-7 pr-6 text-xs text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
+              />
+              {searchingFiles && (
+                <Loader2 className="absolute right-2 h-3 w-3 animate-spin text-[var(--cgpt-text-muted)]" />
+              )}
+              {!searchingFiles && fileQuery && (
+                <button
+                  type="button"
+                  onClick={() => setFileQuery('')}
+                  aria-label="Clear file search"
+                  className="absolute right-1.5 rounded p-0.5 text-[var(--cgpt-text-muted)] hover:text-[var(--cgpt-text)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+            <div className="w-[92px] shrink-0">
+              <ThemedSelect
+                variant="field"
+                size="sm"
+                ariaLabel="Sort files"
+                value={sortBy}
+                onChange={(v) => setSortBy(v as 'name' | 'size' | 'modified')}
+                options={[
+                  { value: 'name', label: 'Name' },
+                  { value: 'size', label: 'Size' },
+                  { value: 'modified', label: 'Date' },
+                ]}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setSortAsc((v) => !v)}
+              title={sortAsc ? 'Sort ascending' : 'Sort descending'}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+            >
+              {sortAsc ? <ArrowDownAZ className="h-3.5 w-3.5" /> : <ArrowUpAZ className="h-3.5 w-3.5" />}
+            </button>
           </div>
 
           {/* Inline New File / Folder Form */}
@@ -690,7 +1112,7 @@ export function WorkspacePanel({
 
           {/* File Entries List */}
           <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-            {currentDir && (
+            {currentDir && fileQuery.trim().length < 2 && (
               <button
                 type="button"
                 onClick={() => {
@@ -704,16 +1126,20 @@ export function WorkspacePanel({
               </button>
             )}
 
-            {entries.length === 0 && !loadingDir ? (
+            {visibleEntries.length === 0 && !loadingDir && !searchingFiles ? (
               <div className="flex flex-col items-center justify-center px-4 py-12 text-center text-xs text-[var(--cgpt-text-muted)]">
                 <FolderOpen className="mb-2 h-7 w-7 opacity-40" />
-                <p>No files in this directory yet.</p>
-                <p className="mt-1 text-[11px]">Drag & drop files here or click Upload.</p>
+                <p>{fileQuery.trim() ? 'No matching files found.' : 'No files in this directory yet.'}</p>
+                {!fileQuery.trim() && (
+                  <p className="mt-1 text-[11px]">Drag & drop files here or click Upload.</p>
+                )}
               </div>
             ) : (
-              entries.map((entry) => {
+              visibleEntries.map((entry) => {
                 const Icon = entryIcon(entry);
                 const selected = openFile?.path === entry.path;
+                const isRenaming = renamingEntry?.path === entry.path;
+                const showRelSub = fileQuery.trim().length >= 2 && entry.path.includes('/');
                 return (
                   <div
                     key={entry.path}
@@ -723,57 +1149,113 @@ export function WorkspacePanel({
                         : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/70'
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (entry.isDirectory) {
-                          void loadDirectory(entry.path);
-                        } else {
-                          void loadFile(entry.path);
-                        }
-                      }}
-                      className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
-                    >
-                      <Icon
-                        className={`h-4 w-4 shrink-0 ${
-                          entry.isDirectory
-                            ? 'text-amber-400'
-                            : 'text-[var(--cgpt-text-secondary)]'
-                        }`}
-                      />
-                      <span className="truncate">{entry.name}</span>
-                    </button>
-
-                    <div className="flex shrink-0 items-center gap-1">
-                      {!entry.isDirectory && (
-                        <span className="text-[10.5px] text-[var(--cgpt-text-muted)] group-hover:hidden">
-                          {formatBytes(entry.size)}
-                        </span>
-                      )}
-                      {!entry.isDirectory && (
-                        <a
-                          href={workspaceDownloadUrl(activeConversationId, entry.path)}
-                          download={entry.name}
-                          title="Download file"
-                          className="rounded-md p-1 text-[var(--cgpt-text-muted)] opacity-80 transition hover:bg-black/10 hover:text-[var(--cgpt-text)] sm:opacity-0 sm:group-hover:opacity-100 dark:hover:bg-white/10"
+                    {isRenaming ? (
+                      <div className="flex min-w-0 flex-1 items-center gap-2 py-0.5">
+                        <Icon className="h-4 w-4 shrink-0 text-[var(--cgpt-text-secondary)]" />
+                        <input
+                          autoFocus
+                          value={renameValue}
+                          onChange={(e) => setRenameValue(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleRenameSubmit();
+                            } else if (e.key === 'Escape') {
+                              setRenamingEntry(null);
+                            }
+                          }}
+                          onBlur={() => void handleRenameSubmit()}
+                          className="min-w-0 flex-1 rounded-md border border-[var(--cgpt-text-muted)] bg-[var(--cgpt-bg)] px-1.5 py-0.5 font-mono text-xs outline-none"
+                        />
+                      </div>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (entry.isDirectory) {
+                              setFileQuery('');
+                              void loadDirectory(entry.path);
+                            } else {
+                              guardUnsaved(() => {
+                                setActiveDiff(null);
+                                void loadFile(entry.path);
+                              });
+                            }
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
                         >
-                          <Download className="h-3.5 w-3.5" />
-                        </a>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => setPendingDelete(entry)}
-                        title={`Delete ${entry.name}`}
-                        className="rounded-md p-1 text-[var(--cgpt-text-muted)] opacity-80 transition hover:bg-rose-500/10 hover:text-rose-400 sm:opacity-0 sm:group-hover:opacity-100"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
+                          <Icon
+                            className={`h-4 w-4 shrink-0 ${
+                              entry.isDirectory
+                                ? 'text-amber-400'
+                                : 'text-[var(--cgpt-text-secondary)]'
+                            }`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate">{entry.name}</div>
+                            {showRelSub && (
+                              <div className="truncate font-mono text-[10px] text-[var(--cgpt-text-muted)]">
+                                {entry.path}
+                              </div>
+                            )}
+                          </div>
+                        </button>
+
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          {!entry.isDirectory && (
+                            <span className="text-[10.5px] text-[var(--cgpt-text-muted)] group-hover:hidden">
+                              {formatBytes(entry.size)}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingEntry(entry);
+                              setRenameValue(entry.name);
+                            }}
+                            title={`Rename ${entry.name}`}
+                            className="rounded-md p-1 text-[var(--cgpt-text-muted)] opacity-80 transition hover:bg-black/10 hover:text-[var(--cgpt-text)] sm:opacity-0 sm:group-hover:opacity-100 dark:hover:bg-white/10"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                          {entry.isDirectory ? (
+                            <a
+                              href={workspaceZipUrl(activeConversationId, entry.path, showHidden)}
+                              download
+                              title="Download folder as ZIP"
+                              className="rounded-md p-1 text-[var(--cgpt-text-muted)] opacity-80 transition hover:bg-black/10 hover:text-[var(--cgpt-text)] sm:opacity-0 sm:group-hover:opacity-100 dark:hover:bg-white/10"
+                            >
+                              <FileArchive className="h-3.5 w-3.5" />
+                            </a>
+                          ) : (
+                            <a
+                              href={workspaceDownloadUrl(activeConversationId, entry.path)}
+                              download={entry.name}
+                              title="Download file"
+                              className="rounded-md p-1 text-[var(--cgpt-text-muted)] opacity-80 transition hover:bg-black/10 hover:text-[var(--cgpt-text)] sm:opacity-0 sm:group-hover:opacity-100 dark:hover:bg-white/10"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setPendingDelete(entry)}
+                            title={`Delete ${entry.name}`}
+                            className="rounded-md p-1 text-[var(--cgpt-text-muted)] opacity-80 transition hover:bg-rose-500/10 hover:text-rose-400 sm:opacity-0 sm:group-hover:opacity-100"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 );
               })
             )}
           </div>
+            </>
+          )}
         </motion.div>
 
         {/* Vertical Split Resize Handle */}
@@ -822,11 +1304,13 @@ export function WorkspacePanel({
             } ${isDesktop && terminalExpanded ? 'pointer-events-none' : ''}`}
           >
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/25">
-              {loadingFile ? (
+              {loadingFile || loadingDiff ? (
                 <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--cgpt-text-muted)]">
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Loading file...</span>
+                  <span>{loadingDiff ? 'Loading diff...' : 'Loading file...'}</span>
                 </div>
+              ) : activeDiff && !openFile ? (
+                <WorkspaceGitDiffViewer diffResult={activeDiff} />
               ) : !openFile ? (
                 <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-xs text-[var(--cgpt-text-muted)]">
                   <FileCode2 className="mb-2 h-8 w-8 opacity-35" />
@@ -834,7 +1318,7 @@ export function WorkspacePanel({
                     Select a file to view or edit
                   </p>
                   <p className="mt-1 max-w-sm text-[11px]">
-                    Edit code, preview files, upload assets, or run commands below.
+                    Edit code, preview media & PDFs, inspect git diffs, or run commands below.
                   </p>
                 </div>
               ) : (
@@ -910,6 +1394,22 @@ export function WorkspacePanel({
                         </button>
                       )}
 
+                      {!openFile.isBinary && !openFile.tooLarge && editorMode === 'edit' && (
+                        <button
+                          type="button"
+                          onClick={() => setEditorWrap((v) => !v)}
+                          title={editorWrap ? 'Disable word wrap' : 'Enable word wrap'}
+                          aria-pressed={editorWrap}
+                          className={`inline-flex h-7 w-7 items-center justify-center rounded-full border border-[var(--cgpt-border)] transition ${
+                            editorWrap
+                              ? 'bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
+                              : 'bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
+                          }`}
+                        >
+                          <WrapText className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+
                       {!openFile.isBinary && !openFile.tooLarge && (
                         <button
                           type="button"
@@ -965,6 +1465,54 @@ export function WorkspacePanel({
                             className="max-h-full max-w-full rounded-xl border border-[var(--cgpt-border)] object-contain shadow-sm"
                           />
                         </button>
+                      </div>
+                    ) : isMediaOrPdfPreviewable(openFile.mimeType) === 'pdf' ? (
+                      <div className="flex h-full flex-col">
+                        <div className="flex shrink-0 items-center justify-between border-b border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]/40 px-3 py-1.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                          <span>PDF Preview</span>
+                          <a
+                            href={workspaceDownloadUrl(activeConversationId, openFile.path, true)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 font-medium text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            <span>Open in tab</span>
+                          </a>
+                        </div>
+                        <iframe
+                          title={openFile.name}
+                          src={workspaceDownloadUrl(activeConversationId, openFile.path, true)}
+                          className="min-h-0 flex-1 w-full border-0 bg-white"
+                        />
+                      </div>
+                    ) : isMediaOrPdfPreviewable(openFile.mimeType) === 'video' ? (
+                      <div className="flex h-full items-center justify-center bg-black/90 p-4">
+                        <video
+                          controls
+                          playsInline
+                          preload="metadata"
+                          src={workspaceDownloadUrl(activeConversationId, openFile.path, true)}
+                          className="max-h-full max-w-full rounded-xl shadow-lg"
+                        />
+                      </div>
+                    ) : isMediaOrPdfPreviewable(openFile.mimeType) === 'audio' ? (
+                      <div className="flex h-full flex-col items-center justify-center gap-4 p-8 text-center">
+                        <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)]">
+                          <Music className="h-8 w-8 text-sky-400" />
+                        </div>
+                        <div>
+                          <div className="text-sm font-medium text-[var(--cgpt-text)]">{openFile.name}</div>
+                          <div className="mt-0.5 text-[11px] text-[var(--cgpt-text-muted)]">
+                            {openFile.mimeType} · {formatBytes(openFile.size)}
+                          </div>
+                        </div>
+                        <audio
+                          controls
+                          preload="metadata"
+                          src={workspaceDownloadUrl(activeConversationId, openFile.path, true)}
+                          className="w-full max-w-md"
+                        />
                       </div>
                     ) : openFile.tooLarge || openFile.isBinary ? (
                       <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs text-[var(--cgpt-text-muted)]">
@@ -1027,23 +1575,18 @@ export function WorkspacePanel({
                         </div>
                       )
                     ) : (
-                      <textarea
-                        ref={editorTextareaRef}
+                      <WorkspaceCodeEditor
                         value={openFile.content}
-                        spellCheck={false}
-                        onChange={(e) =>
+                        filePath={openFile.path}
+                        highlightLine={openFile.highlightLine}
+                        wordWrap={editorWrap}
+                        textareaRef={editorTextareaRef}
+                        onChange={(nextContent) =>
                           setOpenFile((prev) =>
-                            prev ? { ...prev, content: e.target.value } : null
+                            prev ? { ...prev, content: nextContent } : null
                           )
                         }
-                        onKeyDown={(e) => {
-                          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-                            e.preventDefault();
-                            void handleSaveFile();
-                          }
-                        }}
-                        data-no-swipe="true"
-                        className="h-full w-full resize-none bg-transparent p-4 font-mono text-[13px] leading-relaxed text-[var(--cgpt-text)] outline-none"
+                        onSave={() => void handleSaveFile()}
                       />
                     )}
                   </div>
@@ -1128,6 +1671,21 @@ export function WorkspacePanel({
         destructive
         onCancel={() => setPendingDelete(null)}
         onConfirm={() => void handleConfirmDelete()}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingUnsavedAction)}
+        title="Unsaved changes"
+        description={`You have unsaved edits in "/workspace/${openFile?.path}". Discard them and continue?`}
+        confirmLabel="Discard changes"
+        cancelLabel="Keep editing"
+        destructive
+        onCancel={() => setPendingUnsavedAction(null)}
+        onConfirm={() => {
+          const run = pendingUnsavedAction;
+          setPendingUnsavedAction(null);
+          run?.();
+        }}
       />
     </div>
   );

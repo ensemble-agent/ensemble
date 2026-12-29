@@ -16,6 +16,7 @@ RUN npm run build
 FROM ${NODE_IMAGE} AS runner
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    git \
     tar \
     unzip \
     && rm -rf /var/lib/apt/lists/*

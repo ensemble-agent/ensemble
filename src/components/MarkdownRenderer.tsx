@@ -4,19 +4,132 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeHighlight from 'rehype-highlight';
 import rehypeKatex from 'rehype-katex';
+import rehypeRaw from 'rehype-raw';
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import 'katex/dist/katex.min.css';
-import { Check, Copy, FileCode2 } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  Download,
+  Eye,
+  FileCode2,
+  ListOrdered,
+  WrapText,
+} from 'lucide-react';
 import { copyToClipboard } from '../lib/clipboard';
 import { workspaceDownloadUrl } from '../lib/api';
 import { KATEX_OPTIONS, normalizeLatexDelimiters } from '../../shared/markdown-math';
 import { parseWorkspaceLinkHref } from '../lib/workspaceLinks';
 import { useImageLightbox } from './ImageLightbox';
+import { MermaidDiagram } from './MermaidDiagram';
+import { CodePreviewModal } from './CodePreviewModal';
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
+
+// Strict raw-HTML allowlist applied BEFORE KaTeX/Highlight so LLM/user HTML is sanitized
+// while preserving safe formatting tags like <details>, <summary>, <kbd>, <mark>, <u>, <sub>, <sup>.
+const SANITIZE_SCHEMA = {
+  ...defaultSchema,
+  tagNames: Array.from(
+    new Set([
+      ...(defaultSchema.tagNames ?? []),
+      'details',
+      'summary',
+      'kbd',
+      'mark',
+      'u',
+      's',
+      'sub',
+      'sup',
+      'small',
+      'figure',
+      'figcaption',
+      'abbr',
+      'ins',
+      'del',
+    ])
+  ),
+  attributes: {
+    ...defaultSchema.attributes,
+    '*': ['className', 'title', 'dir', 'lang', 'id'],
+    details: ['open'],
+    code: [['className', /^language-[a-zA-Z0-9_+#.-]+$/, /^math-(inline|display)$/]],
+    span: [['className', /^math-(inline|display)$/]],
+    div: [['className', /^math-(inline|display)$/], 'align'],
+    p: ['align'],
+    a: ['href', 'title', 'target', 'rel'],
+    img: ['src', 'alt', 'title', 'width', 'height'],
+    th: ['align', 'colSpan', 'rowSpan'],
+    td: ['align', 'colSpan', 'rowSpan'],
+  },
+  protocols: {
+    ...defaultSchema.protocols,
+    href: ['http', 'https', 'mailto', 'file', 'sandbox'],
+    src: ['http', 'https', 'data', 'file', 'sandbox'],
+  },
+};
+
 const REHYPE_PLUGINS = [
+  rehypeRaw,
+  [rehypeSanitize, SANITIZE_SCHEMA],
   [rehypeKatex, KATEX_OPTIONS],
   rehypeHighlight,
 ] as unknown as NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']>;
+
+const EXT_BY_LANG: Record<string, string> = {
+  javascript: 'js',
+  js: 'js',
+  jsx: 'jsx',
+  typescript: 'ts',
+  ts: 'ts',
+  tsx: 'tsx',
+  python: 'py',
+  py: 'py',
+  html: 'html',
+  htm: 'html',
+  css: 'css',
+  scss: 'scss',
+  json: 'json',
+  yaml: 'yml',
+  yml: 'yml',
+  toml: 'toml',
+  xml: 'xml',
+  svg: 'svg',
+  markdown: 'md',
+  md: 'md',
+  bash: 'sh',
+  sh: 'sh',
+  shell: 'sh',
+  zsh: 'sh',
+  sql: 'sql',
+  rust: 'rs',
+  rs: 'rs',
+  go: 'go',
+  golang: 'go',
+  java: 'java',
+  kotlin: 'kt',
+  swift: 'swift',
+  c: 'c',
+  cpp: 'cpp',
+  'c++': 'cpp',
+  csharp: 'cs',
+  cs: 'cs',
+  ruby: 'rb',
+  rb: 'rb',
+  php: 'php',
+  dart: 'dart',
+  dockerfile: 'Dockerfile',
+  mermaid: 'mmd',
+};
+
+function extractText(node: ReactNode): string {
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) return node.map(extractText).join('');
+  if (node && typeof node === 'object' && 'props' in node) {
+    return extractText((node as { props?: { children?: ReactNode } }).props?.children);
+  }
+  return '';
+}
 
 interface CodeBlockProps {
   className?: string;
@@ -25,19 +138,21 @@ interface CodeBlockProps {
 
 function CodeBlock({ className, children }: CodeBlockProps) {
   const [copied, setCopied] = useState(false);
-  const match = /language-(\w+)/.exec(className || '');
-  const language = match?.[1] ?? 'text';
+  const [showLineNumbers, setShowLineNumbers] = useState(false);
+  const [wrapLines, setWrapLines] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
 
-  const extractText = (node: ReactNode): string => {
-    if (typeof node === 'string') return node;
-    if (Array.isArray(node)) return node.map(extractText).join('');
-    if (node && typeof node === 'object' && 'props' in node) {
-      return extractText((node as { props?: { children?: ReactNode } }).props?.children);
-    }
-    return '';
-  };
+  const match = /language-([\w+#.-]+)/.exec(className || '');
+  const language = (match?.[1] ?? 'text').toLowerCase();
+  const rawCode = useMemo(() => extractText(children).replace(/\n$/, ''), [children]);
 
-  const rawCode = extractText(children).replace(/\n$/, '');
+  if (language === 'mermaid') {
+    return <MermaidDiagram code={rawCode} />;
+  }
+
+  const isHtmlPreviewable = language === 'html' || language === 'htm';
+  const isSvgPreviewable = language === 'svg';
+  const lineCount = rawCode ? rawCode.split('\n').length : 1;
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(rawCode);
@@ -46,32 +161,119 @@ function CodeBlock({ className, children }: CodeBlockProps) {
     setTimeout(() => setCopied(false), 1600);
   };
 
+  const handleDownload = () => {
+    const ext = EXT_BY_LANG[language] ?? 'txt';
+    const filename = ext === 'Dockerfile' ? 'Dockerfile' : `snippet.${ext}`;
+    const blob = new Blob([rawCode], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   return (
-    <div className="my-4 max-w-full overflow-hidden rounded-xl border border-black/8 bg-[var(--cgpt-code-bg)] dark:border-white/10">
-      <div className="flex items-center justify-between bg-[var(--cgpt-code-header)] px-4 py-2 text-xs text-[var(--cgpt-text-secondary)]">
-        <span className="font-mono text-[12px] lowercase">{language}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-[12px] font-medium transition hover:text-[var(--cgpt-text)]"
-        >
-          {copied ? (
-            <>
-              <Check className="h-3.5 w-3.5" />
-              <span>Copied!</span>
-            </>
-          ) : (
-            <>
-              <Copy className="h-3.5 w-3.5" />
-              <span>Copy code</span>
-            </>
+    <>
+      <div className="my-4 max-w-full overflow-hidden rounded-xl border border-black/8 bg-[var(--cgpt-code-bg)] dark:border-white/10">
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--cgpt-code-header)] px-3.5 py-1.5 text-xs text-[var(--cgpt-text-secondary)]">
+          <span className="font-mono text-[12px] lowercase">{language}</span>
+          <div className="flex items-center gap-0.5">
+            {(isHtmlPreviewable || isSvgPreviewable) && (
+              <button
+                type="button"
+                onClick={() => setPreviewOpen(true)}
+                title={`Live ${isSvgPreviewable ? 'SVG' : 'HTML'} preview`}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-sky-500 transition hover:bg-sky-500/10 dark:text-sky-400"
+              >
+                <Eye className="h-3.5 w-3.5" />
+                <span>Preview</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowLineNumbers((v) => !v)}
+              title={showLineNumbers ? 'Hide line numbers' : 'Show line numbers'}
+              aria-pressed={showLineNumbers}
+              className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition ${
+                showLineNumbers
+                  ? 'bg-black/10 text-[var(--cgpt-text)] dark:bg-white/15'
+                  : 'hover:bg-black/5 hover:text-[var(--cgpt-text)] dark:hover:bg-white/10'
+              }`}
+            >
+              <ListOrdered className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setWrapLines((v) => !v)}
+              title={wrapLines ? 'Disable word wrap' : 'Enable word wrap'}
+              aria-pressed={wrapLines}
+              className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition ${
+                wrapLines
+                  ? 'bg-black/10 text-[var(--cgpt-text)] dark:bg-white/15'
+                  : 'hover:bg-black/5 hover:text-[var(--cgpt-text)] dark:hover:bg-white/10'
+              }`}
+            >
+              <WrapText className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleDownload}
+              title={`Download ${EXT_BY_LANG[language] ? `.${EXT_BY_LANG[language]}` : 'code'}`}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md transition hover:bg-black/5 hover:text-[var(--cgpt-text)] dark:hover:bg-white/10"
+            >
+              <Download className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="ml-0.5 inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition hover:bg-black/5 hover:text-[var(--cgpt-text)] dark:hover:bg-white/10"
+            >
+              {copied ? (
+                <>
+                  <Check className="h-3.5 w-3.5" />
+                  <span>Copied!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+        <div className={`flex text-[13.5px] leading-[1.6] ${wrapLines ? '' : 'overflow-x-auto'}`}>
+          {showLineNumbers && (
+            <div
+              aria-hidden="true"
+              className="shrink-0 select-none border-r border-black/8 bg-black/[0.025] py-4 pl-3 pr-2.5 text-right font-mono text-[12px] leading-[1.6] text-[var(--cgpt-text-muted)] dark:border-white/10 dark:bg-white/[0.03]"
+            >
+              {Array.from({ length: lineCount }, (_, i) => (
+                <div key={i}>{i + 1}</div>
+              ))}
+            </div>
           )}
-        </button>
+          <pre
+            className={`min-w-0 flex-1 p-4 font-mono text-[13.5px] leading-[1.6] ${
+              wrapLines ? 'whitespace-pre-wrap break-words' : 'overflow-x-auto whitespace-pre'
+            }`}
+          >
+            <code className={className}>{children}</code>
+          </pre>
+        </div>
       </div>
-      <pre className="overflow-x-auto p-4 text-[13.5px] leading-[1.6]">
-        <code className={className}>{children}</code>
-      </pre>
-    </div>
+      {(isHtmlPreviewable || isSvgPreviewable) && (
+        <CodePreviewModal
+          open={previewOpen}
+          code={rawCode}
+          language={isSvgPreviewable ? 'svg' : 'html'}
+          onClose={() => setPreviewOpen(false)}
+        />
+      )}
+    </>
   );
 }
 
