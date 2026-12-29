@@ -114,6 +114,7 @@ export function LiveMarkdownPrompt({
   const [focused, setFocused] = useState(false);
   const [activeBlockIdx, setActiveBlockIdx] = useState(0);
   const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const lastCursorNonceRef = useRef<number | null>(null);
   const intendedFocusRef = useRef(false);
   const ignoreBlurUntilRef = useRef(0);
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -140,6 +141,9 @@ export function LiveMarkdownPrompt({
 
   useLayoutEffect(() => {
     if (!cursorRequest) return;
+    // Apply each cursor request strictly ONCE (never re-apply stale cursorRequest on subsequent typing)
+    if (lastCursorNonceRef.current === cursorRequest.nonce) return;
+    lastCursorNonceRef.current = cursorRequest.nonce;
     const nextBlocks = splitIntoMarkdownBlocks(value);
     const nextIdx = blockIndexForOffset(nextBlocks, cursorRequest.start);
     const targetBlock = nextBlocks[nextIdx];
@@ -229,13 +233,13 @@ export function LiveMarkdownPrompt({
         nextBlocks.some((b, idx) => idx !== nextIdx && hasMarkdownSyntax(b.text));
       if (nextIdx !== safeActiveIdx || willSplit !== useLiveBlocks) {
         guardRemountBlur();
+        const targetPos = willSplit ? fullCursor - nextBlock.startOffset : fullCursor;
+        pendingSelectionRef.current = {
+          start: targetPos,
+          end: targetPos,
+        };
       }
       setActiveBlockIdx(nextIdx);
-      const targetPos = willSplit ? fullCursor - nextBlock.startOffset : fullCursor;
-      pendingSelectionRef.current = {
-        start: targetPos,
-        end: targetPos,
-      };
     }
     onChange(nextValue, fullCursor);
   };
