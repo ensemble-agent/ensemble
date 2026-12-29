@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
@@ -114,18 +114,39 @@ export function LiveMarkdownPrompt({
   const [focused, setFocused] = useState(false);
   const [activeBlockIdx, setActiveBlockIdx] = useState(0);
   const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const intendedFocusRef = useRef(false);
+  const ignoreBlurUntilRef = useRef(0);
   const wrapperRef = useRef<HTMLDivElement>(null);
 
   const blocks = useMemo(() => splitIntoMarkdownBlocks(value), [value]);
   const safeActiveIdx = Math.min(Math.max(0, activeBlockIdx), blocks.length - 1);
 
-  useEffect(() => {
+  const guardRemountBlur = useCallback(() => {
+    if (typeof performance !== 'undefined') {
+      ignoreBlurUntilRef.current = performance.now() + 150;
+    }
+  }, []);
+
+  const handleTextareaBlur = useCallback((e: React.FocusEvent<HTMLTextAreaElement>) => {
+    if (typeof performance !== 'undefined' && performance.now() < ignoreBlurUntilRef.current) {
+      return;
+    }
+    if (wrapperRef.current?.contains(e.relatedTarget as Node)) {
+      return;
+    }
+    intendedFocusRef.current = false;
+    setFocused(false);
+  }, []);
+
+  useLayoutEffect(() => {
     if (!cursorRequest) return;
     const nextBlocks = splitIntoMarkdownBlocks(value);
     const nextIdx = blockIndexForOffset(nextBlocks, cursorRequest.start);
     const targetBlock = nextBlocks[nextIdx];
     const localStart = Math.max(0, cursorRequest.start - targetBlock.startOffset);
     const localEnd = Math.max(localStart, cursorRequest.end - targetBlock.startOffset);
+    intendedFocusRef.current = true;
+    guardRemountBlur();
     setFocused(true);
     setActiveBlockIdx(nextIdx);
     const willSplit =
@@ -135,7 +156,7 @@ export function LiveMarkdownPrompt({
     pendingSelectionRef.current = willSplit
       ? { start: localStart, end: localEnd }
       : { start: cursorRequest.start, end: cursorRequest.end };
-  }, [cursorRequest, value]);
+  }, [cursorRequest, value, guardRemountBlur]);
 
   // Determine whether we should show the Obsidian-style live preview split mode
   const useLiveBlocks = useMemo(() => {
@@ -153,32 +174,34 @@ export function LiveMarkdownPrompt({
     el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
   }, [textareaRef]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
     const pending = pendingSelectionRef.current;
-    if (pending && textareaRef.current) {
-      const el = textareaRef.current;
-      el.focus();
-      const clampedStart = Math.max(0, Math.min(pending.start, el.value.length));
-      const clampedEnd = Math.max(clampedStart, Math.min(pending.end, el.value.length));
-      el.setSelectionRange(clampedStart, clampedEnd);
-      pendingSelectionRef.current = null;
-      resizeActiveTextarea();
-    } else {
-      resizeActiveTextarea();
+    if (el && (pending || (intendedFocusRef.current && document.activeElement !== el))) {
+      el.focus({ preventScroll: true });
+      if (pending) {
+        const clampedStart = Math.max(0, Math.min(pending.start, el.value.length));
+        const clampedEnd = Math.max(clampedStart, Math.min(pending.end, el.value.length));
+        el.setSelectionRange(clampedStart, clampedEnd);
+        pendingSelectionRef.current = null;
+      }
     }
+    resizeActiveTextarea();
   }, [value, useLiveBlocks, safeActiveIdx, focused, textareaRef, resizeActiveTextarea]);
 
   const focusBlockAt = (blockIdx: number, localOffset?: number) => {
     const target = blocks[Math.min(Math.max(0, blockIdx), blocks.length - 1)];
     if (!target) return;
     const pos = localOffset ?? target.text.length;
+    intendedFocusRef.current = true;
+    guardRemountBlur();
     setActiveBlockIdx(blockIdx);
     setFocused(true);
     pendingSelectionRef.current = { start: pos, end: pos };
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
-      el.focus();
+      el.focus({ preventScroll: true });
       const s = Math.max(0, Math.min(pos, el.value.length));
       el.setSelectionRange(s, s);
       resizeActiveTextarea();
@@ -199,11 +222,19 @@ export function LiveMarkdownPrompt({
     const nextBlocks = splitIntoMarkdownBlocks(nextValue);
     if (fullCursor !== undefined) {
       const nextIdx = blockIndexForOffset(nextBlocks, fullCursor);
-      setActiveBlockIdx(nextIdx);
       const nextBlock = nextBlocks[nextIdx];
+      const willSplit =
+        hasMarkdownSyntax(nextValue) &&
+        nextBlocks.length > 1 &&
+        nextBlocks.some((b, idx) => idx !== nextIdx && hasMarkdownSyntax(b.text));
+      if (nextIdx !== safeActiveIdx || willSplit !== useLiveBlocks) {
+        guardRemountBlur();
+      }
+      setActiveBlockIdx(nextIdx);
+      const targetPos = willSplit ? fullCursor - nextBlock.startOffset : fullCursor;
       pendingSelectionRef.current = {
-        start: fullCursor - nextBlock.startOffset,
-        end: fullCursor - nextBlock.startOffset,
+        start: targetPos,
+        end: targetPos,
       };
     }
     onChange(nextValue, fullCursor);
@@ -250,13 +281,14 @@ export function LiveMarkdownPrompt({
         value={value}
         rows={1}
         onFocus={() => {
+          intendedFocusRef.current = true;
           setFocused(true);
           const el = textareaRef.current;
           if (el) {
             setActiveBlockIdx(blockIndexForOffset(blocks, el.selectionStart ?? value.length));
           }
         }}
-        onBlur={() => setFocused(false)}
+        onBlur={handleTextareaBlur}
         onSelect={(e) => {
           if (!focused) return;
           setActiveBlockIdx(blockIndexForOffset(blocks, e.currentTarget.selectionStart ?? 0));
@@ -269,10 +301,27 @@ export function LiveMarkdownPrompt({
           const nextValue = el.value;
           const cursor = el.selectionStart ?? nextValue.length;
           const nextBlocks = splitIntoMarkdownBlocks(nextValue);
-          setActiveBlockIdx(blockIndexForOffset(nextBlocks, cursor));
+          const nextIdx = blockIndexForOffset(nextBlocks, cursor);
+          const willSplit =
+            hasMarkdownSyntax(nextValue) &&
+            nextBlocks.length > 1 &&
+            nextBlocks.some((b, idx) => idx !== nextIdx && hasMarkdownSyntax(b.text));
+          if (willSplit) {
+            guardRemountBlur();
+            const nextBlock = nextBlocks[nextIdx];
+            pendingSelectionRef.current = {
+              start: Math.max(0, cursor - nextBlock.startOffset),
+              end: Math.max(0, cursor - nextBlock.startOffset),
+            };
+          }
+          setActiveBlockIdx(nextIdx);
           onChange(nextValue, cursor);
         }}
         onKeyDown={(e) => {
+          if (e.key === 'Enter' && e.shiftKey) {
+            intendedFocusRef.current = true;
+            guardRemountBlur();
+          }
           const el = e.currentTarget;
           const start = el.selectionStart ?? value.length;
           const end = el.selectionEnd ?? start;
@@ -306,12 +355,11 @@ export function LiveMarkdownPrompt({
               ref={textareaRef}
               value={block.text}
               rows={Math.max(1, block.text.split('\n').length)}
-              onFocus={() => setFocused(true)}
-              onBlur={(e) => {
-                // Keep focused if clicking another preview block inside wrapper
-                if (wrapperRef.current?.contains(e.relatedTarget as Node)) return;
-                setFocused(false);
+              onFocus={() => {
+                intendedFocusRef.current = true;
+                setFocused(true);
               }}
+              onBlur={handleTextareaBlur}
               onPaste={(e) => {
                 // File paste goes to parent handler; text paste splices cleanly inside active block
                 const hasFiles = e.clipboardData?.files?.length > 0;
@@ -390,6 +438,11 @@ export function LiveMarkdownPrompt({
                   pendingSelectionRef.current = { start: mergePos, end: mergePos };
                   onChange(nextValue, mergePos);
                   return;
+                }
+
+                if (e.key === 'Enter' && e.shiftKey) {
+                  intendedFocusRef.current = true;
+                  guardRemountBlur();
                 }
 
                 onKeyDown(e, fullStart, fullEnd);
