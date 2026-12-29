@@ -57,6 +57,7 @@ import {
   isAgentPermissionModeList,
   resolveModeIdForPermissionPolicy,
 } from '../shared/acp-modes.js';
+import { sortThinkingLevels } from '../shared/model-providers.js';
 import { log } from './logger.js';
 import { createMcpSessionToken } from './auth.js';
 import { cancelDeviceCallsForConversation, getDeviceControlSettings } from './device-bridge.js';
@@ -3893,8 +3894,8 @@ export class AcpManager {
     const mapped = this.flattenOptionValues(thoughtOpt)
       .map((v) => this.normalizeThinkingToken(v))
       .filter((v): v is ThinkingLevel => v !== null);
-    const deduped = Array.from(new Set(mapped));
-    return deduped.length > 0 ? deduped : undefined;
+    const sorted = sortThinkingLevels(mapped);
+    return sorted.length > 0 ? sorted : undefined;
   }
 
   private normalizeReasoningEffort(efforts: unknown): ThinkingLevel[] | undefined {
@@ -3903,8 +3904,8 @@ export class AcpManager {
       .filter((x): x is string => typeof x === 'string')
       .map((x) => this.normalizeThinkingToken(x))
       .filter((v): v is ThinkingLevel => v !== null);
-    const deduped = Array.from(new Set(mapped));
-    return deduped.length > 0 ? deduped : undefined;
+    const sorted = sortThinkingLevels(mapped);
+    return sorted.length > 0 ? sorted : undefined;
   }
 
   private ingestScannedConfigOptions(provider: ProviderConfig, options: SessionConfigOption[]): void {

@@ -171,7 +171,7 @@ const {
   listRegistryCatalog,
 } = await import('../dist/server/acp-registry.js');
 const { createMcpSessionToken, hashPassword, verifyMcpSessionToken, verifyPassword } = await import('../dist/server/auth.js');
-const { inferModelIcon, resolveModelProviderGroup } = await import('../dist/shared/model-providers.js');
+const { inferModelIcon, resolveModelProviderGroup, sortThinkingLevels } = await import('../dist/shared/model-providers.js');
 const { handleEnsembleMcpHttp } = await import('../dist/server/ensemble-mcp.js');
 const {
   getBlockedInternalPorts,
@@ -2201,12 +2201,16 @@ test('inferModelIcon and resolveModelProviderGroup detect popular AI lab logos a
     ['minimax-m2', 'minimax', 'minimax'],
     ['command-r-plus', 'cohere', 'cohere'],
     ['sonar-reasoning-pro', 'perplexity', 'perplexity'],
-    ['llama-3.3-70b', 'llama', 'llama'],
-    ['meta-llama-3.1-70b', 'llama', 'llama'],
-    ['muse-spark', 'muse', 'muse'],
-    ['meta-muse-1', 'muse', 'muse'],
+    ['llama-3.3-70b', 'llama', 'meta'],
+    ['meta-llama-3.1-70b', 'llama', 'meta'],
+    ['muse-spark', 'muse', 'meta'],
+    ['meta-muse-1', 'muse', 'meta'],
     ['hunyuan-turbo', 'hunyuan', 'hunyuan'],
     ['tencent/hunyuan-large', 'hunyuan', 'hunyuan'],
+    ['opencode/hy4-flash-free', 'hunyuan', 'hunyuan'],
+    ['opencode-go/hy4', 'hunyuan', 'hunyuan'],
+    ['ocg/hy3', 'hunyuan', 'hunyuan'],
+    ['gemini-4-hydrogen', 'gemini', 'gemini'],
     ['mimo-7b', 'mimo', 'mimo'],
     ['xiaomi/mimo-v2', 'mimo', 'mimo'],
     ['mistral-large-latest', 'mistral', 'mistral'],
@@ -2221,6 +2225,36 @@ test('inferModelIcon and resolveModelProviderGroup detect popular AI lab logos a
     const group = resolveModelProviderGroup({ rawModelId: modelId, iconKey: icon });
     assert.equal(group.key, expectedGroupKey, `expected group ${expectedGroupKey} for ${modelId}`);
   }
+  assert.equal(
+    resolveModelProviderGroup({ rawModelId: 'np/tencent/hy4-flash:free', iconKey: 'hunyuan' }).label,
+    'HY'
+  );
+  assert.equal(
+    resolveModelProviderGroup({ rawModelId: 'nim/meta/muse-glimmer-30b', displayName: 'Muse Glimmer 30B', iconKey: 'sandbox' }).label,
+    'Meta'
+  );
+  assert.equal(
+    resolveModelProviderGroup({ displayName: 'HY4', iconKey: 'opencode' }).key,
+    'hunyuan'
+  );
+  assert.equal(
+    resolveModelProviderGroup({ rawModelId: 'opencode-go/hy4-flash', displayName: 'HY4 Flash', iconKey: 'opencode' }).label,
+    'HY'
+  );
+  assert.equal(
+    resolveModelProviderGroup({ rawModelId: 'opencode/big-pickle', displayName: 'Big Pickle', iconKey: 'opencode' }).key,
+    'opencode'
+  );
+  assert.deepEqual(sortThinkingLevels(['low', 'medium', 'high', 'minimal']), [
+    'minimal',
+    'low',
+    'medium',
+    'high',
+  ]);
+  assert.deepEqual(
+    sortThinkingLevels(['max', 'high', 'low', 'off', 'xhigh', 'minimal', 'medium', 'low']),
+    ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+  );
 });
 
 test('model accessScope enforces user vs admin_only vs hidden visibility and bulk edits', () => {

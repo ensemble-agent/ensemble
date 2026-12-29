@@ -51,6 +51,7 @@ import type {
   WebSearchProviderName,
 } from '../shared/types.js';
 import { formatModelDisplayName, inferModelIcon } from './model-utils.js';
+import { sortThinkingLevels } from '../shared/model-providers.js';
 import { decryptSecret, encryptSecret } from './auth.js';
 import {
   normalizePermissionPolicy,
@@ -646,6 +647,19 @@ for (const row of db
     (row.raw_model_id.startsWith('opencode-go/') && !row.provider_group)
   ) {
     db.prepare('UPDATE models SET provider_group = ? WHERE id = ?').run('OpenCode', row.id);
+  }
+}
+
+// Upgrade legacy scanned HY/Muse models (including rows marked customized before detection existed)
+// when they still carry a generic fallback icon instead of their brand icon.
+for (const row of db
+  .prepare(
+    "SELECT id, raw_model_id FROM models WHERE source = 'scanned' AND icon_key IN ('opencode', 'sandbox', 'spark')"
+  )
+  .all() as Array<{ id: string; raw_model_id: string }>) {
+  const inferred = inferModelIcon(row.raw_model_id);
+  if (inferred === 'hunyuan' || inferred === 'muse') {
+    db.prepare('UPDATE models SET icon_key = ? WHERE id = ?').run(inferred, row.id);
   }
 }
 
@@ -2167,7 +2181,9 @@ function mapModel(r: Record<string, unknown>): ModelEntry {
     description: r.description ? String(r.description) : undefined,
     systemPrompt: r.system_prompt ? String(r.system_prompt) : null,
     temperature: r.temperature !== null && r.temperature !== undefined ? Number(r.temperature) : null,
-    thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
+    thinkingLevels: r.thinking_levels_json
+      ? sortThinkingLevels(JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[])
+      : null,
     defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
     contextWindowTokens:
       r.context_window_tokens !== null && r.context_window_tokens !== undefined
@@ -2235,7 +2251,9 @@ export function listUserModels(userRole: UserRole = 'user'): UserModelOption[] {
       iconKey: r.icon_key as ModelIconKey,
       providerGroup: r.provider_group ? String(r.provider_group) : null,
       description: r.description ? String(r.description) : undefined,
-      thinkingLevels: r.thinking_levels_json ? (JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[]) : null,
+      thinkingLevels: r.thinking_levels_json
+      ? sortThinkingLevels(JSON.parse(String(r.thinking_levels_json)) as ThinkingLevel[])
+      : null,
       defaultThinkingLevel: r.default_thinking_level ? (String(r.default_thinking_level) as ThinkingLevel) : null,
       accessScope: normalizeAccessScope(r.access_scope, true),
       contextWindowTokens: mCtx ?? pCtx ?? defaultCtx,
@@ -2291,8 +2309,9 @@ export function upsertModelEntry(input: {
       ? inferModelIcon(input.rawModelId, provider?.name ?? input.providerId)
       : existing?.iconKey ?? inferModelIcon(input.rawModelId, provider?.name ?? input.providerId));
 
-  const thinkingLevels =
+  const rawThinkingLevels =
     input.thinkingLevels !== undefined ? input.thinkingLevels : existing?.thinkingLevels ?? null;
+  const thinkingLevels = rawThinkingLevels ? sortThinkingLevels(rawThinkingLevels) : null;
   const defaultThinkingLevel =
     input.defaultThinkingLevel !== undefined
       ? input.defaultThinkingLevel

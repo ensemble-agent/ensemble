@@ -1,6 +1,10 @@
 import { useMemo, useRef, useState } from 'react';
 import { FileText, Loader2, Plus, Save, Trash2, Upload, X } from 'lucide-react';
-import { MODEL_ICON_OPTIONS } from '../../../shared/model-providers';
+import {
+  MODEL_ICON_OPTIONS,
+  THINKING_LEVEL_ORDER,
+  sortThinkingLevels,
+} from '../../../shared/model-providers';
 import type {
   AgentConfig,
   AgentToolsConfig,
@@ -24,16 +28,6 @@ import {
   MODEL_ACCESS_OPTIONS,
   formatBytes,
 } from './adminUi';
-
-const ALL_THINKING_LEVELS: ThinkingLevel[] = [
-  'off',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-];
 
 export interface BaseModelOption {
   id: string;
@@ -138,7 +132,9 @@ export function AgentEditorForm({
 
   const thinkingChoices = useMemo(() => {
     const modelLvls = selectedBaseModel?.thinkingLevels;
-    return modelLvls && modelLvls.length > 0 ? modelLvls : ALL_THINKING_LEVELS;
+    return modelLvls && modelLvls.length > 0
+      ? sortThinkingLevels(modelLvls)
+      : [...THINKING_LEVEL_ORDER];
   }, [selectedBaseModel]);
 
   const iconOptions = useMemo(
