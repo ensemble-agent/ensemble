@@ -55,10 +55,8 @@ import {
   applyMarkdownFormatAction,
   isCursorInsideCodeFence,
 } from './lib/markdownComposer';
-import { MarkdownToolbar, type MarkdownToolbarAction } from './components/MarkdownToolbar';
+import { LiveMarkdownPrompt } from './components/LiveMarkdownPrompt';
 import { DictationBar } from './components/DictationBar';
-import { BiometricLockOverlay } from './components/BiometricLockOverlay';
-import { loadBiometricLockConfig, type BiometricLockConfig } from './lib/biometricLock';
 import {
   derivePermissionPolicyForMode,
   isAgentPermissionModeList,
@@ -460,16 +458,11 @@ export function App() {
   const [contextUsage, setContextUsage] = useState<ConversationContextUsage | null>(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [recordingStream, setRecordingStream] = useState<MediaStream | null>(null);
-  const [markdownToolbarOpen, setMarkdownToolbarOpen] = useState(false);
-  const [biometricConfig, setBiometricConfig] = useState<BiometricLockConfig>({
-    enabled: false,
-    autoLockSeconds: 300,
-    credentialId: null,
-    pinSalt: null,
-    pinHash: null,
-  });
-  const [appLocked, setAppLocked] = useState(false);
-  const biometricInitUserRef = useRef<string | null>(null);
+  const [promptCursorRequest, setPromptCursorRequest] = useState<{
+    start: number;
+    end: number;
+    nonce: number;
+  } | null>(null);
   const discardVoiceRef = useRef(false);
   const [transcribingVoice, setTranscribingVoice] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
@@ -1938,57 +1931,22 @@ export function App() {
     notifySaved('Recording discarded', 'info');
   }, [setComposerInput]);
 
-  // Biometric & PIN app lock lifecycle
-  useEffect(() => {
-    if (!user?.id) {
-      biometricInitUserRef.current = null;
-      setAppLocked(false);
-      return;
-    }
-    const cfg = loadBiometricLockConfig(user.id);
-    setBiometricConfig(cfg);
-    if (biometricInitUserRef.current !== user.id) {
-      biometricInitUserRef.current = user.id;
-      if (cfg.enabled && (cfg.credentialId || cfg.pinHash) && cfg.autoLockSeconds >= 0) {
-        setAppLocked(true);
-      }
-    }
-  }, [user?.id]);
-
-  useEffect(() => {
-    if (!user?.id || !biometricConfig.enabled || appLocked) return;
-    if (!biometricConfig.credentialId && !biometricConfig.pinHash) return;
-    if (biometricConfig.autoLockSeconds <= 0) return;
-
-    const timeoutMs = biometricConfig.autoLockSeconds * 1000;
-    let timer = window.setTimeout(() => setAppLocked(true), timeoutMs);
-    const reset = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => setAppLocked(true), timeoutMs);
-    };
-    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'scroll', 'touchstart'];
-    for (const ev of events) window.addEventListener(ev, reset, { passive: true });
-    return () => {
-      window.clearTimeout(timer);
-      for (const ev of events) window.removeEventListener(ev, reset);
-    };
-  }, [user?.id, biometricConfig, appLocked]);
-
   const applyComposerFormat = useCallback(
-    (action: MarkdownToolbarAction) => {
+    (
+      action: 'bold' | 'italic' | 'code',
+      startOverride?: number,
+      endOverride?: number
+    ) => {
       const el = textareaRef.current;
-      const start = el?.selectionStart ?? input.length;
-      const end = el?.selectionEnd ?? start;
+      const start = startOverride ?? el?.selectionStart ?? input.length;
+      const end = endOverride ?? el?.selectionEnd ?? start;
       const res = applyMarkdownFormatAction(input, start, end, action);
       setComposerInput(res.value);
-      requestAnimationFrame(() => {
-        const target = textareaRef.current;
-        if (!target) return;
-        target.focus();
-        target.setSelectionRange(res.selectionStart, res.selectionEnd);
-        target.style.height = 'auto';
-        target.style.height = `${Math.min(target.scrollHeight, 192)}px`;
-      });
+      setPromptCursorRequest((prev) => ({
+        start: res.selectionStart,
+        end: res.selectionEnd,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
     },
     [input, setComposerInput]
   );
@@ -3757,24 +3715,10 @@ export function App() {
             />
           )}
         </AnimatePresence>
-        <AnimatePresence initial={false}>
-          {markdownToolbarOpen && (
-            <motion.div
-              key="markdown-toolbar"
-              initial={{ height: 0, opacity: 0 }}
-              animate={{ height: 'auto', opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-              className="overflow-hidden"
-            >
-              <MarkdownToolbar onAction={applyComposerFormat} />
-            </motion.div>
-          )}
-        </AnimatePresence>
-        <textarea
-          ref={textareaRef}
+        <LiveMarkdownPrompt
           value={input}
-          rows={1}
+          textareaRef={textareaRef}
+          cursorRequest={promptCursorRequest}
           onPaste={(e) => {
             if (!fileUploadsEnabled) return;
             const files = extractClipboardFiles(e.clipboardData);
@@ -3796,24 +3740,18 @@ export function App() {
                 ? e.pointerType
                 : 'keyboard';
           }}
-          onChange={(e) => {
-            const el = e.target;
-            let nextValue = el.value;
+          onChange={(rawNextValue, rawCursor) => {
+            let nextValue = rawNextValue;
             let nextCursor: number | null = null;
-            if (
-              markdownAutoFormatEnabled &&
-              el.selectionStart === el.selectionEnd &&
-              typeof el.selectionStart === 'number'
-            ) {
-              const cur = el.selectionStart;
-              const autoFence = applyMarkdownAutoFenceOnChange(input, nextValue, cur);
+            if (markdownAutoFormatEnabled && typeof rawCursor === 'number') {
+              const autoFence = applyMarkdownAutoFenceOnChange(input, nextValue, rawCursor);
               if (autoFence) {
                 nextValue = autoFence.value;
                 nextCursor = autoFence.cursor;
-              } else if (nextValue.length === input.length + 1 && nextValue[cur - 1] === '\n') {
+              } else if (nextValue.length === input.length + 1 && nextValue[rawCursor - 1] === '\n') {
                 // Fallback for mobile IMEs that insert '\n' without firing keydown Enter.
-                const beforeNl = nextValue.slice(0, cur - 1) + nextValue.slice(cur);
-                const cont = applyMarkdownEnterContinuation(beforeNl, cur - 1, cur - 1);
+                const beforeNl = nextValue.slice(0, rawCursor - 1) + nextValue.slice(rawCursor);
+                const cont = applyMarkdownEnterContinuation(beforeNl, rawCursor - 1, rawCursor - 1);
                 if (cont) {
                   nextValue = cont.value;
                   nextCursor = cont.cursor;
@@ -3823,18 +3761,14 @@ export function App() {
             setComposerInput(nextValue);
             if (nextCursor !== null) {
               const pos = nextCursor;
-              requestAnimationFrame(() => {
-                const target = textareaRef.current;
-                if (!target) return;
-                target.setSelectionRange(pos, pos);
-                target.style.height = 'auto';
-                target.style.height = `${Math.min(target.scrollHeight, 192)}px`;
-              });
+              setPromptCursorRequest((prev) => ({
+                start: pos,
+                end: pos,
+                nonce: (prev?.nonce ?? 0) + 1,
+              }));
             }
-            el.style.height = 'auto';
-            el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
           }}
-          onKeyDown={(e) => {
+          onKeyDown={(e, selStart, selEnd) => {
             if (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Alt' && e.key !== 'Meta') {
               if (!e.nativeEvent.isComposing && e.nativeEvent.code && lastInputPointerTypeRef.current !== 'touch') {
                 lastInputPointerTypeRef.current = 'keyboard';
@@ -3844,17 +3778,17 @@ export function App() {
               const lower = e.key.toLowerCase();
               if (lower === 'b') {
                 e.preventDefault();
-                applyComposerFormat('bold');
+                applyComposerFormat('bold', selStart, selEnd);
                 return;
               }
               if (lower === 'i') {
                 e.preventDefault();
-                applyComposerFormat('italic');
+                applyComposerFormat('italic', selStart, selEnd);
                 return;
               }
               if (lower === 'e') {
                 e.preventDefault();
-                applyComposerFormat('code');
+                applyComposerFormat('code', selStart, selEnd);
                 return;
               }
             }
@@ -3871,8 +3805,6 @@ export function App() {
                 });
                 return;
               }
-              const selStart = e.currentTarget.selectionStart ?? input.length;
-              const selEnd = e.currentTarget.selectionEnd ?? selStart;
               const insideFence =
                 markdownAutoFormatEnabled &&
                 !e.shiftKey &&
@@ -3883,14 +3815,11 @@ export function App() {
                   if (cont) {
                     e.preventDefault();
                     setComposerInput(cont.value);
-                    const pos = cont.cursor;
-                    requestAnimationFrame(() => {
-                      const target = textareaRef.current;
-                      if (!target) return;
-                      target.setSelectionRange(pos, pos);
-                      target.style.height = 'auto';
-                      target.style.height = `${Math.min(target.scrollHeight, 192)}px`;
-                    });
+                    setPromptCursorRequest((prev) => ({
+                      start: cont.cursor,
+                      end: cont.cursor,
+                      nonce: (prev?.nonce ?? 0) + 1,
+                    }));
                     return;
                   }
                 }
@@ -3899,13 +3828,21 @@ export function App() {
                   const nextValue = `${input.slice(0, selStart)}\n${input.slice(selEnd)}`;
                   const nextPos = selStart + 1;
                   setComposerInput(nextValue);
-                  requestAnimationFrame(() => {
-                    const target = textareaRef.current;
-                    if (!target) return;
-                    target.setSelectionRange(nextPos, nextPos);
-                    target.style.height = 'auto';
-                    target.style.height = `${Math.min(target.scrollHeight, 192)}px`;
-                  });
+                  setPromptCursorRequest((prev) => ({
+                    start: nextPos,
+                    end: nextPos,
+                    nonce: (prev?.nonce ?? 0) + 1,
+                  }));
+                } else {
+                  e.preventDefault();
+                  const nextValue = `${input.slice(0, selStart)}\n${input.slice(selEnd)}`;
+                  const nextPos = selStart + 1;
+                  setComposerInput(nextValue);
+                  setPromptCursorRequest((prev) => ({
+                    start: nextPos,
+                    end: nextPos,
+                    nonce: (prev?.nonce ?? 0) + 1,
+                  }));
                 }
                 return;
               }
@@ -3922,8 +3859,8 @@ export function App() {
               !e.metaKey &&
               !e.nativeEvent.isComposing &&
               input.length === 0 &&
-              e.currentTarget.selectionStart === 0 &&
-              e.currentTarget.selectionEnd === 0 &&
+              selStart === 0 &&
+              selEnd === 0 &&
               slashSuggestions.length === 0 &&
               !promptPickerOpen &&
               !mcpPickerOpen &&
@@ -3945,7 +3882,6 @@ export function App() {
               ? 'Steer active response (Enter) · Hold Ctrl to queue'
               : 'Ask anything'
           }
-          className="max-h-[192px] w-full resize-none bg-transparent px-1.5 py-2 text-[15.5px] leading-relaxed text-[var(--cgpt-text)] placeholder-[var(--cgpt-text-muted)] outline-none"
         />
 
         <div className="mt-1 flex items-center justify-between gap-2">
@@ -4119,20 +4055,6 @@ export function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setMarkdownToolbarOpen((v) => !v)}
-              title="Toggle markdown formatting toolbar (Ctrl+B, Ctrl+I)"
-              aria-label="Toggle formatting toolbar"
-              aria-pressed={markdownToolbarOpen}
-              className={`hidden h-8 w-8 shrink-0 items-center justify-center rounded-full font-serif text-[13px] font-semibold transition sm:flex ${
-                markdownToolbarOpen
-                  ? 'bg-[var(--cgpt-surface-hover)] text-[var(--cgpt-text)]'
-                  : 'text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
-              }`}
-            >
-              Aa
-            </button>
             {voiceInputEnabled && (
               <motion.button
                 type="button"
@@ -5349,8 +5271,6 @@ export function App() {
             prev.map((c) => (c.id === updated.id ? updated : c))
           );
         }}
-        onBiometricLockConfigChanged={(cfg) => setBiometricConfig(cfg)}
-        onLockNow={() => setAppLocked(true)}
         onClose={() => {
           setSettingsOpen(false);
           setSettingsTab('general');
@@ -5475,19 +5395,6 @@ export function App() {
       </AnimatePresence>
 
       <TopToast />
-
-      <BiometricLockOverlay
-        open={appLocked}
-        username={user.username}
-        config={biometricConfig}
-        onUnlock={() => setAppLocked(false)}
-        onLogout={() => {
-          setAppLocked(false);
-          stopLiveCall();
-          stopSpeaking();
-          void logoutAccount().then(() => setUser(null));
-        }}
-      />
     </div>
   );
 }

@@ -11,6 +11,7 @@ export type CameraFacing = 'environment' | 'user';
 
 export interface LiveTranscriptEntry {
   id: string;
+  itemId?: string;
   role: 'user' | 'assistant' | 'system';
   text: string;
   timestamp: number;
@@ -295,18 +296,48 @@ export class LiveVoiceClient {
     };
   }
 
-  private upsertTranscript(role: LiveTranscriptEntry['role'], text: string, finalize = false): void {
+  private upsertTranscript(
+    role: LiveTranscriptEntry['role'],
+    text: string,
+    finalize = false,
+    itemId?: string
+  ): void {
     const clean = text.trim();
     if (!clean) return;
     const prev = this.state.transcriptHistory;
+
+    // Update existing entry if matching itemId (prevents delta -> done -> response.done duplicates)
+    if (itemId) {
+      const idx = prev.findIndex((e) => e.role === role && e.itemId === itemId);
+      if (idx !== -1) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], text: clean };
+        this.emit({ transcriptHistory: next });
+        return;
+      }
+    }
+
     const last = prev[prev.length - 1];
-    if (!finalize && last && last.role === role) {
-      const next = prev.slice(0, -1).concat({ ...last, text: clean });
+    // Coalesce streaming draft (no itemId yet) with its finalized message, or skip exact adjacent duplicate
+    if (
+      last &&
+      last.role === role &&
+      ((!finalize && !last.itemId) ||
+        (finalize && !last.itemId && (itemId || last.text === clean || clean.startsWith(last.text))) ||
+        last.text === clean)
+    ) {
+      const next = prev.slice(0, -1).concat({
+        ...last,
+        text: clean,
+        itemId: itemId ?? last.itemId,
+      });
       this.emit({ transcriptHistory: next });
       return;
     }
+
     const entry: LiveTranscriptEntry = {
       id: `${role}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      itemId,
       role,
       text: clean,
       timestamp: Date.now(),
@@ -483,18 +514,20 @@ export class LiveVoiceClient {
         }
       } else if (type === 'user_transcript') {
         const isFinal = typeof msg.text === 'string';
+        const itemId = typeof msg.itemId === 'string' && msg.itemId ? msg.itemId : undefined;
         const next = isFinal
           ? String(msg.text)
           : `${this.state.userTranscript}${typeof msg.delta === 'string' ? msg.delta : ''}`;
         this.emit({ userTranscript: next });
-        this.upsertTranscript('user', next, isFinal);
+        this.upsertTranscript('user', next, isFinal, itemId);
       } else if (type === 'assistant_transcript') {
         const isFinal = typeof msg.text === 'string';
+        const itemId = typeof msg.itemId === 'string' && msg.itemId ? msg.itemId : undefined;
         const next = isFinal
           ? String(msg.text)
           : `${this.state.assistantTranscript}${typeof msg.delta === 'string' ? msg.delta : ''}`;
         this.emit({ assistantTranscript: next });
-        this.upsertTranscript('assistant', next, isFinal);
+        this.upsertTranscript('assistant', next, isFinal, itemId);
       } else if (type === 'agent_status') {
         const delegatingPrompt = typeof msg.prompt === 'string' ? msg.prompt : '';
         this.emit({
@@ -502,7 +535,12 @@ export class LiveVoiceClient {
           delegatingPrompt,
         });
         if (msg.status === 'delegating' && delegatingPrompt) {
-          this.upsertTranscript('system', `Delegated task: ${delegatingPrompt}`, true);
+          this.upsertTranscript(
+            'system',
+            `Delegated task: ${delegatingPrompt}`,
+            true,
+            `deleg-${delegatingPrompt.slice(0, 64)}`
+          );
         }
       } else if (type === 'error') {
         if (msg.fatal === false) return;

@@ -186,7 +186,18 @@ test('workspace rename, search, zip, and git status/diff work safely and reject 
   assert.equal(diff.isGitRepo, true);
   assert.ok(diff.diff.includes('+line 2 modified'));
 
+  // "All diff" includes staged, unstaged, AND untracked files
+  writeWorkspaceTextFile(user.id, conv.id, 'notes/staged.md', 'staged content\n');
+  execFileSync('git', ['-c', 'safe.directory=*', 'add', 'notes/staged.md'], { cwd: wsDir, env: gitEnv });
+  writeWorkspaceTextFile(user.id, conv.id, 'notes/untracked.md', 'brand new untracked\n');
+  const allDiff = getWorkspaceGitDiff(user.id, conv.id, '', false);
+  assert.equal(allDiff.isGitRepo, true);
+  assert.ok(allDiff.diff.includes('notes/staged.md'));
+  assert.ok(allDiff.diff.includes('+line 2 modified'));
+  assert.ok(allDiff.diff.includes('notes/untracked.md'));
+  assert.ok(allDiff.diff.includes('+brand new untracked'));
+
   // Directory listing still works
   const listing = listWorkspaceDirectory(user.id, conv.id, 'notes');
-  assert.equal(listing.entries.length, 1);
+  assert.equal(listing.entries.length, 3);
 });

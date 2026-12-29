@@ -118,7 +118,7 @@ export function DictationBar({
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, y: 4, scale: 0.98 }}
       transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-      className="flex items-center justify-between gap-2.5 border-b border-rose-500/20 bg-rose-500/[0.06] px-3 py-2"
+      className="mx-1.5 mt-1.5 flex items-center justify-between gap-2.5 rounded-2xl border border-rose-500/25 bg-rose-500/[0.08] px-3 py-2"
     >
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
         {transcribing ? (

@@ -1093,28 +1093,71 @@ export function getWorkspaceGitDiff(
 
   let diff = '';
   try {
-    const args = ['diff', '--no-ext-diff', '--no-color'];
-    if (staged) args.push('--cached');
-    if (safeRel) args.push('--', safeRel);
-    diff = runGitReadOnly(repoDir, args);
+    if (!safeRel && !staged) {
+      // "All diff": combine staged changes, unstaged tracked changes, and untracked files
+      const sections: string[] = [];
+      const stagedDiff = runGitReadOnly(repoDir, ['diff', '--cached', '--no-ext-diff', '--no-color']);
+      if (stagedDiff.trim()) sections.push(stagedDiff.trimEnd());
+      const unstagedDiff = runGitReadOnly(repoDir, ['diff', '--no-ext-diff', '--no-color']);
+      if (unstagedDiff.trim()) sections.push(unstagedDiff.trimEnd());
 
-    // If unstaged diff is empty for a requested untracked file, synthesize an added-file diff
-    if (!diff && safeRel && !staged) {
-      const target = resolveSafeHostPath(userId, conversationId, safeRel);
-      if (existsSync(target.hostPath) && statSync(target.hostPath).isFile()) {
-        const buf = readFileSync(target.hostPath);
-        if (!isProbablyBinary(safeRel, buf)) {
-          const textLines = buf.toString('utf8').split(/\r?\n/);
-          diff = [
-            `diff --git a/${safeRel} b/${safeRel}`,
-            'new file mode 100644',
-            '--- /dev/null',
-            `+++ b/${safeRel}`,
-            `@@ -0,0 +1,${textLines.length} @@`,
-            ...textLines.map((l) => `+${l}`),
-          ].join('\n');
-        } else {
-          diff = `Binary file ${safeRel} (untracked)`;
+      const status = getWorkspaceGitStatus(userId, conversationId);
+      for (const f of status.files) {
+        if (f.category !== 'untracked') continue;
+        try {
+          const target = resolveSafeHostPath(userId, conversationId, f.path);
+          if (!existsSync(target.hostPath) || !statSync(target.hostPath).isFile()) continue;
+          const st = statSync(target.hostPath);
+          if (st.size > MAX_GIT_DIFF_BYTES) {
+            sections.push(`diff --git a/${f.path} b/${f.path}\nnew file mode 100644\nBinary or large untracked file (${st.size} bytes)`);
+            continue;
+          }
+          const buf = readFileSync(target.hostPath);
+          if (!isProbablyBinary(f.path, buf)) {
+            const textLines = buf.toString('utf8').split(/\r?\n/);
+            sections.push(
+              [
+                `diff --git a/${f.path} b/${f.path}`,
+                'new file mode 100644',
+                '--- /dev/null',
+                `+++ b/${f.path}`,
+                `@@ -0,0 +1,${textLines.length} @@`,
+                ...textLines.map((l) => `+${l}`),
+              ].join('\n')
+            );
+          } else {
+            sections.push(`Binary file ${f.path} (untracked)`);
+          }
+        } catch {
+          // skip unreadable untracked entry
+        }
+        if (sections.join('\n\n').length > MAX_GIT_DIFF_BYTES) break;
+      }
+      diff = sections.join('\n\n');
+    } else {
+      const args = ['diff', '--no-ext-diff', '--no-color'];
+      if (staged) args.push('--cached');
+      if (safeRel) args.push('--', safeRel);
+      diff = runGitReadOnly(repoDir, args);
+
+      // If unstaged diff is empty for a requested untracked file, synthesize an added-file diff
+      if (!diff && safeRel && !staged) {
+        const target = resolveSafeHostPath(userId, conversationId, safeRel);
+        if (existsSync(target.hostPath) && statSync(target.hostPath).isFile()) {
+          const buf = readFileSync(target.hostPath);
+          if (!isProbablyBinary(safeRel, buf)) {
+            const textLines = buf.toString('utf8').split(/\r?\n/);
+            diff = [
+              `diff --git a/${safeRel} b/${safeRel}`,
+              'new file mode 100644',
+              '--- /dev/null',
+              `+++ b/${safeRel}`,
+              `@@ -0,0 +1,${textLines.length} @@`,
+              ...textLines.map((l) => `+${l}`),
+            ].join('\n');
+          } else {
+            diff = `Binary file ${safeRel} (untracked)`;
+          }
         }
       }
     }

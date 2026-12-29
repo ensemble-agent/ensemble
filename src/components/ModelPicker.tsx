@@ -98,8 +98,15 @@ export function ModelPicker({
 
   useEffect(() => {
     setFavoriteIds(readStringListStorage(favoritesKey));
-    setRecentIds(readStringListStorage(recentsKey));
-  }, [favoritesKey, recentsKey]);
+    const stored = readStringListStorage(recentsKey);
+    if (selectedModelId && !stored.includes(selectedModelId)) {
+      const seeded = [selectedModelId, ...stored].slice(0, MAX_RECENT_MODELS);
+      writeStringListStorage(recentsKey, seeded);
+      setRecentIds(seeded);
+    } else {
+      setRecentIds(stored);
+    }
+  }, [favoritesKey, recentsKey, selectedModelId]);
 
   const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
 
@@ -530,7 +537,7 @@ export function ModelPicker({
               <div className="shrink-0 px-3 py-1 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
                 Matching models ({filteredModels.length})
               </div>
-              <div className="min-h-0 flex-1 max-h-[calc(82dvh-12rem)] space-y-0.5 overflow-y-auto sm:max-h-[52vh]">
+              <div className="min-h-0 flex-1 max-h-[calc(82dvh-12rem)] space-y-0.5 overflow-y-auto pr-2 [scrollbar-gutter:stable] [scrollbar-width:thin] sm:max-h-[52vh]">
                 {filteredModels.length === 0 ? (
                   <div className="px-3 py-5 text-center text-xs text-[var(--cgpt-text-muted)]">
                     No models match &ldquo;{search.trim()}&rdquo;.
@@ -614,7 +621,7 @@ export function ModelPicker({
                   <LayoutGroup id={`${pickerUid}-desktop-labs`}>
                     <motion.div
                       layoutScroll
-                      className="min-h-0 max-h-[48vh] space-y-0.5 overflow-y-auto"
+                      className="min-h-0 max-h-[48vh] space-y-0.5 overflow-y-auto pr-2 [scrollbar-gutter:stable] [scrollbar-width:thin]"
                     >
                       {groups.map((group) => {
                         const isActiveGroup = group.key === activeGroup.key;
@@ -690,7 +697,13 @@ export function ModelPicker({
                     >
                       <div className="shrink-0 flex items-center justify-between px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
                         <span className="flex items-center gap-1.5">
-                          <ModelIcon iconKey={activeGroup.iconKey} className="h-3.5 w-3.5" />
+                          {activeGroup.key === '__favorites__' ? (
+                            <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-400" />
+                          ) : activeGroup.key === '__recent__' ? (
+                            <Clock className="h-3.5 w-3.5" />
+                          ) : (
+                            <ModelIcon iconKey={activeGroup.iconKey} className="h-3.5 w-3.5" />
+                          )}
                           <span>{activeGroup.label}</span>
                         </span>
                         <span>
@@ -698,7 +711,7 @@ export function ModelPicker({
                           {activeGroup.models.length === 1 ? 'model' : 'models'}
                         </span>
                       </div>
-                      <div className="min-h-0 flex-1 max-h-[calc(82dvh-13.5rem)] space-y-0.5 overflow-y-auto sm:max-h-[50vh]">
+                      <div className="min-h-0 flex-1 max-h-[calc(82dvh-13.5rem)] space-y-0.5 overflow-y-auto pr-2 [scrollbar-gutter:stable] [scrollbar-width:thin] sm:max-h-[50vh]">
                         {activeGroup.models.map((m) =>
                           renderModelItem(
                             m,
@@ -716,7 +729,7 @@ export function ModelPicker({
               <div className="shrink-0 px-3 py-1.5 text-[11px] font-medium text-[var(--cgpt-text-muted)]">
                 {groups.length === 1 ? groups[0].label : 'Models'}
               </div>
-              <div className="min-h-0 flex-1 max-h-[calc(82dvh-12rem)] space-y-0.5 overflow-y-auto sm:max-h-[52vh]">
+              <div className="min-h-0 flex-1 max-h-[calc(82dvh-12rem)] space-y-0.5 overflow-y-auto pr-2 [scrollbar-gutter:stable] [scrollbar-width:thin] sm:max-h-[52vh]">
                 {models.map((m) => renderModelItem(m, !splitByProvider))}
               </div>
             </div>
