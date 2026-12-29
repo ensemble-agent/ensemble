@@ -2201,10 +2201,10 @@ test('inferModelIcon and resolveModelProviderGroup detect popular AI lab logos a
     ['minimax-m2', 'minimax', 'minimax'],
     ['command-r-plus', 'cohere', 'cohere'],
     ['sonar-reasoning-pro', 'perplexity', 'perplexity'],
-    ['llama-3.3-70b', 'llama', 'llama'],
-    ['meta-llama-3.1-70b', 'llama', 'llama'],
-    ['muse-spark', 'muse', 'muse'],
-    ['meta-muse-1', 'muse', 'muse'],
+    ['llama-3.3-70b', 'llama', 'meta'],
+    ['meta-llama-3.1-70b', 'llama', 'meta'],
+    ['muse-spark', 'muse', 'meta'],
+    ['meta-muse-1', 'muse', 'meta'],
     ['hunyuan-turbo', 'hunyuan', 'hunyuan'],
     ['tencent/hunyuan-large', 'hunyuan', 'hunyuan'],
     ['opencode/hy4-flash-free', 'hunyuan', 'hunyuan'],
@@ -2228,6 +2228,10 @@ test('inferModelIcon and resolveModelProviderGroup detect popular AI lab logos a
   assert.equal(
     resolveModelProviderGroup({ rawModelId: 'np/tencent/hy4-flash:free', iconKey: 'hunyuan' }).label,
     'HY'
+  );
+  assert.equal(
+    resolveModelProviderGroup({ rawModelId: 'nim/meta/muse-glimmer-30b', displayName: 'Muse Glimmer 30B', iconKey: 'sandbox' }).label,
+    'Meta'
   );
   assert.equal(
     resolveModelProviderGroup({ displayName: 'HY4', iconKey: 'opencode' }).key,

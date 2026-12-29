@@ -650,15 +650,16 @@ for (const row of db
   }
 }
 
-// Upgrade legacy scanned HY models (including rows marked customized before HY detection existed)
-// when they still carry a generic fallback icon instead of the HY brand icon.
+// Upgrade legacy scanned HY/Muse models (including rows marked customized before detection existed)
+// when they still carry a generic fallback icon instead of their brand icon.
 for (const row of db
   .prepare(
     "SELECT id, raw_model_id FROM models WHERE source = 'scanned' AND icon_key IN ('opencode', 'sandbox', 'spark')"
   )
   .all() as Array<{ id: string; raw_model_id: string }>) {
-  if (inferModelIcon(row.raw_model_id) === 'hunyuan') {
-    db.prepare('UPDATE models SET icon_key = ? WHERE id = ?').run('hunyuan', row.id);
+  const inferred = inferModelIcon(row.raw_model_id);
+  if (inferred === 'hunyuan' || inferred === 'muse') {
+    db.prepare('UPDATE models SET icon_key = ? WHERE id = ?').run(inferred, row.id);
   }
 }
 
