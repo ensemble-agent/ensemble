@@ -113,6 +113,7 @@ export function LiveMarkdownPrompt({
 }: LiveMarkdownPromptProps) {
   const [focused, setFocused] = useState(false);
   const [activeBlockIdx, setActiveBlockIdx] = useState(0);
+  const [selectAllExpanded, setSelectAllExpanded] = useState(false);
   const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const lastCursorNonceRef = useRef<number | null>(null);
   const intendedFocusRef = useRef(false);
@@ -136,6 +137,7 @@ export function LiveMarkdownPrompt({
       return;
     }
     intendedFocusRef.current = false;
+    setSelectAllExpanded(false);
     setFocused(false);
   }, []);
 
@@ -165,11 +167,12 @@ export function LiveMarkdownPrompt({
   // Determine whether we should show the Obsidian-style live preview split mode
   const useLiveBlocks = useMemo(() => {
     if (!value) return false;
+    if (selectAllExpanded) return false;
     if (!hasMarkdownSyntax(value)) return false;
     if (!focused) return true; // render all markdown when blurred
     // While focused, split if there is at least one other block with markdown
     return blocks.length > 1 && blocks.some((b, idx) => idx !== safeActiveIdx && hasMarkdownSyntax(b.text));
-  }, [value, focused, blocks, safeActiveIdx]);
+  }, [value, selectAllExpanded, focused, blocks, safeActiveIdx]);
 
   const resizeActiveTextarea = useCallback(() => {
     const el = textareaRef.current;
@@ -295,15 +298,29 @@ export function LiveMarkdownPrompt({
         onBlur={handleTextareaBlur}
         onSelect={(e) => {
           if (!focused) return;
-          setActiveBlockIdx(blockIndexForOffset(blocks, e.currentTarget.selectionStart ?? 0));
+          const el = e.currentTarget;
+          if (selectAllExpanded && !pendingSelectionRef.current && el.selectionStart === el.selectionEnd) {
+            // Selection collapsed after Select All; wait to return to live preview cleanly
+            return;
+          }
+          setActiveBlockIdx(blockIndexForOffset(blocks, el.selectionStart ?? 0));
         }}
         onPaste={onPaste}
         enterKeyHint={enterKeyHint}
-        onPointerDown={onPointerDown}
+        onPointerDown={(e) => {
+          if (selectAllExpanded) {
+            guardRemountBlur();
+            setSelectAllExpanded(false);
+          }
+          onPointerDown(e);
+        }}
         onChange={(e) => {
           const el = e.target;
           const nextValue = el.value;
           const cursor = el.selectionStart ?? nextValue.length;
+          if (selectAllExpanded) {
+            setSelectAllExpanded(false);
+          }
           const nextBlocks = splitIntoMarkdownBlocks(nextValue);
           const nextIdx = blockIndexForOffset(nextBlocks, cursor);
           const willSplit =
@@ -393,6 +410,21 @@ export function LiveMarkdownPrompt({
                 const localEnd = el.selectionEnd ?? localStart;
                 const fullStart = block.startOffset + localStart;
                 const fullEnd = block.startOffset + localEnd;
+
+                // Ctrl/Cmd+A inside split block expands to unified textarea and selects the entire prompt
+                if (
+                  (e.ctrlKey || e.metaKey) &&
+                  !e.shiftKey &&
+                  !e.altKey &&
+                  e.key.toLowerCase() === 'a'
+                ) {
+                  e.preventDefault();
+                  intendedFocusRef.current = true;
+                  guardRemountBlur();
+                  pendingSelectionRef.current = { start: 0, end: value.length };
+                  setSelectAllExpanded(true);
+                  return;
+                }
 
                 // Navigate to previous/next rendered block with ArrowUp / ArrowDown
                 if (
