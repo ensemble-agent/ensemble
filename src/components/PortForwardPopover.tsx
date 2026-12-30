@@ -247,7 +247,7 @@ export function PortForwardPopover({
                             href={buildProxyUrl(existing)}
                             target="_blank"
                             rel="noreferrer"
-                            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--cgpt-border)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]"
                           >
                             <ExternalLink className="h-3 w-3" />
                             Open
@@ -257,7 +257,7 @@ export function PortForwardPopover({
                             type="button"
                             disabled={exposingPort === item.port}
                             onClick={() => handleExposeDetected(item)}
-                            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--cgpt-text)] px-2.5 py-1 text-[10.5px] font-semibold text-[var(--cgpt-bg)] disabled:opacity-50"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--cgpt-text)] px-2.5 py-1 text-[10.5px] font-semibold text-[var(--cgpt-bg)] disabled:opacity-50"
                           >
                             {exposingPort === item.port ? (
                               <Loader2 className="h-3 w-3 animate-spin" />
@@ -306,7 +306,7 @@ export function PortForwardPopover({
                   type="button"
                   disabled={busy}
                   onClick={handleAdd}
-                  className="inline-flex items-center gap-1 rounded-full bg-[var(--cgpt-text)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:opacity-50"
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--cgpt-text)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:opacity-50"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   <span>Expose Port</span>

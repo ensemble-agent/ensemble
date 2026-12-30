@@ -587,7 +587,7 @@ export function ModelPicker({
                           }}
                           type="button"
                           onClick={() => selectGroup(group.key)}
-                          className={`relative inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-medium transition-all duration-150 active:scale-[0.96] ${
+                          className={`relative inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium transition-all duration-150 active:scale-[0.96] ${
                             isActiveGroup
                               ? 'text-[var(--cgpt-bg)]'
                               : 'border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/60 text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
@@ -597,7 +597,7 @@ export function ModelPicker({
                             <motion.span
                               layoutId={`modelPickerMobileProviderPill-${pickerUid}`}
                               transition={PILL_SPRING}
-                              className="absolute inset-0 rounded-full bg-[var(--cgpt-text)] shadow-sm"
+                              className="absolute inset-0 rounded-lg bg-[var(--cgpt-text)] shadow-sm"
                             />
                           )}
                           {group.key === '__favorites__' ? (
@@ -644,7 +644,7 @@ export function ModelPicker({
                             key={group.key}
                             type="button"
                             onClick={() => selectGroup(group.key)}
-                            className={`relative flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] font-medium transition-all duration-150 active:scale-[0.98] ${
+                            className={`relative flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] font-medium transition-all duration-150 active:scale-[0.98] ${
                               isActiveGroup
                                 ? 'text-[var(--cgpt-bg)]'
                                 : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)]/55 hover:text-[var(--cgpt-text)]'
@@ -654,7 +654,7 @@ export function ModelPicker({
                               <motion.span
                                 layoutId={`modelPickerProviderPill-${pickerUid}`}
                                 transition={PILL_SPRING}
-                                className="absolute inset-0 rounded-xl bg-[var(--cgpt-text)] shadow-sm"
+                                className="absolute inset-0 rounded-lg bg-[var(--cgpt-text)] shadow-sm"
                               />
                             )}
                             <span className="relative z-10 flex min-w-0 items-center gap-2">

@@ -652,7 +652,7 @@ export function WorkspacePanel({
           <button
             type="button"
             onClick={() => guardUnsaved(onBackToChat)}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)] sm:px-3"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)] sm:px-3"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             <span className="hidden xs:inline sm:inline">Back to Chat</span>
@@ -679,7 +679,7 @@ export function WorkspacePanel({
         </div>
 
         {/* Mobile pane switcher */}
-        <div className="flex w-full items-center gap-0.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5 lg:hidden">
+        <div className="flex h-8 w-full items-center gap-0.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5 lg:hidden">
           {(['files', 'editor', 'terminal'] as const).map((pane) => {
             const active = mobilePane === pane;
             return (
@@ -687,7 +687,7 @@ export function WorkspacePanel({
                 key={pane}
                 type="button"
                 onClick={() => setMobilePane(pane)}
-                className={`relative flex-1 rounded-full px-3 py-1.5 text-center text-[12px] font-medium capitalize transition ${
+                className={`relative inline-flex h-full flex-1 items-center justify-center rounded-md px-3 text-center text-[12px] font-medium capitalize leading-none transition ${
                   active ? 'text-[var(--cgpt-bg)]' : 'text-[var(--cgpt-text-secondary)]'
                 }`}
               >
@@ -695,7 +695,7 @@ export function WorkspacePanel({
                   <motion.span
                     layoutId="workspaceMobilePanePill"
                     transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                    className="absolute inset-0 rounded-full bg-[var(--cgpt-text)]"
+                    className="absolute inset-0 rounded-md bg-[var(--cgpt-text)]"
                   />
                 )}
                 <span className="relative z-10">{pane}</span>
@@ -1101,7 +1101,7 @@ export function WorkspacePanel({
                   <button
                     type="button"
                     onClick={() => void handleCreateEntry()}
-                    className="rounded-full bg-[var(--cgpt-text)] px-3 py-1 text-[11px] font-semibold text-[var(--cgpt-bg)]"
+                    className="inline-flex h-8 shrink-0 items-center justify-center rounded-lg bg-[var(--cgpt-text)] px-3 text-[11px] font-semibold text-[var(--cgpt-bg)]"
                   >
                     Create
                   </button>
@@ -1342,7 +1342,7 @@ export function WorkspacePanel({
 
                     <div className="flex flex-wrap items-center gap-1.5">
                       {showPreviewToggle && (
-                        <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5">
+                        <div className="inline-flex h-8 items-center gap-0.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5">
                           {(['edit', 'preview'] as const).map((mode) => {
                             const active = editorMode === mode;
                             return (
@@ -1350,7 +1350,7 @@ export function WorkspacePanel({
                                 key={mode}
                                 type="button"
                                 onClick={() => setEditorMode(mode)}
-                                className={`relative inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                                className={`relative inline-flex h-full items-center justify-center gap-1 rounded-md px-2.5 text-[11px] font-medium leading-none transition ${
                                   active
                                     ? 'text-[var(--cgpt-bg)]'
                                     : 'text-[var(--cgpt-text-secondary)]'
@@ -1360,7 +1360,7 @@ export function WorkspacePanel({
                                   <motion.span
                                     layoutId="workspaceEditorModePill"
                                     transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                                    className="absolute inset-0 rounded-full bg-[var(--cgpt-text)]"
+                                    className="absolute inset-0 rounded-md bg-[var(--cgpt-text)]"
                                   />
                                 )}
                                 <span className="relative z-10 inline-flex items-center gap-1">
@@ -1387,7 +1387,7 @@ export function WorkspacePanel({
                           type="button"
                           onClick={() => void handleOpenAsArtifact()}
                           title="Open in side-by-side Artifact viewer"
-                          className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-[11px] font-medium leading-none text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
                         >
                           <Sparkles className="h-3 w-3" />
                           <span>Artifact</span>
@@ -1400,7 +1400,7 @@ export function WorkspacePanel({
                           onClick={() => setEditorWrap((v) => !v)}
                           title={editorWrap ? 'Disable word wrap' : 'Enable word wrap'}
                           aria-pressed={editorWrap}
-                          className={`inline-flex h-7 w-7 items-center justify-center rounded-full border border-[var(--cgpt-border)] transition ${
+                          className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--cgpt-border)] transition ${
                             editorWrap
                               ? 'bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
                               : 'bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]'
@@ -1415,7 +1415,7 @@ export function WorkspacePanel({
                           type="button"
                           disabled={savingFile || !isDirty}
                           onClick={() => void handleSaveFile()}
-                          className="inline-flex items-center gap-1 rounded-full bg-[var(--cgpt-text)] px-3 py-1 text-[11px] font-semibold text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-3 text-[11px] font-semibold leading-none text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           {savingFile ? (
                             <Loader2 className="h-3 w-3 animate-spin" />
@@ -1431,7 +1431,7 @@ export function WorkspacePanel({
                       <a
                         href={workspaceDownloadUrl(activeConversationId, openFile.path)}
                         download={openFile.name}
-                        className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-[11px] font-medium leading-none text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
                       >
                         <Download className="h-3 w-3" />
                         <span>Download</span>
@@ -1525,7 +1525,7 @@ export function WorkspacePanel({
                         <a
                           href={workspaceDownloadUrl(activeConversationId, openFile.path)}
                           download={openFile.name}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-4 py-1.5 text-xs font-semibold text-[var(--cgpt-bg)]"
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-4 text-xs font-semibold text-[var(--cgpt-bg)]"
                         >
                           <Download className="h-3.5 w-3.5" />
                           Download {openFile.name}

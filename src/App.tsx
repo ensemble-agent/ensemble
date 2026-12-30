@@ -273,7 +273,7 @@ function SteerQueueButton({
           ? 'Queue to run after current response (Ctrl+Enter)'
           : 'Steer active response immediately (Enter) — Hold Ctrl to Queue'
       }
-      className={`inline-flex h-8 shrink-0 items-center gap-1.5 overflow-hidden rounded-full px-3 text-xs font-semibold transition ${
+      className={`inline-flex h-8 shrink-0 items-center gap-1.5 overflow-hidden rounded-lg px-3 text-xs font-semibold transition ${
         ctrlHeld
           ? 'bg-emerald-600 text-white hover:bg-emerald-500'
           : 'border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
@@ -3616,7 +3616,7 @@ export function App() {
                           setReferencedChatIds((prev) => prev.filter((id) => id !== refId))
                         }
                         aria-label={`Remove reference to ${convItem.title}`}
-                        className="rounded-full p-0.5 text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                        className="rounded-md p-0.5 text-[var(--cgpt-text-muted)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
                       >
                         <X className="h-3 w-3" />
                       </button>
@@ -3714,7 +3714,7 @@ export function App() {
                           type="button"
                           onClick={() => removePendingAttachment(item.localId)}
                           aria-label={`Remove ${item.name}`}
-                          className="ml-0.5 rounded-full p-1 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                          className="ml-0.5 rounded-md p-1 text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
                         >
                           <X className="h-3 w-3" />
                         </button>
@@ -3919,7 +3919,7 @@ export function App() {
                 setMobileToolsOpen((v) => !v);
               }}
               aria-label="Tools and options"
-              className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition ${
+              className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition ${
                 mobileToolsOpen
                   ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
                   : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)]/70 text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
@@ -3937,7 +3937,7 @@ export function App() {
                 whileTap={{ scale: 0.92 }}
                 onClick={() => fileInputRef.current?.click()}
                 aria-label="Attach files"
-                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
               >
                 <Paperclip className="h-4 w-4" />
               </motion.button>
@@ -3949,7 +3949,7 @@ export function App() {
                 setMcpPickerOpen(false);
                 setMobileToolsOpen((v) => !v);
               }}
-              className="inline-flex h-8 min-w-0 items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 text-[11.5px] font-medium text-[var(--cgpt-text-secondary)]"
+              className="inline-flex h-8 min-w-0 items-center gap-1 rounded-lg border border-[var(--cgpt-border)] px-2.5 text-[11.5px] font-medium text-[var(--cgpt-text-secondary)]"
             >
               <Shield className="h-3 w-3 shrink-0" />
               <span className="truncate">
@@ -3978,7 +3978,7 @@ export function App() {
                 onClick={() => fileInputRef.current?.click()}
                 aria-label="Attach files"
                 title="Attach files (/workspace/uploads)"
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
               >
                 <Paperclip className="h-4 w-4" />
               </motion.button>
@@ -4003,7 +4003,7 @@ export function App() {
                   setMcpPickerOpen(false);
                   setPromptPickerOpen((v) => !v);
                 }}
-                className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition ${
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
                   promptPickerOpen
                     ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
                     : 'border-[var(--cgpt-border)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
@@ -4022,7 +4022,7 @@ export function App() {
                   setPromptPickerOpen(false);
                   setMcpPickerOpen((v) => !v);
                 }}
-                className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition ${
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
                   mcpPickerOpen
                     ? 'border-[var(--cgpt-text)] bg-[var(--cgpt-text)] text-[var(--cgpt-bg)]'
                     : chatMcpOverride !== null
@@ -4098,14 +4098,14 @@ export function App() {
                       ? 'Stop voice dictation'
                       : 'Voice input'
                 }
-                className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition disabled:opacity-60 ${
+                className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition disabled:opacity-60 ${
                   isRecordingVoice
                     ? 'bg-rose-500/15 text-rose-500'
                     : 'text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
                 }`}
               >
                 {isRecordingVoice && (
-                  <span className="absolute inset-0 animate-ping rounded-full bg-rose-500/25" />
+                  <span className="absolute inset-0 animate-ping rounded-lg bg-rose-500/25" />
                 )}
                 {transcribingVoice ? (
                   <Loader2 className="relative z-10 h-[18px] w-[18px] animate-spin" />
@@ -4161,7 +4161,7 @@ export function App() {
                   sendWs({ type: 'cancel_turn', conversationId: activeId });
                 }}
                 aria-label="Stop generating"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85"
               >
                 <Square className="h-3.5 w-3.5 fill-current" />
               </motion.button>
@@ -4181,7 +4181,7 @@ export function App() {
                 onClick={handleToggleLiveCall}
                 aria-label={liveCallState ? 'End live call' : 'Call live voice model'}
                 title={liveCallState ? 'End live call' : 'Call live voice model'}
-                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition ${
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition ${
                   liveCallState
                     ? 'bg-rose-600 text-white hover:bg-rose-500'
                     : 'bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] hover:opacity-85'
@@ -4207,7 +4207,7 @@ export function App() {
                   void sendPrompt(input, e.ctrlKey ? 'queue' : 'steer', { fromComposer: true })
                 }
                 aria-label="Send message"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-25"
               >
                 <ArrowUp className="h-4.5 w-4.5 stroke-[2.25]" />
               </motion.button>
@@ -4927,7 +4927,7 @@ export function App() {
                               type="button"
                               disabled={isSendingPrompt}
                               onClick={() => void sendPrompt(chip.prompt)}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-transparent px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] disabled:cursor-not-allowed disabled:opacity-50 sm:gap-2 sm:px-3.5 sm:py-2 sm:text-[13px]"
+                              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] bg-transparent px-3 text-[12.5px] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)] disabled:cursor-not-allowed disabled:opacity-50 sm:h-9 sm:gap-2 sm:px-3.5 sm:text-[13px]"
                             >
                               <Icon className="h-3.5 w-3.5 shrink-0" />
                               <span>{chip.label}</span>
@@ -5100,7 +5100,7 @@ export function App() {
                     onClick={() => scrollMessagesToBottom(true)}
                     aria-label="Scroll to bottom"
                     title="Scroll to latest message"
-                    className="absolute -top-11 left-1/2 z-20 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] text-[var(--cgpt-text)] shadow-lg shadow-black/15 transition hover:bg-[var(--cgpt-surface-hover)]"
+                    className="absolute -top-11 left-1/2 z-20 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] text-[var(--cgpt-text)] shadow-lg shadow-black/15 transition hover:bg-[var(--cgpt-surface-hover)]"
                   >
                     <ArrowDown className="h-4 w-4" />
                   </motion.button>
@@ -5426,7 +5426,7 @@ export function App() {
                     setCopiedToastId(portNotification.id);
                     setTimeout(() => setCopiedToastId(null), 1500);
                   }}
-                  className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--cgpt-surface)]"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] px-2.5 text-[11px] font-medium hover:bg-[var(--cgpt-surface)]"
                 >
                   {copiedToastId === portNotification.id ? (
                     <Check className="h-3 w-3 text-emerald-400" />
@@ -5439,7 +5439,7 @@ export function App() {
                   href={url}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 rounded-full bg-[var(--cgpt-text)] px-3 py-1 text-[11px] font-semibold text-[var(--cgpt-bg)] hover:opacity-90"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-3 text-[11px] font-semibold text-[var(--cgpt-bg)] hover:opacity-90"
                 >
                   <ExternalLink className="h-3 w-3" />
                   Open

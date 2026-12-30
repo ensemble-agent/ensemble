@@ -132,7 +132,7 @@ export function AuthView({ hasUsers, allowRegistration, onAuthenticated }: AuthV
           <button
             type="submit"
             disabled={loading}
-            className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--cgpt-text)] py-2.5 text-sm font-semibold text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:opacity-50"
+            className="flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--cgpt-text)] py-2.5 text-sm font-semibold text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:opacity-50"
           >
             {loading && <Loader2 className="h-4 w-4 animate-spin" />}
             <span>{mode === 'register' ? 'Create Account' : 'Sign In'}</span>

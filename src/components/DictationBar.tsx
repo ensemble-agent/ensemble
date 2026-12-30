@@ -150,7 +150,7 @@ export function DictationBar({
             onClick={onDiscard}
             title="Discard recording"
             aria-label="Discard recording"
-            className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-[11px] font-medium text-[var(--cgpt-text-secondary)] transition hover:border-rose-500/40 hover:text-rose-400"
+            className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-[11px] font-medium text-[var(--cgpt-text-secondary)] transition hover:border-rose-500/40 hover:text-rose-400"
           >
             <Trash2 className="h-3 w-3" />
             <span className="hidden sm:inline">Discard</span>
@@ -160,7 +160,7 @@ export function DictationBar({
             onClick={onFinish}
             title="Stop and insert text"
             aria-label="Stop and insert text"
-            className="inline-flex h-7 items-center gap-1 rounded-full bg-rose-500 px-2.5 text-[11px] font-semibold text-white transition hover:bg-rose-400"
+            className="inline-flex h-7 items-center gap-1 rounded-lg bg-rose-500 px-2.5 text-[11px] font-semibold text-white transition hover:bg-rose-400"
           >
             <Check className="h-3.5 w-3.5" />
             <span>Done</span>

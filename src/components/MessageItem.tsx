@@ -481,7 +481,7 @@ function PermissionCard({
                     key={opt.optionId}
                     type="button"
                     onClick={() => onResolve(perm.requestId, opt.optionId, false)}
-                    className={`rounded-full px-4 py-1.5 text-[12.5px] font-medium transition ${
+                    className={`rounded-lg px-4 py-1.5 text-[12.5px] font-medium transition ${
                       isReject
                         ? 'border border-[var(--cgpt-border)] bg-transparent text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]'
                         : 'bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] hover:opacity-85'
@@ -494,7 +494,7 @@ function PermissionCard({
               <button
                 type="button"
                 onClick={() => onResolve(perm.requestId, undefined, true)}
-                className="rounded-full px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-muted)] transition hover:text-[var(--cgpt-text)]"
+                className="rounded-lg px-3 py-1.5 text-[12.5px] text-[var(--cgpt-text-muted)] transition hover:text-[var(--cgpt-text)]"
               >
                 Cancel
               </button>
@@ -1061,7 +1061,7 @@ function UserMessageEditor({
                   onClick={() => onChangeAttachments(attachments.filter((a) => a.id !== att.id))}
                   aria-label={`Remove ${att.name}`}
                   title={`Remove ${att.name}`}
-                  className="absolute right-1 top-1 flex h-4.5 w-4.5 items-center justify-center rounded-full bg-[var(--cgpt-surface)] text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                  className="absolute right-1 top-1 flex h-4.5 w-4.5 items-center justify-center rounded-md bg-[var(--cgpt-surface)] text-[var(--cgpt-text-muted)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -1113,7 +1113,7 @@ function UserMessageEditor({
                 disabled={uploadingCount > 0}
                 aria-label="Add attachment"
                 title="Add image or file attachment"
-                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-2.5 text-xs font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)] disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] px-2.5 text-xs font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)] disabled:opacity-50"
               >
                 {uploadingCount > 0 ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1129,7 +1129,7 @@ function UserMessageEditor({
           <button
             type="button"
             onClick={onCancel}
-            className="rounded-full border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+            className="rounded-lg border border-[var(--cgpt-border)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
           >
             Cancel
           </button>
@@ -1137,7 +1137,7 @@ function UserMessageEditor({
             type="button"
             disabled={!canSubmit}
             onClick={onSubmit}
-            className="rounded-full bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
+            className="rounded-lg bg-[var(--cgpt-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
           >
             Send
           </button>

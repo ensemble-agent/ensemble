@@ -224,7 +224,7 @@ export function AuthShellTerminal({
         <button
           type="button"
           onClick={() => handleRelaunch(commandInput.trim() || 'bash')}
-          className="inline-flex items-center gap-1 rounded-full bg-[var(--cgpt-text)] px-3 py-1.5 text-[11px] font-semibold text-[var(--cgpt-bg)]"
+          className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--cgpt-text)] px-3 text-[11px] font-semibold text-[var(--cgpt-bg)]"
         >
           <Play className="h-3 w-3" />
           Launch CLI
@@ -235,7 +235,7 @@ export function AuthShellTerminal({
             setCommandInput('bash');
             handleRelaunch('bash');
           }}
-          className="inline-flex items-center gap-1 rounded-full border border-[var(--cgpt-border)] px-2.5 py-1.5 text-[11px] hover:bg-[var(--cgpt-surface)]"
+          className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--cgpt-border)] px-2.5 text-[11px] hover:bg-[var(--cgpt-surface)]"
         >
           <SquareTerminal className="h-3 w-3" />
           Bash
@@ -248,7 +248,7 @@ export function AuthShellTerminal({
               termRef.current?.focus();
             }
           }}
-          className="rounded-full border border-[var(--cgpt-border)] px-2.5 py-1.5 font-mono text-[11px] hover:bg-[var(--cgpt-surface)]"
+          className="inline-flex h-8 items-center rounded-lg border border-[var(--cgpt-border)] px-2.5 font-mono text-[11px] hover:bg-[var(--cgpt-surface)]"
           title="Send Ctrl+C to shell"
         >
           Ctrl+C
@@ -278,7 +278,7 @@ export function AuthShellTerminal({
                   setCopiedUrl(true);
                   setTimeout(() => setCopiedUrl(false), 1800);
                 }}
-                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 px-2.5 py-1 text-[11px] text-emerald-200 hover:bg-emerald-500/15"
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-emerald-500/40 px-2.5 text-[11px] text-emerald-200 hover:bg-emerald-500/15"
               >
                 {copiedUrl ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                 {copiedUrl ? 'Copied' : 'Copy'}
@@ -286,7 +286,7 @@ export function AuthShellTerminal({
               <button
                 type="button"
                 onClick={() => setShowFullUrl((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 px-2.5 py-1 text-[11px] text-emerald-200 hover:bg-emerald-500/15"
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-emerald-500/40 px-2.5 text-[11px] text-emerald-200 hover:bg-emerald-500/15"
               >
                 {showFullUrl ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
                 {showFullUrl ? 'Hide URL' : 'Show URL'}
@@ -295,7 +295,7 @@ export function AuthShellTerminal({
                 href={detectedUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 rounded-full bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-black hover:opacity-90"
+                className="inline-flex h-8 items-center gap-1 rounded-lg bg-emerald-500 px-3 text-[11px] font-semibold text-black hover:opacity-90"
               >
                 <ExternalLink className="h-3 w-3" />
                 Open OAuth URL
@@ -318,7 +318,7 @@ export function AuthShellTerminal({
               type="button"
               disabled={!callbackInput.trim()}
               onClick={handleRelayCallback}
-              className="rounded-full border border-emerald-500/40 px-2.5 py-1 text-[10.5px] font-medium text-emerald-200 disabled:opacity-40"
+              className="inline-flex h-8 items-center rounded-lg border border-emerald-500/40 px-2.5 text-[10.5px] font-medium text-emerald-200 disabled:opacity-40"
             >
               Relay
             </button>
@@ -359,7 +359,7 @@ export function AuthShellTerminal({
           type="button"
           disabled={saving}
           onClick={handleSaveConnection}
-          className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-3.5 py-1.5 text-[11px] font-semibold text-black hover:opacity-90 disabled:opacity-50"
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 text-[11px] font-semibold text-black hover:opacity-90 disabled:opacity-50"
         >
           {saving ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />

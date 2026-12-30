@@ -182,7 +182,7 @@ export function LiveCallBanner({
             title={transcriptOpen ? 'Hide live transcript' : 'Show live transcript'}
             aria-label={transcriptOpen ? 'Hide live transcript' : 'Show live transcript'}
             aria-expanded={transcriptOpen}
-            className={`relative flex h-8 w-8 items-center justify-center rounded-full border transition ${
+            className={`relative flex h-8 w-8 items-center justify-center rounded-lg border transition ${
               transcriptOpen
                 ? 'border-sky-500/40 bg-sky-500/15 text-sky-400'
                 : 'border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
@@ -202,7 +202,7 @@ export function LiveCallBanner({
               onClick={onInterrupt}
               title="Interrupt speech"
               aria-label="Interrupt speech"
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
             >
               <VolumeX className="h-3.5 w-3.5" />
             </button>
@@ -215,7 +215,7 @@ export function LiveCallBanner({
                 disabled={state.status === 'connecting'}
                 title={state.cameraEnabled ? 'Turn off camera' : 'Share camera with live agent'}
                 aria-label={state.cameraEnabled ? 'Turn off camera' : 'Share camera'}
-                className={`flex h-8 w-8 items-center justify-center rounded-full border transition disabled:opacity-40 ${
+                className={`flex h-8 w-8 items-center justify-center rounded-lg border transition disabled:opacity-40 ${
                   state.cameraEnabled
                     ? 'border-sky-500/40 bg-sky-500/15 text-sky-400'
                     : 'border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
@@ -239,7 +239,7 @@ export function LiveCallBanner({
                     onClick={onSwitchCamera}
                     title={`Switch to ${state.cameraFacing === 'user' ? 'back' : 'front'} camera`}
                     aria-label={`Switch to ${state.cameraFacing === 'user' ? 'back' : 'front'} camera`}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
                   >
                     <SwitchCamera className="h-3.5 w-3.5" />
                   </motion.button>
@@ -252,7 +252,7 @@ export function LiveCallBanner({
             onClick={onToggleMute}
             title={state.muted ? 'Unmute microphone' : 'Mute microphone'}
             aria-label={state.muted ? 'Unmute microphone' : 'Mute microphone'}
-            className={`flex h-8 w-8 items-center justify-center rounded-full border transition ${
+            className={`flex h-8 w-8 items-center justify-center rounded-lg border transition ${
               state.muted
                 ? 'border-amber-500/40 bg-amber-500/15 text-amber-400'
                 : 'border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
@@ -265,7 +265,7 @@ export function LiveCallBanner({
             onClick={onHangUp}
             title="End live call"
             aria-label="End live call"
-            className="flex h-8 items-center gap-1.5 rounded-full bg-rose-600 px-3 text-xs font-medium text-white transition hover:bg-rose-500"
+            className="flex h-8 items-center gap-1.5 rounded-lg bg-rose-600 px-3 text-xs font-medium text-white transition hover:bg-rose-500"
           >
             <PhoneOff className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">End</span>

@@ -64,7 +64,7 @@ export function ConfirmDialog({
               <button
                 type="button"
                 onClick={onCancel}
-                className="rounded-full border border-[var(--cgpt-border)] px-4 py-2 text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface)]"
+                className="rounded-lg border border-[var(--cgpt-border)] px-4 py-2 text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface)]"
               >
                 {cancelLabel}
               </button>
@@ -72,7 +72,7 @@ export function ConfirmDialog({
                 <button
                   type="button"
                   onClick={onSecondary}
-                  className={`rounded-full border px-4 py-2 text-[13px] font-medium transition ${
+                  className={`rounded-lg border px-4 py-2 text-[13px] font-medium transition ${
                     secondaryDestructive
                       ? 'border-rose-500/40 text-rose-400 hover:bg-rose-500/10'
                       : 'border-[var(--cgpt-border)] text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface)]'
@@ -84,7 +84,7 @@ export function ConfirmDialog({
               <button
                 type="button"
                 onClick={onConfirm}
-                className={`rounded-full px-4 py-2 text-[13px] font-medium transition ${
+                className={`rounded-lg px-4 py-2 text-[13px] font-medium transition ${
                   destructive
                     ? 'bg-rose-600 text-white hover:bg-rose-500'
                     : 'bg-[var(--cgpt-text)] text-[var(--cgpt-bg)] hover:opacity-85'

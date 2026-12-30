@@ -131,7 +131,7 @@ export function ContextRingPopover({
         aria-label={`Context usage ${Math.round(pct)}%`}
         aria-expanded={open}
         title={`Context: ${formatTokens(effective.usedTokens)} / ${formatTokens(effective.contextWindowTokens)} (${effective.usedPercent}%)`}
-        className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition ${
+        className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition ${
           open
             ? 'bg-[var(--cgpt-surface-hover)]'
             : 'bg-transparent hover:bg-[var(--cgpt-surface-hover)]'
