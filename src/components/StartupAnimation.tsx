@@ -131,119 +131,17 @@ export function StartupAnimation({ onComplete }: StartupAnimationProps) {
           <motion.span
             aria-hidden="true"
             initial={{ scale: 0.65, opacity: 0 }}
-            animate={{ scale: [0.65, 1.85], opacity: [0, 0.42, 0] }}
+            animate={{ scale: [0.65, 1.75], opacity: [0, 0.32, 0] }}
             transition={{
               delay: 0.28,
-              duration: 0.46,
+              duration: 0.44,
               times: [0, 0.18, 1],
               ease: [0.16, 1, 0.3, 1],
             }}
             className="pointer-events-none absolute inset-0 rounded-full border border-[var(--cgpt-text)]"
           />
 
-          {/* Canonical Ensemble squircle card matching public/icon.svg */}
-          <motion.div
-            initial={{ scale: 0.82, opacity: 0 }}
-            animate={{ scale: [0.82, 1.03, 1], opacity: 1 }}
-            transition={{
-              delay: 0.46,
-              duration: 0.32,
-              times: [0, 0.62, 1],
-              ease: [0.22, 1, 0.36, 1],
-            }}
-            className="absolute inset-0 overflow-hidden rounded-[25%] shadow-[0_18px_40px_-14px_rgba(0,0,0,0.48)]"
-            style={{
-              background: 'linear-gradient(135deg, #090d16 0%, #111827 100%)',
-            }}
-          >
-            {/* Subtle top bevel highlight */}
-            <div
-              className="pointer-events-none absolute inset-0 rounded-[25%]"
-              style={{
-                background:
-                  'radial-gradient(ellipse 130% 90% at 24% 8%, rgba(255,255,255,0.16) 0%, rgba(255,255,255,0.03) 40%, rgba(255,255,255,0) 70%)',
-              }}
-            />
-
-            {/* Diagonal monochrome specular sheen sweep */}
-            <motion.div
-              aria-hidden="true"
-              initial={{ x: '-130%', opacity: 0 }}
-              animate={{ x: ['-130%', '130%'], opacity: [0, 0.9, 0] }}
-              transition={{
-                delay: 0.56,
-                duration: 0.42,
-                ease: [0.4, 0, 0.2, 1],
-              }}
-              className="pointer-events-none absolute -inset-[40%]"
-              style={{
-                background:
-                  'linear-gradient(112deg, rgba(255,255,255,0) 38%, rgba(255,255,255,0.16) 46%, rgba(255,255,255,0.46) 50%, rgba(255,255,255,0.12) 54%, rgba(255,255,255,0) 62%)',
-              }}
-            />
-          </motion.div>
-
-          {/* Crisp hairline rim after stroke chase closes */}
-          <motion.div
-            aria-hidden="true"
-            initial={{ opacity: 0, scale: 0.82 }}
-            animate={{ opacity: 1, scale: 1 }}
-            transition={{ delay: 0.5, duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-            className="pointer-events-none absolute inset-0 rounded-[25%] border border-white/20"
-          />
-
-          {/* Opposing animated squircle stroke chase */}
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 68 68"
-            className="pointer-events-none absolute -inset-[2px] h-[calc(100%+4px)] w-[calc(100%+4px)] overflow-visible"
-          >
-            <motion.rect
-              x="2.5"
-              y="2.5"
-              width="63"
-              height="63"
-              rx="16"
-              fill="none"
-              stroke="var(--cgpt-text)"
-              strokeWidth="1.2"
-              initial={{ pathLength: 0, opacity: 0 }}
-              animate={{
-                pathLength: [0, 0.55],
-                opacity: [0, 0.72, 0],
-              }}
-              transition={{
-                delay: 0.34,
-                duration: 0.36,
-                times: [0, 0.72, 1],
-                ease: [0.22, 1, 0.36, 1],
-              }}
-            />
-            <motion.rect
-              x="2.5"
-              y="2.5"
-              width="63"
-              height="63"
-              rx="16"
-              fill="none"
-              stroke="var(--cgpt-text)"
-              strokeWidth="1.2"
-              initial={{ pathLength: 0, pathOffset: 1, opacity: 0 }}
-              animate={{
-                pathLength: [0, 0.55],
-                pathOffset: [1, 0.45],
-                opacity: [0, 0.45, 0],
-              }}
-              transition={{
-                delay: 0.34,
-                duration: 0.36,
-                times: [0, 0.72, 1],
-                ease: [0.22, 1, 0.36, 1],
-              }}
-            />
-          </svg>
-
-          {/* Exact canonical Ensemble three-chevron mark matching public/icon.svg */}
+          {/* Exact canonical Ensemble three-chevron mark floating on a plain background */}
           <svg
             aria-hidden="true"
             viewBox="0 0 64 64"
@@ -298,18 +196,6 @@ export function StartupAnimation({ onComplete }: StartupAnimationProps) {
                   }}
                 >
                   <path d={CHEVRON_PATHS[idx]} fill={`url(#${uid}-ensMark)`} />
-                  {/* Crisp specular flash when each chevron locks into the stack */}
-                  <motion.path
-                    d={CHEVRON_PATHS[idx]}
-                    fill="#ffffff"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: [0, 0.85, 0] }}
-                    transition={{
-                      delay: cfg.delay + 0.14,
-                      duration: 0.22,
-                      ease: 'easeOut',
-                    }}
-                  />
                 </motion.g>
               );
             })}
