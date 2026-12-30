@@ -447,6 +447,10 @@ test('runDirectApiTurn exposes device tools, streams throttled output, passes im
   const openAiPayloads = [];
 
   const mockServer = http.createServer(async (req, res) => {
+    if (req.method !== 'POST') {
+      res.writeHead(404).end();
+      return;
+    }
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -1150,6 +1154,10 @@ test('runDirectApiTurn injects attached device context for none, attached, multi
   const openAiSystems = [];
 
   const mockServer = http.createServer(async (req, res) => {
+    if (req.method !== 'POST') {
+      res.writeHead(404).end();
+      return;
+    }
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));

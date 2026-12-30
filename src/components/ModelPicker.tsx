@@ -48,6 +48,7 @@ interface ModelPickerProps {
   thinkingLevel: ThinkingLevel | null;
   splitByProvider?: boolean;
   userId?: string;
+  openRequestId?: number;
   onSelectModel: (model: UserModelOption) => void;
   onSelectThinkingLevel: (level: ThinkingLevel) => void;
   onManageAgents?: () => void;
@@ -83,6 +84,7 @@ export function ModelPicker({
   thinkingLevel,
   splitByProvider = true,
   userId = 'default',
+  openRequestId = 0,
   onSelectModel,
   onSelectThinkingLevel,
   onManageAgents,
@@ -134,6 +136,13 @@ export function ModelPicker({
   };
   const pickerUid = useId();
   const [open, setOpen] = useState(false);
+  const lastOpenRequestRef = useRef(openRequestId);
+  useEffect(() => {
+    if (openRequestId > 0 && openRequestId !== lastOpenRequestRef.current) {
+      lastOpenRequestRef.current = openRequestId;
+      setOpen(true);
+    }
+  }, [openRequestId]);
   const [search, setSearch] = useState('');
   const [bodyHeight, setBodyHeight] = useState(0);
   const [labDirection, setLabDirection] = useState(1);
