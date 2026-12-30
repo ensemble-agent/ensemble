@@ -29,9 +29,9 @@ const CHEVRON_INTRO = [
 const HOLD_END_MS = 1500;
 
 /**
- * Fast (<2s), pure vector monochrome startup intro shown only on unauthenticated load.
- * Choreographed after the kinetic stacked-chevron Ensemble reveal and respects
- * `prefers-reduced-motion` automatically.
+ * Fast (<2s), pure vector startup intro shown only on unauthenticated load.
+ * Uses the canonical Ensemble logo colors from public/icon.svg on a clean,
+ * theme-aware background and respects `prefers-reduced-motion` automatically.
  */
 export function StartupAnimation({ onComplete }: StartupAnimationProps) {
   const uid = useId().replace(/:/g, '');
@@ -141,7 +141,7 @@ export function StartupAnimation({ onComplete }: StartupAnimationProps) {
             className="pointer-events-none absolute inset-0 rounded-full border border-[var(--cgpt-text)]"
           />
 
-          {/* Matte anodized graphite squircle card */}
+          {/* Canonical Ensemble squircle card matching public/icon.svg */}
           <motion.div
             initial={{ scale: 0.82, opacity: 0 }}
             animate={{ scale: [0.82, 1.03, 1], opacity: 1 }}
@@ -153,7 +153,7 @@ export function StartupAnimation({ onComplete }: StartupAnimationProps) {
             }}
             className="absolute inset-0 overflow-hidden rounded-[25%] shadow-[0_18px_40px_-14px_rgba(0,0,0,0.48)]"
             style={{
-              background: 'linear-gradient(148deg, #242428 0%, #151518 54%, #0d0d0f 100%)',
+              background: 'linear-gradient(135deg, #090d16 0%, #111827 100%)',
             }}
           >
             {/* Subtle top bevel highlight */}
@@ -243,7 +243,7 @@ export function StartupAnimation({ onComplete }: StartupAnimationProps) {
             />
           </svg>
 
-          {/* Exact canonical Ensemble three-chevron mark in sculptural monochrome */}
+          {/* Exact canonical Ensemble three-chevron mark matching public/icon.svg */}
           <svg
             aria-hidden="true"
             viewBox="0 0 64 64"
@@ -251,40 +251,16 @@ export function StartupAnimation({ onComplete }: StartupAnimationProps) {
           >
             <defs>
               <linearGradient
-                id={`${uid}-m0`}
+                id={`${uid}-ensMark`}
                 x1="11"
                 y1="9"
-                x2="53"
-                y2="28"
-                gradientUnits="userSpaceOnUse"
-              >
-                <stop offset="0%" stopColor="#ffffff" />
-                <stop offset="55%" stopColor="#f4f4f5" />
-                <stop offset="100%" stopColor="#d4d4d8" />
-              </linearGradient>
-              <linearGradient
-                id={`${uid}-m1`}
-                x1="11"
-                y1="22"
-                x2="53"
-                y2="40"
-                gradientUnits="userSpaceOnUse"
-              >
-                <stop offset="0%" stopColor="#e4e4e7" />
-                <stop offset="55%" stopColor="#cbcbd0" />
-                <stop offset="100%" stopColor="#a8a8b0" />
-              </linearGradient>
-              <linearGradient
-                id={`${uid}-m2`}
-                x1="11"
-                y1="35"
                 x2="53"
                 y2="53"
                 gradientUnits="userSpaceOnUse"
               >
-                <stop offset="0%" stopColor="#c4c4ca" />
-                <stop offset="55%" stopColor="#a1a1aa" />
-                <stop offset="100%" stopColor="#7c7c85" />
+                <stop offset="0%" stopColor="#10B981" />
+                <stop offset="50%" stopColor="#06B6D4" />
+                <stop offset="100%" stopColor="#6366F1" />
               </linearGradient>
             </defs>
 
@@ -321,7 +297,7 @@ export function StartupAnimation({ onComplete }: StartupAnimationProps) {
                     opacity: { duration: 0.14, delay: cfg.delay },
                   }}
                 >
-                  <path d={CHEVRON_PATHS[idx]} fill={`url(#${uid}-m${idx})`} />
+                  <path d={CHEVRON_PATHS[idx]} fill={`url(#${uid}-ensMark)`} />
                   {/* Crisp specular flash when each chevron locks into the stack */}
                   <motion.path
                     d={CHEVRON_PATHS[idx]}
