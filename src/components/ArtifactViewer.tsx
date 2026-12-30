@@ -348,18 +348,18 @@ export function ArtifactViewer({
   const innerContent = (
     <>
       {/* Artifact Panel Header */}
-      <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
+      <div className="flex shrink-0 flex-col gap-2.5 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]">
               <Icon className="h-4 w-4" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h2 className="truncate text-[14px] font-semibold text-[var(--cgpt-text)]">
+                <h2 className="truncate text-[14px] font-semibold leading-tight text-[var(--cgpt-text)]">
                   {artifact.title}
                 </h2>
-                <span className="shrink-0 rounded-full bg-[var(--cgpt-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--cgpt-text-secondary)]">
+                <span className="inline-flex shrink-0 items-center rounded-md border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium leading-none text-[var(--cgpt-text-secondary)]">
                   v{artifact.version}
                 </span>
               </div>
@@ -367,7 +367,7 @@ export function ArtifactViewer({
                 type="button"
                 onClick={() => onOpenInWorkspace(artifact.filePath)}
                 title="Edit this file in Files & Terminal"
-                className="flex max-w-full items-center gap-1 truncate font-mono text-[11px] text-[var(--cgpt-text-muted)] transition hover:text-[var(--cgpt-text)]"
+                className="flex max-w-full items-center gap-1 truncate rounded-md font-mono text-[11px] leading-snug text-[var(--cgpt-text-muted)] transition hover:text-[var(--cgpt-text)]"
               >
                 <FolderOpen className="h-3 w-3 shrink-0" />
                 <span className="truncate">{artifact.filePath}</span>
@@ -375,36 +375,40 @@ export function ArtifactViewer({
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={handleRefresh}
               title="Reload latest content from workspace file"
-              className="rounded-lg p-1.5 text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+              aria-label="Reload artifact"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
             >
-              <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             </button>
             <button
               type="button"
               onClick={handleCopy}
               title="Copy artifact content"
-              className="rounded-lg p-1.5 text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+              aria-label="Copy artifact content"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
             >
-              {copied ? <Check className="h-4 w-4 text-emerald-500" /> : <Copy className="h-4 w-4" />}
+              {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
             </button>
             <button
               type="button"
               onClick={handleDownload}
               title="Download artifact file"
-              className="rounded-lg p-1.5 text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+              aria-label="Download artifact file"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
             >
-              <Download className="h-4 w-4" />
+              <Download className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
               onClick={onClose}
+              title="Close Artifact"
               aria-label="Close Artifact"
-              className="rounded-lg p-1.5 text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
             >
               <X className="h-4 w-4" />
             </button>
@@ -413,17 +417,23 @@ export function ArtifactViewer({
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           {canPreview ? (
-            <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5">
+            <div
+              role="tablist"
+              aria-label="Artifact view mode"
+              className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5"
+            >
               {(['preview', 'code'] as const).map((mode) => {
                 const active = effectiveMode === mode;
                 return (
                   <button
                     key={mode}
                     type="button"
+                    role="tab"
+                    aria-selected={active}
                     onClick={() => setViewMode(mode)}
-                    className={`relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
+                    className={`relative inline-flex h-full items-center justify-center rounded-md px-2.5 text-xs font-medium leading-none transition-colors ${
                       active
-                        ? 'text-[var(--cgpt-bg)]'
+                        ? 'text-[var(--cgpt-text)]'
                         : 'text-[var(--cgpt-text-secondary)] hover:text-[var(--cgpt-text)]'
                     }`}
                   >
@@ -431,18 +441,18 @@ export function ArtifactViewer({
                       <motion.span
                         layoutId="artifactViewModePill"
                         transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                        className="absolute inset-0 rounded-full bg-[var(--cgpt-text)]"
+                        className="absolute inset-0 rounded-md border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] shadow-sm"
                       />
                     )}
-                    <span className="relative z-10 inline-flex items-center gap-1">
+                    <span className="relative z-10 inline-flex items-center justify-center gap-1.5 leading-none">
                       {mode === 'preview' ? (
                         <>
-                          <Eye className="h-3 w-3" />
+                          <Eye className="h-3.5 w-3.5 shrink-0" />
                           <span>Preview</span>
                         </>
                       ) : (
                         <>
-                          <Code2 className="h-3 w-3" />
+                          <Code2 className="h-3.5 w-3.5 shrink-0" />
                           <span>Code</span>
                         </>
                       )}
@@ -452,16 +462,17 @@ export function ArtifactViewer({
               })}
             </div>
           ) : (
-            <span className="rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-3 py-1 font-mono text-[11px] text-[var(--cgpt-text-secondary)]">
+            <span className="inline-flex h-8 items-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 font-mono text-[11px] font-medium leading-none text-[var(--cgpt-text-secondary)]">
               {artifact.language || 'code'}
             </span>
           )}
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             {artifacts.length > 1 && (
               <div className="w-48 max-w-full">
                 <ThemedSelect
-                  variant="pill"
+                  variant="field"
+                  size="sm"
                   ariaLabel="Switch Artifact"
                   value={artifact.id}
                   onChange={(id) => {
@@ -479,9 +490,9 @@ export function ArtifactViewer({
             <button
               type="button"
               onClick={() => onOpenInWorkspace(artifact.filePath)}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-3 py-1 text-[11.5px] font-medium text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+              className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-3 text-xs font-medium leading-none text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
             >
-              <FolderOpen className="h-3 w-3" />
+              <FolderOpen className="h-3.5 w-3.5 shrink-0" />
               <span>Open in Workspace</span>
             </button>
           </div>
