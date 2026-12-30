@@ -55,3 +55,18 @@ Every Admin Panel view under `src/components/AdminPanel.tsx` and `src/components
   - Any per-model configuration added in the future (icons, permissions, groups, temperature, system prompts, thinking levels) must also support multi-select bulk updates (`adminBulkUpdateModels` / `adminBulkDeleteModels`).
 - **User Management & Tenant Security (`src/components/admin/UsersTab.tsx`):**
   - Expose per-user account metadata, chat/message counts, running/stopped container counts, workspace disk usage, email updates, role changes, password resets (write-only hashing; never expose or look up passwords/hashes), and read-only inspection/cleanup of user chats and workspace files.
+
+## 6. Unified Design System, Button Geometry & Viewer Consistency
+Every view, panel, viewer, modal, menu, and overlay in Ensemble — explicitly including **Browser**, **Artifacts**, **Image Viewer**, **Workspace**, **Settings**, and **Admin** — must strictly follow one unified design language, flow, and theme token set:
+
+- **Theme Tokens Only (No Ad-Hoc Chrome):**
+  - Use CSS variables (`--cgpt-bg`, `--cgpt-sidebar`, `--cgpt-surface`, `--cgpt-surface-hover`, `--cgpt-popover`, `--cgpt-border`, `--cgpt-text`, `--cgpt-text-secondary`, `--cgpt-text-muted`) for panel headers, backgrounds, borders, inputs, badges, and empty/stopped/error states. Avoid harsh mismatched surfaces (e.g., inverted solid pills on light toolbars or opaque black empty states).
+- **Rounded-Square Clickable Button Geometry:**
+  - All clickable buttons, button-styled anchors, and segmented controls use **rounded squares**: `rounded-lg` for standard, toolbar, header, composer, modal, action, and icon-only buttons, and `rounded-md` for compact inner elements (such as active sliding indicators inside a `rounded-lg` segmented control and tiny dismiss buttons inside chips).
+  - Do **not** use `rounded-full` or `rounded-none` on clickable buttons. Keep `rounded-full` strictly for non-button circular elements such as status dots, avatars, spinners, toggle switch tracks/thumbs (`AdminSwitch` / `ThemedSwitch`), range sliders, and resize handle grip pills.
+  - Keep button icons unchanged inside the rounded-square hit area.
+- **Uniform Toolbar Heights, Alignment & Grouping:**
+  - Keep toolbar and header controls at a uniform `h-8` (`32px`) height (`h-9` only where larger mobile touch targets are required) with crisp `inline-flex items-center justify-center leading-none` alignment so icons and labels sit dead-center vertically and horizontally.
+  - Do **not** alternate icon-only and icon+text buttons within the same toolbar action group. Viewer toolbars (such as **Image Viewer**) must use uniform rounded-square icon buttons (`h-8 w-8 rounded-lg`) with clear `title` and `aria-label` tooltips, separated into logical clusters by subtle vertical dividers.
+- **Consistent Segmented Controls:**
+  - Build mode/tab switchers (including Artifacts Preview/Code) with a `rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] p-0.5` track, uniform `h-8` height, `rounded-md` sliding `motion.span` pill (`{ type: 'spring', stiffness: 450, damping: 34 }`), and centered icon+label alignment.
