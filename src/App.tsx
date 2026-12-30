@@ -125,6 +125,7 @@ import { ThemedSelect } from './components/ThemedSelect';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ShareDialog } from './components/ShareDialog';
 import { AuthView } from './components/AuthView';
+import { StartupAnimation } from './components/StartupAnimation';
 import { ContainerProgress } from './components/ContainerProgress';
 import { PortForwardPopover } from './components/PortForwardPopover';
 import { AdminPanel } from './components/AdminPanel';
@@ -345,6 +346,9 @@ export function App() {
   const [darkMode, setDarkMode] = useState(true);
   const [authChecked, setAuthChecked] = useState(false);
   const [user, setUser] = useState<UserPublic | null>(null);
+  const loginIntroHandledRef = useRef(false);
+  const [showLoginIntro, setShowLoginIntro] = useState(false);
+  const handleLoginIntroComplete = useCallback(() => setShowLoginIntro(false), []);
   const [hasUsers, setHasUsers] = useState(true);
   const [allowRegistration, setAllowRegistration] = useState(true);
   const [portForwardingEnabled, setPortForwardingEnabled] = useState(true);
@@ -654,6 +658,12 @@ export function App() {
     if (!st.workspaceExplorerEnabled) setMainTab('chat');
     if (!st.artifactsEnabled) setActiveArtifactId(null);
     if (st.browserEnabled === false) setBrowserPanelOpen(false);
+    if (!loginIntroHandledRef.current) {
+      loginIntroHandledRef.current = true;
+      if (!st.user) {
+        setShowLoginIntro(true);
+      }
+    }
     setAuthChecked(true);
   }, []);
 
@@ -2950,22 +2960,33 @@ export function App() {
 
   if (!user) {
     return (
-      <AuthView
-        hasUsers={hasUsers}
-        allowRegistration={allowRegistration}
-        onAuthenticated={(authedUser) => {
-          setUser(authedUser);
-          setHasUsers(true);
-          try {
-            const next = new URLSearchParams(window.location.search).get('next');
-            if (next && next.startsWith('/') && !next.startsWith('//')) {
-              window.location.assign(next);
+      <div className="relative min-h-dvh w-full bg-[var(--cgpt-bg)]">
+        <AuthView
+          hasUsers={hasUsers}
+          allowRegistration={allowRegistration}
+          onAuthenticated={(authedUser) => {
+            setShowLoginIntro(false);
+            setUser(authedUser);
+            setHasUsers(true);
+            try {
+              const next = new URLSearchParams(window.location.search).get('next');
+              if (next && next.startsWith('/') && !next.startsWith('//')) {
+                window.location.assign(next);
+              }
+            } catch {
+              // ignore invalid redirect targets
             }
-          } catch {
-            // ignore invalid redirect targets
-          }
-        }}
-      />
+          }}
+        />
+        <AnimatePresence>
+          {showLoginIntro && (
+            <StartupAnimation
+              key="login-startup-animation"
+              onComplete={handleLoginIntroComplete}
+            />
+          )}
+        </AnimatePresence>
+      </div>
     );
   }
 
