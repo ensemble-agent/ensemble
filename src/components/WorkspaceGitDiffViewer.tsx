@@ -48,7 +48,7 @@ export function WorkspaceGitDiffViewer({ diffResult }: WorkspaceGitDiffViewerPro
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-[11px] font-medium text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface)] hover:text-[var(--cgpt-text)]"
         >
           {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
           <span>{copied ? 'Copied' : 'Copy diff'}</span>

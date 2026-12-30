@@ -110,7 +110,7 @@ export function SharedChatView({ token }: SharedChatViewProps) {
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
             <a
               href="/"
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--cgpt-border)] px-4 py-2 text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-bg)]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--cgpt-border)] px-4 py-2 text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-bg)]"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Ensemble home
@@ -118,7 +118,7 @@ export function SharedChatView({ token }: SharedChatViewProps) {
             {error.requiresAuth && (
               <a
                 href={signInHref}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-4 py-2 text-[13px] font-semibold text-[var(--cgpt-bg)] transition hover:opacity-85"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-4 py-2 text-[13px] font-semibold text-[var(--cgpt-bg)] transition hover:opacity-85"
               >
                 Sign in to view
               </a>

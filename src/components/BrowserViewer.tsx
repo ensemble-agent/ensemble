@@ -440,46 +440,59 @@ export function BrowserViewer({
   const innerContent = (
     <>
         {/* Header */}
-        <div className="relative flex shrink-0 flex-col gap-2 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-3.5 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]">
+        <div className="relative flex shrink-0 flex-col gap-2.5 border-b border-[var(--cgpt-border)] bg-[var(--cgpt-sidebar)] px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--cgpt-text)]">
-                <Globe className="h-3.5 w-3.5 text-[var(--cgpt-text-secondary)]" />
-                <span>Browser</span>
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text)]">
+                <Globe className="h-4 w-4" />
               </div>
-
-              <span
-                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium ${
-                  state.agentActive
-                    ? 'border-sky-500/30 bg-sky-500/10 text-sky-400'
-                    : interactive && state.status === 'running'
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
-                      : state.status === 'running'
-                        ? 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)]'
-                        : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-muted)]'
-                }`}
-              >
-                {state.status === 'starting'
-                  ? 'Starting…'
-                  : state.agentActive
-                    ? `Agent: ${state.currentTool?.replace(/^browser_/, '') || 'active'}`
-                    : isLoading
-                      ? 'Loading…'
-                      : state.status === 'running'
-                        ? interactive
-                          ? 'You control'
-                          : 'Live'
-                        : 'Stopped'}
-              </span>
-
-              {countdown && (
-                <span
-                  title="Idle shutdown countdown"
-                  className="hidden rounded-md border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--cgpt-text-muted)] sm:inline-block"
-                >
-                  {countdown}
-                </span>
-              )}
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h2 className="truncate text-[14px] font-semibold leading-tight text-[var(--cgpt-text)]">
+                    Browser
+                  </h2>
+                  <span
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium leading-none ${
+                      state.status === 'error'
+                        ? 'border-rose-500/25 bg-rose-500/10 text-rose-400'
+                        : state.agentActive
+                          ? 'border-sky-500/25 bg-sky-500/10 text-sky-400'
+                          : interactive && state.status === 'running'
+                            ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-500'
+                            : state.status === 'running' || state.status === 'starting'
+                              ? 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)]'
+                              : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-muted)]'
+                    }`}
+                  >
+                    {state.status === 'starting'
+                      ? 'Starting…'
+                      : state.status === 'error'
+                        ? 'Error'
+                        : state.agentActive
+                          ? `Agent: ${state.currentTool?.replace(/^browser_/, '') || 'active'}`
+                          : isLoading
+                            ? 'Loading…'
+                            : state.status === 'running'
+                              ? interactive
+                                ? 'You control'
+                                : 'Live'
+                              : 'Stopped'}
+                  </span>
+                  {countdown && (
+                    <span
+                      title="Idle shutdown countdown"
+                      className="hidden shrink-0 rounded-md border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-1.5 py-0.5 font-mono text-[10.5px] leading-none text-[var(--cgpt-text-muted)] sm:inline-flex"
+                    >
+                      {countdown}
+                    </span>
+                  )}
+                </div>
+                <div className="truncate font-mono text-[11px] leading-snug text-[var(--cgpt-text-muted)]">
+                  {state.status === 'running' && (state.url || urlInput)
+                    ? state.url || urlInput
+                    : 'Isolated Chromium session'}
+                </div>
+              </div>
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
@@ -488,14 +501,15 @@ export function BrowserViewer({
                   <button
                     type="button"
                     onClick={() => setInteractive((v) => !v)}
-                    className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition ${
+                    className={`inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium leading-none transition ${
                       interactive
-                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-500'
+                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-500'
                         : 'border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]'
                     }`}
                     title={interactive ? 'Hand back control (read-only view)' : 'Take over browser input'}
+                    aria-label={interactive ? 'Hand back control' : 'Take over browser input'}
                   >
-                    <Hand className="h-3 w-3" />
+                    <Hand className="h-3.5 w-3.5 shrink-0" />
                     <span className="hidden sm:inline">{interactive ? 'Hand back' : 'Take over'}</span>
                   </button>
                   <button
@@ -504,12 +518,12 @@ export function BrowserViewer({
                     onClick={() => void handleStopClick()}
                     aria-label="Stop browser container"
                     title="Stop browser container"
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-400 disabled:opacity-40"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:border-rose-500/35 hover:bg-rose-500/10 hover:text-rose-400 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     {busyAction === 'stop' ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
-                      <Square className="h-3 w-3" />
+                      <Square className="h-3.5 w-3.5" />
                     )}
                   </button>
                 </>
@@ -518,9 +532,10 @@ export function BrowserViewer({
                 type="button"
                 onClick={onClose}
                 aria-label="Close Browser panel"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
+                title="Close Browser panel"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
               >
-                <X className="h-3.5 w-3.5" />
+                <X className="h-4 w-4" />
               </button>
             </div>
           </div>
@@ -532,7 +547,8 @@ export function BrowserViewer({
                 disabled={!canGoBack}
                 onClick={() => sendCmd({ type: 'back' })}
                 aria-label="Back"
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] disabled:opacity-35"
+                title="Back"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)] disabled:cursor-not-allowed disabled:opacity-35"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
               </button>
@@ -541,7 +557,8 @@ export function BrowserViewer({
                 disabled={!canGoForward}
                 onClick={() => sendCmd({ type: 'forward' })}
                 aria-label="Forward"
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] disabled:opacity-35"
+                title="Forward"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)] disabled:cursor-not-allowed disabled:opacity-35"
               >
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
@@ -549,7 +566,8 @@ export function BrowserViewer({
                 type="button"
                 onClick={() => sendCmd({ type: 'reload' })}
                 aria-label="Reload"
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                title="Reload"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] text-[var(--cgpt-text-secondary)] transition hover:bg-[var(--cgpt-surface-hover)] hover:text-[var(--cgpt-text)]"
               >
                 <RotateCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
               </button>
@@ -559,12 +577,12 @@ export function BrowserViewer({
                 onChange={(e) => setUrlInput(e.target.value)}
                 readOnly={!interactive}
                 placeholder="https://example.com"
-                className="h-7 min-w-0 flex-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 font-mono text-[11px] text-[var(--cgpt-text)] outline-none transition focus:border-[var(--cgpt-text-secondary)] read-only:text-[var(--cgpt-text-secondary)]"
+                className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 font-mono text-[11.5px] text-[var(--cgpt-text)] placeholder:text-[var(--cgpt-text-muted)] outline-none transition focus:border-[var(--cgpt-text-secondary)] read-only:text-[var(--cgpt-text-secondary)]"
               />
             </form>
           )}
           {isLoading && state.status === 'running' && (
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-sky-500/15">
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-[var(--cgpt-border)]">
               <motion.div
                 initial={{ x: '-100%' }}
                 animate={{ x: '250%' }}
@@ -579,24 +597,26 @@ export function BrowserViewer({
         <div
           tabIndex={0}
           onKeyDown={handleKeyDown}
-          className="relative flex flex-1 items-center justify-center overflow-hidden bg-black/90 outline-none"
+          className={`relative flex flex-1 items-center justify-center overflow-hidden outline-none ${
+            state.status === 'running' ? 'bg-[#0d0d0d]' : 'bg-[var(--cgpt-bg)]'
+          }`}
         >
           {state.status === 'stopped' && (
             <div className="flex max-w-xs flex-col items-center gap-3 px-6 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)]">
+              <div className="flex h-12 w-12 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)]">
                 <Globe className="h-6 w-6" />
               </div>
               <div>
                 <h3 className="text-sm font-semibold text-[var(--cgpt-text)]">
-                  Browser
+                  Browser is stopped
                 </h3>
-                <p className="mt-1 text-xs text-[var(--cgpt-text-muted)]">
+                <p className="mt-1 text-xs leading-relaxed text-[var(--cgpt-text-muted)]">
                   Starts when the agent uses a browser tool. Stops automatically after{' '}
                   {state.idleTimeoutMinutes || 15} min idle.
                 </p>
               </div>
               {state.error && (
-                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-400">
+                <div className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">
                   {state.error}
                 </div>
               )}
@@ -604,36 +624,57 @@ export function BrowserViewer({
                 type="button"
                 disabled={busyAction !== null}
                 onClick={() => void handleStartClick()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-3.5 text-xs font-medium text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:opacity-40"
+                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-3.5 text-xs font-medium leading-none text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {busyAction === 'start' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Play className="h-3.5 w-3.5" />
                 )}
-                Launch Browser
+                <span>Launch Browser</span>
               </button>
             </div>
           )}
 
           {state.status === 'starting' && (
-            <div className="flex flex-col items-center gap-2.5 text-xs text-[var(--cgpt-text-secondary)]">
-              <Loader2 className="h-6 w-6 animate-spin" />
-              <span>Starting Chromium container.</span>
+            <div className="flex flex-col items-center gap-3 px-6 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-surface)] text-[var(--cgpt-text-secondary)]">
+                <Loader2 className="h-5 w-5 animate-spin" />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--cgpt-text)]">Starting browser…</h3>
+                <p className="mt-1 text-xs text-[var(--cgpt-text-muted)]">
+                  Launching isolated Chromium container.
+                </p>
+              </div>
             </div>
           )}
 
           {state.status === 'error' && (
             <div className="flex max-w-sm flex-col items-center gap-3 px-6 text-center">
-              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
-                {state.error || 'Browser failed to start'}
+              <div className="flex h-12 w-12 items-center justify-center rounded-lg border border-rose-500/25 bg-rose-500/10 text-rose-400">
+                <Globe className="h-6 w-6" />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--cgpt-text)]">
+                  Browser failed to start
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--cgpt-text-muted)]">
+                  {state.error || 'An unexpected error occurred while starting the browser container.'}
+                </p>
               </div>
               <button
                 type="button"
+                disabled={busyAction !== null}
                 onClick={() => void handleStartClick()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-3.5 text-xs font-medium text-[var(--cgpt-bg)]"
+                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-3.5 text-xs font-medium leading-none text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                Retry Launch
+                {busyAction === 'start' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCw className="h-3.5 w-3.5" />
+                )}
+                <span>Retry Launch</span>
               </button>
             </div>
           )}
@@ -663,7 +704,7 @@ export function BrowserViewer({
                   }`}
                 />
               ) : (
-                <div className="flex flex-col items-center gap-2 text-xs text-[var(--cgpt-text-secondary)]">
+                <div className="flex flex-col items-center gap-2.5 text-xs text-[var(--cgpt-text-secondary)]">
                   <Loader2 className="h-5 w-5 animate-spin" />
                   <span>
                     {wsStatus === 'connecting'
@@ -673,7 +714,7 @@ export function BrowserViewer({
                 </div>
               )}
               {wsError && (
-                <div className="absolute bottom-3 left-3 right-3 rounded-lg border border-rose-500/30 bg-black/80 px-3 py-1.5 text-[11px] text-rose-300">
+                <div className="absolute bottom-3 left-3 right-3 rounded-lg border border-rose-500/30 bg-[var(--cgpt-popover)]/95 px-3 py-2 text-[11px] text-rose-400 shadow-lg backdrop-blur-sm">
                   {wsError}
                 </div>
               )}

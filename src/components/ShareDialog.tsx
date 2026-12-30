@@ -462,7 +462,7 @@ export function ShareDialog({
                     type="button"
                     onClick={handleStopSharing}
                     disabled={saving}
-                    className="rounded-full border border-rose-500/40 px-4 py-2 text-[13px] font-medium text-rose-400 transition hover:bg-rose-500/10 disabled:opacity-50"
+                    className="rounded-lg border border-rose-500/40 px-4 py-2 text-[13px] font-medium text-rose-400 transition hover:bg-rose-500/10 disabled:opacity-50"
                   >
                     Stop sharing
                   </button>
@@ -473,7 +473,7 @@ export function ShareDialog({
                   type="button"
                   onClick={onClose}
                   disabled={saving}
-                  className="rounded-full border border-[var(--cgpt-border)] px-4 py-2 text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface)] disabled:opacity-50"
+                  className="rounded-lg border border-[var(--cgpt-border)] px-4 py-2 text-[13px] font-medium text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface)] disabled:opacity-50"
                 >
                   Close
                 </button>
@@ -481,7 +481,7 @@ export function ShareDialog({
                   type="button"
                   onClick={handleApply}
                   disabled={saving || (isShared && !isDirty)}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cgpt-text)] px-4 py-2 text-[13px] font-semibold text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:opacity-45"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cgpt-text)] px-4 py-2 text-[13px] font-semibold text-[var(--cgpt-bg)] transition hover:opacity-85 disabled:opacity-45"
                 >
                   {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   {isShared ? 'Update access' : 'Create share link'}
