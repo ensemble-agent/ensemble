@@ -8,6 +8,7 @@ export interface ThemedSelectOption<T extends string = string> {
   label: string;
   description?: string;
   icon?: ReactNode;
+  group?: string;
 }
 
 interface ThemedSelectProps<T extends string = string> {
@@ -161,37 +162,50 @@ export function ThemedSelect<T extends string = string>({
                 className={`z-[90] ${menuWidthClass} overflow-hidden rounded-2xl border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] p-1.5 shadow-2xl shadow-black/30`}
               >
                 <div style={{ maxHeight: coords.maxHeight }} className="space-y-0.5 overflow-y-auto">
-                  {options.map((opt) => {
+                  {options.map((opt, idx) => {
                     const active = opt.value === value;
+                    const prevGroup = idx > 0 ? options[idx - 1]?.group : undefined;
+                    const showGroupHeader = Boolean(opt.group && opt.group !== prevGroup);
                     return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => {
-                          onChange(opt.value);
-                          setOpen(false);
-                        }}
-                        className={`flex w-full items-start justify-between gap-3 rounded-xl px-3 py-2 text-left transition ${
-                          active
-                            ? 'bg-[var(--cgpt-surface-hover)]/80 text-[var(--cgpt-text)]'
-                            : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/50'
-                        }`}
-                      >
-                        <div className="flex min-w-0 items-start gap-2">
-                          {opt.icon && <span className="mt-0.5 shrink-0">{opt.icon}</span>}
-                          <div className="min-w-0">
-                            <div className="text-[13px] font-medium leading-snug">{opt.label}</div>
-                            {opt.description && (
-                              <div className="mt-0.5 text-[11.5px] leading-snug text-[var(--cgpt-text-muted)]">
-                                {opt.description}
-                              </div>
+                      <div key={opt.value}>
+                        {showGroupHeader && (
+                          <>
+                            {idx > 0 && (
+                              <div className="mx-2 my-1 border-t border-[var(--cgpt-border)]" />
                             )}
-                          </div>
-                        </div>
-                        {active && (
-                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text)]" />
+                            <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--cgpt-text-muted)]">
+                              {opt.group}
+                            </div>
+                          </>
                         )}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onChange(opt.value);
+                            setOpen(false);
+                          }}
+                          className={`flex w-full items-start justify-between gap-3 rounded-xl px-3 py-2 text-left transition ${
+                            active
+                              ? 'bg-[var(--cgpt-surface-hover)]/80 text-[var(--cgpt-text)]'
+                              : 'text-[var(--cgpt-text)] hover:bg-[var(--cgpt-surface-hover)]/50'
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-start gap-2">
+                            {opt.icon && <span className="mt-0.5 shrink-0">{opt.icon}</span>}
+                            <div className="min-w-0">
+                              <div className="text-[13px] font-medium leading-snug">{opt.label}</div>
+                              {opt.description && (
+                                <div className="mt-0.5 text-[11.5px] leading-snug text-[var(--cgpt-text-muted)]">
+                                  {opt.description}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          {active && (
+                            <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--cgpt-text)]" />
+                          )}
+                        </button>
+                      </div>
                     );
                   })}
                 </div>

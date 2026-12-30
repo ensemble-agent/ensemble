@@ -411,6 +411,8 @@ export function App() {
   const [customSkills, setCustomSkills] = useState<CustomSkill[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [modelPickerOpenRequest, setModelPickerOpenRequest] = useState(0);
+  const newChatPullRef = useRef<{ startX: number; startY: number; triggered: boolean } | null>(null);
   const [promptPickerOpen, setPromptPickerOpen] = useState(false);
   const [mcpPickerOpen, setMcpPickerOpen] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
@@ -4370,6 +4372,7 @@ export function App() {
                 thinkingLevel={thinkingLevel}
                 splitByProvider={modelPickerSplitByProvider}
                 userId={user.id}
+                openRequestId={modelPickerOpenRequest}
                 onSelectModel={handleSelectModel}
                 onSelectThinkingLevel={handleSelectThinkingLevel}
                 onManageAgents={() => {
@@ -4948,22 +4951,54 @@ export function App() {
               }}
               onTouchStart={(e) => {
                 if (e.touches.length === 1) {
-                  touchStartYRef.current = e.touches[0].clientY;
+                  const touch = e.touches[0];
+                  touchStartYRef.current = touch.clientY;
+                  const target = e.target as HTMLElement | null;
+                  const interactive = Boolean(
+                    target?.closest('button, a, input, textarea, select, [contenteditable="true"]')
+                  );
+                  if (
+                    mainTab === 'chat' &&
+                    !activeId &&
+                    isEmpty &&
+                    !interactive &&
+                    (messagesScrollRef.current?.scrollTop ?? 0) <= 0
+                  ) {
+                    newChatPullRef.current = {
+                      startX: touch.clientX,
+                      startY: touch.clientY,
+                      triggered: false,
+                    };
+                  } else {
+                    newChatPullRef.current = null;
+                  }
                 }
               }}
               onTouchMove={(e) => {
                 if (e.touches.length === 1 && touchStartYRef.current !== null) {
+                  const touch = e.touches[0];
                   // Finger moving down means user is scrolling UP toward earlier messages.
-                  if (e.touches[0].clientY - touchStartYRef.current > 4) {
+                  if (touch.clientY - touchStartYRef.current > 4) {
                     unstickAutoScroll();
+                  }
+                  const pull = newChatPullRef.current;
+                  if (pull && !pull.triggered && mainTab === 'chat' && !activeId && isEmpty) {
+                    const dy = touch.clientY - pull.startY;
+                    const dx = touch.clientX - pull.startX;
+                    if (dy >= 64 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+                      pull.triggered = true;
+                      setModelPickerOpenRequest((n) => n + 1);
+                    }
                   }
                 }
               }}
               onTouchEnd={() => {
                 touchStartYRef.current = null;
+                newChatPullRef.current = null;
               }}
               onTouchCancel={() => {
                 touchStartYRef.current = null;
+                newChatPullRef.current = null;
               }}
               onKeyDown={(e) => {
                 if (e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') {

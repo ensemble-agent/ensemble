@@ -35,7 +35,7 @@ import {
   Unplug,
   X,
 } from 'lucide-react';
-import { resolveModelProviderGroup } from '../../shared/model-providers';
+import { groupModelsByProvider, resolveModelProviderGroup } from '../../shared/model-providers';
 import { isPermissionPolicyAllowed } from '../../shared/permissions';
 import type {
   AgentConfig,
@@ -827,16 +827,18 @@ export function UserSettingsModal({
                                 label: 'Automatic (first available model)',
                                 description: 'Use the first visible model in the list',
                               },
-                              ...allModels
-                                .filter((m) => !m.isHidden)
-                                .map((m) => ({
-                                  value: m.id,
-                                  label: m.displayName,
-                                  description:
-                                    resolveModelProviderGroup(m)?.label ||
-                                    (m.kind === 'agent' ? 'Agent' : undefined),
-                                  icon: <ModelIcon iconKey={m.iconKey} className="h-3.5 w-3.5" />,
-                                })),
+                              ...groupModelsByProvider(allModels.filter((m) => !m.isHidden)).flatMap(
+                                (group) =>
+                                  group.models.map((m) => ({
+                                    value: m.id,
+                                    label: m.displayName,
+                                    group: group.label,
+                                    description:
+                                      resolveModelProviderGroup(m)?.label ||
+                                      (m.kind === 'agent' ? 'Agent' : undefined),
+                                    icon: <ModelIcon iconKey={m.iconKey} className="h-3.5 w-3.5" />,
+                                  }))
+                              ),
                             ]}
                           />
                         </div>
