@@ -4732,11 +4732,20 @@ export class AcpManager {
               getSiteSettings().artifactsEnabled &&
               (!params.agent || params.agent.enabledTools.artifacts)
           );
+          const includePortGuidance = Boolean(
+            getSiteSettings().ensembleMcpEnabled &&
+              getSiteSettings().portForwardingEnabled &&
+              (!params.agent || params.agent.enabledTools.ports)
+          );
           const workspaceGuidance =
             !isSandbox && !session.workspaceGuidanceSent
               ? `Important workspace rule: The only files the user can access, preview, open, or see embedded in chat are inside the workspace directory (${session.containerCwd}). If you create or save any file or image outside ${session.containerCwd} (for example in /tmp), move or copy it into ${session.containerCwd} first before linking or embedding it.${
                   includeArtifactGuidance
                     ? ' Artifacts: Whenever the user asks to create, show, open, or display an artifact (HTML apps, React JSX/TSX, SVG, Mermaid diagrams, Markdown reports, CSV tables, or standalone code), call the Ensemble MCP `present_artifact` tool (passing `title` and `content` directly, or `path` to an existing `/workspace` file) so it opens in the side-by-side Artifact viewer instead of pasting the full content directly into chat.'
+                    : ''
+                }${
+                  includePortGuidance
+                    ? ' Background servers & expose_port: When running a web server or long-lived app inside the container, bind to 0.0.0.0 and launch it in a detached session with `setsid -f <cmd> >/tmp/server.log 2>&1 </dev/null` (do NOT use `nohup ... &`, `IsDaemon: true`, or plain `&`, because they stay in the command process group and get killed when your command or turn ends). Verify it is still listening in a separate command, then call `expose_port` and share the returned `url`.'
                     : ''
                 }`
               : '';

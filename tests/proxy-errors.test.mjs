@@ -29,7 +29,7 @@ test('port-dial reports clearly when neither 127.0.0.1 nor ::1 is listening', ()
   assert.match(res.stderr, /::1/);
 });
 
-test('expose_port tool description warns against IsDaemon and instructs setsid/nohup', async () => {
+test('expose_port tool description instructs setsid -f and warns against nohup/IsDaemon', async () => {
   const user = createUser({
     username: 'pf_guide_user',
     email: 'pf_guide_user@example.com',
@@ -66,7 +66,8 @@ test('expose_port tool description warns against IsDaemon and instructs setsid/n
 
   const exposePort = payload.result.tools.find((t) => t.name === 'expose_port');
   assert.ok(exposePort, 'expected expose_port tool');
-  assert.match(exposePort.description, /setsid/);
-  assert.match(exposePort.description, /nohup/);
+  assert.match(exposePort.description, /setsid -f/);
+  assert.match(exposePort.description, /do NOT use `nohup/i);
   assert.match(exposePort.description, /IsDaemon/);
+  assert.match(exposePort.description, /separate command/i);
 });
