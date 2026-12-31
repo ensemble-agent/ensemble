@@ -489,9 +489,12 @@ export function App() {
   const [portNotification, setPortNotification] = useState<PortForward | null>(null);
   const [copiedToastId, setCopiedToastId] = useState<string | null>(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [wsConnectionState, setWsConnectionState] = useState<'connected' | 'reconnecting' | 'offline'>('connected');
   const knownForwardIdsRef = useRef<Set<string>>(new Set());
 
   const wsRef = useRef<WebSocket | null>(null);
+  const wsRetryNowRef = useRef<(() => void) | null>(null);
+  const messagesRef = useRef<ChatMessage[]>([]);
   const activeIdRef = useRef<string>('');
   const userIdRef = useRef<string | null>(null);
   const conversationsRef = useRef<Conversation[]>([]);
@@ -529,6 +532,7 @@ export function App() {
   activeIdRef.current = activeId;
   userIdRef.current = user?.id ?? null;
   conversationsRef.current = conversations;
+  messagesRef.current = messages;
   draftsEnabledRef.current = draftsEnabled;
   draftProjectIdRef.current = draftProjectId;
 
@@ -992,6 +996,7 @@ export function App() {
     let pingTimer: number | undefined;
     let pongTimeoutTimer: number | undefined;
     let hasConnectedOnce = false;
+    let reconnectAttempt = 0;
 
     const clearTimers = () => {
       if (reconnectTimer) {
@@ -1045,11 +1050,30 @@ export function App() {
       ws.onopen = () => {
         const isReconnect = hasConnectedOnce;
         hasConnectedOnce = true;
+        reconnectAttempt = 0;
+        setWsConnectionState('connected');
         if (activeIdRef.current) {
-          ws.send(JSON.stringify({ type: 'subscribe', conversationId: activeIdRef.current }));
+          const lastKnownLeafId =
+            messagesRef.current.length > 0
+              ? messagesRef.current[messagesRef.current.length - 1].id
+              : null;
+          ws.send(
+            JSON.stringify({
+              type: 'subscribe',
+              conversationId: activeIdRef.current,
+              ...(isReconnect ? { lastKnownLeafId } : {}),
+            })
+          );
           if (isReconnect) {
             void syncConversationQuietlyRef.current(activeIdRef.current);
           }
+        }
+        if (isReconnect) {
+          void fetchConversations()
+            .then((list) => {
+              if (!closedByCleanup) setConversations(list);
+            })
+            .catch(() => {});
         }
         if (pingTimer) window.clearInterval(pingTimer);
         pingTimer = window.setInterval(sendHeartbeat, 20_000);
@@ -1450,20 +1474,45 @@ export function App() {
         if (wsRef.current === ws) {
           wsRef.current = null;
         }
-        if (!closedByCleanup && !reconnectTimer) {
-          reconnectTimer = window.setTimeout(() => {
-            reconnectTimer = undefined;
-            connect();
-          }, 1000);
+        if (!closedByCleanup) {
+          if (hasConnectedOnce || navigator.onLine === false) {
+            setWsConnectionState(navigator.onLine === false ? 'offline' : 'reconnecting');
+          }
+          if (!reconnectTimer) {
+            const delayMs = Math.min(15_000, 1000 * Math.pow(2, reconnectAttempt));
+            reconnectAttempt = Math.min(reconnectAttempt + 1, 5);
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = undefined;
+              connect();
+            }, delayMs);
+          }
         }
       };
     };
+
+    const handleOffline = () => {
+      if (closedByCleanup) return;
+      setWsConnectionState('offline');
+    };
+
+    const retryNow = () => {
+      if (closedByCleanup) return;
+      reconnectAttempt = 0;
+      if (reconnectTimer) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+      setWsConnectionState(navigator.onLine === false ? 'offline' : 'reconnecting');
+      connect();
+    };
+    wsRetryNowRef.current = retryNow;
 
     const handleResumeSync = () => {
       if (closedByCleanup) return;
       if (document.visibilityState === 'hidden') return;
       const ws = wsRef.current;
       if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        reconnectAttempt = 0;
         connect();
         return;
       }
@@ -1473,9 +1522,24 @@ export function App() {
         } catch {
           // ignore
         }
+        void fetchConversations()
+          .then((list) => {
+            if (!closedByCleanup) setConversations(list);
+          })
+          .catch(() => {});
         if (activeIdRef.current) {
+          const lastKnownLeafId =
+            messagesRef.current.length > 0
+              ? messagesRef.current[messagesRef.current.length - 1].id
+              : null;
           try {
-            ws.send(JSON.stringify({ type: 'subscribe', conversationId: activeIdRef.current }));
+            ws.send(
+              JSON.stringify({
+                type: 'subscribe',
+                conversationId: activeIdRef.current,
+                lastKnownLeafId,
+              })
+            );
           } catch {
             // ignore
           }
@@ -1489,12 +1553,15 @@ export function App() {
     window.addEventListener('focus', handleResumeSync);
     window.addEventListener('pageshow', handleResumeSync);
     window.addEventListener('online', handleResumeSync);
+    window.addEventListener('offline', handleOffline);
     return () => {
       closedByCleanup = true;
+      wsRetryNowRef.current = null;
       document.removeEventListener('visibilitychange', handleResumeSync);
       window.removeEventListener('focus', handleResumeSync);
       window.removeEventListener('pageshow', handleResumeSync);
       window.removeEventListener('online', handleResumeSync);
+      window.removeEventListener('offline', handleOffline);
       clearTimers();
       wsRef.current?.close();
       wsRef.current = null;
@@ -4779,6 +4846,42 @@ export function App() {
             </div>
           </div>
         </header>
+
+        {/* Live Connection Lost / Offline Banner */}
+        <AnimatePresence initial={false}>
+          {wsConnectionState !== 'connected' && (
+            <motion.div
+              key="ws-connection-banner"
+              initial={{ height: 0, opacity: 0, y: -6 }}
+              animate={{ height: 'auto', opacity: 1, y: 0 }}
+              exit={{ height: 0, opacity: 0, y: -6 }}
+              transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+              className="shrink-0 overflow-hidden"
+            >
+              <div className="mx-auto flex max-w-3xl items-center justify-between gap-3 px-3 pb-2 pt-1.5 sm:px-4">
+                <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-[var(--cgpt-border)] bg-[var(--cgpt-popover)] px-3 py-1.5 text-xs text-[var(--cgpt-text)]">
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      wsConnectionState === 'offline' ? 'bg-rose-500' : 'animate-pulse bg-amber-400'
+                    }`}
+                  />
+                  <span className="truncate">
+                    {wsConnectionState === 'offline'
+                      ? 'Offline — waiting for network connection. Chats will sync automatically.'
+                      : 'Connection lost — reconnecting and syncing chats…'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => wsRetryNowRef.current?.()}
+                    className="ml-auto inline-flex h-7 shrink-0 items-center justify-center rounded-md border border-[var(--cgpt-border)] bg-[var(--cgpt-bg)] px-2.5 text-[11.5px] font-medium leading-none text-[var(--cgpt-text)] transition hover:bg-[var(--cgpt-surface-hover)]"
+                  >
+                    Retry
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Live Container Provisioning Progress Bar / Ring */}
         <AnimatePresence initial={false}>

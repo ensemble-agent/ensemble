@@ -3226,6 +3226,115 @@ export function saveMessage(msg: ChatMessage): ChatMessage {
   return msg;
 }
 
+/**
+ * Atomically insert a user + assistant turn pair inside a single SQLite write transaction.
+ * When `explicitParentId` is undefined (normal new messages), re-reads `active_leaf_id` inside
+ * the transaction so concurrent or reconnecting devices always append in order and never collide
+ * on the same parent slot or timestamp.
+ */
+export function createTurnMessages(
+  conversationId: string,
+  userId: string,
+  userMsg: ChatMessage,
+  assistantMsg: ChatMessage,
+  explicitParentId?: string | null
+): { userMsg: ChatMessage; assistantMsg: ChatMessage } {
+  const insertStmt = db.prepare(
+    `INSERT INTO messages (
+      id, conversation_id, user_id, role, content, attachments_json, thought, blocks_json, tool_calls_json, plan_json,
+      permissions_json, trace_json, model_entry_id, model_display_name, stop_reason, error, parent_id, selected_child_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  const updateChildStmt = db.prepare(
+    'UPDATE messages SET selected_child_id = ? WHERE id = ? AND conversation_id = ? AND user_id = ?'
+  );
+  const updateLeafStmt = db.prepare(
+    'UPDATE conversations SET active_leaf_id = ? WHERE id = ? AND user_id = ?'
+  );
+  const maxCreatedStmt = db.prepare(
+    'SELECT MAX(created_at) AS max_ts FROM messages WHERE conversation_id = ? AND user_id = ?'
+  );
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const resolvedParentId =
+      explicitParentId !== undefined
+        ? explicitParentId
+        : getActiveLeafIdForNewTurn(conversationId, userId);
+
+    const maxRow = maxCreatedStmt.get(conversationId, userId) as { max_ts?: number | null } | undefined;
+    const prevMaxTs = Number(maxRow?.max_ts ?? 0);
+    const userCreatedAt = Math.max(userMsg.createdAt, prevMaxTs + 1);
+    const assistantCreatedAt = Math.max(assistantMsg.createdAt, userCreatedAt + 1);
+
+    const finalUserMsg: ChatMessage = {
+      ...userMsg,
+      parentId: resolvedParentId,
+      createdAt: userCreatedAt,
+    };
+    const finalAssistantMsg: ChatMessage = {
+      ...assistantMsg,
+      parentId: finalUserMsg.id,
+      createdAt: assistantCreatedAt,
+    };
+
+    insertStmt.run(
+      finalUserMsg.id,
+      finalUserMsg.conversationId,
+      finalUserMsg.userId,
+      finalUserMsg.role,
+      finalUserMsg.content,
+      finalUserMsg.attachments ? JSON.stringify(finalUserMsg.attachments) : null,
+      finalUserMsg.thought ?? null,
+      finalUserMsg.blocks ? JSON.stringify(finalUserMsg.blocks) : null,
+      finalUserMsg.toolCalls ? JSON.stringify(finalUserMsg.toolCalls) : null,
+      finalUserMsg.plan ? JSON.stringify(finalUserMsg.plan) : null,
+      finalUserMsg.permissions ? JSON.stringify(finalUserMsg.permissions) : null,
+      finalUserMsg.trace ? JSON.stringify(finalUserMsg.trace) : null,
+      finalUserMsg.modelEntryId ?? null,
+      finalUserMsg.modelDisplayName ?? null,
+      finalUserMsg.stopReason ?? null,
+      finalUserMsg.error ?? null,
+      finalUserMsg.parentId ?? null,
+      finalAssistantMsg.id,
+      finalUserMsg.createdAt
+    );
+
+    if (finalUserMsg.parentId) {
+      updateChildStmt.run(finalUserMsg.id, finalUserMsg.parentId, conversationId, userId);
+    }
+
+    insertStmt.run(
+      finalAssistantMsg.id,
+      finalAssistantMsg.conversationId,
+      finalAssistantMsg.userId,
+      finalAssistantMsg.role,
+      finalAssistantMsg.content,
+      finalAssistantMsg.attachments ? JSON.stringify(finalAssistantMsg.attachments) : null,
+      finalAssistantMsg.thought ?? null,
+      finalAssistantMsg.blocks ? JSON.stringify(finalAssistantMsg.blocks) : null,
+      finalAssistantMsg.toolCalls ? JSON.stringify(finalAssistantMsg.toolCalls) : null,
+      finalAssistantMsg.plan ? JSON.stringify(finalAssistantMsg.plan) : null,
+      finalAssistantMsg.permissions ? JSON.stringify(finalAssistantMsg.permissions) : null,
+      finalAssistantMsg.trace ? JSON.stringify(finalAssistantMsg.trace) : null,
+      finalAssistantMsg.modelEntryId ?? null,
+      finalAssistantMsg.modelDisplayName ?? null,
+      finalAssistantMsg.stopReason ?? null,
+      finalAssistantMsg.error ?? null,
+      finalAssistantMsg.parentId ?? null,
+      null,
+      finalAssistantMsg.createdAt
+    );
+
+    updateLeafStmt.run(finalAssistantMsg.id, conversationId, userId);
+    db.exec('COMMIT');
+    return { userMsg: finalUserMsg, assistantMsg: finalAssistantMsg };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
 export function deleteUserMessagesFrom(conversationId: string, userId: string, createdAtInclusive: number): void {
   db.prepare('DELETE FROM messages WHERE conversation_id = ? AND user_id = ? AND created_at >= ?').run(
     conversationId,

@@ -900,7 +900,7 @@ export interface ManagedContainerInfo {
 }
 
 export type WsClientMessage =
-  | { type: 'subscribe'; conversationId: string }
+  | { type: 'subscribe'; conversationId: string; lastKnownLeafId?: string | null }
   | {
       type: 'send_prompt';
       conversationId: string;
