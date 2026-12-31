@@ -134,7 +134,7 @@ const MCP_TOOLS = [
   {
     name: 'expose_port',
     description:
-      'Expose a running server port inside this container and return its URL. Bind to 0.0.0.0 and detach with `setsid` or `nohup ... >/tmp/server.log 2>&1 </dev/null &` — do NOT rely on `IsDaemon: true` or plain background shell jobs, as they may be killed when your turn ends.',
+      'Expose a running server port inside this container and return its URL. Bind to 0.0.0.0 and detach into a new session with `setsid -f <cmd> >/tmp/server.log 2>&1 </dev/null` — do NOT use `nohup ... &`, `IsDaemon: true`, or plain background shell jobs, as they stay in the command process group and get killed when your command or turn ends. Verify the port is still listening in a separate command before calling `expose_port`.',
     inputSchema: {
       type: 'object',
       properties: {
