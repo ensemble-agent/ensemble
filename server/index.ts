@@ -58,6 +58,7 @@ import {
   getSkillById,
   getUserByEmailOrUsername,
   attachMessageBranchMeta,
+  createTurnMessages,
   ensureConversationBranchLinks,
   getActiveLeafIdForNewTurn,
   getUserById,
@@ -1782,7 +1783,7 @@ app.get('/api/conversations/:id/files/download', requireAuth, (req: AuthedReques
     } else {
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(info.name)}"`);
     }
-    res.sendFile(info.hostPath);
+    res.sendFile(info.hostPath, { dotfiles: 'allow' });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to download file' });
   }
@@ -2483,7 +2484,7 @@ app.get('/api/projects/:id/files/download', requireAuth, (req: AuthedRequest, re
     } else {
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(info.name)}"`);
     }
-    res.sendFile(info.hostPath);
+    res.sendFile(info.hostPath, { dotfiles: 'allow' });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to download file' });
   }
@@ -4236,7 +4237,7 @@ app.get('/api/projects/:id/files/download', requireAuth, (req: AuthedRequest, re
     } else {
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(info.name)}"`);
     }
-    res.sendFile(info.hostPath);
+    res.sendFile(info.hostPath, { dotfiles: 'allow' });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to download file' });
   }
@@ -4589,12 +4590,8 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
     broadcast(conv.id, { type: 'conversation_updated', conversation: updatedConv });
   }
 
-  const parentMessageId =
-    item.parentMessageId !== undefined
-      ? item.parentMessageId
-      : getActiveLeafIdForNewTurn(conv.id, item.userId);
   const now = Date.now();
-  const userMsg: ChatMessage = {
+  const seedUserMsg: ChatMessage = {
     id: `msg_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
     conversationId: conv.id,
     userId: item.userId,
@@ -4603,24 +4600,9 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
     attachments: item.attachments && item.attachments.length > 0 ? item.attachments : undefined,
     modelEntryId: selectedEntryId,
     modelDisplayName: modelEntry.displayName,
-    parentId: parentMessageId,
     createdAt: now,
   };
-  saveMessage(userMsg);
-  setConversationActiveLeaf(conv.id, item.userId, userMsg.id);
-  if (item.parentMessageId !== undefined) {
-    // An edit or regenerate: clients must drop the old branch, even when it started at the first message.
-    broadcast(conv.id, {
-      type: 'messages_replaced',
-      conversationId: conv.id,
-      messages: listUserMessages(conv.id, item.userId),
-    });
-  } else {
-    const userMsgWithBranch = attachMessageBranchMeta(conv.id, item.userId, userMsg);
-    broadcast(conv.id, { type: 'message_created', message: userMsgWithBranch });
-  }
-
-  const assistantMsg: ChatMessage = {
+  const seedAssistantMsg: ChatMessage = {
     id: `msg_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
     conversationId: conv.id,
     userId: item.userId,
@@ -4634,12 +4616,28 @@ async function executePromptTurn(item: QueuedPromptRequest): Promise<void> {
     modelEntryId: selectedEntryId,
     modelDisplayName: modelEntry.displayName,
     isStreaming: true,
-    parentId: userMsg.id,
+    parentId: seedUserMsg.id,
     createdAt: now + 1,
   };
-  saveMessage(assistantMsg);
-  setConversationActiveLeaf(conv.id, item.userId, assistantMsg.id);
-  broadcast(conv.id, { type: 'message_created', message: assistantMsg });
+  const { userMsg, assistantMsg } = createTurnMessages(
+    conv.id,
+    item.userId,
+    seedUserMsg,
+    seedAssistantMsg,
+    item.parentMessageId
+  );
+  if (item.parentMessageId !== undefined) {
+    // An edit or regenerate: clients must drop the old branch, even when it started at the first message.
+    broadcast(conv.id, {
+      type: 'messages_replaced',
+      conversationId: conv.id,
+      messages: listUserMessages(conv.id, item.userId),
+    });
+  } else {
+    const userMsgWithBranch = attachMessageBranchMeta(conv.id, item.userId, userMsg);
+    broadcast(conv.id, { type: 'message_created', message: userMsgWithBranch });
+    broadcast(conv.id, { type: 'message_created', message: assistantMsg });
+  }
 
   const triggerTitleGeneration = () => {
     const titleSeedText =
@@ -4812,6 +4810,22 @@ wss.on('connection', (ws: WebSocket, user: { id: string; role: 'admin' | 'user' 
           running: isConversationRunning(conv.id),
         } satisfies WsServerMessage)
       );
+      if ('lastKnownLeafId' in msg) {
+        const currentLeafId = getActiveLeafIdForNewTurn(conv.id, clientState.userId);
+        const clientLeafId =
+          typeof msg.lastKnownLeafId === 'string' && msg.lastKnownLeafId.trim()
+            ? msg.lastKnownLeafId.trim()
+            : null;
+        if (clientLeafId !== currentLeafId && ws.readyState === ws.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'messages_replaced',
+              conversationId: conv.id,
+              messages: listUserMessages(conv.id, clientState.userId),
+            } satisfies WsServerMessage)
+          );
+        }
+      }
       const state = getEffectiveRuntimeState(conv.id, conv.containerStatus, conv.containerName);
       if (state) {
         ws.send(JSON.stringify({ type: 'session_state', state } satisfies WsServerMessage));
