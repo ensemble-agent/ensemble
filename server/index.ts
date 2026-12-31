@@ -1783,7 +1783,7 @@ app.get('/api/conversations/:id/files/download', requireAuth, (req: AuthedReques
     } else {
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(info.name)}"`);
     }
-    res.sendFile(info.hostPath);
+    res.sendFile(info.hostPath, { dotfiles: 'allow' });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to download file' });
   }
@@ -2484,7 +2484,7 @@ app.get('/api/projects/:id/files/download', requireAuth, (req: AuthedRequest, re
     } else {
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(info.name)}"`);
     }
-    res.sendFile(info.hostPath);
+    res.sendFile(info.hostPath, { dotfiles: 'allow' });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to download file' });
   }
@@ -4237,7 +4237,7 @@ app.get('/api/projects/:id/files/download', requireAuth, (req: AuthedRequest, re
     } else {
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(info.name)}"`);
     }
-    res.sendFile(info.hostPath);
+    res.sendFile(info.hostPath, { dotfiles: 'allow' });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to download file' });
   }
