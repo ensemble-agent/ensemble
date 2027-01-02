@@ -838,10 +838,69 @@ interface LiveAcpSession {
   releasedTerminalOutputs: Map<string, string>;
   promptCapabilities?: {
     image?: boolean;
+    video?: boolean;
     audio?: boolean;
     embeddedContext?: boolean;
   };
   stderrBuffer: string;
+}
+
+export function buildAcpPromptBlocks(params: {
+  finalPrompt: string;
+  binaries: Array<{
+    category: string;
+    mimeType: string;
+    containerPath: string;
+    base64Data?: string;
+  }>;
+  isSandbox: boolean;
+  promptCapabilities?: {
+    image?: boolean;
+    video?: boolean;
+    audio?: boolean;
+    embeddedContext?: boolean;
+  };
+}): Array<Record<string, unknown>> {
+  const blocks: Array<Record<string, unknown>> = [{ type: 'text', text: params.finalPrompt }];
+  const caps = params.promptCapabilities;
+  for (const b of params.binaries) {
+    if (!b.base64Data) continue;
+    if (b.category === 'image' && caps?.image) {
+      blocks.push({
+        type: 'image',
+        mimeType: b.mimeType,
+        data: b.base64Data,
+      });
+    } else if (
+      !params.isSandbox &&
+      b.category === 'video' &&
+      (caps?.video || caps?.embeddedContext)
+    ) {
+      blocks.push({
+        type: 'resource',
+        resource: {
+          uri: `file://${b.containerPath}`,
+          mimeType: b.mimeType || 'video/mp4',
+          blob: b.base64Data,
+        },
+      });
+    } else if (
+      !params.isSandbox &&
+      b.category === 'doc' &&
+      b.mimeType === 'application/pdf' &&
+      caps?.embeddedContext
+    ) {
+      blocks.push({
+        type: 'resource',
+        resource: {
+          uri: `file://${b.containerPath}`,
+          mimeType: b.mimeType,
+          blob: b.base64Data,
+        },
+      });
+    }
+  }
+  return blocks;
 }
 
 export function isDockerAvailable(): boolean {
@@ -4798,31 +4857,12 @@ export class AcpManager {
             ? `[System instructions]\n${combinedSystem}\n\n[User message]\n${userTurnText}`
             : userTurnText;
 
-          const promptBlocks: Array<Record<string, unknown>> = [{ type: 'text', text: finalPrompt }];
-          for (const b of preparedAttachments.binaries) {
-            if (b.category === 'image' && b.base64Data && session.promptCapabilities?.image) {
-              promptBlocks.push({
-                type: 'image',
-                mimeType: b.mimeType,
-                data: b.base64Data,
-              });
-            } else if (
-              !isSandbox &&
-              b.category === 'doc' &&
-              b.mimeType === 'application/pdf' &&
-              b.base64Data &&
-              session.promptCapabilities?.embeddedContext
-            ) {
-              promptBlocks.push({
-                type: 'resource',
-                resource: {
-                  uri: `file://${b.containerPath}`,
-                  mimeType: b.mimeType,
-                  blob: b.base64Data,
-                },
-              });
-            }
-          }
+          const promptBlocks = buildAcpPromptBlocks({
+            finalPrompt,
+            binaries: preparedAttachments.binaries,
+            isSandbox,
+            promptCapabilities: session.promptCapabilities,
+          });
 
           const sandboxAttachments = isSandbox
             ? preparedAttachments.binaries

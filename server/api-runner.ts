@@ -1065,6 +1065,11 @@ export async function runDirectApiTurn(params: {
                     type: 'image_url',
                     image_url: { url: `data:${att.mimeType || 'image/png'};base64,${att.base64Data}` },
                   });
+                } else if (att.category === 'video' && baseUrl.includes('openrouter.ai')) {
+                  parts.push({
+                    type: 'video_url',
+                    video_url: { url: `data:${att.mimeType || 'video/mp4'};base64,${att.base64Data}` },
+                  });
                 } else if (att.category === 'doc' && att.mimeType === 'application/pdf' && isFilePartGateway) {
                   parts.push({
                     type: 'file',
