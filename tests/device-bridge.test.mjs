@@ -858,3 +858,176 @@ test('disabled capability returns capability_disabled on typed and device_call p
     }
   }
 });
+
+test('approval wait pauses timeout until resume and remains scoped to owner socket', async () => {
+  const ws = createFakeWs();
+  const otherWs = createFakeWs();
+  registerDevice(ws, user1.id, {
+    deviceId: 'dev-pause-1',
+    name: 'Approval Pause Phone',
+    platform: 'android',
+    capabilities: { input: true },
+    tools: [
+      {
+        name: 'input_click',
+        description: 'Click on screen',
+        inputSchema: { type: 'object', properties: {} },
+        capability: 'input',
+        risk: 'write',
+      },
+    ],
+  });
+  handleDeviceWsMessage(ws, { userId: user1.id }, {
+    type: 'device_attach',
+    deviceId: 'dev-pause-1',
+    conversationId: conv1.id,
+  });
+
+  const promise = callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_input_click',
+    args: { x: 10, y: 20 },
+    timeoutMs: 80,
+  });
+
+  const sentCall = ws.sent.find((m) => m.type === 'device_tool_call');
+  assert.ok(sentCall, 'expected device_tool_call message');
+
+  // Cross-user / foreign socket wait must be ignored.
+  handleDeviceWsMessage(otherWs, { userId: user2.id }, {
+    type: 'device_tool_approval_wait',
+    requestId: sentCall.requestId,
+  });
+
+  // Owner socket pauses timeout while user reads permission prompt.
+  handleDeviceWsMessage(ws, { userId: user1.id }, {
+    type: 'device_tool_approval_wait',
+    requestId: sentCall.requestId,
+  });
+
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(
+    ws.sent.some((m) => m.type === 'device_tool_cancel'),
+    false,
+    'expected timeout to stay paused while awaiting user approval'
+  );
+
+  // Resume timeout and reply with success before timeout elapses.
+  handleDeviceWsMessage(ws, { userId: user1.id }, {
+    type: 'device_tool_approval_resume',
+    requestId: sentCall.requestId,
+  });
+  handleDeviceWsMessage(ws, { userId: user1.id }, {
+    type: 'device_tool_result',
+    requestId: sentCall.requestId,
+    ok: true,
+    content: [{ type: 'text', text: 'ok' }],
+  });
+
+  const result = await promise;
+  assert.equal(result.ok, true);
+});
+
+test('approval wait still cancels on AbortSignal', async () => {
+  const ws = createFakeWs();
+  registerDevice(ws, user1.id, {
+    deviceId: 'dev-abort-1',
+    name: 'Abort Pause Phone',
+    platform: 'android',
+    capabilities: { input: true },
+    tools: [
+      {
+        name: 'input_click',
+        description: 'Click on screen',
+        inputSchema: { type: 'object', properties: {} },
+        capability: 'input',
+        risk: 'write',
+      },
+    ],
+  });
+  handleDeviceWsMessage(ws, { userId: user1.id }, {
+    type: 'device_attach',
+    deviceId: 'dev-abort-1',
+    conversationId: conv1.id,
+  });
+
+  const ac = new AbortController();
+  const promise = callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_input_click',
+    args: { x: 1, y: 2 },
+    timeoutMs: 60,
+    signal: ac.signal,
+  });
+
+  const sentCall = ws.sent.find((m) => m.type === 'device_tool_call');
+  assert.ok(sentCall);
+
+  handleDeviceWsMessage(ws, { userId: user1.id }, {
+    type: 'device_tool_approval_wait',
+    requestId: sentCall.requestId,
+  });
+
+  await new Promise((r) => setTimeout(r, 100));
+  ac.abort();
+
+  const result = await promise;
+  assert.equal(result.ok, false);
+  assert.equal(result.error?.code, 'cancelled');
+  assert.equal(
+    ws.sent.some((m) => m.type === 'device_tool_cancel' && m.reason === 'turn_cancelled'),
+    true
+  );
+});
+
+test('approval resume restarts timeout and fires timeout when device stops responding', async () => {
+  const ws = createFakeWs();
+  registerDevice(ws, user1.id, {
+    deviceId: 'dev-resume-1',
+    name: 'Resume Timeout Phone',
+    platform: 'android',
+    capabilities: { input: true },
+    tools: [
+      {
+        name: 'input_click',
+        description: 'Click on screen',
+        inputSchema: { type: 'object', properties: {} },
+        capability: 'input',
+        risk: 'write',
+      },
+    ],
+  });
+  handleDeviceWsMessage(ws, { userId: user1.id }, {
+    type: 'device_attach',
+    deviceId: 'dev-resume-1',
+    conversationId: conv1.id,
+  });
+
+  const promise = callDeviceTool({
+    userId: user1.id,
+    conversationId: conv1.id,
+    tool: 'device_input_click',
+    args: { x: 5, y: 6 },
+    timeoutMs: 60,
+  });
+
+  const sentCall = ws.sent.find((m) => m.type === 'device_tool_call');
+  assert.ok(sentCall);
+
+  handleDeviceWsMessage(ws, { userId: user1.id }, {
+    type: 'device_tool_approval_wait',
+    requestId: sentCall.requestId,
+  });
+  await new Promise((r) => setTimeout(r, 100));
+
+  handleDeviceWsMessage(ws, { userId: user1.id }, {
+    type: 'device_tool_approval_resume',
+    requestId: sentCall.requestId,
+  });
+
+  const result = await promise;
+  assert.equal(result.ok, false);
+  assert.equal(result.error?.code, 'timeout');
+});

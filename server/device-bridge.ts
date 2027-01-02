@@ -75,8 +75,11 @@ interface PendingDeviceRequest {
   userId: string;
   deviceId: string;
   conversationId: string;
+  toolName: string;
+  timeoutMs: number;
+  awaitingApproval: boolean;
   ws: WebSocket;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | null;
   onOutput?: (stream: DeviceToolOutputStream, chunk: string) => void;
   resolve: (result: DeviceToolResult) => void;
   cleanupAbort?: () => void;
@@ -204,10 +207,38 @@ function resolvePendingRequest(requestId: string, result: DeviceToolResult): boo
   const req = pendingRequests.get(requestId);
   if (!req) return false;
   pendingRequests.delete(requestId);
-  clearTimeout(req.timer);
+  if (req.timer) {
+    clearTimeout(req.timer);
+    req.timer = null;
+  }
   req.cleanupAbort?.();
   req.resolve(result);
   return true;
+}
+
+function schedulePendingTimeout(req: PendingDeviceRequest): void {
+  if (req.timer) {
+    clearTimeout(req.timer);
+    req.timer = null;
+  }
+  const timer = setTimeout(() => {
+    if (!pendingRequests.has(req.requestId)) return;
+    if (req.awaitingApproval) return;
+    sendWsMessage(req.ws, {
+      type: 'device_tool_cancel',
+      requestId: req.requestId,
+      reason: 'timeout',
+    });
+    resolvePendingRequest(req.requestId, {
+      ok: false,
+      error: {
+        code: 'timeout',
+        message: `Device tool "${req.toolName}" timed out after ${req.timeoutMs}ms`,
+      },
+    });
+  }, req.timeoutMs);
+  timer.unref?.();
+  req.timer = timer;
 }
 
 function rejectPendingForPredicate(
@@ -530,6 +561,38 @@ function handleDeviceToolResult(
   resolvePendingRequest(requestId, result);
 }
 
+function handleDeviceToolApprovalWait(
+  ws: WebSocket,
+  userId: string,
+  msg: Record<string, unknown>
+): void {
+  const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
+  if (!requestId) return;
+  const req = pendingRequests.get(requestId);
+  if (!req) return;
+  if (req.userId !== userId || req.ws !== ws) return;
+  req.awaitingApproval = true;
+  if (req.timer) {
+    clearTimeout(req.timer);
+    req.timer = null;
+  }
+}
+
+function handleDeviceToolApprovalResume(
+  ws: WebSocket,
+  userId: string,
+  msg: Record<string, unknown>
+): void {
+  const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
+  if (!requestId) return;
+  const req = pendingRequests.get(requestId);
+  if (!req) return;
+  if (req.userId !== userId || req.ws !== ws) return;
+  if (!req.awaitingApproval && req.timer) return;
+  req.awaitingApproval = false;
+  schedulePendingTimeout(req);
+}
+
 export function handleDeviceWsMessage(
   ws: WebSocket,
   client: { userId: string },
@@ -553,6 +616,12 @@ export function handleDeviceWsMessage(
       return true;
     case 'device_tool_output':
       handleDeviceToolOutput(ws, client.userId, msg);
+      return true;
+    case 'device_tool_approval_wait':
+      handleDeviceToolApprovalWait(ws, client.userId, msg);
+      return true;
+    case 'device_tool_approval_resume':
+      handleDeviceToolApprovalResume(ws, client.userId, msg);
       return true;
     case 'device_tool_result':
       handleDeviceToolResult(ws, client.userId, msg);
@@ -1467,23 +1536,6 @@ function dispatchDeviceToolCall(params: {
   const requestId = `dreq_${randomUUID()}`;
 
   return new Promise<DeviceToolResult>((resolve) => {
-    const timer = setTimeout(() => {
-      if (!pendingRequests.has(requestId)) return;
-      sendWsMessage(targetWs, {
-        type: 'device_tool_cancel',
-        requestId,
-        reason: 'timeout',
-      });
-      resolvePendingRequest(requestId, {
-        ok: false,
-        error: {
-          code: 'timeout',
-          message: `Device tool "${toolName}" timed out after ${timeoutMs}ms`,
-        },
-      });
-    }, timeoutMs);
-    timer.unref?.();
-
     let cleanupAbort: (() => void) | undefined;
     if (params.signal) {
       const onAbort = () => {
@@ -1504,17 +1556,22 @@ function dispatchDeviceToolCall(params: {
       };
     }
 
-    pendingRequests.set(requestId, {
+    const pending: PendingDeviceRequest = {
       requestId,
       userId: params.userId,
       deviceId: target.deviceId,
       conversationId: params.conversationId,
+      toolName,
+      timeoutMs,
+      awaitingApproval: false,
       ws: targetWs,
-      timer,
+      timer: null,
       onOutput: params.onOutput,
       resolve,
       cleanupAbort,
-    });
+    };
+    pendingRequests.set(requestId, pending);
+    schedulePendingTimeout(pending);
 
     const sent = sendWsMessage(targetWs, {
       type: 'device_tool_call',

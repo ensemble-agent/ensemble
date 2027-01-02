@@ -158,6 +158,16 @@ export interface DeviceToolOutputMessage {
   chunk: string;
 }
 
+export interface DeviceToolApprovalWaitMessage {
+  type: 'device_tool_approval_wait';
+  requestId: string;
+}
+
+export interface DeviceToolApprovalResumeMessage {
+  type: 'device_tool_approval_resume';
+  requestId: string;
+}
+
 export interface DeviceToolResultMessage extends DeviceToolResult {
   type: 'device_tool_result';
   requestId: string;
@@ -169,6 +179,8 @@ export type DeviceClientMessage =
   | DeviceAttachMessage
   | DeviceDetachMessage
   | DeviceToolOutputMessage
+  | DeviceToolApprovalWaitMessage
+  | DeviceToolApprovalResumeMessage
   | DeviceToolResultMessage;
 
 // Server -> client device messages
