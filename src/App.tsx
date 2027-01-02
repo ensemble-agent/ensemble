@@ -523,6 +523,7 @@ export function App() {
     lastId: string | null;
   }>({ conversationId: null, count: 0, lastId: null });
   const smoothScrollUntilRef = useRef<number>(0);
+  const autoScrollRafRef = useRef<number | null>(null);
   // Messages loaded from history on conversation open render without an enter animation.
   const historicalMessageIdsRef = useRef<Set<string>>(new Set());
   const composerObserverRef = useRef<ResizeObserver | null>(null);
@@ -1568,9 +1569,17 @@ export function App() {
     };
   }, [user]);
 
+  const cancelAutoScrollRaf = useCallback(() => {
+    if (autoScrollRafRef.current !== null) {
+      cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+  }, []);
+
   const scrollMessagesToBottom = useCallback((smooth = false) => {
     const el = messagesScrollRef.current;
     if (!el) return;
+    cancelAutoScrollRaf();
     shouldAutoScrollRef.current = true;
     setShowScrollToBottom(false);
     if (smooth) {
@@ -1581,10 +1590,11 @@ export function App() {
       el.scrollTop = el.scrollHeight;
       lastScrollTopRef.current = el.scrollTop;
     }
-  }, []);
+  }, [cancelAutoScrollRaf]);
 
   const unstickAutoScroll = useCallback(() => {
     const el = messagesScrollRef.current;
+    cancelAutoScrollRaf();
     if (shouldAutoScrollRef.current) {
       shouldAutoScrollRef.current = false;
     }
@@ -1599,7 +1609,34 @@ export function App() {
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       setShowScrollToBottom(distanceFromBottom > 60 && el.scrollHeight > el.clientHeight + 120);
     }
+  }, [cancelAutoScrollRaf]);
+
+  const scheduleSmoothFollowBottom = useCallback(() => {
+    if (autoScrollRafRef.current !== null) return;
+    const step = () => {
+      autoScrollRafRef.current = null;
+      const el = messagesScrollRef.current;
+      if (!el || !shouldAutoScrollRef.current) return;
+      const target = Math.max(0, el.scrollHeight - el.clientHeight);
+      const dist = target - el.scrollTop;
+      if (dist <= 0.75) {
+        if (dist > 0) {
+          el.scrollTop = target;
+          lastScrollTopRef.current = el.scrollTop;
+        }
+        return;
+      }
+      // Smoothly ease toward the bottom while staying responsive during rapid token bursts.
+      const stepPx = dist > 260 ? dist : Math.max(1.2, dist * 0.28);
+      smoothScrollUntilRef.current = performance.now() + 120;
+      el.scrollTop = Math.min(target, el.scrollTop + stepPx);
+      lastScrollTopRef.current = el.scrollTop;
+      autoScrollRafRef.current = requestAnimationFrame(step);
+    };
+    autoScrollRafRef.current = requestAnimationFrame(step);
   }, []);
+
+  useEffect(() => cancelAutoScrollRaf, [cancelAutoScrollRaf]);
 
   const handleMessagesScroll = useCallback(() => {
     const el = messagesScrollRef.current;
@@ -1613,6 +1650,7 @@ export function App() {
     const smoothInFlight = performance.now() < smoothScrollUntilRef.current;
 
     if (scrolledUp) {
+      cancelAutoScrollRaf();
       shouldAutoScrollRef.current = false;
       smoothScrollUntilRef.current = 0;
       setShowScrollToBottom(distanceFromBottom > 60 && el.scrollHeight > el.clientHeight + 120);
@@ -1623,16 +1661,17 @@ export function App() {
       shouldAutoScrollRef.current = true;
       setShowScrollToBottom(false);
     } else if (!smoothInFlight) {
+      cancelAutoScrollRaf();
       shouldAutoScrollRef.current = false;
       setShowScrollToBottom(distanceFromBottom > 60 && el.scrollHeight > el.clientHeight + 120);
     }
-  }, []);
+  }, [cancelAutoScrollRaf]);
 
   const lastMessage = messages[messages.length - 1];
   // Before paint: a conversation switch (or its first message load) jumps straight to
   // the bottom so the first painted frame of long history is the bottom, never the top.
-  // Same-conversation streaming updates follow immediately ONLY while pinned, never
-  // queueing long smooth animations that fight upward user scrolls.
+  // Same-conversation streaming updates smoothly ease to the bottom while pinned and
+  // stop immediately when the user scrolls up.
   useLayoutEffect(() => {
     const el = messagesScrollRef.current;
     if (!el) return;
@@ -1643,6 +1682,7 @@ export function App() {
     scrollStateRef.current = { conversationId: activeId, count: messages.length, lastId };
 
     if (conversationSwitched || firstLoad) {
+      cancelAutoScrollRaf();
       shouldAutoScrollRef.current = true;
       setShowScrollToBottom(false);
       smoothScrollUntilRef.current = 0;
@@ -1652,10 +1692,8 @@ export function App() {
     }
     if (messages.length === 0 || !shouldAutoScrollRef.current) return;
     if (el.scrollHeight - el.scrollTop - el.clientHeight <= 1) return;
-    smoothScrollUntilRef.current = 0;
-    el.scrollTop = el.scrollHeight;
-    lastScrollTopRef.current = el.scrollTop;
-  }, [activeId, messages, lastMessage]);
+    scheduleSmoothFollowBottom();
+  }, [activeId, messages, lastMessage, cancelAutoScrollRaf, scheduleSmoothFollowBottom]);
 
   // Keeps the empty-state overlay (heading above, starter chips below) anchored to the
   // composer's centred position whatever height the composer currently has. A callback
