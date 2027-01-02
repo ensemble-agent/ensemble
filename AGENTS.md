@@ -7,6 +7,16 @@ These rules apply to all contributors and coding agents working on **Ensemble**.
 - Always branch from an up-to-date `main` (or the active stacked base branch during review), make focused commits, and open a Pull Request.
 - Ensure all CI checks in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`npm run check` and Docker image/smoke tests) pass before merging.
 
+## 1a. `test` and `release` Branch Workflow & Local Test Builds
+- **Branches:**
+  - `main` — default integration branch for reviewed PRs.
+  - `release` — tracks the latest stable release (`vX.Y.Z`).
+  - `test` — tracks the active test branch for local-built test releases (`vX.Y.Z-test.N`).
+- **When the user asks to test something in the web app:**
+  1. Build the release locally on the operator/agent machine (do **not** wait on GitHub Actions to produce test builds).
+  2. Push the `test` branch (and/or test image/bundle) manually and tag the test build as a GitHub prerelease (`vX.Y.Z-test.N`, `--prerelease`) when publishing release artifacts.
+  3. Keep `release` and stable `vX.Y.Z` tags strictly for verified production releases promoted from `main`.
+
 ## 2. Multi-User Security & Data Separation
 Ensemble is built for **multiple users** and **online deployment**. Every backend endpoint, WebSocket message, database query, and ACP/container integration must treat inputs as untrusted and enforce strict tenant isolation:
 
