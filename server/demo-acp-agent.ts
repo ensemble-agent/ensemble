@@ -1098,6 +1098,11 @@ async function callModelRound(params: {
               type: 'image_url',
               image_url: { url: `data:${att.mimeType || 'image/png'};base64,${att.base64Data}` },
             });
+          } else if (att.category === 'video' && base.includes('openrouter.ai')) {
+            parts.push({
+              type: 'video_url',
+              video_url: { url: `data:${att.mimeType || 'video/mp4'};base64,${att.base64Data}` },
+            });
           } else if (att.category === 'doc' && att.mimeType === 'application/pdf' && isFilePartGateway) {
             parts.push({
               type: 'file',
@@ -1217,7 +1222,7 @@ const app = agent({ name: 'Ensemble Harness' })
       },
       agentCapabilities: {
         loadSession: false,
-        promptCapabilities: { image: true, embeddedContext: true },
+        promptCapabilities: { image: true, video: true, embeddedContext: true },
         mcpCapabilities: { http: true },
       },
       authMethods: [
@@ -1433,7 +1438,12 @@ const app = agent({ name: 'Ensemble Harness' })
         }
       }
       for (const block of params.prompt) {
-        const b = block as { type?: string; data?: string; mimeType?: string };
+        const b = block as {
+          type?: string;
+          data?: string;
+          mimeType?: string;
+          resource?: { uri?: string; mimeType?: string; blob?: string };
+        };
         if (b.type === 'image' && typeof b.data === 'string' && b.data.length > 0) {
           pushUniqueAttachment({
             name: 'image',
@@ -1441,6 +1451,32 @@ const app = agent({ name: 'Ensemble Harness' })
             category: 'image',
             base64Data: b.data,
           });
+        } else if (
+          b.type === 'resource' &&
+          b.resource &&
+          typeof b.resource.blob === 'string' &&
+          b.resource.blob.length > 0
+        ) {
+          const resMime = (b.resource.mimeType || '').toLowerCase();
+          const resUri = typeof b.resource.uri === 'string' ? b.resource.uri : '';
+          const resName = resUri ? resUri.split('/').pop() || 'attachment' : 'attachment';
+          if (resMime.startsWith('video/')) {
+            pushUniqueAttachment({
+              name: resName,
+              mimeType: b.resource.mimeType || 'video/mp4',
+              category: 'video',
+              containerPath: resUri.startsWith('file://') ? resUri.slice('file://'.length) : undefined,
+              base64Data: b.resource.blob,
+            });
+          } else if (resMime === 'application/pdf') {
+            pushUniqueAttachment({
+              name: resName,
+              mimeType: 'application/pdf',
+              category: 'doc',
+              containerPath: resUri.startsWith('file://') ? resUri.slice('file://'.length) : undefined,
+              base64Data: b.resource.blob,
+            });
+          }
         }
       }
       session.history.push({
